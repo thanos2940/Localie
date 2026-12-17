@@ -306,7 +306,7 @@ class Project:
                 inserts)
             if bulk:
                 progress("Building the search index…")
-                conn.execute("INSERT INTO units_fts(units_fts) VALUES ('rebuild')")
+                db.rebuild_units_fts(conn)
             conn.executemany(
                 "UPDATE units SET version=?, source=?, source_hash=?, kind=?, status=?, task_id=NULL, "
                 "note=trim(coalesce(note,'') || ' [source changed ' || ? || ']'), updated_at=? WHERE id=?", changes)
@@ -316,7 +316,7 @@ class Project:
             if extras:
                 conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=? WHERE uid=?", extras)
         if bulk:
-            db.init(conn)  # restores the insert trigger
+            db.create_units_fts_triggers(conn)  # restores the insert trigger
         added, changed = len(inserts), len(changes)
         self.config["source_path"] = str(path)
         self.config["imported_at"] = db.now()
