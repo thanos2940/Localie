@@ -133,9 +133,11 @@ _STOP = set("that this with have from they them their there what when where whic
             "your yours been were will just like into than then only some more very also here want know".split())
 
 
-def similar_examples(project: Project, units: list, limit: int) -> list[dict]:
+def similar_examples(project: Project, units: list, limit: int, max_chars: int | None = None) -> list[dict]:
     """Already-translated lines that share vocabulary with this batch (translation memory)."""
-    if limit <= 0:
+    if max_chars is None:
+        max_chars = project.settings.get("tm_example_chars", 4000)
+    if limit <= 0 or max_chars <= 0:
         return []
     conn = project.conn
     batch_ids = {u["id"] for u in units}
@@ -165,8 +167,18 @@ def similar_examples(project: Project, units: list, limit: int) -> list[dict]:
             bonus = {"reviewed": 0.3, "checked": 0.1}.get(r["status"], 0)
             if r["id"] not in scored or scored[r["id"]][0] < sim + bonus:
                 scored[r["id"]] = (sim + bonus, dict(r))
-    best = sorted(scored.values(), key=lambda x: -x[0])[:limit]
-    return [r for _, r in best]
+    ranked = sorted(scored.values(), key=lambda x: (-x[0], x[1]["id"]))
+    picked: list[dict] = []
+    total_chars = 0
+    for _, r in ranked:
+        size = len(r["source"]) + len(r["target"])
+        if total_chars + size > max_chars:
+            continue
+        picked.append(r)
+        total_chars += size
+        if len(picked) >= limit:
+            break
+    return picked
 
 
 def _brief(project: Project, task_id: str, kind: str, units: list, matches: list[dict], examples: list[dict],
@@ -421,7 +433,9 @@ def _write_workspace(project: Project, task_id: str, kind: str, units: list, twi
     for u in units:
         for hit in m.find(u["source"]):
             matches[hit["id"]] = hit
-    examples = similar_examples(project, units, project.settings["tm_examples"]) if kind == "translate" else []
+    examples = (similar_examples(project, units, project.settings["tm_examples"],
+                                 project.settings.get("tm_example_chars"))
+                if kind == "translate" else [])
     around = _around(project, units)
     (folder / BRIEF).write_text(_brief(project, task_id, kind, units, list(matches.values()), examples, commands),
                                 encoding="utf-8")
