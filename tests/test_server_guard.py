@@ -19,7 +19,7 @@ def call(method: str, path: str, headers: dict | None = None, body: bytes = b"")
     async def receive():
         nonlocal done
         if done:
-            return {"type": "http.disconnect"}
+            await asyncio.Event().wait()
         done = True
         return {"type": "http.request", "body": body, "more_body": False}
 

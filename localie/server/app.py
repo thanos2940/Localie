@@ -1141,7 +1141,7 @@ def build_download(slug: str, build_name: str):
                 if files_dir.is_dir():
                     for f in sorted(files_dir.rglob("*")):
                         if f.is_file():
-                            zf.write(f, arcname=str(f.relative_to(build_dir)))
+                            zf.write(f, arcname=f.relative_to(build_dir).as_posix())
             return Response(
                 content=buf.getvalue(),
                 media_type="application/zip",
