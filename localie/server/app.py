@@ -46,6 +46,7 @@ async def lifespan(_app):
         print(f"Resumed continuous translation for: {', '.join(resumed)}")
     yield
     runner.stop_all()
+    jobs.close()
 
 
 app = FastAPI(title="Localie", version=__version__, lifespan=lifespan)

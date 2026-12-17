@@ -66,6 +66,12 @@ def _wait_job(job_id: str, timeout: float = 5.0) -> dict:
     return jobs.get(job_id) or {}
 
 
+@pytest.fixture(autouse=True)
+def _close_jobs_conn():
+    yield
+    jobs.close()
+
+
 def _use_tmp_jobs(tmp_path: Path, monkeypatch) -> Path:
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir(parents=True, exist_ok=True)
