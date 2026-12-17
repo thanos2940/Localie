@@ -310,3 +310,71 @@ def test_parse_reply_and_apply(tmp_path):
     tasks.apply_lines(tmp_path, "translate", updates)
     assert (tmp_path / tasks.WORK).read_text(encoding="utf-8") == \
         "# head\n1| Πρώτο\n\n# note\n2| Δεύτερο\\nμε αλλαγή\n2.f| Δεύτερη\n3| Three\n"
+
+
+def test_quota_status_coalesces_concurrent_callers_without_holding_lock(project, monkeypatch):
+    import threading
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config["engine"] = "antigravity"
+    started = threading.Event()
+    release = threading.Event()
+    lock_was_free = []
+    calls = []
+    sample = [{"name": "Gemini Models", "buckets": [{"window": "5h", "remaining_fraction": 0.5, "reset_time": "2026-12-18T00:00:00Z"}]}]
+
+    def slow_quota(_exe):
+        calls.append(1)
+        acquired = r.quota_lock.acquire(blocking=False)
+        lock_was_free.append(acquired)
+        if acquired:
+            r.quota_lock.release()
+        started.set()
+        release.wait(timeout=5.0)
+        return sample
+
+    monkeypatch.setattr(runner_mod, "antigravity_quota", slow_quota)
+
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(r.quota_status())) for _ in range(3)]
+    for t in threads:
+        t.start()
+
+    assert started.wait(timeout=2.0)
+    # Non-blocking caller returns immediately while subprocess is still running.
+    assert r.quota_status(wait=False) is None
+
+    release.set()
+    for t in threads:
+        t.join(timeout=3.0)
+
+    assert len(calls) == 1
+    assert lock_was_free == [True]
+    assert len(results) == 3
+    assert all(res and res["groups"] == sample for res in results)
+
+
+def test_maybe_export_skips_project_instantiation_when_idle_or_manual(project, monkeypatch):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+
+    def fail_project(*args, **kwargs):
+        raise AssertionError("maybe_export() must not instantiate Project()")
+
+    monkeypatch.setattr(runner_mod, "Project", fail_project)
+
+    # unexported == 0: returns immediately before reading settings or instantiating Project.
+    r.unexported = 0
+    r.maybe_export()
+    assert r.export_thread is None
+
+    # export_mode == 'manual' (default): reads cached _settings() without instantiating Project.
+    r.unexported = 5
+    r.maybe_export()
+    assert r.export_thread is None
+
+    # export_mode == 'batch' but within export_min_gap: still does not instantiate Project.
+    project.update_settings({"export_mode": "batch", "game_dir": str(project.folder), "export_min_gap": 10})
+    r.last_export = time.time()
+    r.maybe_export()
+    assert r.export_thread is None
+

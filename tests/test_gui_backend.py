@@ -211,3 +211,114 @@ def test_sse_events_stream(tmp_path: Path, monkeypatch):
         assert "active_runners" in payload
     finally:
         runner.drop(slug)
+
+
+def test_runner_quota_endpoint_non_blocking(tmp_path: Path, monkeypatch):
+    import threading
+    import time
+
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Quota Game")
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+    sample_groups = [{
+        "name": "Gemini Models",
+        "description": "Gemini Flash",
+        "buckets": [{"window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-12-18T00:00:00Z"}],
+    }]
+
+    def slow_quota(_exe):
+        calls.append(1)
+        started.set()
+        release.wait(timeout=5.0)
+        return sample_groups
+
+    monkeypatch.setattr(runner, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+    monkeypatch.setattr(runner, "antigravity_quota", slow_quota)
+
+    try:
+        t0 = time.monotonic()
+        status, body = _call("GET", f"/api/p/{slug}/runner", query="quota=1", headers=AUTH)
+        elapsed = time.monotonic() - t0
+        assert status == 200
+        assert elapsed < 1.0
+        data = json.loads(body)
+        assert data["quota"] is None
+        assert started.wait(timeout=2.0)
+
+        # A second concurrent request also returns immediately without spawning a duplicate subprocess.
+        t1 = time.monotonic()
+        status2, body2 = _call("GET", f"/api/p/{slug}/runner", query="quota=1", headers=AUTH)
+        assert status2 == 200
+        assert time.monotonic() - t1 < 1.0
+        assert json.loads(body2)["quota"] is None
+
+        release.set()
+        deadline = time.monotonic() + 2.0
+        populated = None
+        while time.monotonic() < deadline:
+            _, b = _call("GET", f"/api/p/{slug}/runner", headers=AUTH)
+            populated = json.loads(b).get("quota")
+            if populated:
+                break
+            time.sleep(0.02)
+        assert populated and populated[0]["name"] == "Gemini Models"
+        assert len(calls) == 1
+    finally:
+        release.set()
+        runner.drop(slug)
+
+
+def test_list_tasks_single_query_and_mtime_cached_progress(tmp_path: Path, monkeypatch):
+    from localie.core import tasks as tasks_mod
+
+    tasks_mod._PROGRESS_CACHE.clear()
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Batch Tasks")
+    try:
+        with server.opened(slug) as p:
+            p.conn.execute(
+                "INSERT INTO units(uid, source, source_hash, kind, status) VALUES "
+                "('u2', 'Second line', 'h2', 'dialogue', 'new'), "
+                "('u3', 'Third line', 'h3', 'dialogue', 'new')"
+            )
+            p.conn.commit()
+            t1 = tasks_mod.claim(p, kind="translate", agent="test", max_units=1, commands=False)
+            t2 = tasks_mod.claim(p, kind="translate", agent="test", max_units=1, commands=False)
+            assert t1 is not None and t2 is not None
+            tasks_mod._PROGRESS_CACHE.clear()
+
+            queries: list[str] = []
+            p.conn.set_trace_callback(queries.append)
+            parse_calls = 0
+            real_parse = tasks_mod.parse_work
+
+            def counting_parse(text: str):
+                nonlocal parse_calls
+                parse_calls += 1
+                return real_parse(text)
+
+            monkeypatch.setattr(tasks_mod, "parse_work", counting_parse)
+
+            rows = tasks_mod.list_tasks(p)
+            p.conn.set_trace_callback(None)
+            task_selects = [q for q in queries if "FROM tasks" in q]
+            assert len(task_selects) == 1
+            assert len(rows) == 2
+            assert parse_calls == 2
+
+            # Second call with unchanged work files hits the mtime/size progress cache.
+            rows2 = tasks_mod.list_tasks(p)
+            assert len(rows2) == 2
+            assert parse_calls == 2
+
+            # Editing one work file invalidates only that task's cache entry.
+            work_path = Path(t1["work_file"])
+            work_path.write_text("1| Μεταφρασμένο\n", encoding="utf-8")
+            rows3 = tasks_mod.list_tasks(p)
+            assert parse_calls == 3
+            by_id = {r["id"]: r for r in rows3}
+            assert by_id[t1["id"]]["progress"]["done"] == 1
+            assert by_id[t2["id"]]["progress"]["done"] == 0
+    finally:
+        runner.drop(slug)
+

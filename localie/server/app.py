@@ -882,7 +882,7 @@ def task_action(slug: str, task_id: str, action: str, body: dict = Body(default=
 def runner_info(slug: str, since: int = 0, quota: bool = False):
     r = runner.get(proj(slug).folder)
     if quota:
-        r.quota_status()  # cached for two minutes; asks Antigravity without spending quota
+        r.quota_status(wait=False)  # cached for two minutes; refreshes in background without blocking HTTP
     info = r.info(log_since=since)
     with opened(slug) as p:
         use = runner.usage_summary(p)

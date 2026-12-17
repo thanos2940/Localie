@@ -919,12 +919,25 @@ def open_runner_tasks(project: Project) -> list:
 
 
 # ---- listing ------------------------------------------------------------------------------
+_PROGRESS_CACHE: dict[str, tuple[tuple[int, int, str, int], dict]] = {}
+
+
 def progress(task) -> dict:
     """Lines done so far, read straight from the workspace (cheap; no validation)."""
     folder = Path(task["path"])
+    work = folder / (GLOSSARY_WORK if task["kind"] == "glossary" else WORK)
+    work_key = str(work)
+    try:
+        st = work.stat()
+    except OSError:
+        _PROGRESS_CACHE.pop(work_key, None)
+        return {"done": 0, "total": task["unit_count"]}
+    stamp = (st.st_mtime_ns, st.st_size, task["kind"], task["unit_count"])
+    cached = _PROGRESS_CACHE.get(work_key)
+    if cached is not None and cached[0] == stamp:
+        return dict(cached[1])
     try:
         manifest = _manifest(folder)
-        work = folder / (GLOSSARY_WORK if task["kind"] == "glossary" else WORK)
         entries, _ = parse_work(work.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {"done": 0, "total": task["unit_count"]}
@@ -932,13 +945,17 @@ def progress(task) -> dict:
     if task["kind"] == "review":
         before = manifest.get("before", {})
         changed = sum(1 for n, e in entries.items() if e.get("text") != before.get(str(n)))
-        return {"done": None, "changed": changed, "total": task["unit_count"]}
-    done = sum(1 for n, e in entries.items() if e.get("text") is not None and e["text"].strip() != sources.get(str(n), "").strip())
-    return {"done": done, "total": task["unit_count"]}
+        res = {"done": None, "changed": changed, "total": task["unit_count"]}
+    else:
+        done = sum(1 for n, e in entries.items() if e.get("text") is not None and e["text"].strip() != sources.get(str(n), "").strip())
+        res = {"done": done, "total": task["unit_count"]}
+    if len(_PROGRESS_CACHE) > 512:
+        _PROGRESS_CACHE.clear()
+    _PROGRESS_CACHE[work_key] = (stamp, res)
+    return dict(res)
 
 
-def task_info(project: Project, task_id: str) -> dict:
-    row = project.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+def _format_task_row(row) -> dict:
     info = dict(row)
     info["report"] = json.loads(row["report"]) if row["report"] else None
     if row["status"] == "open":
@@ -947,7 +964,12 @@ def task_info(project: Project, task_id: str) -> dict:
     return info
 
 
+def task_info(project: Project, task_id: str) -> dict:
+    row = project.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+    return _format_task_row(row)
+
+
 def list_tasks(project: Project, status: str | None = None, limit: int = 200) -> list[dict]:
-    q = "SELECT id FROM tasks" + (" WHERE status=?" if status else "") + " ORDER BY created_at DESC LIMIT ?"
+    q = "SELECT * FROM tasks" + (" WHERE status=?" if status else "") + " ORDER BY created_at DESC LIMIT ?"
     args = (status, limit) if status else (limit,)
-    return [task_info(project, r["id"]) for r in project.conn.execute(q, args)]
+    return [_format_task_row(r) for r in project.conn.execute(q, args)]

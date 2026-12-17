@@ -417,6 +417,7 @@ class Runner:
         self.recovering: dict[str, int | None] = {k: None for k in self.pauses}  # model -> lane testing it after a pause
         self.quota: dict | None = None
         self.quota_lock = threading.Lock()
+        self._quota_inflight: threading.Event | None = None
         self.unexported = 0
         self.last_export = time.time()
         self.export_thread: threading.Thread | None = None
@@ -681,16 +682,47 @@ class Runner:
             self.quota_streak[model or "default"] = 0
 
     # ---- provider quota (Antigravity reports it exactly) ------------------------------------------
-    def quota_status(self, force: bool = False) -> dict | None:
+    def quota_status(self, force: bool = False, wait: bool = True) -> dict | None:
         if self.config.get("engine") != "antigravity":
             return None
         with self.quota_lock:
-            fresh = self.quota and time.time() - self.quota["fetched"] < QUOTA_CACHE_SECONDS
-            if force or not fresh:
+            fresh = self.quota is not None and time.time() - self.quota["fetched"] < QUOTA_CACHE_SECONDS
+            if not force and fresh:
+                return self.quota if self.quota["groups"] else None
+            cached = self.quota
+            if self._quota_inflight is not None:
+                event = self._quota_inflight
+                start_new = False
+            else:
+                event = threading.Event()
+                self._quota_inflight = event
+                start_new = True
+
+        def _refresh() -> None:
+            try:
                 exe = self.exe_override.get("antigravity") or engine_command("antigravity")
                 groups = antigravity_quota(exe) if exe else None
-                self.quota = {"groups": groups or [], "fetched": time.time()}  # failures are cached too
-            return self.quota if self.quota and self.quota["groups"] else None
+                result = {"groups": groups or [], "fetched": time.time()}  # failures are cached too
+                with self.quota_lock:
+                    self.quota = result
+            finally:
+                with self.quota_lock:
+                    if self._quota_inflight is event:
+                        self._quota_inflight = None
+                    event.set()
+
+        if not wait:
+            if start_new:
+                threading.Thread(target=_refresh, daemon=True, name=f"quota-{self.slug}").start()
+            return cached if cached and cached["groups"] else None
+
+        if start_new:
+            _refresh()
+        else:
+            event.wait()
+        with self.quota_lock:
+            q = self.quota
+        return q if q and q["groups"] else None
 
     def _quota_group(self, model: str) -> tuple[dict | None, list[str]]:
         """The provider's quota group for ``model`` and the configured models that share it."""
@@ -1122,12 +1154,10 @@ class Runner:
     # ---- automatic export into the game ----------------------------------------------------------
     def maybe_export(self, final: bool = False) -> None:
         """Export into the game when the project's export mode says it is time (never blocks a lane)."""
-        try:
-            p = Project(self.folder)
-            s = dict(p.settings)
-            p.close()
-        except Exception:
-            return
+        with self.lock:
+            if self.unexported <= 0 or (self.export_thread and self.export_thread.is_alive()):
+                return
+        s = self._settings()
         mode = s.get("export_mode", "manual")
         if mode == "manual" or not s.get("game_dir"):
             return
@@ -1282,6 +1312,7 @@ class Runner:
     # ---- reporting -----------------------------------------------------------------------------
     def info(self, log_since: int = 0) -> dict:
         now = time.time()
+        q = self.quota
         with self.lock:
             pauses = {m: datetime.fromtimestamp(t).isoformat(timespec="seconds") for m, t in self.pauses.items() if t > now}
             out = {"enabled": self.enabled, "running": self.running(), "status": self.status, "message": self.message,
@@ -1291,8 +1322,8 @@ class Runner:
                    "quota": [{"name": g.get("name"), "buckets": [
                        {"window": b.get("window"), "name": b.get("name"), "remaining": b.get("remaining_fraction"),
                         "reset": b.get("reset_time")} for b in g.get("buckets") or []]}
-                       for g in (self.quota or {}).get("groups", [])] if self.quota else None,
-                   "quota_fetched": datetime.fromtimestamp(self.quota["fetched"]).isoformat(timespec="seconds") if self.quota else None,
+                       for g in (q or {}).get("groups", [])] if q else None,
+                   "quota_fetched": datetime.fromtimestamp(q["fetched"]).isoformat(timespec="seconds") if q else None,
                    "exporting": bool(self.export_thread and self.export_thread.is_alive()),
                    "log": [e for e in self.log_lines if e["seq"] > log_since]}
         return out

@@ -21,7 +21,7 @@ export async function agentsPage() {
   const s = i.settings;
   const slug = state.slug;
 
-  let info = await api(`/p/${slug}/runner`);
+  let info = await api(`/p/${slug}/runner?quota=1`);
   const cfg = info.config;
 
   const engines = [
@@ -234,7 +234,19 @@ export async function agentsPage() {
     h('div', { class: 'sub' }, sub));
   const tok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(Math.round(n || 0)));
 
+  let lastStatusKey = null;
+  let lastQuotaKey = null;
+  let lastLanesKey = null;
+  let lastStatsKey = null;
+  let lastUsageKey = null;
+  let lastTasksKey = null;
+  let lastUsageBatches = info.session?.batches ?? 0;
+  let lastUsageCalls = info.session?.calls ?? 0;
+
   function renderQuota() {
+    const key = JSON.stringify([info.quota || null, info.quota_fetched || null, info.models || []]);
+    if (key === lastQuotaKey) return;
+    lastQuotaKey = key;
     if (!info.quota || !info.quota.length) {
       quotaEl.replaceChildren();
       return;
@@ -271,6 +283,9 @@ export async function agentsPage() {
   }
 
   function renderLanes() {
+    const key = JSON.stringify([Boolean(info.running), info.lanes || []]);
+    if (key === lastLanesKey) return;
+    lastLanesKey = key;
     if (!info.lanes || !info.lanes.length || (!info.running && info.lanes.every((l) => l.state === 'stopped'))) {
       fill(lanesEl);
       return;
@@ -299,44 +314,55 @@ export async function agentsPage() {
   }
 
   function updateLaneTimers() {
+    if (document.hidden) return;
     lanesEl.querySelectorAll('.lane-timer[data-since]').forEach((el) => {
       const s0 = el.getAttribute('data-since');
       if (s0) el.textContent = formatElapsed(s0);
     });
   }
 
-  let refreshing = false;
-  async function refresh() {
-    if (refreshing) return;
-    refreshing = true;
-    try {
-      info = await api(`/p/${slug}/runner?since=${seq}&quota=1`);
-      const st = info.running ? info.status : (info.status === 'running' ? 'stopped' : info.status);
-      const pauses = Object.entries(info.pauses || {});
+  function renderRunner() {
+    const st = info.running ? info.status : (info.status === 'running' ? 'stopped' : info.status);
+    const pauses = Object.entries(info.pauses || {});
+    const statusKey = JSON.stringify([Boolean(info.running), st, info.message || '', info.models || [], pauses]);
+    if (statusKey !== lastStatusKey) {
+      lastStatusKey = statusKey;
       fill(statusEl,
         h('div', { class: 'row' },
           info.running ? h('span', { class: 'pulse-dot', style: { color: 'var(--ok)' } }) : null,
           pill(st),
           h('span', {}, info.message || (info.running ? `Working with ${(info.models || []).filter(Boolean).join(', ') || 'the default model'}.` : 'Not running.'))),
         pauses.length ? h('div', { class: 'small muted' }, 'Paused models: ', pauses.map(([m, until]) => `${m} until ${until.slice(11, 16)}`).join(' · ')) : null);
-      renderQuota();
-      startBtn.textContent = info.running ? 'Apply changes' : 'Start';
-      stopBtn.disabled = !info.running || info.status === 'stopping';
-      stopBtn.textContent = info.status === 'stopping' ? 'Stopping…' : 'Stop';
-      stopNowBtn.style.display = info.running ? '' : 'none';
-      nowBtn.style.display = pauses.length ? '' : 'none';
-      renderLanes();
+    }
+    renderQuota();
+    startBtn.textContent = info.running ? 'Apply changes' : 'Start';
+    stopBtn.disabled = !info.running || info.status === 'stopping';
+    stopBtn.textContent = info.status === 'stopping' ? 'Stopping…' : 'Stop';
+    stopNowBtn.style.display = info.running ? '' : 'none';
+    nowBtn.style.display = pauses.length ? '' : 'none';
+    renderLanes();
 
-      const u = info.usage;
-      const ses = info.session;
+    const u = info.usage || { today: [] };
+    const ses = info.session || { saved: 0, batches: 0, calls: 0, quota_hits: 0 };
+    const statsKey = JSON.stringify([
+      ses.saved, ses.batches, ses.calls, ses.quota_hits,
+      u.per_line_in, u.per_line_out, u.lines_per_hour,
+      info.unique_left, info.eta_hours,
+    ]);
+    if (statsKey !== lastStatsKey) {
+      lastStatsKey = statsKey;
       fill(statsEl,
         tile('This session', `${fmt(ses.saved)} saved`, `${ses.batches} batches · ${ses.calls} model calls · ${ses.quota_hits} quota stops`),
         tile('Tokens per string', u.per_line_in ? `${tok(u.per_line_in)} in` : '—', u.per_line_out ? `${tok(u.per_line_out)} out (last 7 days)` : 'no data yet'),
         tile('Speed', u.lines_per_hour ? `${fmt(Math.round(u.lines_per_hour))}/h` : '—', 'strings per hour per lane'),
         tile('Left', fmt(info.unique_left), info.eta_hours ? `≈ ${info.eta_hours} h of model time at this speed` : 'unique texts to translate'));
+    }
 
+    const usageKey = JSON.stringify([u.today || [], info.stuck || 0, slug]);
+    if (usageKey !== lastUsageKey) {
+      lastUsageKey = usageKey;
       fill(usageEl,
-        u.today.length
+        (u.today || []).length
           ? h('table', {},
               h('thead', {}, h('tr', {}, h('th', {}, 'Today'), h('th', { class: 'num' }, 'Calls'), h('th', { class: 'num' }, 'Tokens in'),
                 h('th', { class: 'num' }, 'Tokens out'), h('th', { class: 'num' }, 'Saved'), h('th', { class: 'num' }, 'Quota stops'))),
@@ -350,15 +376,31 @@ export async function agentsPage() {
           : h('div', { class: 'muted small' }, 'No model calls today.'),
         info.stuck ? h('div', { class: 'issue warning', style: { marginTop: '10px' } }, `${fmt(info.stuck)} strings failed 3 times and are left for you. `,
           h('a', { href: `#/p/${slug}/strings?status=stuck` }, 'Open them')) : null);
+    }
 
-      const near = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
-      for (const e of info.log) {
-        if (e.seq <= seq) continue;
-        seq = e.seq;
-        logEl.append(h('div', { class: e.level }, h('span', { class: 't' }, e.t), e.text));
-      }
-      while (logEl.childElementCount > 1500) logEl.firstChild.remove();
-      if (info.log.length && near) logEl.scrollTop = logEl.scrollHeight;
+    const logEntries = info.log || [];
+    const near = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+    let appended = false;
+    for (const e of logEntries) {
+      if (e.seq <= seq) continue;
+      seq = e.seq;
+      appended = true;
+      logEl.append(h('div', { class: e.level }, h('span', { class: 't' }, e.t), e.text));
+    }
+    while (logEl.childElementCount > 1500) logEl.firstChild.remove();
+    if (appended && near) logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  let refreshing = false;
+  async function refresh({ quota = false } = {}) {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const qs = quota ? `since=${seq}&quota=1` : `since=${seq}`;
+      info = await api(`/p/${slug}/runner?${qs}`);
+      lastUsageBatches = info.session?.batches ?? 0;
+      lastUsageCalls = info.session?.calls ?? 0;
+      renderRunner();
     } finally {
       refreshing = false;
     }
@@ -368,25 +410,38 @@ export async function agentsPage() {
   const tasksBody = h('tbody');
   const manualKind = select([['translate', 'Translate'], ['review', 'Review translations'], ['glossary', 'Glossary candidates']], 'translate');
 
+  let refreshingTasks = false;
   async function refreshTasks() {
-    const list = await api(`/p/${slug}/tasks`);
-    tasksBody.replaceChildren(...(list.length ? list.slice(0, 60).map((x) => {
-      const p = x.progress;
-      const prog = x.status === 'open'
-        ? (p?.done !== null && p?.done !== undefined ? `${p.done}/${p.total}` : `${p?.changed ?? 0} changed`)
-        : (x.report ? `${x.report.saved} saved` : '');
-      return h('tr', {},
-        h('td', {}, h('a', { href: '#', onclick: (e) => { e.preventDefault(); openTask(x.id); } }, x.id)),
-        h('td', {}, x.kind),
-        h('td', { class: 'small' }, (x.agent || '—').replace('runner:', '')),
-        h('td', {}, pill(x.status)),
-        h('td', {}, prog),
-        h('td', { class: 'small muted' }, x.created_at.replace('T', ' ').slice(0, 16)),
-        h('td', {}, x.status === 'open' ? h('div', { class: 'row', style: { flexWrap: 'nowrap' } },
-          h('button', { class: 'small', onclick: () => taskAction(x.id, 'check') }, 'Check'),
-          h('button', { class: 'small', onclick: () => taskAction(x.id, 'submit') }, 'Submit'),
-          h('button', { class: 'small danger', onclick: () => confirm('Release this task? Its strings go back to the queue (edits in the work file are not saved).') && taskAction(x.id, 'release') }, 'Release')) : null));
-    }) : [h('tr', {}, h('td', { colspan: 7, class: 'muted' }, 'No tasks yet.'))]));
+    if (refreshingTasks) return;
+    refreshingTasks = true;
+    try {
+      const list = await api(`/p/${slug}/tasks`);
+      const visible = list.slice(0, 60);
+      const tasksKey = JSON.stringify(visible.map((x) => [
+        x.id, x.kind, x.agent, x.status, x.progress, x.report?.saved ?? null, x.created_at,
+      ]));
+      if (tasksKey === lastTasksKey) return;
+      lastTasksKey = tasksKey;
+      tasksBody.replaceChildren(...(visible.length ? visible.map((x) => {
+        const p = x.progress;
+        const prog = x.status === 'open'
+          ? (p?.done !== null && p?.done !== undefined ? `${p.done}/${p.total}` : `${p?.changed ?? 0} changed`)
+          : (x.report ? `${x.report.saved} saved` : '');
+        return h('tr', {},
+          h('td', {}, h('a', { href: '#', onclick: (e) => { e.preventDefault(); openTask(x.id); } }, x.id)),
+          h('td', {}, x.kind),
+          h('td', { class: 'small' }, (x.agent || '—').replace('runner:', '')),
+          h('td', {}, pill(x.status)),
+          h('td', {}, prog),
+          h('td', { class: 'small muted' }, x.created_at.replace('T', ' ').slice(0, 16)),
+          h('td', {}, x.status === 'open' ? h('div', { class: 'row', style: { flexWrap: 'nowrap' } },
+            h('button', { class: 'small', onclick: () => taskAction(x.id, 'check') }, 'Check'),
+            h('button', { class: 'small', onclick: () => taskAction(x.id, 'submit') }, 'Submit'),
+            h('button', { class: 'small danger', onclick: () => confirm('Release this task? Its strings go back to the queue (edits in the work file are not saved).') && taskAction(x.id, 'release') }, 'Release')) : null));
+      }) : [h('tr', {}, h('td', { colspan: 7, class: 'muted' }, 'No tasks yet.'))]));
+    } finally {
+      refreshingTasks = false;
+    }
   }
 
   async function taskAction(id, action, body = {}) {
@@ -500,14 +555,53 @@ export async function agentsPage() {
         h('p', { class: 'small' }, 'Open the Localie folder in Antigravity or Claude Code and type ', h('code', {}, '/localie-translate'), '. Without the GUI, the same continuous runner is available from a terminal:'),
         h('pre', { class: 'file' }, `${py} run              # continuous, quota-aware\n${py} run --work translate,review --lanes 2\n${py} next             # claim one batch by hand\n${py} check / submit\n${py} status`))));
 
-  await Promise.all([refresh(), refreshTasks()]);
+  renderRunner();
+  await refreshTasks();
 
-  state.onStateChange = () => {
-    refresh().catch(() => {});
+  state.onStateChange = (payload) => {
+    if (!payload || payload.slug !== slug) return;
+    if (payload.runner) {
+      info = { ...info, ...payload.runner };
+    }
+    if (payload.stats) {
+      info.unique_left = payload.stats.unique_left;
+      info.stuck = payload.stats.stuck;
+      const rate = info.usage?.lines_per_hour;
+      const lanes = Math.max(1, Number(info.config?.lanes) || 1);
+      info.eta_hours = rate ? Math.round((info.unique_left / (rate * lanes)) * 10) / 10 : null;
+    }
+    renderRunner();
+    const batches = info.session?.batches ?? 0;
+    const calls = info.session?.calls ?? 0;
+    if (batches !== lastUsageBatches || calls !== lastUsageCalls) {
+      lastUsageBatches = batches;
+      lastUsageCalls = calls;
+      refresh().catch(() => {});
+    }
   };
   every(1000, updateLaneTimers);
   every(2500, () => {
-    if (!state.sseConnected) refresh().catch(() => {});
+    if (!document.hidden && !state.sseConnected) refresh().catch(() => {});
   });
-  every(8000, () => refreshTasks().catch(() => {}));
+  every(8000, () => {
+    if (!document.hidden) refreshTasks().catch(() => {});
+  });
+
+  const cleanupVisibility = () => {
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('hashchange', cleanupVisibility);
+  };
+  const onVisibilityChange = () => {
+    if (!statusEl.isConnected) {
+      cleanupVisibility();
+      return;
+    }
+    if (!document.hidden) {
+      updateLaneTimers();
+      refresh().catch(() => {});
+      refreshTasks().catch(() => {});
+    }
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  window.addEventListener('hashchange', cleanupVisibility, { once: true });
 }
