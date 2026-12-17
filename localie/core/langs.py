@@ -8,6 +8,9 @@ from dataclasses import dataclass, field
 LATIN_WORD = re.compile(r"\b[A-Za-z][A-Za-z'’]{2,}\b")
 
 
+DEFAULT_LENGTH_BAND: tuple[float, float] = (0.5, 2.6)
+
+
 @dataclass
 class Language:
     code: str
@@ -15,6 +18,7 @@ class Language:
     script: re.Pattern | None          # None = Latin-script target
     suffixes: tuple[str, ...] = ()
     punctuation_checks: list[tuple[re.Pattern, str]] = field(default_factory=list)
+    length_band: tuple[float, float] = DEFAULT_LENGTH_BAND
 
 
 GREEK_SUFFIXES = tuple(sorted({  # compared with folded words, where the final ς is σ
@@ -25,23 +29,32 @@ GREEK_SUFFIXES = tuple(sorted({  # compared with folded words, where the final �
         "ας", "ης", "ις", "υς", "ει", "αν", "ια", "οι", "αι", "η", "ο", "ι", "ε", "α", "σ", "ω", "υ")
 }, key=len, reverse=True))
 
+_CJK_HAN = re.compile(r"[一-鿿]")
+
 LANGUAGES: dict[str, Language] = {
     "el": Language(
         "el", "Greek", re.compile(r"[Ͱ-Ͽἀ-῿]"), GREEK_SUFFIXES,
         [
             (re.compile(r"\?"), "uses the Latin question mark '?'; Greek uses ';'"),
         ],
+        length_band=DEFAULT_LENGTH_BAND,
     ),
-    "ru": Language("ru", "Russian", re.compile(r"[Ѐ-ӿ]")),
-    "uk": Language("uk", "Ukrainian", re.compile(r"[Ѐ-ӿ]")),
-    "ja": Language("ja", "Japanese", re.compile(r"[぀-ヿ一-鿿]")),
-    "zh": Language("zh", "Chinese", re.compile(r"[一-鿿]")),
-    "ko": Language("ko", "Korean", re.compile(r"[가-힯]")),
+    "ru": Language("ru", "Russian", re.compile(r"[Ѐ-ӿ]"), length_band=DEFAULT_LENGTH_BAND),
+    "uk": Language("uk", "Ukrainian", re.compile(r"[Ѐ-ӿ]"), length_band=DEFAULT_LENGTH_BAND),
+    "ja": Language("ja", "Japanese", re.compile(r"[぀-ヿ一-鿿]"), length_band=(0.2, 1.8)),
+    "zh": Language("zh", "Chinese", _CJK_HAN, length_band=(0.18, 1.5)),
+    "zh-hans": Language("zh-hans", "Chinese (Simplified)", _CJK_HAN, length_band=(0.18, 1.5)),
+    "zh-hant": Language("zh-hant", "Chinese (Traditional)", _CJK_HAN, length_band=(0.18, 1.5)),
+    "ko": Language("ko", "Korean", re.compile(r"[가-힯]"), length_band=(0.22, 1.8)),
 }
 
 
 def get(code: str, name: str = "") -> Language:
-    return LANGUAGES.get((code or "").lower()) or Language(code, name or code, None)
+    norm = (code or "").strip().lower().replace("_", "-")
+    found = LANGUAGES.get(norm)
+    if found is None and "-" in norm:
+        found = LANGUAGES.get(norm.split("-", 1)[0])
+    return found or Language(code, name or code, None)
 
 
 def fold(text: str) -> str:

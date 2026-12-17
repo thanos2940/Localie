@@ -25,6 +25,9 @@ CODES = {
     "blocked": "Refused by the model's safety filter",
     "kept": "Left unchanged (check it should stay as is)",
     "emphasis": "Emphasis (italics/bold) differs",
+    "align_margin": "Weak alignment with the source line",
+    "batch_slip": "Saved from a batch whose reply lost its place",
+    "cross_slot": "Propagated from a different context or kind",
 }
 # problems a new translation fixes; strings flagged with them can be sent back to the queue
 RETRANSLATE = ("shifted", "markup", "script", "newlines", "untranslated", "empty", "format")
@@ -72,7 +75,7 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
         conn.executemany("UPDATE units SET flags=? WHERE id=?",
                          [(json.dumps(v, ensure_ascii=False) if v else None, k) for k, v in flags.items()])
         progress("Scoring how likely each translation is wrong…")
-        risk.rescore(conn, progress=progress)
+        risk.rescore(conn, progress=progress, lang=project.lang)
         db.set_meta(conn, "risk_scored", db.now())
         summary = {"checked": len(rows), "flagged": sum(1 for v in flags.values() if v),
                    "errors": sum(1 for v in flags.values() if markup.has_errors(v)),
@@ -97,7 +100,9 @@ def alignment(project: Project, flags: dict[int, list], progress: Callable[[str]
         lines = [(r["source"], r["target"] if align.usable(r) and r["origin"] != "human" and r["id"] in flags
                   and not markup.has_errors(flags[r["id"]]) else None, r["ref"]) for r in rows]
         for i, issue in align.check_lines(project, lines, model).items():
-            found.setdefault(rows[i]["id"], issue)
+            uid = rows[i]["id"]
+            if uid not in found or (found[uid]["level"] != markup.ERROR and issue["level"] == markup.ERROR):
+                found[uid] = issue
     if found:  # copies made for identical originals carry the same mistake
         ids = list(found)
         for i in range(0, len(ids), 500):

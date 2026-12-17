@@ -240,7 +240,7 @@ def _segments(gains: list[float | None], min_score: float) -> list[tuple[int, in
 
 def find_shifts(src: list[Sig], tgt: list[Sig | None], ref: list[Sig | None], model: Model,
                 max_offset: int = MAX_OFFSET, run_score: float | None = None, single_score: float = SINGLE_SCORE,
-                debug: list | None = None) -> dict[int, tuple[int, float]]:
+                debug: list | None = None, weak_out: dict[int, float] | None = None) -> dict[int, tuple[int, float]]:
     """Positions whose translation belongs to another line: {position: (offset, evidence)}.
 
     Lists are in batch order; ``tgt[i]`` is None for lines without a translation (they neither
@@ -293,6 +293,10 @@ def find_shifts(src: list[Sig], tgt: list[Sig | None], ref: list[Sig | None], mo
                 for i in hits:
                     if i not in found or found[i][1] < total:
                         found[i] = (d, total)
+    if weak_out is not None:
+        for i in weak:
+            if i not in found:
+                weak_out[i] = own[i]
     return found
 
 
@@ -450,12 +454,18 @@ def check_lines(project, lines: list[tuple[str, str | None, str | None]], model:
     tgt = [signature(t, protected, gq, True) if t else None for _, t, _ in lines]
     ref = [signature(r, protected, gq, True) if r else None for _, _, r in lines]
     out: dict[int, dict] = {}
-    for i, (d, _) in find_shifts(src, tgt, ref, model).items():
+    weak_margins: dict[int, float] = {}
+    for i, (d, _) in find_shifts(src, tgt, ref, model, weak_out=weak_margins).items():
         out[i] = markup.issue(markup.ERROR, "shifted", "this is the translation of another line (“"
                               + _snippet(lines[i + d][0]) + "”), not of this one — the answers slipped")
     for i, j in find_duplicates([s for s, _, _ in lines], src, tgt, ref, model).items():
         out.setdefault(i, markup.issue(markup.ERROR, "shifted", "same translation as a nearby line (“"
                                        + _snippet(lines[j][0]) + "”) — it belongs there, not here"))
+    for i, margin in weak_margins.items():
+        out.setdefault(i, markup.issue(
+            markup.WARNING, "align_margin",
+            f"weak alignment with its source (score {margin:.1f}) — check this translation sits on the right line",
+        ))
     return out
 
 

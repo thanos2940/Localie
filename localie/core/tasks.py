@@ -357,8 +357,8 @@ def claim(project: Project, kind: str = "translate", unit_kind: str | None = Non
     order = (f"CASE WHEN grp IS NULL AND kind='name' THEN 0 WHEN grp IS NOT NULL THEN 1 ELSE 2 END, "
              f"grp, ord, {kind_rank}, id")
     if kind == "review":
-        # high, medium, then the rest; inside a band conversations stay together and in story order
-        order = "CASE WHEN risk >= 70 THEN 0 WHEN risk >= 40 THEN 1 WHEN risk >= 1 THEN 2 ELSE 3 END, " + order
+        # high, medium, then the rest; exact risk descending inside each band, ties keep story order
+        order = "CASE WHEN risk >= 70 THEN 0 WHEN risk >= 40 THEN 1 WHEN risk >= 1 THEN 2 ELSE 3 END, risk DESC, " + order
     with db.Tx(conn):
         busy = {r[0] for r in conn.execute("SELECT DISTINCT source_hash FROM units WHERE task_id IS NOT NULL")}
         params: list = [want_status]
@@ -703,12 +703,15 @@ def _check_alignment(project: Project, report: dict, items: dict[int, int], unit
         ok = u is not None and line is not None and not line.get("kept") and n not in report["errors"]
         lines.append((u["source"] if u else "", line["text"] if ok else None, u["ref"] if u else None))
     for i, problem in align.check_lines(project, lines).items():
-        report["errors"].setdefault(order[i], []).append(problem)
-        report["done"] -= 1
+        if problem["level"] == markup.ERROR:
+            report["errors"].setdefault(order[i], []).append(problem)
+            report["done"] -= 1
+        else:
+            report["warnings"].setdefault(order[i], []).append(problem)
 
 
 def submit(project: Project, task_id: str | None = None, partial: bool = False, agent: str | None = None,
-           count_untranslated: bool = True) -> dict:
+           count_untranslated: bool = True, extra_warnings: dict[int, list[dict]] | None = None) -> dict:
     """Validate and save a batch. With ``partial`` the valid lines are saved and the rest goes back to
     the queue; each returned string counts a failed attempt (strings left untranslated only when
     ``count_untranslated``, i.e. not when the batch was merely interrupted)."""
@@ -768,7 +771,15 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                                   json.dumps(errs, ensure_ascii=False) if errs else None, uid, task["id"]))
                     released += 1
                     continue
-                warns = report["warnings"].get(n, [])
+                warns = list(report["warnings"].get(n, []))
+                if extra_warnings and n in extra_warnings:
+                    seen_codes = {w.get("code") for w in warns if isinstance(w, dict)}
+                    for w in extra_warnings[n]:
+                        if w.get("code") not in seen_codes:
+                            warns.append(w)
+                            seen_codes.add(w.get("code"))
+                    if warns:
+                        report["warnings"][n] = warns
                 flags = json.dumps(warns, ensure_ascii=False) if warns else None
                 review_origin = (f"review:{agent}" if line["changed"] else None) if task["kind"] == "review" else origin
                 conn.execute(
@@ -786,7 +797,7 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                         (line["text"], line.get("f"), flags, stamp, uid, uid))
                 saved += 1
                 saved_ids.append(uid)
-            risk.rescore_with_copies(conn, saved_ids)
+            risk.rescore_with_copies(conn, saved_ids, lang=project.lang)
         terms_file = folder / TERMS
         if terms_file.is_file():
             try:

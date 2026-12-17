@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from ..core import align, db, fontfix, guides, prompts, risk, tasks
+from ..core import align, db, fontfix, guides, markup, prompts, risk, tasks
 from ..core.project import STUCK_AFTER as MAX_ATTEMPTS  # failed batches before a string is left to a person
 from ..core.project import Project
 from ..engines import api as api_engine
@@ -753,7 +753,7 @@ class Runner:
 
     def _review_floor(self, project: Project) -> int:
         """The lowest risk score a review batch takes now (the "review_share" setting, riskiest first)."""
-        if risk.ensure(project.conn):
+        if risk.ensure(project.conn, lang=project.lang):
             self.log("Scored every translation by how likely it is wrong (once per project).")
         share = int(self._settings().get("review_share", 20) or 0)
         floor = risk.review_floor(project.conn, share)
@@ -970,13 +970,22 @@ class Runner:
         return prompts.fix_prompt(project, "glossary", ctx, sub, sources, {})
 
     def _realign(self, project: Project, lane: int, order: list[int], updates: dict, text: str, sources: dict,
-                 manifest: dict) -> dict:
+                 manifest: dict, model: str | None = None) -> dict:
         """A reply that skipped (or split) a line but kept counting: put its answers back on their lines."""
         extra = len(set(tasks.parse_reply(text)[0]) - set(order))
         fixed, slip = align.repair_reply(project, order, updates, extra, sources,
                                          {int(k): v for k, v in manifest["items"].items()})
         if slip:
-            self.lanes[lane]["slipped"] = True      # read by _batch: this model's batches are too long for it
+            lane_state = self.lanes.setdefault(lane, {})
+            lane_state["slipped"] = True            # read by _batch: this model's batches are too long for it
+            lane_state.setdefault("slipped_items", set()).update(fixed.keys())
+            model_key = model or lane_state.get("model") or self.config.get("model") or "default"
+            with db.Tx(project.conn):
+                counts = db.get_meta(project.conn, "model_slips") or {}
+                if not isinstance(counts, dict):
+                    counts = {}
+                counts[model_key] = int(counts.get(model_key, 0)) + 1
+                db.set_meta(project.conn, "model_slips", counts)
             what = f"skipped {slip['gap']}" if slip["gap"] > 0 else f"split or repeated {-slip['gap']}"
             if slip["moved"]:
                 dropped = f"; {slip['dropped']} unclear ones are asked again" if slip["dropped"] else ""
@@ -1021,7 +1030,7 @@ class Runner:
         items_all = sorted(sources)
         ctx = tasks.batch_context(task)
         self.lanes[lane].update(state="working", task=task_id, phase=phase, model=model, items=len(items_all),
-                                since=db.now(), slipped=False)
+                                since=db.now(), slipped=False, slipped_items=set())
         self.log(f"Lane {lane + 1}: {task_id} — {len(items_all)} {phase} items with {model or 'default model'}.")
         tokens = [0, 0]
         blocked: set[int] = set()
@@ -1073,7 +1082,8 @@ class Runner:
                 self._recovered(ch["model"])
                 updates, terms = tasks.parse_reply(reply.text, allowed=set(ch["items"]))
                 if phase == "translate" or (phase == "review" and round_no > 0):
-                    updates = self._realign(project, lane, ch["items"], updates, reply.text, sources, manifest)
+                    updates = self._realign(project, lane, ch["items"], updates, reply.text, sources, manifest,
+                                            model=ch["model"])
                 if phase == "translate" and round_no == 0 and ch["model"] == model:
                     first["sent"] += len(ch["items"])
                     first["back"] += len(updates)
@@ -1094,8 +1104,17 @@ class Runner:
             if interrupted:
                 break
         stopped = interrupted or self.stop_event.is_set()
+        slipped_items = self.lanes[lane].get("slipped_items") or set()
+        extra_warnings = None
+        if slipped_items and phase != "glossary":
+            slip_flag = markup.issue(
+                markup.WARNING,
+                "batch_slip",
+                "saved from a batch whose reply lost its place — check this line sits on the right string",
+            )
+            extra_warnings = {n: [slip_flag] for n in slipped_items}
         res = tasks.submit(project, task_id, partial=True, agent=f"{engine}/{model or 'default'}",
-                           count_untranslated=not stopped)
+                           count_untranslated=not stopped, extra_warnings=extra_warnings)
         self._usage(engine, model, saved=res["saved"])
         with self.lock:
             self.unexported += res["saved"] if phase != "glossary" else 0

@@ -705,12 +705,16 @@ def glossary_add(slug: str, body: dict = Body(...)):
         raise ValueError("term is empty")
     ctype = body.get("type") or ""
     with opened(slug) as p:
-        p.conn.execute(
-            "INSERT INTO glossary(term, translation, type, gender, note, sense, status, case_sensitive, keep_original, origin, "
-            "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (term, body.get("translation") or "", ctype, body.get("gender") or "", body.get("note") or "", body.get("sense") or "",
-             body.get("status") or "approved", int(body.get("case_sensitive", ctype in glossary.CASE_SENSITIVE_TYPES)),
-             int(bool(body.get("keep_original"))), "human", db.now()))
+        with db.Tx(p.conn):
+            cur = p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, gender, note, sense, status, case_sensitive, keep_original, origin, "
+                "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (term, body.get("translation") or "", ctype, body.get("gender") or "", body.get("note") or "", body.get("sense") or "",
+                 body.get("status") or "approved", int(body.get("case_sensitive", ctype in glossary.CASE_SENSITIVE_TYPES)),
+                 int(bool(body.get("keep_original"))), "human", db.now()))
+            row = dict(p.conn.execute("SELECT * FROM glossary WHERE id=?", (cur.lastrowid,)).fetchone())
+            if row["status"] == "approved":
+                glossary.flag_stale_units(p.conn, row, p.lang, p.vocab())
         return {"ok": True}
 
 
@@ -724,9 +728,17 @@ def glossary_edit(slug: str, gid: int, body: dict = Body(...)):
         if k in sets:
             sets[k] = int(bool(sets[k]))
     with opened(slug) as p:
-        p.conn.execute(f"UPDATE glossary SET {', '.join(k + '=?' for k in sets)}, origin='human', updated_at=? WHERE id=?",
-                       (*sets.values(), db.now(), gid))
-        return dict(p.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone())
+        with db.Tx(p.conn):
+            old_row = p.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone()
+            old = dict(old_row) if old_row else None
+            p.conn.execute(f"UPDATE glossary SET {', '.join(k + '=?' for k in sets)}, origin='human', updated_at=? WHERE id=?",
+                           (*sets.values(), db.now(), gid))
+            updated = dict(p.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone())
+            relevant = ("term", "translation", "keep_original", "case_sensitive", "sense", "status")
+            changed = old is None or any(old.get(k) != updated.get(k) for k in relevant)
+            if updated["status"] == "approved" and changed:
+                glossary.flag_stale_units(p.conn, updated, p.lang, p.vocab(), old_term=old.get("term") if old else None)
+        return updated
 
 
 @app.post("/api/p/{slug}/glossary/bulk")
@@ -734,17 +746,30 @@ def glossary_bulk(slug: str, body: dict = Body(...)):
     ids = [int(i) for i in body.get("ids", [])]
     action = body.get("action")
     with opened(slug) as p:
-        if action == "delete":
-            p.conn.executemany("DELETE FROM glossary WHERE id=?", [(i,) for i in ids])
-        elif action in ("approved", "rejected", "candidate", "proposed"):
-            p.conn.executemany("UPDATE glossary SET status=?, updated_at=? WHERE id=?",
-                               [(action, db.now(), i) for i in ids])
-        elif action == "approve_all_proposed":
-            n = p.conn.execute("UPDATE glossary SET status='approved', updated_at=? WHERE status='proposed'",
-                               (db.now(),)).rowcount
-            return {"ok": True, "count": n}
-        else:
-            raise ValueError(f"unknown action {action}")
+        with db.Tx(p.conn):
+            if action == "delete":
+                p.conn.executemany("DELETE FROM glossary WHERE id=?", [(i,) for i in ids])
+            elif action in ("approved", "rejected", "candidate", "proposed"):
+                p.conn.executemany("UPDATE glossary SET status=?, updated_at=? WHERE id=?",
+                                   [(action, db.now(), i) for i in ids])
+                if action == "approved" and ids:
+                    vocab = p.vocab()
+                    for r in p.conn.execute(
+                        f"SELECT * FROM glossary WHERE id IN ({','.join('?' * len(ids))})", ids
+                    ).fetchall():
+                        glossary.flag_stale_units(p.conn, dict(r), p.lang, vocab)
+            elif action == "approve_all_proposed":
+                proposed = [dict(r) for r in p.conn.execute("SELECT * FROM glossary WHERE status='proposed'").fetchall()]
+                n = p.conn.execute("UPDATE glossary SET status='approved', updated_at=? WHERE status='proposed'",
+                                   (db.now(),)).rowcount
+                if proposed:
+                    vocab = p.vocab()
+                    for r in proposed:
+                        r["status"] = "approved"
+                        glossary.flag_stale_units(p.conn, r, p.lang, vocab)
+                return {"ok": True, "count": n}
+            else:
+                raise ValueError(f"unknown action {action}")
         return {"ok": True, "count": len(ids)}
 
 

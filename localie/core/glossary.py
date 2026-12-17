@@ -444,3 +444,75 @@ def ingest_new_terms(conn: sqlite3.Connection, items: list[dict], origin: str, o
                     conn.execute("UPDATE glossary SET note=trim(coalesce(note,'') || ' | ' || ?) WHERE id=?", (suggestion, row["id"]))
                 conflicts += 1
     return {"added": added, "changed": changed, "conflicts": conflicts, "skipped": skipped}
+
+
+def _term_flag_matches(flag: dict, term_names: set[str]) -> bool:
+    if not isinstance(flag, dict) or flag.get("code") != "glossary":
+        return False
+    msg = flag.get("msg") or ""
+    return any(f'"{t}"' in msg for t in term_names if t)
+
+
+def flag_stale_units(
+    conn: sqlite3.Connection,
+    term_row: dict,
+    lang: langs.Language,
+    ordinary: set[str] | None = None,
+    old_term: str | None = None,
+) -> list[int]:
+    """Flag translated units that do not use an approved glossary term's rendering and rescore them.
+
+    Runs inside the caller's transaction (like ``risk.rescore``) and returns the list of updated unit ids.
+    """
+    from . import risk
+
+    if term_row.get("status") != "approved":
+        return []
+    if not (term_row.get("translation") or "").strip() and not term_row.get("keep_original"):
+        return []
+    term = (term_row.get("term") or "").strip()
+    if not term:
+        return []
+    pieces = [x for w in _TOKEN.findall(term) for x in re.findall(r"\w+", w) if len(x) >= 2]
+    if not pieces:
+        return []
+    stems = [re.sub(r"(ies|es|s|y)$", "", x.lower()) if len(x) > 3 else x for x in pieces]
+    stems = [s for s in stems if len(s) >= 2]
+    if not stems:
+        return []
+    query = "source : (" + " AND ".join(f'"{x}" *' for x in stems) + ")"
+    try:
+        candidates = conn.execute(
+            "SELECT u.id, u.source, u.target, u.flags FROM units_fts f JOIN units u ON u.id = f.rowid "
+            "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') AND u.target IS NOT NULL",
+            (query,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+    m = Matcher([term_row], ordinary)
+    term_names = {term} | ({old_term.strip()} if old_term and old_term.strip() else set())
+    updates: list[tuple[str | None, int]] = []
+    changed_ids: list[int] = []
+    for r in candidates:
+        if r["target"].strip() == r["source"].strip():
+            continue
+        hits = m.find(r["source"])
+        if not hits:
+            continue
+        new_issues = check_terms(r["target"], hits, lang)
+        try:
+            cur_flags = json.loads(r["flags"] or "[]")
+            if not isinstance(cur_flags, list):
+                cur_flags = []
+        except (ValueError, TypeError):
+            cur_flags = []
+        kept_flags = [f for f in cur_flags if not _term_flag_matches(f, term_names)]
+        next_flags = kept_flags + new_issues
+        if next_flags != cur_flags:
+            updates.append((json.dumps(next_flags, ensure_ascii=False) if next_flags else None, r["id"]))
+            changed_ids.append(r["id"])
+    if updates:
+        conn.executemany("UPDATE units SET flags=? WHERE id=?", updates)
+        risk.rescore(conn, ids=changed_ids, lang=lang)
+    return changed_ids
