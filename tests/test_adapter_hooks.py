@@ -40,16 +40,20 @@ def _call_api(method: str, path: str, headers: dict | None = None) -> tuple[int,
     }
     sent: list[dict] = []
     done = False
+    response_done = asyncio.Event()
 
     async def receive():
         nonlocal done
         if done:
+            await response_done.wait()
             return {"type": "http.disconnect"}
         done = True
         return {"type": "http.request", "body": b"", "more_body": False}
 
     async def send(message):
         sent.append(message)
+        if message["type"] == "http.response.body" and not message.get("more_body", False):
+            response_done.set()
 
     asyncio.run(server.app(scope, receive, send))
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
@@ -344,7 +348,8 @@ def test_api_returns_highlight_and_js_rich_highlights_bg3_and_generic_tokens(tmp
     finally:
         p_bg3.close()
 
-    if not shutil.which("node"):
+    node_bin = shutil.which("node")
+    if not node_bin:
         pytest.skip("node not installed")
 
     # Validate every format HIGHLIGHT pattern + core.js rich() behavior in Node.js
@@ -408,9 +413,10 @@ if (!fbToks.includes('[1]')) throw new Error('Fallback regex did not match [1]')
 console.log('JS_OK');
 """
     proc = subprocess.run(
-        ["node", "--input-type=module", "-e", script, json.dumps({"all_patterns": all_patterns, "gen_hl": gen_hl, "bg3_hl": bg3_hl})],
+        [node_bin, "--input-type=module", "-e", script, json.dumps({"all_patterns": all_patterns, "gen_hl": gen_hl, "bg3_hl": bg3_hl})],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert proc.returncode == 0, f"node failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
