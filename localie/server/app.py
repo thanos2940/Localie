@@ -980,11 +980,13 @@ def project_fonts(slug: str):
     from ..scan import fonts as fontscan
     with opened(slug) as p:
         script = fontscan.script_for(p.config.get("target_code") or "el")
+        diagnostics: list[dict] = []
         return {
             "script": script,
-            "fonts": fontfix.scan_project_fonts(p),
+            "fonts": fontfix.scan_project_fonts(p, diagnostics=diagnostics),
             "library": fontfix.library(script),
             "replacements": fontfix.saved_replacements(p),
+            "diagnostics": diagnostics,
         }
 
 

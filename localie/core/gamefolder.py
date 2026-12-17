@@ -434,6 +434,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             frel = fentry["path"]
             flive = game_dir / frel
             if not flive.is_file():
+                problems.append(f"font {frel}: not found in the game folder — is the game folder right?")
                 continue
             try:
                 fdata = fontfix.font_bytes(fentry["font_id"])
