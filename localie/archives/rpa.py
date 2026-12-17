@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import io
 import pickle
-import zlib
 
-from .base import Archive, ArchiveError, Member, norm
+from .base import (Archive, ArchiveCorruptError, ArchiveError, ArchiveUnsupportedVersionError,
+                   BoundedReader, Member, inflate, norm)
 
 
 class _SafeUnpickler(pickle.Unpickler):
@@ -25,35 +25,74 @@ class RenpyArchive(Archive):
 
     def __init__(self, path):
         super().__init__(path)
-        with open(self.path, "rb") as f:
-            first = f.readline(200)
-            parts = first.split()
-            if not parts or parts[0] not in (b"RPA-2.0", b"RPA-3.0", b"RPA-3.2"):
-                raise ArchiveError(f"{self.path.name}: not a Ren'Py archive")
-            offset = int(parts[1], 16)
-            key = 0
-            if parts[0] == b"RPA-3.0":
-                key = int(parts[2], 16)
-            elif parts[0] == b"RPA-3.2":
-                key = int(parts[3], 16)
-            f.seek(offset)
+        try:
+            f = open(self.path, "rb")
+        except OSError as exc:
+            raise ArchiveCorruptError(f"{self.path.name}: cannot open archive ({exc})") from None
+        with f:
             try:
-                index = _SafeUnpickler(io.BytesIO(zlib.decompress(f.read()))).load()
+                first = f.readline(200)
+            except OSError as exc:
+                raise ArchiveCorruptError(f"{self.path.name}: cannot read header ({exc})") from None
+            parts = first.split()
+            if not parts:
+                raise ArchiveCorruptError(f"{self.path.name}: not a Ren'Py archive")
+            version = parts[0]
+            if version not in (b"RPA-2.0", b"RPA-3.0", b"RPA-3.2"):
+                if version.startswith(b"RPA-"):
+                    raise ArchiveUnsupportedVersionError(
+                        f"{self.path.name}: unsupported Ren'Py archive version {version.decode('ascii', 'replace')}"
+                    )
+                raise ArchiveCorruptError(f"{self.path.name}: not a Ren'Py archive")
+            required = {b"RPA-2.0": 2, b"RPA-3.0": 3, b"RPA-3.2": 4}[version]
+            if len(parts) < required:
+                raise ArchiveCorruptError(f"{self.path.name}: malformed RPA header")
+            try:
+                offset = int(parts[1], 16)
+                key = 0
+                if version == b"RPA-3.0":
+                    key = int(parts[2], 16)
+                elif version == b"RPA-3.2":
+                    key = int(parts[3], 16)
+            except ValueError:
+                raise ArchiveCorruptError(f"{self.path.name}: malformed RPA header") from None
+            r = BoundedReader(f, name=self.path.name)
+            r.seek(offset)
+            raw_index = r.read_rest("index")
+            try:
+                decompressed = inflate(raw_index)
+                index = _SafeUnpickler(io.BytesIO(decompressed)).load()
             except ArchiveError:
                 raise
             except Exception as exc:
-                raise ArchiveError(f"{self.path.name}: unreadable index ({exc})") from None
+                raise ArchiveCorruptError(f"{self.path.name}: unreadable index ({exc})") from None
+        if not isinstance(index, dict):
+            raise ArchiveCorruptError(f"{self.path.name}: malformed RPA index (expected dict)")
         self.index = {}
         for name, chunks in index.items():
-            name = name.decode("utf-8", "replace") if isinstance(name, bytes) else str(name)
+            if not isinstance(name, (str, bytes)):
+                raise ArchiveCorruptError(f"{self.path.name}: malformed RPA member name")
+            if not isinstance(chunks, (list, tuple)):
+                raise ArchiveCorruptError(f"{self.path.name}: malformed RPA chunk list for {name!r}")
+            name_str = name.decode("utf-8", "replace") if isinstance(name, bytes) else name
             parsed = []
             for chunk in chunks:
-                off, length = chunk[0] ^ key, chunk[1] ^ key
+                if not isinstance(chunk, (list, tuple)) or len(chunk) < 2:
+                    raise ArchiveCorruptError(f"{self.path.name}: malformed RPA chunk entry")
+                raw_off, raw_len = chunk[0], chunk[1]
+                if not isinstance(raw_off, int) or isinstance(raw_off, bool) or \
+                        not isinstance(raw_len, int) or isinstance(raw_len, bool):
+                    raise ArchiveCorruptError(f"{self.path.name}: malformed RPA chunk offset/length")
+                off, length = raw_off ^ key, raw_len ^ key
+                if off < 0 or length < 0:
+                    raise ArchiveCorruptError(f"{self.path.name}: negative RPA chunk offset or length")
                 prefix = chunk[2] if len(chunk) > 2 else b""
                 if isinstance(prefix, str):
                     prefix = prefix.encode("latin-1")
+                elif not isinstance(prefix, bytes):
+                    raise ArchiveCorruptError(f"{self.path.name}: malformed RPA chunk prefix")
                 parsed.append((off, length, prefix))
-            self.index[norm(name)] = parsed
+            self.index[norm(name_str)] = parsed
 
     def members(self) -> list[Member]:
         return [Member(n, sum(ln + len(p) for _, ln, p in c), sum(ln for _, ln, _ in c)) for n, c in self.index.items()]
@@ -63,8 +102,7 @@ class RenpyArchive(Archive):
         if chunks is None:
             raise ArchiveError(f"{name} is not in {self.path.name}")
         out = bytearray()
-        with open(self.path, "rb") as f:
+        with BoundedReader.open(self.path) as r:
             for off, length, prefix in chunks:   # Ren'Py's SubFile: the prefix, then length bytes
-                f.seek(off)
-                out += prefix + f.read(length)
+                out += prefix + r.read_at(off, length, f"member {name}")
         return bytes(out)

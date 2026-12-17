@@ -325,7 +325,12 @@ def scan(root: str | Path, source_lang: str = "en", target_lang: str = "el",
             continue
         with ar:
             hint = bool(arch_lang) or bool(LOC_WORDS.search(rel.lower()))
-            members = ar.members()
+            try:
+                members = ar.members()
+            except archives.ArchiveError as exc:
+                if hint:
+                    resources.append(Resource(path=rel, container=kind, support="detected", why=str(exc), size=size))
+                continue
             member_index = _lang_index(m.name for m in members if _member_candidate(m.name, m.size or m.stored, hint))
             font_members = sorted(
                 (m for m in members if _ext(m.name) in FONT_EXTS and m.readable and m.size < 40 * 1024 * 1024),
@@ -602,8 +607,12 @@ def _iostore_datatables(report: Report, root: Path, utoc: Path, resources: list[
         return False
     utoc_rel = str(utoc.relative_to(root)).replace("\\", "/")
     with ar:
+        try:
+            all_members = ar.members()
+        except archives.ArchiveError:
+            return False
         candidates = []
-        for m in ar.members():
+        for m in all_members:
             low = m.name.lower()
             if not low.endswith(".uasset") or low.startswith("engine/") or _IOSTORE_SKIP.search(f"/{low}"):
                 continue
