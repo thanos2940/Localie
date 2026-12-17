@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import re
 import struct
+import threading
 from pathlib import Path
 
 from ..formats import language
@@ -41,6 +42,7 @@ TEXT_WORDS = re.compile(r"text|message|dialog|subtitle|locali[sz]|translat|capti
                         r"|story|quest|lore|hint|tutorial|content|speech|line|note|journal|letter|credit|objective"
                         r"|question|answer|choice|option|prompt|display|header|body|name", re.I)
 _SKIP_FIELDS = {"m_Name", "m_AssemblyName", "m_ClassName", "m_Namespace"}
+_GENERATORS_LOCK = threading.Lock()
 _GENERATORS: dict[str, object] = {}
 
 
@@ -83,10 +85,11 @@ def _generator(root: Path | None, unity_version: str):
     if root is None:
         return None
     key = str(root).lower()
-    if key not in _GENERATORS:
-        from .unity_layouts import Layouts
-        _GENERATORS[key] = Layouts(root, unity_version)
-    return _GENERATORS[key]
+    with _GENERATORS_LOCK:
+        if key not in _GENERATORS:
+            from .unity_layouts import Layouts
+            _GENERATORS[key] = Layouts(root, unity_version)
+        return _GENERATORS[key]
 
 
 def _safe(name: str) -> str:

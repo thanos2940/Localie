@@ -24,51 +24,101 @@ KINDS = {"zip": ZipArchive, "tw_pack": TotalWarPack, "ue_pak": UnrealPak, "ue_io
 EXTENSIONS = (".pak", ".pack", ".zip", ".pk3", ".pk4", ".rpa", ".pck", ".bsa", ".ba2", ".obb", ".dat", ".asar")
 
 
+def _sniff_file(path: Path, f, size: int) -> str | None:
+    """Detect the archive kind from an already-open binary file handle."""
+    head = f.read(16)
+    if head == IOSTORE_MAGIC:
+        return "ue_iostore"
+    if head[:4] == b"PK\x03\x04":
+        return "zip"
+    if head[:4] in (b"PFH4", b"PFH5"):
+        return "tw_pack"
+    if head[:4] == b"RPA-":
+        return "rpa"
+    if head[:4] == b"GDPC":
+        return "godot_pck"
+    if head[:4] == b"BSA\0":
+        return "bsa"
+    if head[:4] == b"BTDX":
+        return "ba2"
+    if head[:4] == b"LSPK":
+        return "lspk"
+    if looks_like_unity(path, head):
+        return "unity"
+    if path.suffix.lower() == ".asar":
+        if looks_like_asar(head, size):
+            return "asar"
+    if size >= 44:
+        f.seek(max(0, size - 300))
+        tail = f.read()
+        for fsize, moff in ((221, 17), (222, 17), (189, 17), (61, 17), (45, 1), (44, 0)):
+            p = len(tail) - fsize + moff
+            if p >= 0 and struct.unpack_from("<I", tail, p)[0] == UE_MAGIC:
+                return "ue_pak"
+        if b"PK\x05\x06" in tail[-100:]:
+            return "zip"
+    return None
+
+
 def sniff(path: str | Path) -> str | None:
     """The archive kind of a file from its bytes, or None ('lspk' for Larian paks)."""
     path = Path(path)
     try:
         size = path.stat().st_size
         with open(path, "rb") as f:
-            head = f.read(16)
-            if head == IOSTORE_MAGIC:
-                return "ue_iostore"
-            if head[:4] == b"PK\x03\x04":
-                return "zip"
-            if head[:4] in (b"PFH4", b"PFH5"):
-                return "tw_pack"
-            if head[:4] == b"RPA-":
-                return "rpa"
-            if head[:4] == b"GDPC":
-                return "godot_pck"
-            if head[:4] == b"BSA\0":
-                return "bsa"
-            if head[:4] == b"BTDX":
-                return "ba2"
-            if head[:4] == b"LSPK":
-                return "lspk"
-            if looks_like_unity(path, head):
-                return "unity"
-            if path.suffix.lower() == ".asar":
-                f.seek(0)
-                if looks_like_asar(f.read(16), size):
-                    return "asar"
-            if size >= 44:
-                f.seek(max(0, size - 300))
-                tail = f.read()
-                for fsize, moff in ((221, 17), (222, 17), (189, 17), (61, 17), (45, 1), (44, 0)):
-                    p = len(tail) - fsize + moff
-                    if p >= 0 and struct.unpack_from("<I", tail, p)[0] == UE_MAGIC:
-                        return "ue_pak"
-                if b"PK\x05\x06" in tail[-100:]:
-                    return "zip"
+            return _sniff_file(path, f, size)
     except OSError:
         return None
-    return None
+
+
+def sniff_and_open(path: str | Path, *, skip: tuple[str, ...] | set[str] | frozenset[str] = (),
+                   **kw) -> tuple[str | None, Archive | None]:
+    """Sniff and open an archive in a single file open. Returns ``(kind, archive)``.
+
+    Returns ``(kind, None)`` if the file is unreadable, not a supported archive, or ``kind`` is in ``skip``.
+    On ``ArchiveError``, attaches ``exc.kind = kind`` before re-raising.
+    """
+    path = Path(path)
+    try:
+        size = path.stat().st_size
+        f = open(path, "rb")
+    except OSError:
+        return None, None
+
+    close_here = True
+    kind: str | None = None
+    try:
+        kind = _sniff_file(path, f, size)
+        if kind is None or kind in skip or kind not in KINDS:
+            return kind, None
+        cls = KINDS[kind]
+        if kind == "zip":
+            # ZipArchive takes ownership of the open handle and closes it on close() or error.
+            close_here = False
+            return kind, cls(path, _file=f)
+        if kind in ("ue_pak", "ue_iostore"):
+            return kind, cls(path, _file=f, **kw)
+        if kind == "unity":
+            f.close()
+            close_here = False
+            return kind, cls(path)
+        return kind, cls(path, _file=f)
+    except ArchiveError as exc:
+        exc.kind = kind
+        raise
+    except OSError:
+        return kind, None
+    finally:
+        if close_here:
+            f.close()
 
 
 def open_archive(path: str | Path, kind: str | None = None, **kw) -> Archive:
-    kind = kind or sniff(path)
+    if kind is None:
+        detected, ar = sniff_and_open(path, **kw)
+        if ar is None:
+            raise ArchiveError(f"{Path(path).name}: not an archive Localie can open")
+        return ar
     if kind not in KINDS:
         raise ArchiveError(f"{Path(path).name}: not an archive Localie can open")
     cls = KINDS[kind]

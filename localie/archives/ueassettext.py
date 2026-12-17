@@ -203,22 +203,29 @@ def pak_bodies(read: Callable[[str], bytes], names: list[str], progress: Callabl
 
 
 def container_bodies(utoc, game_dir=None, progress: Callable[[str], None] = lambda m: None,
-                     over: Callable[[], bool] = lambda: False):
+                     over: Callable[[], bool] = lambda: False, *, io=None):
     """Package data of a UE5 container (``.utoc``/``.ucas``). Every package is read: their headers do not
-    say whether they hold text."""
+    say whether they hold text. When ``io`` is given, the already-parsed ``IoStore`` is reused without
+    re-opening or closing it."""
     from . import iostore
 
-    with iostore.IoStore(utoc, game_dir) as io:
-        chunks = io.packages()
+    def _iter(store):
+        chunks = store.packages()
         for i, chunk in enumerate(chunks):
             if over():
                 break
             if i % 500 == 0:
                 progress(f"Looking for text in the game's assets… {i:,} / {len(chunks):,}")
             try:
-                yield io.names.get(chunk, f"package{chunk}"), io.read(chunk)
+                yield store.names.get(chunk, f"package{chunk}"), store.read(chunk)
             except Exception:
                 continue
+
+    if io is not None:
+        yield from _iter(io)
+        return
+    with iostore.IoStore(utoc, game_dir) as store:
+        yield from _iter(store)
 
 
 def extract(read: Callable[[str], bytes], names: list[str], culture: str = "en",

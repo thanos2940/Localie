@@ -29,11 +29,15 @@ _TOC_VERSIONS = {
 
 
 class IoStore:
-    def __init__(self, utoc: str | Path, game_dir: str | Path | None = None, key: bytes | None = None):
+    def __init__(self, utoc: str | Path, game_dir: str | Path | None = None, key: bytes | None = None, *, budget=None, _file=None):
         self.path = Path(utoc)
         self.game_dir = Path(game_dir) if game_dir else None
         self.key = key or ueaes.known_key(self.game_dir, self.path)
-        d = self.path.read_bytes()
+        if _file is not None:
+            _file.seek(0)
+            d = _file.read()
+        else:
+            d = self.path.read_bytes()
         if d[:16] != MAGIC or len(d) < 144:
             raise ArchiveError(f"{self.path.name}: not an Unreal container index")
         (self.version, header, count, blocks, block_entry, methods, method_len, self.block_size, dir_size,
@@ -66,7 +70,7 @@ class IoStore:
             if flags & _INDEXED and dir_size >= 16:
                 first_block = d[pos:pos + 16]
                 if self.key is None and self.game_dir is not None:
-                    self.key = ueaes.find_key(self.game_dir, first_block)
+                    self.key = ueaes.find_key(self.game_dir, first_block, budget=budget)
                 if not self.key or not ueaes.key_fits(self.key, first_block):
                     raise ArchiveError(f"{self.path.name}: the container is encrypted")
                 dir_pad = (dir_size + 15) & ~15
@@ -233,9 +237,9 @@ class IoStoreArchive(Archive):
     label = "Unreal IoStore (.utoc)"
     install = "patch-iostore"
 
-    def __init__(self, path: str | Path, game_dir: str | Path | None = None, key: bytes | None = None):
+    def __init__(self, path: str | Path, game_dir: str | Path | None = None, key: bytes | None = None, *, budget=None, _file=None):
         super().__init__(path)
-        self.io = IoStore(path, game_dir=game_dir, key=key)
+        self.io = IoStore(path, game_dir=game_dir, key=key, budget=budget, _file=_file)
 
     @property
     def mount(self) -> str:

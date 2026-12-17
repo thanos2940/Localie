@@ -17,11 +17,19 @@ class ZipArchive(Archive):
     label = "ZIP"
     install = "archive"
 
-    def __init__(self, path):
+    def __init__(self, path, *, _file=None):
         super().__init__(path)
+        self._owned_file = _file
         try:
-            self.zf = zipfile.ZipFile(self.path)
+            if _file is not None:
+                _file.seek(0)
+                self.zf = zipfile.ZipFile(_file)
+            else:
+                self.zf = zipfile.ZipFile(self.path)
         except (zipfile.BadZipFile, OSError) as exc:
+            if self._owned_file is not None:
+                self._owned_file.close()
+                self._owned_file = None
             raise ArchiveError(f"{self.path.name}: {exc}") from None
         self._by = {norm(i.filename): i for i in self.zf.infolist() if not i.is_dir()}
 
@@ -75,3 +83,6 @@ class ZipArchive(Archive):
 
     def close(self) -> None:
         self.zf.close()
+        if self._owned_file is not None:
+            self._owned_file.close()
+            self._owned_file = None

@@ -7,7 +7,8 @@ import os
 import re
 import struct
 import subprocess
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 try:
@@ -95,12 +96,17 @@ def key_fits(key: bytes, first_block: bytes) -> bool:
     return False
 
 
-def candidate_keys(exe: bytes) -> Iterator[bytes]:
+def candidate_keys(exe: bytes, over: Callable[[], bool] | None = None) -> Iterator[bytes]:
     """Scan executable bytes for runs of >= 8 consecutive mov [mem+disp], imm32 instructions."""
     seen: set[bytes] = set()
     pos = 0
     n = len(exe)
+    checks = 0
     while pos + 7 <= n:
+        if over is not None:
+            checks += 1
+            if (checks & 4095) == 0 and over():
+                return
         pos = exe.find(b"\xc7", pos)
         if pos == -1:
             break
@@ -169,8 +175,49 @@ def candidate_keys(exe: bytes) -> Iterator[bytes]:
             pos += 1
 
 
-def find_key(game_dir: Path | str, first_block: bytes) -> bytes | None:
+def candidate_keys_file(
+    path: Path | str,
+    over: Callable[[], bool] | None = None,
+    chunk_size: int = 4 * 1024 * 1024,
+) -> Iterator[bytes]:
+    """Stream candidate AES keys from an executable file in bounded chunks."""
+    overlap = 512
+    seen: set[bytes] = set()
+    with open(path, "rb") as f:
+        tail = b""
+        while True:
+            if over is not None and over():
+                return
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            buf = tail + chunk
+            for key in candidate_keys(buf, over=over):
+                if key not in seen:
+                    seen.add(key)
+                    yield key
+            if len(chunk) < chunk_size:
+                break
+            tail = buf[-overlap:] if len(buf) > overlap else buf
+
+
+def find_key(
+    game_dir: Path | str,
+    first_block: bytes,
+    budget=None,
+    over: Callable[[], bool] | None = None,
+) -> bytes | None:
     """Search Shipping executables under game_dir for a key where key_fits is true."""
+    def _is_over() -> bool:
+        if over is not None and over():
+            return True
+        if budget is not None and budget.over():
+            return True
+        return False
+
+    if _is_over():
+        return None
+
     game_dir = Path(game_dir)
     if not game_dir.is_dir():
         return None
@@ -203,34 +250,76 @@ def find_key(game_dir: Path | str, first_block: bytes) -> bytes | None:
 
     # a game has many paks and one program: its candidate keys are worked out once, not once per pak
     cache_key = str(game_dir.resolve()).lower()
-    if cache_key not in _CANDIDATES:
-        found: list[bytes] = []
-        for p in targets:
-            try:
-                found += list(candidate_keys(p.read_bytes()))
-            except OSError:
-                continue
-        _CANDIDATES[cache_key] = found
-    hit = next((key for key in _CANDIDATES[cache_key] if key_fits(key, first_block)), None)
-    if hit is None and cache_key not in _DUMPSTER_TRIED:
-        _DUMPSTER_TRIED.add(cache_key)
-        seen = set(_CANDIDATES[cache_key])
-        for p in targets:
-            for key in aesdumpster_keys(p):
-                if key not in seen:
-                    seen.add(key)
-                    _CANDIDATES[cache_key].append(key)
-        hit = next((key for key in _CANDIDATES[cache_key] if key_fits(key, first_block)), None)
+    with _CACHE_LOCK:
+        cached = _CANDIDATES.get(cache_key)
+        if cached is None:
+            if _is_over():
+                return None
+            found: list[bytes] = []
+            completed = True
+            for p in targets:
+                if _is_over():
+                    completed = False
+                    break
+                try:
+                    for key in candidate_keys_file(p, over=_is_over):
+                        found.append(key)
+                except OSError:
+                    continue
+                if _is_over():
+                    completed = False
+                    break
+            if completed:
+                _CANDIDATES[cache_key] = found
+            cached = found
+        else:
+            cached = list(cached)
+
+    hit = next((key for key in cached if key_fits(key, first_block)), None)
+    if hit is None and not _is_over():
+        with _CACHE_LOCK:
+            cur = _CANDIDATES.get(cache_key, cached)
+            hit = next((key for key in cur if key_fits(key, first_block)), None)
+            if hit is None and cache_key not in _DUMPSTER_TRIED and not _is_over():
+                seen = set(cur)
+                extra: list[bytes] = []
+                completed = True
+                for p in targets:
+                    if _is_over():
+                        completed = False
+                        break
+                    timeout = 60.0
+                    if budget is not None:
+                        rem = budget.left()
+                        if rem <= 0:
+                            completed = False
+                            break
+                        timeout = min(60.0, rem)
+                    for key in aesdumpster_keys(p, timeout=timeout):
+                        if key not in seen:
+                            seen.add(key)
+                            extra.append(key)
+                if cache_key in _CANDIDATES:
+                    _CANDIDATES[cache_key].extend(extra)
+                    cur = _CANDIDATES[cache_key]
+                else:
+                    cur = list(cur) + extra
+                if completed:
+                    _DUMPSTER_TRIED.add(cache_key)
+                hit = next((key for key in cur if key_fits(key, first_block)), None)
     return hit
 
 
+_CACHE_LOCK = threading.Lock()
 _CANDIDATES: dict[str, list[bytes]] = {}
 _DUMPSTER_TRIED: set[str] = set()
 _DUMPSTER_KEY = re.compile(r"Key:\s*(0x[0-9a-fA-F]{64})\b")
 
 
-def aesdumpster_keys(exe_path: Path, tool_path: Path | None = None) -> list[bytes]:
+def aesdumpster_keys(exe_path: Path, tool_path: Path | None = None, timeout: float = 60) -> list[bytes]:
     """Run AESDumpster-Win64.exe on an executable and parse unique 256-bit keys in output order."""
+    if timeout <= 0:
+        return []
     if tool_path is not None:
         tool = Path(tool_path)
     else:
@@ -247,7 +336,7 @@ def aesdumpster_keys(exe_path: Path, tool_path: Path | None = None) -> list[byte
             input="\n",
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=timeout,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):

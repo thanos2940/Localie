@@ -28,9 +28,9 @@ class TotalWarPack(Archive):
     label = "Total War pack"
     install = "archive"
 
-    def __init__(self, path):
+    def __init__(self, path, *, _file=None):
         super().__init__(path)
-        with open(self.path, "rb") as f:
+        def _read_header(f):
             head = f.read(48)
             self.magic = head[:4]
             if self.magic not in (b"PFH4", b"PFH5"):
@@ -43,6 +43,14 @@ class TotalWarPack(Archive):
             self.header = f.read(self.header_size)
             self.pack_index = f.read(pf_size)
             index = f.read(index_size)
+            return index, pf_size, index_size, count
+
+        if _file is not None:
+            _file.seek(0)
+            index, pf_size, index_size, count = _read_header(_file)
+        else:
+            with open(self.path, "rb") as f:
+                index, pf_size, index_size, count = _read_header(f)
         self.entries: list[_Entry] = []
         pos = 0
         offset = self.header_size + pf_size + index_size

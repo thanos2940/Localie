@@ -538,31 +538,65 @@ def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dic
     man = p.adapter.manifest
     base = p.adapter.manifest_path.parent
     last = (db.get_meta(p.conn, "game_export") or {}).get("files", {})
-    changed = []
-    for r in man["resources"]:
-        live = game_dir / r["path"]
+
+    resolved_sources: dict[str, Path] = {}
+
+    def _resolve_source(r: dict) -> Path:
+        rel = r["path"]
+        if rel in resolved_sources:
+            return resolved_sources[rel]
+        live = game_dir / rel
         source = live
         if r.get("install") in ("replace", "archive"):
             backup = live.with_name(live.name + BACKUP)
             if backup.is_file() and live.is_file():
-                if _sha1_file(live) == last.get(r["path"]):
+                if _sha1_file(live) == last.get(rel):
                     source = backup                      # the game still has our export
                 else:
                     shutil.copy2(live, backup)           # the game put a new original in place
-        progress(f"Reading {r.get('member') or r['path']}…")
+        resolved_sources[rel] = source
+        return source
+
+    changed_by_idx: dict[int, str] = {}
+    archive_groups: dict[tuple[str, str], list[tuple[int, dict]]] = {}
+    loose_items: list[tuple[int, dict]] = []
+    for idx, r in enumerate(man["resources"]):
         if r.get("member"):
-            with archives.open_archive(source, r.get("container") or None,
-                                       **({"game_dir": game_dir} if r.get("container") == "ue_pak" else {})) as ar:
-                data = ar.read(r["member"])
+            key = (r["path"], r.get("container") or "")
+            archive_groups.setdefault(key, []).append((idx, r))
         else:
-            data = source.read_bytes()
+            loose_items.append((idx, r))
+
+    for idx, r in loose_items:
+        source = _resolve_source(r)
+        progress(f"Reading {r['path']}…")
+        data = source.read_bytes()
         digest = hashlib.sha1(data).hexdigest()
         if digest != r["sha1"]:
             (base / r["original"]).write_bytes(data)
             r["sha1"] = digest
-            if r.get("member"):
-                r["archive"] = generic._archive_facts(game_dir, {**r, "path": r["path"]})
-            changed.append(r.get("member") or r["path"])
+            changed_by_idx[idx] = r["path"]
+
+    for (rel_path, container_kind), items in archive_groups.items():
+        first_r = items[0][1]
+        source = _resolve_source(first_r)
+        container = container_kind or None
+        open_kw = {"game_dir": game_dir} if container in ("ue_pak", "ue_iostore") else {}
+        facts: dict | None = None
+        with archives.open_archive(source, container, **open_kw) as ar:
+            for idx, r in items:
+                progress(f"Reading {r.get('member') or r['path']}…")
+                data = ar.read(r["member"])
+                digest = hashlib.sha1(data).hexdigest()
+                if digest != r["sha1"]:
+                    (base / r["original"]).write_bytes(data)
+                    r["sha1"] = digest
+                    if facts is None:
+                        facts = generic._archive_facts(game_dir, {**r, "path": r["path"]}, ar=ar)
+                    r["archive"] = facts
+                    changed_by_idx[idx] = r.get("member") or r["path"]
+
+    changed = [changed_by_idx[idx] for idx in sorted(changed_by_idx)]
     p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
     result = {"changed": changed}
     if changed:

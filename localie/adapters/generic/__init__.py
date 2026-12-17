@@ -76,36 +76,74 @@ def create_manifest(project_folder: Path, game_dir: str | Path, resources: list[
                     source_lang: str = "en", progress=lambda m: None) -> Path:
     """Copy the chosen resources out of the game and write ``source/manifest.json``."""
     game_dir = Path(game_dir)
+    resolved_game_dir = game_dir.resolve()
     src = Path(project_folder) / "source"
     originals = src / "originals"
     originals.mkdir(parents=True, exist_ok=True)
-    out = []
-    archive_info: dict[str, dict] = {}
+
+    valid: list[tuple[int, dict, Path]] = []
     for i, r in enumerate(resources, 1):
         if not r.get("format"):
             continue
         full = (game_dir / r["path"]).resolve()
-        if game_dir.resolve() not in full.parents:
+        if resolved_game_dir not in full.parents:
             raise ValueError(f"{r['path']} is outside the game folder")
-        progress(f"Copying {r.get('member') or r['path']} ({i}/{len(resources)})…")
-        data = read_resource_bytes(game_dir, r)
-        rid = r.get("id") or f"r{i:02d}"
-        name = f"{rid}__{_safe(Path(r.get('member') or r['path']).name)}"
-        (originals / name).write_bytes(data)
-        entry = {"id": rid, "path": r["path"], "member": r.get("member", ""), "container": r.get("container", ""),
-                 "format": r["format"], "options": dict(r.get("options") or {}), "language": r.get("language"),
-                 "original": f"originals/{name}", "sha1": sha1(data), "install": r.get("install") or "replace",
-                 "strings": r.get("strings", 0)}
-        if entry["container"] == "ue_iostore" and entry["member"] and "chunk_id" not in entry["options"]:
-            with archives.open_archive(full, "ue_iostore", game_dir=game_dir) as ar:
-                entry["options"]["chunk_id"] = ar.chunk_id_hex(entry["member"])
-        if entry["member"]:
-            if r["path"] not in archive_info:
-                archive_info[r["path"]] = _archive_facts(game_dir, r)
-            entry["archive"] = archive_info[r["path"]]
-        out.append(entry)
-    if not out:
+        valid.append((i, r, full))
+
+    if not valid:
         raise ValueError("no readable resources were chosen")
+
+    entries_by_pos: list[dict | None] = [None] * len(valid)
+    archive_groups: dict[tuple[str, str], list[tuple[int, int, dict, Path]]] = {}
+    loose_items: list[tuple[int, int, dict, Path]] = []
+    for pos, (i, r, full) in enumerate(valid):
+        if r.get("member"):
+            key = (r["path"], r.get("container") or "")
+            archive_groups.setdefault(key, []).append((pos, i, r, full))
+        else:
+            loose_items.append((pos, i, r, full))
+
+    done = 0
+    for pos, i, r, full in loose_items:
+        done += 1
+        progress(f"Copying {r['path']} ({done}/{len(resources)})…")
+        data = full.read_bytes()
+        rid = r.get("id") or f"r{i:02d}"
+        name = f"{rid}__{_safe(Path(r['path']).name)}"
+        (originals / name).write_bytes(data)
+        entries_by_pos[pos] = {
+            "id": rid, "path": r["path"], "member": "", "container": r.get("container", ""),
+            "format": r["format"], "options": dict(r.get("options") or {}), "language": r.get("language"),
+            "original": f"originals/{name}", "sha1": sha1(data), "install": r.get("install") or "replace",
+            "strings": r.get("strings", 0),
+        }
+
+    for (rel_path, container_kind), items in archive_groups.items():
+        first_r = items[0][2]
+        full = items[0][3]
+        container = container_kind or None
+        open_kw = {"game_dir": game_dir} if container in ("ue_pak", "ue_iostore") else {}
+        with archives.open_archive(full, container, **open_kw) as ar:
+            facts = _archive_facts(game_dir, first_r, ar=ar)
+            for pos, i, r, _ in items:
+                done += 1
+                progress(f"Copying {r.get('member') or r['path']} ({done}/{len(resources)})…")
+                data = ar.read(r["member"])
+                rid = r.get("id") or f"r{i:02d}"
+                name = f"{rid}__{_safe(Path(r.get('member') or r['path']).name)}"
+                (originals / name).write_bytes(data)
+                entry = {
+                    "id": rid, "path": r["path"], "member": r.get("member", ""), "container": r.get("container", ""),
+                    "format": r["format"], "options": dict(r.get("options") or {}), "language": r.get("language"),
+                    "original": f"originals/{name}", "sha1": sha1(data), "install": r.get("install") or "replace",
+                    "strings": r.get("strings", 0),
+                }
+                if entry["container"] == "ue_iostore" and entry["member"] and "chunk_id" not in entry["options"]:
+                    entry["options"]["chunk_id"] = ar.chunk_id_hex(entry["member"])
+                entry["archive"] = facts
+                entries_by_pos[pos] = entry
+
+    out = [e for e in entries_by_pos if e is not None]
     manifest = {"version": 1, "title": title, "engine": engine, "game_dir": str(game_dir), "source_lang": source_lang,
                 "resources": out}
     if any(r["format"] == "renpy" for r in out):
@@ -127,7 +165,7 @@ def renpy_speakers(game_dir: Path) -> dict[str, str]:
     return out
 
 
-def _archive_facts(game_dir: Path, r: dict) -> dict:
+def _archive_facts(game_dir: Path, r: dict, ar=None) -> dict:
     path = Path(game_dir) / r["path"]
     st = path.stat()
     facts = {"size": st.st_size, "mtime": st.st_mtime}
@@ -138,11 +176,17 @@ def _archive_facts(game_dir: Path, r: dict) -> dict:
                 h.update(chunk)
         facts["sha1"] = h.hexdigest()
     if r.get("container") == "ue_pak":
-        with archives.open_archive(path, "ue_pak", game_dir=game_dir) as ar:
+        if ar is not None:
             facts.update(mount=ar.mount, pak_version=ar.version)
+        else:
+            with archives.open_archive(path, "ue_pak", game_dir=game_dir) as opened:
+                facts.update(mount=opened.mount, pak_version=opened.version)
     elif r.get("container") == "ue_iostore":
-        with archives.open_archive(path, "ue_iostore", game_dir=game_dir) as ar:
+        if ar is not None:
             facts.update(mount=ar.mount, toc_version=ar.toc_version)
+        else:
+            with archives.open_archive(path, "ue_iostore", game_dir=game_dir) as opened:
+                facts.update(mount=opened.mount, toc_version=opened.toc_version)
     return facts
 
 

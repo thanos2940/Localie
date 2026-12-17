@@ -14,9 +14,9 @@ class BsaArchive(Archive):
     label = "Bethesda BSA"
     install = "loose"
 
-    def __init__(self, path):
+    def __init__(self, path, *, _file=None):
         super().__init__(path)
-        with open(self.path, "rb") as f:
+        def _read_index(f):
             head = f.read(36)
             if head[:4] != b"BSA\0":
                 raise ArchiveError(f"{self.path.name}: not a BSA archive")
@@ -36,6 +36,14 @@ class BsaArchive(Archive):
                     _, size, off = struct.unpack("<QII", f.read(16))
                     entries.append([folder, size, off])
             names = f.read(names_len).split(b"\0") if self.aflags & 0x2 else []
+            return entries, names
+
+        if _file is not None:
+            _file.seek(0)
+            entries, names = _read_index(_file)
+        else:
+            with open(self.path, "rb") as f:
+                entries, names = _read_index(f)
         self.files = {}
         for i, (folder, size, off) in enumerate(entries):
             fname = names[i].decode("cp1252", "replace") if i < len(names) else f"file{i}"
@@ -69,9 +77,9 @@ class Ba2Archive(Archive):
     label = "Bethesda BA2"
     install = "loose"
 
-    def __init__(self, path):
+    def __init__(self, path, *, _file=None):
         super().__init__(path)
-        with open(self.path, "rb") as f:
+        def _read_index(f):
             head = f.read(24)
             if head[:4] != b"BTDX":
                 raise ArchiveError(f"{self.path.name}: not a BA2 archive")
@@ -86,6 +94,14 @@ class Ba2Archive(Archive):
             for _ in range(count):
                 (n,) = struct.unpack("<H", f.read(2))
                 names.append(f.read(n).decode("utf-8", "replace"))
+            return names, recs
+
+        if _file is not None:
+            _file.seek(0)
+            names, recs = _read_index(_file)
+        else:
+            with open(self.path, "rb") as f:
+                names, recs = _read_index(f)
         self.files = {norm(n).lower(): (r[4], r[5], r[6]) for n, r in zip(names, recs)}
 
     def members(self) -> list[Member]:

@@ -88,7 +88,7 @@ class AsarArchive(Archive):
     label = "Electron asar"
     install = "archive"
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, _file=None):
         super().__init__(path)
         try:
             self._file_size = self.path.stat().st_size
@@ -98,26 +98,34 @@ class AsarArchive(Archive):
         if self._file_size < 16:
             raise ArchiveError(f"{self.path.name}: file is too small to be an asar archive")
 
+        def _read_header(f):
+            head = f.read(16)
+            if len(head) < 16:
+                raise ArchiveError(f"{self.path.name}: truncated header")
+            p1, header_size, payload_size, json_length = struct.unpack("<4I", head)
+            if (
+                p1 != 4
+                or payload_size != header_size - 4
+                or json_length > payload_size
+                or 8 + header_size > self._file_size
+            ):
+                raise ArchiveError(f"{self.path.name}: not an asar archive or header sizes inconsistent")
+
+            if payload_size < 4 or json_length > payload_size - 4:
+                raise ArchiveError(f"{self.path.name}: invalid JSON length in header")
+
+            json_bytes = f.read(json_length)
+            if len(json_bytes) < json_length:
+                raise ArchiveError(f"{self.path.name}: truncated JSON header")
+            return header_size, json_bytes
+
         try:
-            with open(self.path, "rb") as f:
-                head = f.read(16)
-                if len(head) < 16:
-                    raise ArchiveError(f"{self.path.name}: truncated header")
-                p1, header_size, payload_size, json_length = struct.unpack("<4I", head)
-                if (
-                    p1 != 4
-                    or payload_size != header_size - 4
-                    or json_length > payload_size
-                    or 8 + header_size > self._file_size
-                ):
-                    raise ArchiveError(f"{self.path.name}: not an asar archive or header sizes inconsistent")
-
-                if payload_size < 4 or json_length > payload_size - 4:
-                    raise ArchiveError(f"{self.path.name}: invalid JSON length in header")
-
-                json_bytes = f.read(json_length)
-                if len(json_bytes) < json_length:
-                    raise ArchiveError(f"{self.path.name}: truncated JSON header")
+            if _file is not None:
+                _file.seek(0)
+                header_size, json_bytes = _read_header(_file)
+            else:
+                with open(self.path, "rb") as f:
+                    header_size, json_bytes = _read_header(f)
         except ArchiveError:
             raise
         except OSError as exc:

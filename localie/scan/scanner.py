@@ -10,7 +10,9 @@ import gc
 import json
 import os
 import re
+import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -42,6 +44,7 @@ _SCRIPT_LANGS = {"el", "ru", "uk", "bg", "ja", "ko", "zh-hans", "zh-hant", "ar",
 STRONG_WORDS = re.compile(r"locali[sz]|i18n|l10n|translation|(^|[/_.-])(strings?|lang|languages?)([/_.-]|$)", re.I)
 MOD_DIR = re.compile(r"(^|/)(~?mods?|workshop|steamworkshop|user ?mods)/", re.I)
 MAX_ARCHIVES = 80
+MAX_WORKERS = 4
 
 
 @dataclass
@@ -238,6 +241,164 @@ def _evaluate(res: Resource, data: bytes, name: str, source_lang: str, known_lan
     res.why = res.why or "no string table found in this file"
 
 
+def _inspect_font(label: str, data: bytes, script: str) -> dict | None:
+    """Compute coverage and family name for one font and let the caller discard raw bytes."""
+    cov = fonts.coverage(data, script)
+    name = fonts.font_name(data)
+    if cov is not None and "lastresort" not in (name + label).lower().replace(" ", ""):  # a placeholder font
+        return {"path": label, "name": name, "coverage": round(cov, 2)}
+    return None
+
+
+def _inspect_loose(
+    root: Path,
+    rel: str,
+    size: int,
+    source_lang: str,
+    target_lang: str,
+    loose_index: dict[str, set],
+    budget: _Budget,
+) -> tuple[Resource | None, bool]:
+    if budget.over():
+        return None, True
+    res = Resource(path=rel, size=size)
+    res.set = language.tag(rel)
+    path_lang = language.from_path(rel)
+    if path_lang and path_lang not in (source_lang, target_lang) and source_lang in loose_index.get(res.set, ()):
+        res.language, res.support = path_lang, "other-language"
+        return res, False
+    try:
+        data = (root / rel).read_bytes()
+    except OSError as exc:
+        res.support, res.why = "detected", f"cannot be read: {exc}"
+        return res, False
+    _evaluate(res, data, rel, source_lang, path_lang)
+    if res.format and not STRONG_WORDS.search(rel.lower()) and res.prose < 0.2 and res.strings < 50 \
+            and _ext(rel) not in ALWAYS_EXTS:
+        return None, False  # a config or data file with a few words: not the game's text
+    if res.format or res.why != "no string table found in this file":
+        return res, False
+    return None, False
+
+
+def _inspect_archive(
+    root: Path,
+    rel: str,
+    size: int,
+    source_lang: str,
+    target_lang: str,
+    arch_index: dict[str, set],
+    script: str,
+    budget: _Budget,
+    progress,
+    claim_archive: Callable[[], bool],
+) -> dict:
+    """Read-only inspection of one candidate archive; returns deterministic per-archive results."""
+    out_resources: list[Resource] = []
+    out_fonts: list[tuple[str, dict | None]] = []
+    out_notes: list[str] = []
+    if budget.over():
+        return {"resources": out_resources, "fonts": out_fonts, "notes": out_notes,
+                "opened": False, "stopped": True}
+
+    arch_lang = language.from_path(rel)
+    if arch_lang and arch_lang not in (source_lang, target_lang) and source_lang in arch_index.get(language.tag(rel), ()):
+        # the same archive exists in the source language: this one is not opened
+        out_resources.append(Resource(path=rel, language=arch_lang, support="other-language", size=size,
+                                      set=language.tag(rel)))
+        return {"resources": out_resources, "fonts": out_fonts, "notes": out_notes,
+                "opened": False, "stopped": False}
+
+    try:
+        kind, ar = archives.sniff_and_open(root / rel, skip=("lspk", "unity"), game_dir=root, budget=budget)
+    except archives.ArchiveError as exc:
+        kind = getattr(exc, "kind", "") or ""
+        if not claim_archive():
+            return {"resources": out_resources, "fonts": out_fonts, "notes": out_notes,
+                    "opened": False, "stopped": True}
+        locked = kind == "ue_pak" and "encrypted" in str(exc)
+        if LOC_WORDS.search(rel.lower()) or arch_lang or (locked and "/paks/" in f"/{rel.lower()}"):
+            out_resources.append(Resource(path=rel, container=kind, support="detected", why=str(exc), size=size))
+        return {"resources": out_resources, "fonts": out_fonts, "notes": out_notes,
+                "opened": True, "stopped": False}
+
+    if ar is None or kind is None:
+        return {"resources": out_resources, "fonts": out_fonts, "notes": out_notes,
+                "opened": False, "stopped": False}
+
+    if not claim_archive():
+        ar.close()
+        return {"resources": out_resources, "fonts": out_fonts, "notes": out_notes,
+                "opened": False, "stopped": True}
+
+    progress(f"Looking inside {rel}…")
+    with ar:
+        hint = bool(arch_lang) or bool(LOC_WORDS.search(rel.lower()))
+        members = ar.members()
+        member_index = _lang_index(m.name for m in members if _member_candidate(m.name, m.size or m.stored, hint))
+        font_members = sorted(
+            (m for m in members if _ext(m.name) in FONT_EXTS and m.readable and m.size < 40 * 1024 * 1024),
+            key=lambda m: bool(ENGINE_TEXT.search(m.name)),
+        )
+        for m in font_members:
+            if len(out_fonts) >= 40 or budget.over():
+                break
+            try:
+                raw_font = ar.read(m.name)
+                label = f"{rel} › {m.name}"
+                out_fonts.append((label, _inspect_font(label, raw_font, script)))
+                del raw_font
+            except Exception:
+                pass
+        for m in members:
+            if budget.over():
+                break
+            if not _member_candidate(m.name, m.size or m.stored, hint):
+                continue
+            res = Resource(path=rel, member=m.name, container=kind, size=m.size or m.stored,
+                           install=ar.install or "archive")
+            res.set = language.tag(f"{rel}::{m.name}")
+            mlang = language.from_path(m.name) or arch_lang
+            if mlang and mlang not in (source_lang, target_lang) and source_lang in member_index.get(language.tag(m.name), ()):
+                res.language, res.support = mlang, "other-language"
+                out_resources.append(res)
+                continue
+            if not m.readable:
+                res.language, res.support, res.why = mlang, "detected", m.why
+                out_resources.append(res)
+                continue
+            try:
+                data = ar.read(m.name)
+            except Exception as exc:
+                res.language, res.support, res.why = mlang, "detected", str(exc)[:200]
+                out_resources.append(res)
+                continue
+            _evaluate(res, data, m.name, source_lang, mlang)
+            res.support = "archive" if res.format else res.support
+            if res.format and not hint and not STRONG_WORDS.search(m.name.lower()) and (res.strings < 10 or res.prose < 0.3):
+                continue  # a data file (scripts, configs) with a few words in it: not a string table
+            if res.format or res.why != "no string table found in this file":
+                out_resources.append(res)
+        if kind == "ue_pak" and not budget.over():
+            utoc = (root / rel).with_suffix(".utoc")
+            if utoc.is_file():
+                try:
+                    io_ar = archives.open_archive(utoc, "ue_iostore", game_dir=root, budget=budget)
+                except archives.ArchiveError:
+                    io_ar = None
+                if io_ar is not None:
+                    with io_ar:
+                        found_dt = _iostore_datatables(
+                            None, root, utoc, out_resources, source_lang, target_lang, budget, progress, ar=io_ar,
+                        )
+                        if not found_dt and not budget.over():
+                            _asset_text(out_notes, ar, rel, out_resources, source_lang, budget, progress, iostore_io=io_ar.io)
+            else:
+                _asset_text(out_notes, ar, rel, out_resources, source_lang, budget, progress)
+    return {"resources": out_resources, "fonts": out_fonts, "notes": out_notes,
+            "opened": True, "stopped": False}
+
+
 # ---- the scan ---------------------------------------------------------------------------------------
 def scan(root: str | Path, source_lang: str = "en", target_lang: str = "el",
          progress: Callable[[str], None] = lambda m: None, seconds: float = 150, max_files: int = 400_000) -> Report:
@@ -247,8 +408,14 @@ def scan(root: str | Path, source_lang: str = "en", target_lang: str = "el",
     t0 = time.time()
     budget = _Budget(seconds)
     report = Report(root=str(root), title=game_title(root), source_lang=source_lang, target_lang=target_lang)
-    progress("Listing the game's files…")
-    files, truncated = walk(root, max_files, budget, progress)
+    progress_lock = threading.Lock()
+
+    def safe_progress(msg: str) -> None:
+        with progress_lock:
+            progress(msg)
+
+    safe_progress("Listing the game's files…")
+    files, truncated = walk(root, max_files, budget, safe_progress)
     if not files:
         report.notes.append("This folder is empty: the game is not installed here (a launcher leaves such a "
                             "folder behind after uninstalling). Choose the folder that holds the game's program "
@@ -265,128 +432,136 @@ def scan(root: str | Path, source_lang: str = "en", target_lang: str = "el",
         return _bg3_report(report, root, files, t0)
 
     resources: list[Resource] = []
-    # 1. loose files
-    loose = [(r, s) for r, s in files if _loose_candidate(r, s, engine_ids)]
-    loose_index = _lang_index(r for r, _ in loose)
-    progress(f"Reading {len(loose):,} candidate files…")
-    for i, (rel, size) in enumerate(loose):
-        if budget.over():
-            report.notes.append("The scan stopped early (time limit); some files were not read.")
-            break
-        res = Resource(path=rel, size=size)
-        res.set = language.tag(rel)
-        path_lang = language.from_path(rel)
-        if path_lang and path_lang not in (source_lang, target_lang) and source_lang in loose_index.get(res.set, ()):
-            res.language, res.support = path_lang, "other-language"
-            resources.append(res)
-            continue
-        try:
-            data = (root / rel).read_bytes()
-        except OSError as exc:
-            res.support, res.why = "detected", f"cannot be read: {exc}"
-            resources.append(res)
-            continue
-        _evaluate(res, data, rel, source_lang, path_lang)
-        if res.format and not STRONG_WORDS.search(rel.lower()) and res.prose < 0.2 and res.strings < 50 \
-                and _ext(rel) not in ALWAYS_EXTS:
-            continue  # a config or data file with a few words: not the game's text
-        if res.format or res.why != "no string table found in this file":
-            resources.append(res)
-        if i % 25 == 0:
-            progress(f"Reading files… {i + 1:,} / {len(loose):,}")
-
-    # 2. archives
-    arch = [(r, s) for r, s in files if _ext(r) in ARCHIVE_EXTS]
-    arch.sort(key=lambda t: (not (LOC_WORDS.search(t[0].lower()) or language.from_path(t[0])), t[1]))
-    arch_index = _lang_index(r for r, _ in arch)
-    font_data: list[tuple[str, bytes]] = []
+    script = fonts.script_for(target_lang)
+    checked_fonts: list[tuple[str, dict | None]] = []
     seen_archives = 0
-    for rel, size in arch:
-        if seen_archives >= MAX_ARCHIVES or budget.over():
-            report.notes.append(f"Looked inside the {seen_archives} most likely archives; the other "
-                                f"{len(arch) - arch.index((rel, size))} were skipped.")
-            break
-        arch_lang = language.from_path(rel)
-        if arch_lang and arch_lang not in (source_lang, target_lang) and source_lang in arch_index.get(language.tag(rel), ()):
-            # the same archive exists in the source language: this one is not opened
-            resources.append(Resource(path=rel, language=arch_lang, support="other-language", size=size, set=language.tag(rel)))
-            continue
-        kind = archives.sniff(root / rel)
-        if kind in (None, "lspk", "unity"):
-            continue
-        seen_archives += 1
-        progress(f"Looking inside {rel}…")
-        try:
-            ar = archives.open_archive(root / rel, kind, **({"game_dir": root} if kind == "ue_pak" else {}))
-        except archives.ArchiveError as exc:
-            locked = kind == "ue_pak" and "encrypted" in str(exc)
-            if LOC_WORDS.search(rel.lower()) or arch_lang or (locked and "/paks/" in f"/{rel.lower()}"):
-                resources.append(Resource(path=rel, container=kind, support="detected", why=str(exc), size=size))
-            continue
-        with ar:
-            hint = bool(arch_lang) or bool(LOC_WORDS.search(rel.lower()))
-            members = ar.members()
-            member_index = _lang_index(m.name for m in members if _member_candidate(m.name, m.size or m.stored, hint))
-            font_members = sorted(
-                (m for m in members if _ext(m.name) in FONT_EXTS and m.readable and m.size < 40 * 1024 * 1024),
-                key=lambda m: bool(ENGINE_TEXT.search(m.name)),
-            )
-            for m in font_members:
-                if len(font_data) >= 40:
-                    break
-                try:
-                    font_data.append((f"{rel} › {m.name}", ar.read(m.name)))
-                except Exception:
-                    pass
-            for m in members:
-                if budget.over():
-                    break
-                if not _member_candidate(m.name, m.size or m.stored, hint):
-                    continue
-                res = Resource(path=rel, member=m.name, container=kind, size=m.size or m.stored,
-                               install=ar.install or "archive")
-                res.set = language.tag(f"{rel}::{m.name}")
-                mlang = language.from_path(m.name) or arch_lang
-                if mlang and mlang not in (source_lang, target_lang) and source_lang in member_index.get(language.tag(m.name), ()):
-                    res.language, res.support = mlang, "other-language"
-                    resources.append(res)
-                    continue
-                if not m.readable:
-                    res.language, res.support, res.why = mlang, "detected", m.why
-                    resources.append(res)
-                    continue
-                try:
-                    data = ar.read(m.name)
-                except Exception as exc:
-                    res.language, res.support, res.why = mlang, "detected", str(exc)[:200]
-                    resources.append(res)
-                    continue
-                _evaluate(res, data, m.name, source_lang, mlang)
-                res.support = "archive" if res.format else res.support
-                if res.format and not hint and not STRONG_WORDS.search(m.name.lower()) and (res.strings < 10 or res.prose < 0.3):
-                    continue  # a data file (scripts, configs) with a few words in it: not a string table
-                if res.format or res.why != "no string table found in this file":
-                    resources.append(res)
-            if kind == "ue_pak" and not budget.over():
-                utoc = (root / rel).with_suffix(".utoc")
-                found_dt = (
-                    _iostore_datatables(report, root, utoc, resources, source_lang, target_lang, budget, progress)
-                    if utoc.is_file() else False
-                )
-                if not found_dt:
-                    _asset_text(report, ar, rel, resources, source_lang, budget, progress)
+    workers = max(1, min(MAX_WORKERS, os.cpu_count() or 1))
 
-    # 3. Unity: the text is inside objects of the asset files
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        # 1. loose files
+        loose = [(r, s) for r, s in files if _loose_candidate(r, s, engine_ids)]
+        loose_index = _lang_index(r for r, _ in loose)
+        safe_progress(f"Reading {len(loose):,} candidate files…")
+        loose_results: list[tuple[Resource | None, bool] | None] = [None] * len(loose)
+        done_loose = 0
+        loose_stopped = False
+        next_loose = 0
+        in_flight = {}
+        while next_loose < len(loose) or in_flight:
+            while next_loose < len(loose) and len(in_flight) < workers and not budget.over():
+                idx = next_loose
+                next_loose += 1
+                rel, size = loose[idx]
+                fut = pool.submit(_inspect_loose, root, rel, size, source_lang, target_lang, loose_index, budget)
+                in_flight[fut] = idx
+            if not in_flight:
+                if next_loose < len(loose) and budget.over():
+                    loose_stopped = True
+                break
+            finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                idx = in_flight.pop(fut)
+                res_item = fut.result()
+                loose_results[idx] = res_item
+                if res_item[1]:
+                    loose_stopped = True
+                done_loose += 1
+                if done_loose % 25 == 0:
+                    safe_progress(f"Reading files… {done_loose:,} / {len(loose):,}")
+            if budget.over() and next_loose < len(loose):
+                loose_stopped = True
+                break
+        if in_flight:
+            for fut in in_flight:
+                fut.cancel()
+            for fut, idx in list(in_flight.items()):
+                if not fut.cancelled():
+                    res_item = fut.result()
+                    loose_results[idx] = res_item
+                    if res_item[1]:
+                        loose_stopped = True
+        for item in loose_results:
+            if item is not None and item[0] is not None:
+                resources.append(item[0])
+        if loose_stopped:
+            report.notes.append("The scan stopped early (time limit); some files were not read.")
+
+        # 2. archives
+        arch = [(r, s) for r, s in files if _ext(r) in ARCHIVE_EXTS]
+        arch.sort(key=lambda t: (not (LOC_WORDS.search(t[0].lower()) or language.from_path(t[0])), t[1]))
+        arch_index = _lang_index(r for r, _ in arch)
+        seen_lock = threading.Lock()
+        claimed_archives = 0
+
+        def claim_archive() -> bool:
+            nonlocal claimed_archives
+            with seen_lock:
+                if claimed_archives >= MAX_ARCHIVES:
+                    return False
+                claimed_archives += 1
+                return True
+
+        arch_results: list[dict | None] = [None] * len(arch)
+        next_arch = 0
+        arch_in_flight = {}
+        first_skipped_idx: int | None = None
+        while next_arch < len(arch) or arch_in_flight:
+            with seen_lock:
+                at_limit = claimed_archives >= MAX_ARCHIVES
+            while next_arch < len(arch) and len(arch_in_flight) < workers and not at_limit and not budget.over():
+                idx = next_arch
+                next_arch += 1
+                rel, size = arch[idx]
+                fut = pool.submit(
+                    _inspect_archive, root, rel, size, source_lang, target_lang, arch_index, script,
+                    budget, safe_progress, claim_archive,
+                )
+                arch_in_flight[fut] = idx
+                with seen_lock:
+                    at_limit = claimed_archives >= MAX_ARCHIVES
+            if not arch_in_flight:
+                if next_arch < len(arch) and (at_limit or budget.over()):
+                    first_skipped_idx = next_arch
+                break
+            finished, _ = wait(arch_in_flight, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                idx = arch_in_flight.pop(fut)
+                arch_results[idx] = fut.result()
+            with seen_lock:
+                at_limit = claimed_archives >= MAX_ARCHIVES
+            if (at_limit or budget.over()) and next_arch < len(arch):
+                first_skipped_idx = next_arch
+                break
+        if arch_in_flight:
+            for fut, idx in list(arch_in_flight.items()):
+                arch_results[idx] = fut.result()
+
+        for idx, res_dict in enumerate(arch_results):
+            if res_dict is None:
+                continue
+            if res_dict["stopped"] and first_skipped_idx is None:
+                first_skipped_idx = idx
+            if res_dict["opened"]:
+                seen_archives += 1
+            resources.extend(res_dict["resources"])
+            report.notes.extend(res_dict["notes"])
+            if len(checked_fonts) < 40 and res_dict["fonts"]:
+                checked_fonts.extend(res_dict["fonts"][:40 - len(checked_fonts)])
+        if first_skipped_idx is not None:
+            report.notes.append(f"Looked inside the {seen_archives} most likely archives; the other "
+                                f"{len(arch) - first_skipped_idx} were skipped.")
+
+    # 3. Unity: the text is inside objects of the asset files (serialized for UnityPy thread safety)
     unity_fonts: list[dict] = []
     if "unity" in engine_ids:
-        _unity_pass(report, root, files, resources, source_lang, target_lang, budget, progress, unity_fonts)
+        _unity_pass(report, root, files, resources, source_lang, target_lang, budget, safe_progress, unity_fonts)
 
     # 4. what Localie sees but cannot read
     _unreadable(report, files, engine_ids, resources)
     _choose(report, resources, source_lang, target_lang)
     _unity_choice(resources)
     report.resources = resources
-    report.fonts = _fonts(root, files, font_data, target_lang, unity_fonts)
+    report.fonts = _fonts(root, files, checked_fonts, target_lang, unity_fonts)
     hint = engines.HINTS.get(top.id)
     chosen = any(r.selected for r in resources)
     why = _why_nothing(files, resources, engine_ids, chosen)
@@ -440,17 +615,17 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
         return
     script = fonts.script_for(target_lang)
     problems: set[str] = set()
-    later: list[tuple[str, list[str]]] = []     # strings of ordinary script objects: read only if nothing better
+    secondary_resources: list[Resource] = []    # evaluated during pass 1 while primary < 20; never re-opens files
     primary = opened = 0
 
-    def take(ar, rel: str, name: str) -> int:
+    def take(ar, rel: str, name: str, dest: list[Resource]) -> int:
         res = Resource(path=rel, member=name, container="unity", install="archive")
         res.set = language.tag(f"{rel}::{name}")
         try:
             data = ar.read(name)
         except Exception as exc:
             res.support, res.why = "detected", str(exc)[:200]
-            resources.append(res)
+            dest.append(res)
             return 0
         res.size = len(data)
         _evaluate(res, data, name, source_lang, None)
@@ -465,7 +640,7 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
             return 0    # a few labels or identifiers in a script object: not the game's text
         if kind in ("I2", "StringTable") and res.prose < 0.2 and res.strings < 20:
             return 0    # a table of asset ids, not of text
-        resources.append(res)
+        dest.append(res)
         return res.strings
 
     lang_index = _lang_index(r for r, _ in todo)
@@ -500,10 +675,16 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
                 if kind == "other":
                     other.append(m.name)
                 else:
-                    n = take(ar, rel, m.name)
+                    n = take(ar, rel, m.name, resources)
                     primary += n if kind == "primary" else 0
-            if other:
-                later.append((rel, other))
+            if other and primary < 20:
+                try:
+                    for name in other:
+                        if budget.over():
+                            break
+                        take(ar, rel, name, secondary_resources)
+                except archives.ArchiveError:
+                    pass
             if len(unity_fonts) < 60:
                 try:
                     for f in ar.fonts():
@@ -517,23 +698,8 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
                 except Exception:
                     pass
     if primary < 20:
-        # no localization system found: the text is typed into script objects and UI components
-        for i, (rel, names) in enumerate(later):
-            if budget.over():
-                report.notes.append("The scan stopped early (time limit); some Unity script objects were not read.")
-                break
-            progress(f"Reading text in Unity objects… {i + 1:,} / {len(later):,}")
-            try:
-                ar = archives.open_archive(root / rel, "unity")
-            except archives.ArchiveError:
-                continue
-            ar.collect_on_close = False
-            with ar:
-                try:
-                    for name in names:
-                        take(ar, rel, name)
-                except archives.ArchiveError:
-                    continue
+        # no localization system found: use the script objects and UI components collected during pass 1
+        resources.extend(secondary_resources)
     gc.collect()                       # lets go of the game's files (see UnityArchive.close)
     for p in sorted(problems)[:3]:
         report.notes.append(f"Unity: {p}.")
@@ -593,15 +759,17 @@ _IOSTORE_SKIP = re.compile(
 _IOSTORE_TEXT = re.compile(r"(?:message|messagedata|stringtable)", re.I)
 
 
-def _iostore_datatables(report: Report, root: Path, utoc: Path, resources: list[Resource],
-                        source_lang: str, target_lang: str, budget: _Budget, progress) -> bool:
+def _iostore_datatables(report: Report | None, root: Path, utoc: Path, resources: list[Resource],
+                        source_lang: str, target_lang: str, budget: _Budget, progress, *, ar=None) -> bool:
     """Scan a UE5 ``.utoc`` container for localized ``FString`` DataTable assets (e.g. ``messageData.uasset``)."""
-    try:
-        ar = archives.open_archive(utoc, "ue_iostore", game_dir=root)
-    except archives.ArchiveError:
-        return False
+    owned = ar is None
+    if owned:
+        try:
+            ar = archives.open_archive(utoc, "ue_iostore", game_dir=root, budget=budget)
+        except archives.ArchiveError:
+            return False
     utoc_rel = str(utoc.relative_to(root)).replace("\\", "/")
-    with ar:
+    try:
         candidates = []
         for m in ar.members():
             low = m.name.lower()
@@ -644,12 +812,15 @@ def _iostore_datatables(report: Report, root: Path, utoc: Path, resources: list[
         for tag in found_tags:
             resources.extend(pending_others.get(tag, ()))
         return True
+    finally:
+        if owned:
+            ar.close()
 
 
-def _asset_text(report: Report, ar, rel: str, resources: list[Resource], source_lang: str, budget, progress) -> None:
+def _asset_text(report_or_notes, ar, rel: str, resources: list[Resource], source_lang: str, budget, progress, *, iostore_io=None) -> None:
     """An Unreal game without string tables of its own: its text is collected from the assets of this pak."""
     try:
-        found = ar.asset_text(source_lang, progress, budget.over)
+        found = ar.asset_text(source_lang, progress, budget.over, iostore_io=iostore_io)
     except Exception:
         return
     if not found:
@@ -662,7 +833,8 @@ def _asset_text(report: Report, ar, rel: str, resources: list[Resource], source_
         return
     res.support = "archive"
     resources.append(res)
-    report.notes.append(
+    notes = report_or_notes.notes if isinstance(report_or_notes, Report) else report_or_notes
+    notes.append(
         f"This game has no string tables of its own: {res.strings:,} texts were collected from its assets. The "
         "translation goes into a new string table in an extra pak (no game file is changed). Whether the game "
         "shows it has to be checked in the running game: play in the original language after exporting.")
@@ -744,21 +916,26 @@ def _choose(report: Report, resources: list[Resource], source_lang: str, target_
 def _fonts(root: Path, files, font_data, target_lang: str, known: list[dict] | None = None) -> dict:
     script = fonts.script_for(target_lang)
     found = list(known or [])
+    checked: list[tuple[str, dict | None]] = []
+    for label, payload in font_data:
+        if isinstance(payload, (bytes, bytearray)):
+            checked.append((label, _inspect_font(label, payload, script)))
+        else:
+            checked.append((label, payload))
     loose = [(r, s) for r, s in files if _ext(r) in FONT_EXTS and s < 40 * 1024 * 1024][:60]
     for rel, _ in loose:
         try:
-            font_data.append((rel, (root / rel).read_bytes()))
+            data = (root / rel).read_bytes()
         except OSError:
-            pass
-    game_fonts = [(label, data) for label, data in font_data
-                  if not ENGINE_TEXT.search(label.split(" › ", 1)[-1])]
+            continue
+        checked.append((rel, _inspect_font(rel, data, script)))
+        del data
+    game_fonts = [item for item in checked if not ENGINE_TEXT.search(item[0].split(" › ", 1)[-1])]
     if game_fonts:
-        font_data = game_fonts
-    for label, data in font_data:
-        cov = fonts.coverage(data, script)
-        name = fonts.font_name(data)
-        if cov is not None and "lastresort" not in (name + label).lower().replace(" ", ""):  # a placeholder font
-            found.append({"path": label, "name": name, "coverage": round(cov, 2)})
+        checked = game_fonts
+    for _, entry in checked:
+        if entry is not None:
+            found.append(entry)
     if not found:
         verdict = "unknown"
     elif all(f["coverage"] >= 0.9 for f in found):

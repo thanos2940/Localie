@@ -23,9 +23,9 @@ class RenpyArchive(Archive):
     label = "Ren'Py archive"
     install = "loose"
 
-    def __init__(self, path):
+    def __init__(self, path, *, _file=None):
         super().__init__(path)
-        with open(self.path, "rb") as f:
+        def _read_index(f):
             first = f.readline(200)
             parts = first.split()
             if not parts or parts[0] not in (b"RPA-2.0", b"RPA-3.0", b"RPA-3.2"):
@@ -43,6 +43,14 @@ class RenpyArchive(Archive):
                 raise
             except Exception as exc:
                 raise ArchiveError(f"{self.path.name}: unreadable index ({exc})") from None
+            return index, key
+
+        if _file is not None:
+            _file.seek(0)
+            index, key = _read_index(_file)
+        else:
+            with open(self.path, "rb") as f:
+                index, key = _read_index(f)
         self.index = {}
         for name, chunks in index.items():
             name = name.decode("utf-8", "replace") if isinstance(name, bytes) else str(name)

@@ -71,39 +71,45 @@ class UnrealPak(Archive):
     label = "Unreal pak"
     install = "patch-pak"
 
-    def __init__(self, path, game_dir: str | Path | None = None, key: bytes | None = None):
+    def __init__(self, path, game_dir: str | Path | None = None, key: bytes | None = None, *, budget=None, _file=None):
         super().__init__(path)
         self.game_dir = Path(game_dir) if game_dir else None
         self.key = key or ueaes.known_key(self.game_dir, self.path)
         self._asset_text: tuple[str, bytes] | None = None
         size = self.path.stat().st_size
-        with open(self.path, "rb") as f:
-            f.seek(max(0, size - 400))
-            tail = f.read()
-            self._footer(tail)
-            if self.encrypted_index:
-                f.seek(self.index_offset)
-                first_block = f.read(16)
-                use_key = self.key
-                if use_key is None and self.game_dir is not None:
-                    use_key = ueaes.find_key(self.game_dir, first_block)
-                if not use_key or not ueaes.key_fits(use_key, first_block):
-                    name = self.path.name
-                    raise ArchiveError(
-                        f"{name}: the pak index is encrypted (AES). Localie could not find the key "
-                        f"in the game's program; put it in a file 'aes.key' next to the pak (0x + 64 hex digits)"
-                    )
-                self.key = use_key
-                read_size = (self.index_size + 15) & ~15
-                f.seek(self.index_offset)
-                index = ueaes.decrypt(f.read(read_size), self.key)[:self.index_size]
-            else:
-                f.seek(self.index_offset)
-                index = f.read(self.index_size)
-            if self.version >= 10:
-                self._index_v10(f, index)
-            else:
-                self._index_legacy(index)
+        if _file is not None:
+            self._init_from_file(_file, size, budget)
+        else:
+            with open(self.path, "rb") as f:
+                self._init_from_file(f, size, budget)
+
+    def _init_from_file(self, f, size: int, budget) -> None:
+        f.seek(max(0, size - 400))
+        tail = f.read()
+        self._footer(tail)
+        if self.encrypted_index:
+            f.seek(self.index_offset)
+            first_block = f.read(16)
+            use_key = self.key
+            if use_key is None and self.game_dir is not None:
+                use_key = ueaes.find_key(self.game_dir, first_block, budget=budget)
+            if not use_key or not ueaes.key_fits(use_key, first_block):
+                name = self.path.name
+                raise ArchiveError(
+                    f"{name}: the pak index is encrypted (AES). Localie could not find the key "
+                    f"in the game's program; put it in a file 'aes.key' next to the pak (0x + 64 hex digits)"
+                )
+            self.key = use_key
+            read_size = (self.index_size + 15) & ~15
+            f.seek(self.index_offset)
+            index = ueaes.decrypt(f.read(read_size), self.key)[:self.index_size]
+        else:
+            f.seek(self.index_offset)
+            index = f.read(self.index_size)
+        if self.version >= 10:
+            self._index_v10(f, index)
+        else:
+            self._index_legacy(index)
 
     # ---- footer / index ------------------------------------------------------------------------------
     def _footer(self, tail: bytes) -> None:
@@ -284,7 +290,7 @@ class UnrealPak(Archive):
         """The path the game sees: mount point + name (e.g. '../../../Game/Content/...')."""
         return self.mount + name
 
-    def asset_text(self, culture: str = "en", progress=lambda m: None, over=lambda: False) -> tuple[str, bytes] | None:
+    def asset_text(self, culture: str = "en", progress=lambda m: None, over=lambda: False, *, iostore_io=None) -> tuple[str, bytes] | None:
         """For a game without string tables of its own: ``(member, document)`` — the name its new string
         table will have inside a patch pak, and the text collected from the pak's assets (see
         ``ueassettext``). ``None`` when the game has its own tables or no text was found. ``read(member)``
@@ -296,9 +302,12 @@ class UnrealPak(Archive):
             member = "" if ueassettext.has_own_tables(self.entries) else ueassettext.table_member(names, culture)
             doc = None
             utoc = self.path.with_suffix(".utoc")
-            if member and utoc.is_file():           # UE5: the assets are in the container next to this pak
+            if member and (iostore_io is not None or utoc.is_file()):  # UE5: the assets are in the container next to this pak
                 try:
-                    doc = ueassettext.collect(ueassettext.container_bodies(utoc, self.game_dir, progress, over), culture)
+                    doc = ueassettext.collect(
+                        ueassettext.container_bodies(utoc, self.game_dir, progress, over, io=iostore_io),
+                        culture,
+                    )
                 except ArchiveError:
                     doc = None
             elif member:
