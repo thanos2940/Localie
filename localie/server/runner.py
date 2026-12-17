@@ -259,6 +259,7 @@ def exhausted_until(group: dict | None, limit: float = 0.001) -> float | None:
 class Reply:
     text: str = ""
     tokens_in: int = 0
+    cached_tokens: int = 0
     tokens_out: int = 0
     seconds: float = 0.0
     failure: str = ""        # "", quota, rate, auth, error, stopped
@@ -404,7 +405,7 @@ class Runner:
         self.held: set[str] = set()
         self.log_lines: deque = deque(maxlen=1500)
         self.seq = 0
-        self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "tokens_out": 0, "calls": 0, "quota_hits": 0}
+        self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "cached_in": 0, "tokens_out": 0, "calls": 0, "quota_hits": 0}
         self.consecutive_errors = 0
         state = self._load()
         self.enabled = bool(state.get("enabled"))
@@ -952,22 +953,22 @@ class Runner:
             self.log(f"Font check failed: {exc!r}; translating without automatic font repair.", "warn")
 
     def _prompt(self, project: Project, phase: str, round_no: int, chunk: list[int], ctx: dict, sources: dict,
-                report: dict, manifest: dict, folder: Path) -> str:
+                report: dict, manifest: dict, folder: Path) -> prompts.PromptParts:
         sub = {"remaining": [n for n in report["remaining"] if n in chunk],
                "errors": {n: e for n, e in report["errors"].items() if n in chunk}}
         current = {n: line.get("text") for n, line in report["lines"].items()} if phase != "glossary" else {}
         if phase == "translate":
             if all(n in report["remaining"] for n in chunk):
-                return prompts.translate_prompt(project, ctx, chunk, sources)
-            return prompts.fix_prompt(project, "translate", ctx, sub, sources, current)
+                return prompts.translate_prompt_parts(project, ctx, chunk, sources)
+            return prompts.fix_prompt_parts(project, "translate", ctx, sub, sources, current)
         if phase == "review":
             if round_no == 0:
                 flags = {n: json.loads(r["flags"] or "[]") for n, r in self._unit_rows(project, manifest).items()}
-                return prompts.review_prompt(project, ctx, chunk, sources, self._current_targets(folder), flags)
-            return prompts.fix_prompt(project, "translate", ctx, sub, sources, current)
+                return prompts.review_prompt_parts(project, ctx, chunk, sources, self._current_targets(folder), flags)
+            return prompts.fix_prompt_parts(project, "translate", ctx, sub, sources, current)
         if all(n in report["remaining"] for n in chunk):
-            return prompts.glossary_prompt(project, self._glossary_rows(project, manifest), chunk)
-        return prompts.fix_prompt(project, "glossary", ctx, sub, sources, {})
+            return prompts.glossary_prompt_parts(project, self._glossary_rows(project, manifest), chunk)
+        return prompts.fix_prompt_parts(project, "glossary", ctx, sub, sources, {})
 
     def _realign(self, project: Project, lane: int, order: list[int], updates: dict, text: str, sources: dict,
                  manifest: dict) -> dict:
@@ -987,21 +988,26 @@ class Runner:
                          f"line(s) but kept counting) — {slip['dropped']} answers are asked again.", "warn")
         return fixed
 
-    def _call(self, lane: int, engine: str, exe: list[str], model: str, prompt: str, folder: Path) -> Reply:
+    def _call(self, lane: int, engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts,
+              folder: Path) -> Reply:
         if api_engine.is_api(model):       # a fallback model reached over HTTP, not through the agent CLI
             r = api_engine.call(model, prompt, self.stop_event)
-            reply = Reply(text=r.text, tokens_in=r.tokens_in, tokens_out=r.tokens_out, seconds=r.seconds,
+            reply = Reply(text=r.text, tokens_in=r.tokens_in, cached_tokens=r.cached_tokens,
+                          tokens_out=r.tokens_out, seconds=r.seconds,
                           failure=r.failure, message=r.message, wait=r.wait)
             engine = "api"
         else:
-            reply = call_model(engine, exe, model, prompt, folder, self.stop_event,
+            flat = prompt.joined() if isinstance(prompt, prompts.PromptParts) else prompt
+            reply = call_model(engine, exe, model, flat, folder, self.stop_event,
                                on_proc=lambda p: self.procs.__setitem__(lane, p))
             self.procs.pop(lane, None)
         with self.lock:
             self.session["calls"] += 1
             self.session["tokens_in"] += reply.tokens_in
+            self.session["cached_in"] += reply.cached_tokens
             self.session["tokens_out"] += reply.tokens_out
-        self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, tokens_out=reply.tokens_out, seconds=reply.seconds,
+        self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, cached_in=reply.cached_tokens,
+                    tokens_out=reply.tokens_out, seconds=reply.seconds,
                     failures=int(bool(reply.failure) and reply.failure not in ("stopped", "blocked")),
                     quota_hits=int(reply.failure == "quota"))
         if reply.tools_used:
@@ -1364,12 +1370,12 @@ def stop_all() -> None:
 def usage_summary(project: Project) -> dict:
     conn = project.conn
     today = [dict(r) for r in conn.execute("SELECT * FROM usage WHERE day=date('now','localtime') ORDER BY tokens_in DESC")]
-    week = conn.execute("SELECT sum(calls), sum(tokens_in), sum(tokens_out), sum(saved), sum(seconds), sum(quota_hits) "
+    week = conn.execute("SELECT sum(calls), sum(tokens_in), sum(cached_in), sum(tokens_out), sum(saved), sum(seconds), sum(quota_hits) "
                         "FROM usage WHERE day >= date('now','localtime','-6 days')").fetchone()
-    calls, tin, tout, saved, secs, qh = (week[i] or 0 for i in range(6))
+    calls, tin, cin, tout, saved, secs, qh = (week[i] or 0 for i in range(7))
     per_line_in = tin / saved if saved else None
     per_line_out = tout / saved if saved else None
     rate = saved / secs * 3600 if secs else None   # strings per hour of model time (one lane)
-    return {"today": today, "week": {"calls": calls, "tokens_in": tin, "tokens_out": tout, "saved": saved,
+    return {"today": today, "week": {"calls": calls, "tokens_in": tin, "cached_in": cin, "tokens_out": tout, "saved": saved,
                                      "seconds": secs, "quota_hits": qh},
             "per_line_in": per_line_in, "per_line_out": per_line_out, "lines_per_hour": rate}

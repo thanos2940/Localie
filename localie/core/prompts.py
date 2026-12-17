@@ -6,6 +6,7 @@ specific part (glossary hits, examples, lines) comes last. Fix rounds resend onl
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import re
 
@@ -14,6 +15,22 @@ from .project import Project
 from .tasks import KIND_LABEL, KIND_NOTES, around_lines, escape
 
 ROLES = {"translate": "translating", "review": "reviewing the translation of", "glossary": "building the terminology for"}
+
+
+@dataclass(frozen=True)
+class PromptParts:
+    """Split prompt: byte-identical project-level static prefix and batch-specific dynamic content."""
+
+    static: str
+    dynamic: str
+
+    def joined(self) -> str:
+        if self.static and self.dynamic:
+            return f"{self.static}\n\n{self.dynamic}"
+        return self.static or self.dynamic
+
+    def __str__(self) -> str:
+        return self.joined()
 
 
 def _static(project: Project, kind: str) -> str:
@@ -101,30 +118,35 @@ def _glossary_section(matches: list[dict]) -> str:
             + "\n".join(glossary.brief_lines(matches)))
 
 
-def translate_prompt(project: Project, ctx: dict, items: list[int], sources: dict[int, str]) -> str:
+def translate_prompt_parts(project: Project, ctx: dict, items: list[int], sources: dict[int, str]) -> PromptParts:
     kinds = ctx.get("kinds") or []
     present = []
     for n in items:
         k = kinds[n - 1] if n - 1 < len(kinds) else ""
         if k and k not in present:
             present.append(k)
-    parts = [_static(project, "translate")]
+    static = _static(project, "translate")
+    dynamic_parts: list[str] = []
     if present:
-        parts.append("## Kinds of text in this batch\n" + "\n".join(
+        dynamic_parts.append("## Kinds of text in this batch\n" + "\n".join(
             f"- {KIND_LABEL.get(k, k)}: {getattr(project.adapter, 'KIND_NOTES', KIND_NOTES).get(k, KIND_NOTES.get(k, ''))}"
             for k in present))
     g = _glossary_section(ctx.get("glossary") or [])
     if g:
-        parts.append(g)
+        dynamic_parts.append(g)
     ex = ctx.get("examples") or []
     if ex:
-        parts.append("## Lines translated earlier (stay consistent with their wording)\n" + "\n".join(
+        dynamic_parts.append("## Lines translated earlier (stay consistent with their wording)\n" + "\n".join(
             f"- {escape(e['source'])} → {escape(e['target'])}" for e in ex))
     groups = ctx.get("groups") or []
     if any(groups[n - 1] for n in items if n - 1 < len(groups)):
-        parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
-    parts.append("\n".join([f"## Lines to translate ({len(items)})", *_line_block(ctx, items, sources)]))
-    return "\n\n".join(parts) + "\n"
+        dynamic_parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
+    dynamic_parts.append("\n".join([f"## Lines to translate ({len(items)})", *_line_block(ctx, items, sources)]))
+    return PromptParts(static=static, dynamic="\n\n".join(dynamic_parts) + "\n")
+
+
+def translate_prompt(project: Project, ctx: dict, items: list[int], sources: dict[int, str]) -> str:
+    return translate_prompt_parts(project, ctx, items, sources).joined()
 
 
 CONVERSATION_NOTES = (
@@ -200,13 +222,14 @@ def _line_block(ctx: dict, items: list[int], sources: dict[int, str], current: d
     return out
 
 
-def fix_prompt(project: Project, kind: str, ctx: dict, report: dict, sources: dict[int, str],
-               current: dict[int, str]) -> str:
+def fix_prompt_parts(project: Project, kind: str, ctx: dict, report: dict, sources: dict[int, str],
+                     current: dict[int, str]) -> PromptParts:
     """Only the lines that are missing or failed validation, with the reason."""
-    parts = [_static(project, "translate" if kind == "translate" else kind)]
+    static = _static(project, "translate" if kind == "translate" else kind)
+    dynamic_parts: list[str] = []
     g = _glossary_section(ctx.get("glossary") or [])
     if g:
-        parts.append(g)
+        dynamic_parts.append(g)
     lines = ["## Lines to fix",
              "Your previous answer left these lines missing or wrong. Answer with the corrected lines only, in the "
              "same format."]
@@ -218,19 +241,26 @@ def fix_prompt(project: Project, kind: str, ctx: dict, report: dict, sources: di
             lines.append("#   problem: " + "; ".join(i["msg"] for i in report["errors"][n]))
         else:
             lines.append("#   problem: not translated yet")
-    parts.append("\n".join(lines))
-    return "\n\n".join(parts) + "\n"
+    dynamic_parts.append("\n".join(lines))
+    return PromptParts(static=static, dynamic="\n\n".join(dynamic_parts) + "\n")
 
 
-def review_prompt(project: Project, ctx: dict, items: list[int], sources: dict[int, str],
-                  current: dict[int, str], flags: dict[int, list]) -> str:
-    parts = [_static(project, "review")]
+def fix_prompt(project: Project, kind: str, ctx: dict, report: dict, sources: dict[int, str],
+               current: dict[int, str]) -> str:
+    """Only the lines that are missing or failed validation, with the reason."""
+    return fix_prompt_parts(project, kind, ctx, report, sources, current).joined()
+
+
+def review_prompt_parts(project: Project, ctx: dict, items: list[int], sources: dict[int, str],
+                        current: dict[int, str], flags: dict[int, list]) -> PromptParts:
+    static = _static(project, "review")
+    dynamic_parts: list[str] = []
     g = _glossary_section(ctx.get("glossary") or [])
     if g:
-        parts.append(g)
+        dynamic_parts.append(g)
     groups = ctx.get("groups") or []
     if any(groups[n - 1] for n in items if n - 1 < len(groups)):
-        parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
+        dynamic_parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
     block = _line_block(ctx, items, sources, current)
     lines = [f"## Items to review ({len(items)})"]
     for line in block:  # add the automatic-check notes after each item's TR line
@@ -238,17 +268,23 @@ def review_prompt(project: Project, ctx: dict, items: list[int], sources: dict[i
         m = re.match(r"^(\d+) TR: ", line)
         if m and flags.get(int(m.group(1))):
             lines.append("#   automatic check: " + "; ".join(f["msg"] for f in flags[int(m.group(1))])[:300])
-    parts.append("\n".join(lines))
-    return "\n\n".join(parts) + "\n"
+    dynamic_parts.append("\n".join(lines))
+    return PromptParts(static=static, dynamic="\n\n".join(dynamic_parts) + "\n")
 
 
-def glossary_prompt(project: Project, rows: list, items: list[int]) -> str:
-    parts = [_static(project, "glossary")]
+def review_prompt(project: Project, ctx: dict, items: list[int], sources: dict[int, str],
+                  current: dict[int, str], flags: dict[int, list]) -> str:
+    return review_prompt_parts(project, ctx, items, sources, current, flags).joined()
+
+
+def glossary_prompt_parts(project: Project, rows: list, items: list[int]) -> PromptParts:
+    static = _static(project, "glossary")
+    dynamic_parts: list[str] = []
     known = project.conn.execute(
         "SELECT term, translation, type, gender, status, keep_original, note, sense FROM glossary "
         "WHERE status IN ('approved','proposed') ORDER BY status='approved' DESC, freq DESC LIMIT 150").fetchall()
     if known:
-        parts.append("## Terms already decided (keep the same style)\n" + "\n".join(glossary.brief_lines([dict(k) for k in known])))
+        dynamic_parts.append("## Terms already decided (keep the same style)\n" + "\n".join(glossary.brief_lines([dict(k) for k in known])))
     by_n = dict(zip(range(1, len(rows) + 1), rows))
     lines = [f"## Candidate terms ({len(items)})"]
     for n in items:
@@ -262,5 +298,9 @@ def glossary_prompt(project: Project, rows: list, items: list[int]) -> str:
         lines.append(f"#   {' · '.join(info)}")
         for ex in json.loads(r["examples"] or "[]")[:2]:
             lines.append(f"#   e.g. {ex}")
-    parts.append("\n".join(lines))
-    return "\n\n".join(parts) + "\n"
+    dynamic_parts.append("\n".join(lines))
+    return PromptParts(static=static, dynamic="\n\n".join(dynamic_parts) + "\n")
+
+
+def glossary_prompt(project: Project, rows: list, items: list[int]) -> str:
+    return glossary_prompt_parts(project, rows, items).joined()

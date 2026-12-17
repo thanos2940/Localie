@@ -36,3 +36,38 @@ def test_a_newer_database_is_refused(tmp_path):
     db.set_meta(conn, "schema_version", db.SCHEMA_VERSION + 1)
     with pytest.raises(db.SchemaError, match="newer Localie"):
         db.init(conn)
+
+
+def test_usage_cached_in_migration_and_summary(tmp_path):
+    from localie.server.runner import usage_summary
+
+    # Simulate a pre-migration database whose usage table lacks cached_in.
+    conn = db.connect(tmp_path / "pre_cached.db")
+    old_schema = db.SCHEMA.replace("    cached_in   INTEGER NOT NULL DEFAULT 0,\n", "")
+    conn.executescript(old_schema)
+    conn.execute("INSERT INTO usage(day, engine, model, calls, tokens_in, tokens_out, saved) "
+                 "VALUES (date('now','localtime'), 'api', 'api:anthropic:claude', 1, 500, 100, 10)")
+    db.set_meta(conn, "schema_version", db.SCHEMA_VERSION - 1)
+    assert "cached_in" not in columns(conn, "usage")
+
+    db.init(conn)
+    assert db.schema_version(conn) == db.SCHEMA_VERSION
+    assert "cached_in" in columns(conn, "usage")
+    row = conn.execute("SELECT cached_in FROM usage WHERE model='api:anthropic:claude'").fetchone()
+    assert row["cached_in"] == 0
+
+    db.add_usage(conn, "api", "api:anthropic:claude", calls=1, tokens_in=500, cached_in=320, tokens_out=80, saved=10)
+    db.add_usage(conn, "api", "api:gemini:flash", calls=1, tokens_in=400, cached_in=180, tokens_out=70, saved=10)
+
+    class _DummyProject:
+        def __init__(self, c):
+            self.conn = c
+
+    summary = usage_summary(_DummyProject(conn))
+    assert summary["week"]["tokens_in"] == 1400
+    assert summary["week"]["cached_in"] == 500
+    by_model = {r["model"]: r for r in summary["today"]}
+    assert by_model["api:anthropic:claude"]["cached_in"] == 320
+    assert by_model["api:gemini:flash"]["cached_in"] == 180
+    conn.close()
+
