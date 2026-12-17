@@ -115,11 +115,12 @@ def scan_project_fonts(p: Project, progress: Callable[[str], None] = lambda m: N
             if sib not in pak_rels:
                 pak_rels.append(sib)
 
-    for rel in pak_rels:
+    from ..server.jobs import Cancelled, report as report_progress
+    for idx, rel in enumerate(pak_rels, 1):
         pak_path = game_dir / rel
         if not pak_path.is_file():
             continue
-        progress(f"Checking fonts in {pak_path.name}…")
+        report_progress(progress, f"Checking fonts in {pak_path.name}…", stage="scanning", current=idx, total=len(pak_rels))
         try:
             with archives.open_archive(pak_path, "ue_pak", game_dir=game_dir) as ar:
                 for m in ar.members():
@@ -132,6 +133,8 @@ def scan_project_fonts(p: Project, progress: Callable[[str], None] = lambda m: N
                         continue
                     try:
                         data = ar.read(m.name)
+                    except Cancelled:
+                        raise
                     except Exception:
                         continue
                     cov = fontscan.coverage(data, script)
@@ -153,6 +156,8 @@ def scan_project_fonts(p: Project, progress: Callable[[str], None] = lambda m: N
                         "size": len(data),
                         "engine_fallback": is_fallback,
                     })
+        except Cancelled:
+            raise
         except Exception:
             continue
 
@@ -633,12 +638,14 @@ def match_with_ai(p: Project, missing_fonts: list[dict] | None = None,
     """Ask the configured AI agent CLI to match each incompatible game font to the closest library font.
     Falls back cleanly to heuristic matching if no CLI is available or the reply cannot be parsed."""
     from ..server import runner
+    from ..server.jobs import report as report_progress
 
     script = fontscan.script_for(p.config.get("target_code") or "el")
     lib = library(script)
     if not lib:
         raise ValueError("no compatible replacement fonts found in tools/fonts/")
     if missing_fonts is None:
+        report_progress(progress, "Scanning project fonts…", stage="scanning", percent=10)
         missing_fonts = scan_project_fonts(p, progress=progress)
     if not missing_fonts:
         db.set_meta(p.conn, PREPARED_META_KEY, {"at": db.now(), "used_ai": False, "model": "", "count": 0})
@@ -656,7 +663,7 @@ def match_with_ai(p: Project, missing_fonts: list[dict] | None = None,
     if replaceable:
         reply_text = ""
         if call_fn is not None:
-            progress(f"Asking AI agent to match {len(replaceable)} font(s)…")
+            report_progress(progress, f"Asking AI agent to match {len(replaceable)} font(s)…", stage="matching", percent=50)
             reply_text, model_used = call_fn(_build_ai_prompt(p, replaceable, lib))
         else:
             r = runner.get(p.folder)
@@ -670,7 +677,8 @@ def match_with_ai(p: Project, missing_fonts: list[dict] | None = None,
                         break
             if exe:
                 model_used = r.config.get("model") or p.settings.get(f"{engine}_model") or ""
-                progress(f"Asking {runner.ENGINES.get(engine, engine)} ({model_used or 'default'}) to match {len(replaceable)} font(s)…")
+                report_progress(progress, f"Asking {runner.ENGINES.get(engine, engine)} ({model_used or 'default'}) to match {len(replaceable)} font(s)…",
+                                stage="matching", percent=50)
                 reply = runner.call_model(engine, exe, model_used, _build_ai_prompt(p, replaceable, lib), p.folder, threading.Event())
                 if not reply.failure and reply.text:
                     reply_text = reply.text
@@ -686,6 +694,7 @@ def match_with_ai(p: Project, missing_fonts: list[dict] | None = None,
             used_ai = bool(chosen)
 
     # Fill any unmatched / multi-atlas fonts with heuristic / deterministic entries
+    report_progress(progress, "Saving font replacements…", stage="saving", percent=90)
     merged = {**fallback, **chosen}
     saved = save_replacements(p, merged)
     db.set_meta(p.conn, PREPARED_META_KEY, {"at": db.now(), "used_ai": used_ai, "model": model_used, "count": len(saved)})

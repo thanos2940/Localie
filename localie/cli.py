@@ -310,7 +310,11 @@ def cmd_export(args):
     except gamefiles.GameLocked as exc:
         print(f"Not exported: {exc}", file=sys.stderr)
         sys.exit(3)
-    print(f"Exported {r['counts']['translated']:,} translated strings to {r['path']}.")
+    if "path" in r:
+        print(f"Exported {r['counts']['translated']:,} translated strings to {r['path']}.")
+    else:
+        n_files = len(r.get("files") or {})
+        print(f"Exported {r['counts']['translated']:,} translated strings across {n_files} file(s).")
 
 
 def cmd_move_data(args):
@@ -505,6 +509,7 @@ def _mb(n: int) -> str:
 def cmd_clean(args):
     """Trim and pack finished batch folders, drop old history rows and old builds."""
     from .core import retention
+    from .server import runner
 
     p = _p(args)
     if runner.get(p.folder).running():

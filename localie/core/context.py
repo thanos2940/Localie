@@ -11,6 +11,7 @@ REWRITABLE_KINDS = ("name", "description", "dialogue", "narration")
 
 
 def mine(project: Project, progress: Callable[[str], None] = lambda m: None) -> dict:
+    from ..server.jobs import Cancelled, report as report_progress
     adapter = project.adapter
     if not hasattr(adapter, "iter_dialogs"):
         raise ValueError(f"{adapter.GAME_NAME} has no conversation data reader")
@@ -20,18 +21,20 @@ def mine(project: Project, progress: Callable[[str], None] = lambda m: None) -> 
     files = [f for f in p["context"] if f.is_file()]
     if not files:
         raise FileNotFoundError("none of the game data files were found: " + ", ".join(str(f) for f in p["context"]))
-    progress(f"Reading conversations from {', '.join(f.name for f in files)} (in place)…")
+    report_progress(progress, f"Reading conversations from {', '.join(f.name for f in files)} (in place)…", stage="reading", percent=10)
     dialogs = list(adapter.iter_dialogs(files, progress))
     players = adapter.player_ids(dialogs)
     source = {r["uid"]: r["source"] for r in project.conn.execute("SELECT uid, source FROM units")}
     names: dict[str, str] = {}
     try:
-        progress("Looking up speaker names…")
+        report_progress(progress, "Looking up speaker names…", stage="speakers", percent=65)
         p["work"].mkdir(parents=True, exist_ok=True)
         names = adapter.character_names(files, p["work"], source.get, progress)
+    except Cancelled:
+        raise
     except Exception as exc:  # names are a bonus; conversations still help without them
         progress(f"Speaker names unavailable: {exc}")
-    progress("Linking conversations to strings…")
+    report_progress(progress, "Linking conversations to strings…", stage="linking", percent=85)
     return apply(project, dialogs, names, players)
 
 

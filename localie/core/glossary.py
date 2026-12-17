@@ -248,8 +248,9 @@ def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda
       capitalised at the start of a sentence (judged by how often they appear in lowercase);
     - short name strings (items, places, spells) that are also mentioned elsewhere.
     """
+    from ..server.jobs import report as report_progress
     rows = conn.execute("SELECT source, kind FROM units WHERE status != 'obsolete' AND kind NOT IN ('dev','empty')").fetchall()
-    progress(f"Scanning {len(rows):,} strings for terms…")
+    report_progress(progress, f"Scanning {len(rows):,} strings for terms…", stage="scanning", percent=10)
     plains = [_plain(r["source"]) for r in rows]
     tok = Counter()
     for p in plains:
@@ -314,12 +315,16 @@ def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda
                 continue
         cand.setdefault(_key(_TOKEN.findall(phrase)), {"term": phrase})
 
-    progress(f"Counting usage of {len(cand):,} names…")
+    report_progress(progress, f"Counting usage of {len(cand):,} names…", stage="counting", current=0, total=len(rows), percent=40)
     names = list(cand.values())
     m = Matcher({"id": i, "term": c["term"], "case_sensitive": True} for i, c in enumerate(names))
     freq = Counter()
     examples: dict[int, list[str]] = defaultdict(list)
-    for r in rows:
+    total_rows = len(rows)
+    for idx, r in enumerate(rows, 1):
+        if idx % 2000 == 0 or idx == total_rows:
+            report_progress(progress, f"Counting usage ({idx:,}/{total_rows:,})…", stage="counting",
+                            current=idx, total=total_rows, percent=40 + 45 * (idx / max(1, total_rows)))
         if r["kind"] == "name":
             continue
         for hit in m.find(r["source"]):

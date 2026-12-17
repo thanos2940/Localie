@@ -40,6 +40,7 @@ from . import jobs, runner
 
 @asynccontextmanager
 async def lifespan(_app):
+    jobs.init()
     resumed = runner.autostart()  # continuous runners that were on when Localie last closed
     if resumed:
         print(f"Resumed continuous translation for: {', '.join(resumed)}")
@@ -310,6 +311,11 @@ def start_translating(slug: str, progress=lambda m: None) -> dict:
         return {"ok": False, "why": str(exc), "glossary": found}
 
 
+@app.get("/api/jobs")
+def list_jobs(status: str = "", limit: int = 50):
+    return jobs.list_jobs(status=status or None, limit=limit)
+
+
 @app.get("/api/jobs/{job_id}")
 def job(job_id: str):
     j = jobs.get(job_id)
@@ -435,9 +441,7 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
         if slug and (PROJECTS_DIR / slug / "project.json").is_file():
             try:
                 r = runner.get(PROJECTS_DIR / slug)
-                info = r.info()
-                if since > 0 and "log" in info:
-                    info = {**info, "log": info["log"]}
+                info = r.info(log_since=since)
                 with opened(slug) as p:
                     stats = p.stats(max_age=2)
                 payload["slug"] = slug

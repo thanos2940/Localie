@@ -171,21 +171,27 @@ def export_to_game(project: Project, fallback: str | None = None, reason: str = 
                 shutil.copy2(backup, backup.with_name(backup.name + ".prev"))
                 shutil.copy2(live, backup)
                 result["game_updated"] = project.import_source(str(backup), progress=progress)
-        progress("Collecting translations…")
+        from ..server.jobs import report as report_progress
+        report_progress(progress, "Collecting translations…", stage="collecting", percent=15)
         texts, counts = collect_texts(project, fallback)
         tmp = live.with_name(live.name + ".localie-tmp")
-        progress(f"Writing {live.name} ({counts['translated']:,} translated strings)…")
-        report = project.adapter.build(backup, tmp, texts, fast=True)
-        back = {e.uid: e.text for e in project.adapter.extract(tmp)}
-        bad = sum(1 for uid, t in texts.items() if back.get(uid) != t)
-        if bad:
-            tmp.unlink(missing_ok=True)
-            raise RuntimeError(f"the new file did not verify ({bad} strings differ); the game's file was not touched")
+        report_progress(progress, f"Writing {live.name} ({counts['translated']:,} translated strings)…", stage="writing", percent=45)
         try:
-            os.replace(tmp, live)
-        except PermissionError:
+            report = project.adapter.build(backup, tmp, texts, fast=True)
+            report_progress(progress, f"Verifying {live.name}…", stage="verifying", percent=80)
+            back = {e.uid: e.text for e in project.adapter.extract(tmp)}
+            bad = sum(1 for uid, t in texts.items() if back.get(uid) != t)
+            if bad:
+                tmp.unlink(missing_ok=True)
+                raise RuntimeError(f"the new file did not verify ({bad} strings differ); the game's file was not touched")
+            try:
+                os.replace(tmp, live)
+            except PermissionError:
+                tmp.unlink(missing_ok=True)
+                raise GameLocked(f"{live.name} is in use — is the game running? The export will be retried later.") from None
+        except BaseException:
             tmp.unlink(missing_ok=True)
-            raise GameLocked(f"{live.name} is in use — is the game running? The export will be retried later.") from None
+            raise
         st = live.stat()
         info = {"at": db.now(), "path": str(live), "size": st.st_size, "mtime": st.st_mtime, "counts": counts,
                 "reason": reason, "entries": report["entries"]}

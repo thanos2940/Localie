@@ -1,6 +1,6 @@
 // Localie GUI — zero-build ES module entry point (API & SSE requests authenticate via X-Localie-Token in ./js/core.js).
 import {
-  $, api, connectEvents, fill, fmt, h, initTheme, main, renderThemeSwitcher, select, state,
+  $, api, connectEvents, fill, fmt, h, initJobTray, initTheme, main, renderThemeSwitcher, select, state,
 } from './js/core.js';
 import { home } from './js/home.js';
 import { overview } from './js/overview.js';
@@ -121,6 +121,8 @@ function renderTools() {
 }
 
 async function route() {
+  if (state.routeAbort) state.routeAbort.abort();
+  state.routeAbort = new AbortController();
   state.timers.forEach(clearInterval);
   state.timers = [];
   state.onStateChange = null;
@@ -175,4 +177,5 @@ async function route() {
 }
 
 window.addEventListener('hashchange', route);
+initJobTray();
 route();

@@ -283,6 +283,7 @@ function scanResult(rep, lang) {
         },
       });
       const res = await runJob(r.job, status);
+      if (!status.isConnected) return;
       if (start && res.started?.ok) toast(`Imported ${fmt(res.total)} strings. Translation is running.`, 'ok');
       else if (start) toast(`Imported ${fmt(res.total)} strings, but translation did not start: ${res.started?.why || 'unknown reason'}`, 'warn');
       else toast(`Imported ${fmt(res.total)} strings.`, 'ok');
@@ -340,6 +341,7 @@ function bg3FromScan(rep, lang) {
           },
         });
         const res = await runJob(r.job, status);
+        if (!status.isConnected) return;
         if (rep.suggested.game_dir) await api(`/p/${r.slug}/game`, { method: 'PUT', body: { game_dir: rep.suggested.game_dir } });
         toast(`Imported ${fmt(res.total)} strings.`, 'ok');
         location.hash = `#/p/${r.slug}/overview`;
@@ -391,6 +393,7 @@ function fileProjectForm() {
           body: { name: name.value, game: game.value, source_path: src.input.value, reference_path: ref.input.value, target_code: code, target_lang: lname },
         });
         const res = await runJob(r.job, status);
+        if (!status.isConnected) return;
         toast(`Imported ${fmt(res.total)} strings.`, 'ok');
         location.hash = `#/p/${r.slug}/overview`;
       } catch (e) {

@@ -75,19 +75,22 @@ def read_resource_bytes(game_dir: Path, res: dict) -> bytes:
 def create_manifest(project_folder: Path, game_dir: str | Path, resources: list[dict], title: str, engine: dict,
                     source_lang: str = "en", progress=lambda m: None) -> Path:
     """Copy the chosen resources out of the game and write ``source/manifest.json``."""
+    from ...server.jobs import report as report_progress
     game_dir = Path(game_dir)
     src = Path(project_folder) / "source"
     originals = src / "originals"
     originals.mkdir(parents=True, exist_ok=True)
     out = []
     archive_info: dict[str, dict] = {}
+    total_res = len(resources)
     for i, r in enumerate(resources, 1):
         if not r.get("format"):
             continue
         full = (game_dir / r["path"]).resolve()
         if game_dir.resolve() not in full.parents:
             raise ValueError(f"{r['path']} is outside the game folder")
-        progress(f"Copying {r.get('member') or r['path']} ({i}/{len(resources)})…")
+        report_progress(progress, f"Copying {r.get('member') or r['path']} ({i}/{total_res})…",
+                        stage="copying", current=i, total=total_res)
         data = read_resource_bytes(game_dir, r)
         rid = r.get("id") or f"r{i:02d}"
         name = f"{rid}__{_safe(Path(r.get('member') or r['path']).name)}"

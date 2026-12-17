@@ -47,9 +47,9 @@ def test_a_stoppable_job_stops_at_its_next_message():
     assert jobs.cancel(job_id) is False                     # already finished
 
 
-def test_an_export_cannot_be_stopped_halfway():
+def test_unknown_job_label_cannot_be_stopped():
     gate = threading.Event()
-    job_id = jobs.start("export", lambda progress: gate.wait(5))
+    job_id = jobs.start("custom", lambda progress: gate.wait(5))
     assert jobs.get(job_id)["can_cancel"] is False and jobs.cancel(job_id) is False
     gate.set()
     assert wait(job_id)["status"] == "done"

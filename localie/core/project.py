@@ -258,10 +258,12 @@ class Project:
                 f"Use it as the reference file instead.")
 
     def import_source(self, path: str | None = None, progress: Callable[[str], None] = lambda m: None) -> dict:
+        from ..server.jobs import report as report_progress
+
         path = path or self.config.get("source_path")
         if not path:
             raise ValueError("no source file set for this project")
-        progress(f"Reading {Path(path).name}…")
+        report_progress(progress, f"Reading {Path(path).name}…", stage="reading", percent=5)
         entries = self.adapter.extract(path)
         self.check_source_language(entries)
         latest: dict = {}
@@ -269,13 +271,17 @@ class Project:
             if e.uid not in latest or e.version >= latest[e.uid].version:
                 latest[e.uid] = e
         entries = list(latest.values())
-        progress(f"Syncing {len(entries):,} strings…")
+        total_entries = len(entries)
+        report_progress(progress, f"Syncing {total_entries:,} strings…", stage="syncing", current=0, total=total_entries, percent=15)
         conn = self.conn
         existing = {r["uid"]: r for r in conn.execute("SELECT id, uid, version, source_hash, status, kind, grp FROM units")}
         seen = set()
         stamp = db.now()
         inserts, changes, versions, reclass, extras = [], [], [], [], []
-        for e in entries:
+        for idx, e in enumerate(entries, 1):
+            if idx % 2000 == 0 or idx == total_entries:
+                pct = 15 + 65 * (idx / max(1, total_entries))
+                report_progress(progress, f"Preparing {idx:,}/{total_entries:,} strings…", stage="syncing", current=idx, total=total_entries, percent=pct)
             seen.add(e.uid)
             h = text_hash(e.text)
             row = existing.get(e.uid)
@@ -297,6 +303,7 @@ class Project:
                 if row["kind"] != kind and row["status"] in ("new", "skip") and (not row["grp"] or kind in SKIP_KINDS):
                     reclass.append((kind, status, row["id"]))
         gone = [r["id"] for uid, r in existing.items() if uid not in seen and r["status"] != "obsolete"]
+        report_progress(progress, f"Writing {total_entries:,} strings to database…", stage="writing", percent=85)
         bulk = len(inserts) > 5000
         with db.Tx(conn):
             if bulk:  # indexing row by row is slow; rebuild the search index once instead
@@ -305,7 +312,7 @@ class Project:
                 "INSERT INTO units(uid, version, source, source_hash, kind, status, updated_at) VALUES (?,?,?,?,?,?,?)",
                 inserts)
             if bulk:
-                progress("Building the search index…")
+                report_progress(progress, "Building the search index…", stage="indexing", percent=92)
                 conn.execute("INSERT INTO units_fts(units_fts) VALUES ('rebuild')")
             conn.executemany(
                 "UPDATE units SET version=?, source=?, source_hash=?, kind=?, status=?, task_id=NULL, "
@@ -325,15 +332,18 @@ class Project:
                 "reclassified": len(reclass)}
 
     def import_reference(self, path: str | None = None, progress: Callable[[str], None] = lambda m: None) -> dict:
+        from ..server.jobs import report as report_progress
+
         path = path or self.config.get("reference_path")
         if not path:
             return {"matched": 0}
         if not Path(path).is_file():  # already imported earlier; the file itself is not needed any more
             return {"matched": 0, "missing": str(path)}
-        progress(f"Reading reference {Path(path).name}…")
+        report_progress(progress, f"Reading reference {Path(path).name}…", stage="reference")
         ref = {e.uid: e.text for e in self.adapter.extract(path)}
         conn = self.conn
         ids = {r["uid"]: r["id"] for r in conn.execute("SELECT id, uid FROM units")}
+        report_progress(progress, f"Saving {len(ref):,} reference strings…", stage="reference")
         with db.Tx(conn):
             conn.executemany("UPDATE units SET ref=? WHERE id=?",
                              [(text, ids[uid]) for uid, text in ref.items() if uid in ids])

@@ -8,6 +8,7 @@ export const state = {
   info: null,
   projects: [],
   timers: [],
+  routeAbort: null,
   sseAbort: null,
   sseConnected: false,
   onStateChange: null,
@@ -15,7 +16,29 @@ export const state = {
 
 export const fmt = (n) => (n ?? 0).toLocaleString();
 export const mb = (n) => `${((n ?? 0) / 1048576).toFixed((n ?? 0) > 10485760 ? 0 : 1)} MB`;
-export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      err.aborted = true;
+      reject(err);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      err.aborted = true;
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 export const pct = (a, b) => (b ? Math.round((1000 * a) / b) / 10 : 0);
 
 export function h(tag, attrs, ...kids) {
@@ -43,7 +66,7 @@ export function fill(el, ...kids) {
 
 export const API_TOKEN = document.querySelector('meta[name="localie-token"]')?.content || '';
 
-export async function api(path, { method = 'GET', body } = {}) {
+export async function api(path, { method = 'GET', body, signal } = {}) {
   const res = await fetch('/api' + path, {
     method,
     headers: {
@@ -51,6 +74,7 @@ export async function api(path, { method = 'GET', body } = {}) {
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
   let data = null;
   try { data = await res.json(); } catch { /* empty */ }
@@ -64,33 +88,191 @@ export function toast(msg, kind = '') {
   setTimeout(() => t.remove(), kind === 'error' ? 9000 : 4500);
 }
 
-export const fail = (e) => toast(e?.message || String(e), 'error');
+export const isAbortError = (e) => Boolean(e && (e.name === 'AbortError' || e.aborted));
 
-export async function runJob(jobId, statusEl) {
+export const fail = (e) => {
+  if (isAbortError(e)) return;
+  toast(e?.message || String(e), 'error');
+};
+
+function makeAbortError() {
+  const err = new Error('Navigation aborted');
+  err.name = 'AbortError';
+  err.aborted = true;
+  return err;
+}
+
+function formatJobStatus(j) {
+  const msg = (j.messages && j.messages.at(-1)) || 'Working…';
+  const parts = [];
+  if (j.stage) parts.push(`[${j.stage}]`);
+  parts.push(msg);
+  if (j.percent !== null && j.percent !== undefined) {
+    parts.push(`(${Math.round(j.percent)}%)`);
+  }
+  return parts.join(' ');
+}
+
+export async function runJob(jobId, statusEl, opts = {}) {
+  const signal = opts.signal || state.routeAbort?.signal;
   let stop = null;
+  refreshJobTray();
   try {
     for (;;) {
-      const j = await api(`/jobs/${jobId}`);
-      if (statusEl) statusEl.textContent = j.messages.at(-1) || 'Working…';
+      if (signal?.aborted || (statusEl && !statusEl.isConnected)) {
+        throw makeAbortError();
+      }
+      const j = await api(`/jobs/${jobId}`, { signal });
+      if (signal?.aborted || (statusEl && !statusEl.isConnected)) {
+        throw makeAbortError();
+      }
+      if (statusEl) statusEl.textContent = formatJobStatus(j);
       if (statusEl && j.can_cancel && !stop && j.status === 'running') {
         stop = h('button', {
           class: 'small',
           style: { marginLeft: '8px' },
           onclick: () => {
             stop.disabled = true;
-            api(`/jobs/${jobId}/cancel`, { method: 'POST' }).catch(() => {});
+            api(`/jobs/${jobId}/cancel`, { method: 'POST' }).then(() => refreshJobTray()).catch(() => {});
           },
         }, 'Stop');
         statusEl.after(stop);
       }
-      if (j.status === 'error') throw new Error(j.error);
-      if (j.status === 'cancelled') throw new Error('Stopped before it finished.');
-      if (j.status === 'done') return j.result;
-      await sleep(700);
+      if (j.status === 'error') {
+        refreshJobTray();
+        throw new Error(j.error || 'Job failed.');
+      }
+      if (j.status === 'cancelled') {
+        refreshJobTray();
+        throw new Error('Stopped before it finished.');
+      }
+      if (j.status === 'interrupted') {
+        refreshJobTray();
+        throw new Error(j.error || 'Interrupted by server restart.');
+      }
+      if (j.status === 'done') {
+        refreshJobTray();
+        return j.result;
+      }
+      await sleep(700, signal);
     }
   } finally {
     stop?.remove();
   }
+}
+
+// ---- Global Job Tray (persists across route navigation and reloads) ---------------------------
+const JOB_LABELS = {
+  import: 'Import',
+  scan: 'Game scan',
+  export: 'Export',
+  context: 'Context',
+  rescan: 'Rescan',
+  glossary: 'Glossary',
+  fonts: 'Fonts',
+  qa: 'Quality checks',
+  build: 'Build',
+  clean: 'Clean up',
+};
+
+let _trayTimer = null;
+let _trayInFlight = false;
+const _trayDismissed = new Set();
+
+function renderJobTray(jobsList) {
+  const host = $('#job-tray');
+  if (!host) return;
+  const visible = (jobsList || []).filter((j) => j.status === 'running' || !_trayDismissed.has(j.id)).slice(0, 5);
+  if (!visible.length) {
+    fill(host);
+    return;
+  }
+  const runningCount = visible.filter((j) => j.status === 'running').length;
+  const hasFinished = visible.some((j) => j.status !== 'running');
+  const headRow = h('div', { class: 'job-tray-head' },
+    h('span', { class: 'job-tray-title' },
+      runningCount ? h('span', { class: 'pulse-dot', style: { color: 'var(--accent)', width: '6px', height: '6px' } }) : null,
+      runningCount ? `Jobs (${runningCount} active)` : 'Recent jobs'),
+    hasFinished ? h('button', {
+      type: 'button',
+      class: 'ghost small job-tray-clear',
+      title: 'Hide finished jobs',
+      onclick: () => {
+        for (const j of visible) {
+          if (j.status !== 'running') _trayDismissed.add(j.id);
+        }
+        renderJobTray(jobsList);
+      },
+    }, 'Clear') : null);
+
+  const items = visible.map((j) => {
+    const title = JOB_LABELS[j.label] || j.label || 'Job';
+    const lastMsg = (j.messages && j.messages.at(-1)) || j.error || (j.status === 'running' ? 'Working…' : '');
+    const isRunning = j.status === 'running';
+    const hasPct = j.percent !== null && j.percent !== undefined;
+    const pctVal = hasPct ? Math.min(100, Math.max(0, Number(j.percent))) : null;
+    const tone = j.status === 'done' ? 'ok' : (j.status === 'error' || j.status === 'interrupted') ? 'err' : '';
+
+    const stopBtn = (isRunning && j.can_cancel) ? h('button', {
+      type: 'button',
+      class: 'small job-stop-btn',
+      onclick: (e) => {
+        e.currentTarget.disabled = true;
+        api(`/jobs/${j.id}/cancel`, { method: 'POST' })
+          .then(() => refreshJobTray())
+          .catch(() => { e.currentTarget.disabled = false; });
+      },
+    }, 'Stop') : null;
+
+    const progressMeta = [];
+    if (j.stage) progressMeta.push(j.stage);
+    if (j.current !== null && j.current !== undefined && j.total) {
+      progressMeta.push(`${fmt(j.current)}/${fmt(j.total)}`);
+    } else if (hasPct) {
+      progressMeta.push(`${Math.round(pctVal)}%`);
+    }
+
+    const progressBar = hasPct
+      ? bar(pctVal, false, tone)
+      : (isRunning ? h('div', { class: 'bar indeterminate' }, h('span')) : null);
+
+    return h('div', { class: `job-item ${j.status}`, 'data-job-id': j.id },
+      h('div', { class: 'job-item-head' },
+        h('span', { class: 'job-item-label' }, title),
+        h('div', { class: 'job-item-actions' }, pill(j.status), stopBtn)),
+      progressMeta.length ? h('div', { class: 'job-stage' }, progressMeta.join(' · ')) : null,
+      progressBar,
+      lastMsg ? h('div', { class: 'job-msg', title: lastMsg }, lastMsg) : null);
+  });
+
+  fill(host, headRow, h('div', { class: 'job-tray-list' }, items));
+}
+
+function scheduleJobTray(hasRunning) {
+  if (_trayTimer) clearTimeout(_trayTimer);
+  _trayTimer = setTimeout(() => {
+    refreshJobTray();
+  }, hasRunning ? 1200 : 5000);
+}
+
+export async function refreshJobTray() {
+  if (_trayInFlight) return;
+  _trayInFlight = true;
+  let hasRunning = false;
+  try {
+    const list = await api('/jobs?limit=8');
+    hasRunning = Array.isArray(list) && list.some((j) => j.status === 'running');
+    renderJobTray(list);
+  } catch {
+    /* ignore transient poll failures */
+  } finally {
+    _trayInFlight = false;
+    scheduleJobTray(hasRunning);
+  }
+}
+
+export function initJobTray() {
+  refreshJobTray();
 }
 
 const TOKEN = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]/g;

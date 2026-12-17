@@ -44,38 +44,48 @@ def create_project(name: str, target_lang: str, target_code: str, game_dir: str,
                    progress: Callable[[str], None] = lambda m: None) -> dict:
     """A generic project from scanned resources: copies their originals, writes the manifest, imports."""
     from ..formats import language
+    from ..server.jobs import Cancelled, report as report_progress
     if not resources:
         raise ValueError("choose at least one file to translate")
     p = Project.create(name, "generic", target_lang, target_code, source_lang=language.name(source_lang),
                        extra_config={"engine": engine, "game_title": title})
+    folder = Path(p.folder)
     try:
-        manifest = generic.create_manifest(p.folder, game_dir, resources, title, engine, source_lang, progress)
-        p.config["source_path"] = str(manifest)
-        p.settings["game_dir"] = str(game_dir)
-        p.save_config()
-        (p.folder / "context_guide.md").write_text(generic.context_guide(title, engine, resources), encoding="utf-8")
-        slug = p.slug
-    finally:
-        p.close()
-    p = Project(Path(p.folder))
-    try:
-        progress("Importing the strings…")
-        res = p.import_source(progress=progress)
-        if reference:
-            res["reference"] = import_reference_resources(p, game_dir, reference, progress)
-        return {"slug": slug, **res}
-    finally:
-        p.close()
+        try:
+            manifest = generic.create_manifest(p.folder, game_dir, resources, title, engine, source_lang, progress)
+            p.config["source_path"] = str(manifest)
+            p.settings["game_dir"] = str(game_dir)
+            p.save_config()
+            (p.folder / "context_guide.md").write_text(generic.context_guide(title, engine, resources), encoding="utf-8")
+            slug = p.slug
+        finally:
+            p.close()
+        p = Project(folder)
+        try:
+            report_progress(progress, "Importing the strings…", stage="importing")
+            res = p.import_source(progress=progress)
+            if reference:
+                res["reference"] = import_reference_resources(p, game_dir, reference, progress)
+            return {"slug": slug, **res}
+        finally:
+            p.close()
+    except Cancelled:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
 
 
 def import_reference_resources(p: Project, game_dir: str, refs: list[dict], progress=lambda m: None) -> dict:
     """An existing translation found in the game (e.g. a fan translation mod): matched by resource set and key."""
+    from ..server.jobs import Cancelled, report as report_progress
     man = p.adapter.manifest
     by_set = {}
     for r in man["resources"]:
         by_set.setdefault(r.get("set_tag") or _tag(r), r)
     texts: dict[str, str] = {}
-    for ref in refs:
+    total_refs = len(refs)
+    for idx, ref in enumerate(refs, 1):
+        report_progress(progress, f"Reading reference {ref.get('member') or ref['path']} ({idx}/{total_refs})…",
+                        stage="reference", current=idx, total=total_refs)
         target = by_set.get(_tag(ref))
         if not target:
             continue
@@ -83,6 +93,8 @@ def import_reference_resources(p: Project, game_dir: str, refs: list[dict], prog
             data = generic.read_resource_bytes(Path(game_dir), ref)
             for e in formats.get(ref["format"]).read(data, ref.get("options") or {}):
                 texts[f"{target['id']}:{e.key}"] = e.text
+        except Cancelled:
+            raise
         except Exception as exc:
             progress(f"Reference {ref.get('member') or ref['path']} skipped: {exc}")
     ids = {r["uid"]: r["id"] for r in p.conn.execute("SELECT id, uid FROM units")}
@@ -267,11 +279,13 @@ def _flag_not_stored(p: Project, not_stored: dict[str, str | None]) -> None:
 
 def export(p: Project, fallback: str | None = None, reason: str = "manual",
            progress: Callable[[str], None] = lambda m: None) -> dict:
+    from ..server.jobs import Cancelled, report as report_progress
     game_dir = Path(p.settings.get("game_dir") or "")
     if not game_dir.is_dir():
         raise ValueError("set the game folder first")
     man = p.adapter.manifest
     base = p.adapter.manifest_path.parent
+    report_progress(progress, "Collecting translations…", stage="collecting", percent=5)
     texts, counts = collect_texts(p, fallback)
     last = db.get_meta(p.conn, "game_export") or {}
     written: dict[str, str] = dict(last.get("files", {}))
@@ -282,8 +296,10 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
     unity_fonts = _unity_font_patches(font_map, problems)
     fonts_applied = 0
     wrote_patch_pak: set[Path] = set()
-    for (install, rel), res in _targets(p).items():
-        progress(f"Writing {rel}…")
+    targets = list(_targets(p).items())
+    total_targets = len(targets)
+    for idx, ((install, rel), res) in enumerate(targets, 1):
+        report_progress(progress, f"Writing {rel}…", stage="exporting", current=idx, total=max(1, total_targets))
         new = {}
         for r in res:
             data, lost = _write_resource(p, r, base, texts)
@@ -412,7 +428,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
         if not fbackup.is_file():
             shutil.copy2(flive, fbackup)
         ftmp = flive.with_name(flive.name + ".localie-build")
-        progress(f"Patching fonts in {frel}…")
+        report_progress(progress, f"Patching fonts in {frel}…", stage="fonts")
         try:
             with archives.open_archive(fbackup, "unity") as ar:
                 ar.rebuild(ftmp, {}, font_patches=fpatches)
@@ -424,7 +440,8 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             written[frel] = _sha1_file(flive)
             _unity_catalog(game_dir, frel, written)
             fonts_applied += len(fpatches)
-        except GameLocked:
+        except (GameLocked, Cancelled):
+            ftmp.unlink(missing_ok=True)
             raise
         except Exception as exc:
             ftmp.unlink(missing_ok=True)
@@ -435,6 +452,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             flive = game_dir / frel
             if not flive.is_file():
                 continue
+            report_progress(progress, f"Replacing font {frel}…", stage="fonts")
             try:
                 fdata = fontfix.font_bytes(fentry["font_id"])
             except (KeyError, OSError) as exc:
@@ -532,6 +550,7 @@ def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dic
     """After a game patch: read every resource's original again from the game and re-import.
     Our own exports are recognised (the original is then taken from the backup); a file the game
     replaced becomes the new original (and the new backup)."""
+    from ..server.jobs import report as report_progress
     game_dir = Path(p.settings.get("game_dir") or "")
     if not game_dir.is_dir():
         raise ValueError("set the game folder first")
@@ -539,7 +558,10 @@ def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dic
     base = p.adapter.manifest_path.parent
     last = (db.get_meta(p.conn, "game_export") or {}).get("files", {})
     changed = []
-    for r in man["resources"]:
+    pending_writes: list[tuple[dict, bytes, str, dict | None]] = []
+    resources = man["resources"]
+    total_res = len(resources)
+    for idx, r in enumerate(resources, 1):
         live = game_dir / r["path"]
         source = live
         if r.get("install") in ("replace", "archive"):
@@ -549,7 +571,8 @@ def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dic
                     source = backup                      # the game still has our export
                 else:
                     shutil.copy2(live, backup)           # the game put a new original in place
-        progress(f"Reading {r.get('member') or r['path']}…")
+        report_progress(progress, f"Reading {r.get('member') or r['path']}…",
+                        stage="rescanning", current=idx, total=max(1, total_res))
         if r.get("member"):
             with archives.open_archive(source, r.get("container") or None,
                                        **({"game_dir": game_dir} if r.get("container") == "ue_pak" else {})) as ar:
@@ -558,10 +581,15 @@ def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dic
             data = source.read_bytes()
         digest = hashlib.sha1(data).hexdigest()
         if digest != r["sha1"]:
+            facts = generic._archive_facts(game_dir, {**r, "path": r["path"]}) if r.get("member") else None
+            pending_writes.append((r, data, digest, facts))
+    if pending_writes:
+        report_progress(progress, f"Updating {len(pending_writes)} changed resource(s)…", stage="updating")
+        for r, data, digest, facts in pending_writes:
             (base / r["original"]).write_bytes(data)
             r["sha1"] = digest
-            if r.get("member"):
-                r["archive"] = generic._archive_facts(game_dir, {**r, "path": r["path"]})
+            if facts is not None:
+                r["archive"] = facts
             changed.append(r.get("member") or r["path"])
     p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
     result = {"changed": changed}

@@ -267,6 +267,7 @@ export async function overview() {
             if (i.game === 'generic') {
               const r = await api(`/p/${state.slug}/game/rescan`, { method: 'POST' });
               const res = await runJob(r.job, reimportStatus);
+              if (!reimportStatus.isConnected) return;
               toast(res.changed.length
                 ? `${res.changed.length} file(s) changed: ${fmt(res.import.added)} new, ${fmt(res.import.changed)} changed, ${fmt(res.import.obsolete)} removed.`
                 : 'The game\'s text has not changed.', 'ok');
@@ -275,6 +276,7 @@ export async function overview() {
             }
             const r = await api(`/p/${state.slug}/import`, { method: 'POST', body: {} });
             const res = await runJob(r.job, reimportStatus);
+            if (!reimportStatus.isConnected) return;
             toast(`Re-imported: ${fmt(res.added)} new, ${fmt(res.changed)} changed, ${fmt(res.obsolete)} removed.`, 'ok');
             window.dispatchEvent(new HashChangeEvent('hashchange'));
           } catch (err) {
