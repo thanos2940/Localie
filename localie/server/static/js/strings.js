@@ -15,9 +15,12 @@ export async function strings(params = {}) {
     offset: 0,
     limit: 50,
   };
+  const caps = i.capabilities || {};
+  const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+  const modKey = isMac ? 'Cmd' : 'Ctrl';
   let rows = [], total = 0, selected = null;
-  const q = h('input', { placeholder: 'Search text or handle…', value: f.q, style: { flex: 1, minWidth: '200px' } });
-  const fieldSel = select([['both', 'Source + translation'], ['source', 'Source'], ['target', 'Translation'], ['ref', 'Reference'], ['uid', 'Handle']], f.field);
+  const q = h('input', { placeholder: 'Search text or ID…', value: f.q, style: { flex: 1, minWidth: '200px' } });
+  const fieldSel = select([['both', 'Source + translation'], ['source', 'Source'], ['target', 'Translation'], ['ref', 'Reference'], ['uid', 'String ID']], f.field);
   const statusSel = select([
     ['', 'Any status'], ['todo', 'To do'], ['done', 'Translated (any)'],
     ['translated', 'Translated by agent'], ['checked', 'Checked by review agent'],
@@ -53,9 +56,9 @@ export async function strings(params = {}) {
       class: `clickable${selected === u.id ? ' selected' : ''}`,
       onclick: () => open(u.id),
     },
-    h('td', {}, h('div', { class: 'cell-text' }, rich(u.source))),
+    h('td', {}, h('div', { class: 'cell-text', dir: 'auto' }, rich(u.source))),
     h('td', {}, u.target
-      ? h('div', { class: 'cell-text' }, rich(u.target))
+      ? h('div', { class: 'cell-text', dir: 'auto' }, rich(u.target))
       : h('span', { class: 'muted small' }, u.ref ? 'ref: ' + u.ref.slice(0, 80) : '—')),
     h('td', {},
       pill(u.status),
@@ -88,12 +91,15 @@ export async function strings(params = {}) {
   }
 
   function renderEditor(u) {
+    const showGendered = Boolean(caps.gendered_variants || u.target_f);
     const ta = h('textarea', {
       class: 'target',
+      dir: 'auto',
       value: u.target || '',
       placeholder: u.ref ? 'Reference: ' + u.ref : `Translation in ${i.target_lang}…`,
     });
     const taF = h('textarea', {
+      dir: 'auto',
       value: u.target_f || '',
       placeholder: 'Feminine form (only when the line must change for a female player character)',
       rows: 2,
@@ -147,8 +153,9 @@ export async function strings(params = {}) {
     }
 
     ta.addEventListener('keydown', (e) => {
-      if (e.ctrlKey && e.key === 'Enter') { e.preventDefault(); save(true); }
-      else if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); save(undefined); }
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key === 'Enter') { e.preventDefault(); save(true); }
+      else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save(undefined); }
       else if (e.altKey && e.key === 'ArrowDown') { e.preventDefault(); move(1); }
       else if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
     });
@@ -159,23 +166,23 @@ export async function strings(params = {}) {
           pill(u.status),
           h('span', { class: 'muted small' }, `${i.kind_labels[u.kind] || u.kind}${u.speaker ? ' · ' + u.speaker : ''} · ${u.uid}`)),
         h('div', { class: 'row' },
-          h('button', { class: 'small', onclick: () => move(-1) }, '↑'),
-          h('button', { class: 'small', onclick: () => move(1) }, '↓'))),
+          h('button', { class: 'small', 'aria-label': 'Previous string', title: 'Previous string (Alt+↑)', onclick: () => move(-1) }, '↑'),
+          h('button', { class: 'small', 'aria-label': 'Next string', title: 'Next string (Alt+↓)', onclick: () => move(1) }, '↓'))),
       h('h3', {}, `Source (${i.source_lang})`),
-      h('div', { class: 'text-block' }, rich(u.source)),
+      h('div', { class: 'text-block', dir: 'auto' }, rich(u.source)),
       u.twins > 1 ? h('div', { class: 'small muted', style: { marginTop: '4px' } }, `Identical text appears ${u.twins}× in the game — saving updates the untranslated copies too.`) : null,
       u.ref ? h('details', {},
         h('summary', { class: 'small muted', style: { cursor: 'pointer', marginTop: '8px' } }, 'Reference translation'),
-        h('div', { class: 'text-block small' }, rich(u.ref))) : null,
+        h('div', { class: 'text-block small', dir: 'auto' }, rich(u.ref))) : null,
       h('h3', {}, `Translation (${i.target_lang})`),
       ta,
-      h('details', { open: !!u.target_f },
+      showGendered ? h('details', { open: !!u.target_f },
         h('summary', { class: 'small muted', style: { cursor: 'pointer', margin: '6px 0' } }, 'Feminine variant for the player'),
-        taF),
+        taF) : null,
       h('div', { style: { margin: '8px 0' } }, issuesEl),
       h('div', { class: 'row' },
-        h('button', { class: 'primary', onclick: () => save(true), title: 'Saves your text and marks it approved by you, then opens the next string (Ctrl+Enter)' }, 'Approve & next'),
-        h('button', { onclick: () => save(undefined), title: 'Saves your text without approving it — come back to it later (Ctrl+S)' }, 'Save'),
+        h('button', { class: 'primary', onclick: () => save(true), title: `Saves your text and marks it approved by you, then opens the next string (${modKey}+Enter)` }, 'Approve & next'),
+        h('button', { onclick: () => save(undefined), title: `Saves your text without approving it — come back to it later (${modKey}+S)` }, 'Save'),
         u.status === 'skip'
           ? h('button', { onclick: () => act('unskip') }, 'Un-skip')
           : h('button', { onclick: () => act('skip') }, 'Skip'),
@@ -183,8 +190,8 @@ export async function strings(params = {}) {
           ? h('button', { class: 'danger', onclick: () => confirm('Clear this translation and send it back to the queue?') && act('reset') }, 'Reset')
           : null),
       h('div', { class: 'small muted', style: { marginTop: '6px' } },
-        h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'Enter'), ' save + mark approved, next · ',
-        h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'S'), ' save, not approved yet · ',
+        h('kbd', {}, modKey), '+', h('kbd', {}, 'Enter'), ' save + mark approved, next · ',
+        h('kbd', {}, modKey), '+', h('kbd', {}, 'S'), ' save, not approved yet · ',
         h('kbd', {}, 'Alt'), '+', h('kbd', {}, '↑↓'), ' move'),
       field('Note', note),
       u.conversation
@@ -192,6 +199,7 @@ export async function strings(params = {}) {
             h('h3', {}, `Conversation · ${u.conversation.group}`),
             u.conversation.synopsis ? h('div', { class: 'small muted', style: { marginBottom: '6px' } }, u.conversation.synopsis) : null,
             h('div', { class: 'text-block small', style: { whiteSpace: 'normal' } }, u.conversation.lines.map((x) => h('div', {
+              dir: 'auto',
               style: {
                 padding: '3px 0',
                 fontWeight: x.id === u.id ? '600' : '400',
@@ -201,9 +209,9 @@ export async function strings(params = {}) {
             },
             h('span', { class: 'muted' }, `${x.speaker || '—'}: `),
             rich(x.source),
-            x.target ? h('div', { class: 'muted' }, rich(x.target)) : null))))
+            x.target ? h('div', { class: 'muted', dir: 'auto' }, rich(x.target)) : null))))
         : null,
-      u.context ? h('div', { class: 'small muted', style: { marginTop: '6px' } }, `Stage note: ${u.context}`) : null,
+      u.context ? h('div', { class: 'small muted', style: { marginTop: '6px' } }, `${caps.stage_notes ? 'Stage note' : 'Context note'}: ${u.context}`) : null,
       u.glossary.length
         ? h('div', {},
             h('h3', {}, 'Glossary terms'),

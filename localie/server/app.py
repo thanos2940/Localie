@@ -69,11 +69,18 @@ def _host_name(value: str) -> str:
     return s
 
 TARGET_LANGUAGES = [
-    ("el", "Greek"), ("bg", "Bulgarian"), ("cs", "Czech"), ("da", "Danish"), ("nl", "Dutch"), ("fi", "Finnish"),
-    ("hu", "Hungarian"), ("no", "Norwegian"), ("ro", "Romanian"), ("ru", "Russian"), ("sr", "Serbian"),
-    ("sv", "Swedish"), ("tr", "Turkish"), ("uk", "Ukrainian"), ("ja", "Japanese"), ("ko", "Korean"),
+    ("ar", "Arabic"), ("bg", "Bulgarian"), ("cs", "Czech"), ("da", "Danish"), ("de", "German"), ("el", "Greek"),
+    ("es", "Spanish"), ("fi", "Finnish"), ("fr", "French"), ("he", "Hebrew"), ("hu", "Hungarian"), ("it", "Italian"),
+    ("ja", "Japanese"), ("ko", "Korean"), ("nl", "Dutch"), ("no", "Norwegian"), ("pl", "Polish"), ("pt", "Portuguese"),
+    ("ro", "Romanian"), ("ru", "Russian"), ("sr", "Serbian"), ("sv", "Swedish"), ("tr", "Turkish"), ("uk", "Ukrainian"),
     ("zh", "Chinese"),
 ]
+DEFAULT_CAPABILITIES = {
+    "gendered_variants": False,
+    "tooltip_terms": False,
+    "stage_notes": False,
+    "placeholder_syntax": ["braces", "printf", "color", "html", "bracket"],
+}
 USER_ERRORS = (ValueError, LookupError, FileNotFoundError, FileExistsError, tasks.TaskError, KeyError, db.SchemaError)
 
 
@@ -364,8 +371,11 @@ def project_info(slug: str):
             "qa_flagged": s.get("flagged", 0),
             "exported": bool(db.get_meta(p.conn, "game_export") or db.get_meta(p.conn, "last_export")),
         }
+        caps = dict(getattr(p.adapter, "capabilities", None) or DEFAULT_CAPABILITIES)
         return {
             **p.summary(),
+            "capabilities": caps,
+            "target_rtl": bool(p.lang.rtl),
             "settings": p.settings,
             "stats": s,
             "qa": qa_last,

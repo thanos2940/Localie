@@ -109,9 +109,9 @@ export async function agentsPage() {
   lanesRange.addEventListener('input', () => setLanes(lanesRange.value));
   const lanesCtrl = h('div', { class: 'row', style: { gap: '8px' } },
     h('div', { class: 'stepper-ctrl' },
-      h('button', { type: 'button', onclick: () => setLanes(lanesVal - 1) }, '−'),
+      h('button', { type: 'button', 'aria-label': 'Decrease parallel lanes', title: 'Decrease parallel lanes', onclick: () => setLanes(lanesVal - 1) }, '−'),
       lanesDisplay,
-      h('button', { type: 'button', onclick: () => setLanes(lanesVal + 1) }, '+')),
+      h('button', { type: 'button', 'aria-label': 'Increase parallel lanes', title: 'Increase parallel lanes', onclick: () => setLanes(lanesVal + 1) }, '+')),
     lanesRange);
 
   // Batch size quick presets (150, 250, 350, 500, or custom)

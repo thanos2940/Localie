@@ -64,8 +64,8 @@ export async function glossaryPage(params = {}) {
       h('td', { style: { minWidth: '140px' } }, sense),
       h('td', { style: { minWidth: '140px' } }, note),
       h('td', {}, h('div', { class: 'row', style: { flexWrap: 'nowrap' } },
-        t.status !== 'approved' ? h('button', { class: 'small', title: 'Approve', onclick: () => setStatus('approved') }, '✓') : null,
-        t.status !== 'rejected' ? h('button', { class: 'small', title: 'Reject (not a term)', onclick: () => setStatus('rejected') }, '✕') : null,
+        t.status !== 'approved' ? h('button', { class: 'small', 'aria-label': 'Approve term', title: 'Approve term', onclick: () => setStatus('approved') }, '✓') : null,
+        t.status !== 'rejected' ? h('button', { class: 'small', 'aria-label': 'Reject term', title: 'Reject term (not a term)', onclick: () => setStatus('rejected') }, '✕') : null,
         h('button', { class: 'small', title: 'Where is it used?', onclick: () => usage(t) }, 'Usage'))));
   }
 

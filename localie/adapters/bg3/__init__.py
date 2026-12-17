@@ -13,6 +13,12 @@ from .pak import PakReader, write_pak
 GAME_ID = "bg3"
 GAME_NAME = "Baldur's Gate 3"
 SOURCE_HINT = r"<BG3 install>\Data\Localization\English.pak"
+capabilities = {
+    "gendered_variants": True,
+    "tooltip_terms": True,
+    "stage_notes": True,
+    "placeholder_syntax": ["lstag", "html", "bracket"],
+}
 
 # Markup that must survive translation untouched. The words *between* an
 # <LSTag ...> and </LSTag> are translated; the tag itself (with its Tooltip id) is not.

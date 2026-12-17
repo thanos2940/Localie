@@ -26,6 +26,12 @@ GAME_ID = "generic"
 GAME_NAME = "Game (from its folder)"
 SOURCE_HINT = "the game's install folder"
 MANIFEST = Path("source") / "manifest.json"
+capabilities = {
+    "gendered_variants": False,
+    "tooltip_terms": False,
+    "stage_notes": False,
+    "placeholder_syntax": ["braces", "printf", "color", "html", "bracket"],
+}
 
 KIND_NOTES = {
     "name": "Names and labels: items, places, characters, buttons, menu entries, short UI texts. Short, consistent "
@@ -149,6 +155,7 @@ def _archive_facts(game_dir: Path, r: dict) -> dict:
 class GenericAdapter:
     GAME_ID = GAME_ID
     SOURCE_HINT = SOURCE_HINT
+    capabilities = dict(capabilities)
     OPENERS = fbase.STYLE_OPENERS
     CLOSERS = fbase.STYLE_CLOSERS
     KIND_NOTES = KIND_NOTES

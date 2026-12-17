@@ -79,7 +79,7 @@ export async function home(params = {}) {
   renderCards(projects);
 
   const prefillFolder = params.rescan || '';
-  const prefillLang = params.lang || 'el';
+  const prefillLang = params.lang || defaultTargetLang();
   main.append(newProjectCard(projects.length === 0 || Boolean(prefillFolder), { folder: prefillFolder, lang: prefillLang }));
 
   state.onStateChange = (ev) => {
@@ -109,7 +109,20 @@ export async function home(params = {}) {
   };
 }
 
-function langPicker(value = 'el') {
+function defaultTargetLang() {
+  const langs = state.meta?.languages || [];
+  const codes = new Set(langs.map((l) => l.code.toLowerCase()));
+  const candidates = [...(navigator.languages || []), navigator.language].filter(Boolean);
+  for (const raw of candidates) {
+    const norm = String(raw).toLowerCase().replace('_', '-');
+    if (norm !== 'en' && codes.has(norm)) return norm;
+    const base = norm.split('-')[0];
+    if (base !== 'en' && codes.has(base)) return base;
+  }
+  return langs[0]?.code || 'es';
+}
+
+function langPicker(value = defaultTargetLang()) {
   const m = state.meta;
   const known = m.languages.some((l) => l.code === value);
   const sel = select([...m.languages.map((l) => [l.code, `${l.name} (${l.code})`]), ['other', 'Other…']], known ? value : 'other');
@@ -153,8 +166,8 @@ function newProjectCard(open, prefill = {}) {
 }
 
 function folderProjectForm(prefill = {}) {
-  const dir = pathInput(prefill.folder || '', 'the game\'s install folder, e.g. S:\\Games\\Kingdom Come Deliverance II', { folder: true });
-  const lang = langPicker(prefill.lang || 'el');
+  const dir = pathInput(prefill.folder || '', 'the game\'s install folder, e.g. /path/to/MyGame', { folder: true });
+  const lang = langPicker(prefill.lang || defaultTargetLang());
   const status = h('span', { class: 'progress-msgs' });
   const result = h('div', { class: 'stack', style: { marginTop: '14px' } });
   const btn = h('button', {
@@ -356,11 +369,14 @@ function bg3FromScan(rep, lang) {
 
 function fileProjectForm() {
   const m = state.meta;
-  const name = h('input', { placeholder: "e.g. Baldur's Gate 3 — Greek" });
-  const game = select(m.games.map((g) => [g.id, g.id === 'generic' ? 'Another game (CSV, JSON, XML, PO, YML, INI, locres, STRINGS…)' : g.name]), 'bg3');
-  const src = pathInput('', m.games[0].source_hint, { title: 'Original-language localization file' });
+  const defaultLang = defaultTargetLang();
+  const defaultLangName = m.languages.find((l) => l.code === defaultLang)?.name || langName(defaultLang);
+  const name = h('input', { placeholder: `e.g. My Game — ${defaultLangName}` });
+  const game = select(m.games.map((g) => [g.id, g.id === 'generic' ? 'Another game (CSV, JSON, XML, PO, YML, INI, locres, STRINGS…)' : g.name]), 'generic');
+  const genericHint = 'e.g. .../Localization/en.json, strings.csv, english.po, Game.locres';
+  const src = pathInput('', genericHint, { title: 'Original-language localization file' });
   const ref = pathInput('', 'optional — e.g. an existing machine translation', { title: 'Existing translation (reference)' });
-  const lang = select([...m.languages.map((l) => [l.code, `${l.name} (${l.code})`]), ['other', 'Other…']], 'el');
+  const lang = select([...m.languages.map((l) => [l.code, `${l.name} (${l.code})`]), ['other', 'Other…']], defaultLang);
   const otherCode = h('input', { placeholder: 'code, e.g. pt', style: { display: 'none', width: '110px' } });
   const otherName = h('input', { placeholder: 'name, e.g. Portuguese', style: { display: 'none' } });
   lang.addEventListener('change', () => {
@@ -402,15 +418,18 @@ function fileProjectForm() {
     },
   }, 'Create project & import');
   const refField = field('Reference translation (optional)', ref.el, 'An older translation of the same file. Agents can be shown it as a hint, and builds can fall back to it for untranslated lines.');
-  game.addEventListener('change', () => {
+  const syncGame = () => {
     const generic = game.value === 'generic';
+    const selectedGame = m.games.find((g) => g.id === game.value);
     btn.textContent = generic ? 'Read the file' : 'Create project & import';
     refField.style.display = generic ? 'none' : '';
-    src.input.placeholder = generic ? 'e.g. ...\\Localization\\en.json, strings.csv, english.po, Game.locres' : m.games[0].source_hint;
-  });
+    src.input.placeholder = generic ? genericHint : (selectedGame?.source_hint || genericHint);
+  };
+  game.addEventListener('change', syncGame);
+  syncGame();
   return h('div', { class: 'stack' },
     h('div', { class: 'grid g2' }, field('Project name', name), field('Game', game)),
-    field('Source file (original language)', src.el, 'For Baldur\'s Gate 3: Data\\Localization\\English.pak from an unmodified install (.pak, .loca or LSLib .xml). For other games pick any supported text file — or use "From a game folder" to let Localie find them.'),
+    field('Source file (original language)', src.el, 'Pick any supported localization file (.json, .csv, .po, .xml, .locres, etc.) — or use "From a game folder" to let Localie find them. For Baldur\'s Gate 3: Data/Localization/English.pak (.pak, .loca or LSLib .xml).'),
     refField,
     h('div', { class: 'row' }, field('Target language', lang), otherCode, otherName),
     h('div', { class: 'row' }, btn, status),

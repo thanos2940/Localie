@@ -211,3 +211,80 @@ def test_sse_events_stream(tmp_path: Path, monkeypatch):
         assert "active_runners" in payload
     finally:
         runner.drop(slug)
+
+
+def test_adapter_capabilities_and_langs_rtl():
+    from localie.adapters import bg3, generic
+    from localie.core import langs
+
+    assert bg3.capabilities["gendered_variants"] is True
+    assert bg3.capabilities["tooltip_terms"] is True
+    assert bg3.capabilities["stage_notes"] is True
+    assert "lstag" in bg3.capabilities["placeholder_syntax"]
+
+    assert generic.capabilities["gendered_variants"] is False
+    assert generic.capabilities["tooltip_terms"] is False
+    assert generic.capabilities["stage_notes"] is False
+    assert generic.GenericAdapter.capabilities == generic.capabilities
+    for syn in ("braces", "printf", "color"):
+        assert syn in generic.capabilities["placeholder_syntax"]
+
+    assert langs.get("ar").rtl is True
+    assert langs.get("he").rtl is True
+    assert langs.get("ar-EG").rtl is True
+    assert langs.get("he-IL").rtl is True
+    assert langs.get("el").rtl is False
+    assert langs.get("es").rtl is False
+
+
+def test_project_info_exposes_capabilities_and_rtl(tmp_path: Path, monkeypatch):
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(proj_mod, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(server, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(runner, "PROJECTS_DIR", projects_dir)
+
+    game_dir = tmp_path / "game"
+    game_dir.mkdir(parents=True, exist_ok=True)
+    (game_dir / "strings.json").write_text('{"hp": "Health: {0}/{1}"}', encoding="utf-8")
+
+    # Generic Arabic project (RTL)
+    res_ar = gamefolder.create_project(
+        name="Arabic Game",
+        target_lang="Arabic",
+        target_code="ar",
+        game_dir=str(game_dir),
+        resources=[{"path": "strings.json", "format": "json", "language": "en", "install": "replace", "strings": 1}],
+        title="Arabic Game",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    slug_ar = res_ar["slug"]
+
+    # BG3 Greek project (LTR + BG3 capabilities)
+    xml_src = tmp_path / "english.xml"
+    xml_src.write_text('<?xml version="1.0"?><contentList><content contentuid="h1" version="1">Hello</content></contentList>', encoding="utf-8")
+    p_bg3 = proj_mod.Project.create("BG3 Greek", "bg3", "Greek", "el", source_path=str(xml_src))
+    slug_bg3 = p_bg3.slug
+    p_bg3.close()
+
+    try:
+        status, body = _call("GET", f"/api/p/{slug_ar}", headers=AUTH)
+        assert status == 200
+        info_ar = json.loads(body)
+        assert info_ar["target_rtl"] is True
+        assert info_ar["capabilities"]["gendered_variants"] is False
+        assert info_ar["capabilities"]["stage_notes"] is False
+        assert "braces" in info_ar["capabilities"]["placeholder_syntax"]
+        assert "printf" in info_ar["capabilities"]["placeholder_syntax"]
+
+        status, body = _call("GET", f"/api/p/{slug_bg3}", headers=AUTH)
+        assert status == 200
+        info_bg3 = json.loads(body)
+        assert info_bg3["target_rtl"] is False
+        assert info_bg3["capabilities"]["gendered_variants"] is True
+        assert info_bg3["capabilities"]["stage_notes"] is True
+        assert "lstag" in info_bg3["capabilities"]["placeholder_syntax"]
+    finally:
+        runner.drop(slug_ar)
+        runner.drop(slug_bg3)
+

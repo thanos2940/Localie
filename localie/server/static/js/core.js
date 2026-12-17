@@ -93,19 +93,71 @@ export async function runJob(jobId, statusEl) {
   }
 }
 
-const TOKEN = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]/g;
-export function rich(text) {
+const TOKEN_PARTS = {
+  lstag: '<LSTag\\b[^>]*>|<\\/LSTag>',
+  color: '<\\/?[Cc][Oo][Ll][Oo][Rr](?:=[^>]*)?>',
+  html: '<\\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\\s*\\/?>',
+  braces: '\\{\\{[^{}\\n]{1,40}\\}\\}|\\{[A-Za-z0-9_.:#$@!?|/\\-]{1,40}\\}',
+  printf: '%(?:\\d+\\$)?[-+#0]*(?:\\d+|\\*)?(?:\\.\\d+)?(?:hh|h|ll|l|L|z)?[sdifuxXoeEgGcpS@]',
+  bracket: '\\[\\d+\\]|\\[[A-Za-z][A-Za-z0-9]*_[\\w-]+\\]',
+};
+const TOKEN = new RegExp(Object.values(TOKEN_PARTS).join('|'), 'g');
+
+function tokenRegex(syntax) {
+  if (!Array.isArray(syntax) || !syntax.length) return TOKEN;
+  const parts = syntax.map((k) => TOKEN_PARTS[k]).filter(Boolean);
+  return parts.length ? new RegExp(parts.join('|'), 'g') : TOKEN;
+}
+
+export function rich(text, syntax = state.info?.capabilities?.placeholder_syntax) {
   const frag = document.createDocumentFragment();
+  const s = text || '';
+  const rx = tokenRegex(syntax);
   let last = 0;
-  for (const m of (text || '').matchAll(TOKEN)) {
-    frag.append(text.slice(last, m.index), h('span', { class: 'tok' }, m[0]));
+  for (const m of s.matchAll(rx)) {
+    frag.append(s.slice(last, m.index), h('span', { class: 'tok' }, m[0]));
     last = m.index + m[0].length;
   }
-  frag.append((text || '').slice(last));
+  frag.append(s.slice(last));
   return frag;
 }
 
-export const pill = (s) => h('span', { class: `pill ${s}` }, s);
+export const STATUS_LABELS = {
+  new: 'New',
+  claimed: 'In progress',
+  translated: 'In review',
+  checked: 'Checked',
+  reviewed: 'Approved',
+  skip: 'Skipped',
+  stuck: 'Needs help',
+  candidate: 'Candidate',
+  proposed: 'Proposed',
+  approved: 'Approved',
+  rejected: 'Rejected',
+  open: 'Open',
+  submitted: 'Submitted',
+  released: 'Released',
+  running: 'Running',
+  working: 'Working',
+  starting: 'Starting',
+  stopping: 'Stopping',
+  stopped: 'Stopped',
+  waiting: 'Waiting',
+  idle: 'Idle',
+  finished: 'Finished',
+  done: 'Done',
+  error: 'Error',
+  translating: 'Translating',
+  fixing: 'Fixing',
+  claiming: 'Claiming',
+  submitting: 'Submitting',
+};
+
+export const pill = (s) => {
+  const raw = s || '';
+  const label = STATUS_LABELS[raw] || (raw ? raw[0].toUpperCase() + raw.slice(1).replace(/_/g, ' ') : '');
+  return h('span', { class: `pill ${raw}` }, label);
+};
 export const bar = (p, big, tone = '') => h('div', { class: `bar${big ? ' big' : ''}${tone ? ' ' + tone : ''}` },
   h('span', { style: { width: `${Math.min(100, Math.max(0, p || 0))}%` } }));
 

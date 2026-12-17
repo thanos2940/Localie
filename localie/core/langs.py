@@ -15,7 +15,10 @@ class Language:
     script: re.Pattern | None          # None = Latin-script target
     suffixes: tuple[str, ...] = ()
     punctuation_checks: list[tuple[re.Pattern, str]] = field(default_factory=list)
+    rtl: bool = False
 
+
+RTL_CODES = frozenset({"ar", "he", "fa", "ur"})
 
 GREEK_SUFFIXES = tuple(sorted({  # compared with folded words, where the final ς is σ
     s.replace("ς", "σ") for s in (
@@ -37,11 +40,19 @@ LANGUAGES: dict[str, Language] = {
     "ja": Language("ja", "Japanese", re.compile(r"[぀-ヿ一-鿿]")),
     "zh": Language("zh", "Chinese", re.compile(r"[一-鿿]")),
     "ko": Language("ko", "Korean", re.compile(r"[가-힯]")),
+    "ar": Language("ar", "Arabic", re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]"), rtl=True),
+    "he": Language("he", "Hebrew", re.compile(r"[\u0590-\u05FF]"), rtl=True),
 }
 
 
 def get(code: str, name: str = "") -> Language:
-    return LANGUAGES.get((code or "").lower()) or Language(code, name or code, None)
+    low = (code or "").strip().lower()
+    if low in LANGUAGES:
+        return LANGUAGES[low]
+    base = low.replace("_", "-").split("-", 1)[0]
+    if base in LANGUAGES:
+        return LANGUAGES[base]
+    return Language(code, name or code, None, rtl=base in RTL_CODES)
 
 
 def fold(text: str) -> str:
