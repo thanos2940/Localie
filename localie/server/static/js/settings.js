@@ -1,5 +1,5 @@
 import {
-  antigravityModelSelect, api, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, runJob, state, toast,
+  antigravityModelSelect, api, clearDirtyGuard, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, runJob, setDirtyGuard, state, toast,
 } from './core.js';
 
 export async function settings() {
@@ -10,10 +10,12 @@ export async function settings() {
   const defaultEntry = (state.meta?.models?.antigravity || []).find((m) => m.id === defaultAgy);
   const defaultAgyLabel = defaultEntry ? `${defaultEntry.name}` : 'Gemini 4 Hydrogen (Low)';
 
+  let syncDirty = () => {};
   const agyPicker = antigravityModelSelect({
     value: s.antigravity_model || '',
     defaultLabel: defaultAgy,
     includeDefaultOption: false,
+    onChange: () => syncDirty(),
   });
 
   const inputs = {
@@ -43,14 +45,14 @@ export async function settings() {
     fill(presetHost, batchPresets.map((n) => h('button', {
       type: 'button',
       class: `preset-btn${cur === n ? ' active' : ''}`,
-      onclick: () => { inputs.batch_units.value = String(n); renderPresets(); },
+      onclick: () => { inputs.batch_units.value = String(n); renderPresets(); syncDirty(); },
     }, String(n))));
   };
   inputs.batch_units.addEventListener('input', renderPresets);
   renderPresets();
 
   const reviewRange = h('input', { type: 'range', min: 0, max: 100, value: s.review_share ?? 20, style: { flex: 1 } });
-  reviewRange.addEventListener('input', () => { inputs.review_share.value = reviewRange.value; });
+  reviewRange.addEventListener('input', () => { inputs.review_share.value = reviewRange.value; syncDirty(); });
   inputs.review_share.addEventListener('input', () => { reviewRange.value = inputs.review_share.value || 0; });
 
   // Antigravity fallback chips
@@ -73,11 +75,26 @@ export async function settings() {
         const next = current.has(c.id) ? list.filter((x) => x !== c.id) : [...list, c.id];
         inputs.antigravity_fallbacks.value = next.join(', ');
         renderFbChips();
+        syncDirty();
       },
     }, current.has(c.id) ? `✓ ${c.label}` : `+ ${c.label}`)));
   };
   inputs.antigravity_fallbacks.addEventListener('input', renderFbChips);
   renderFbChips();
+
+  const readState = () => ({
+    ...Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.type === 'checkbox' ? el.checked : String(el.value)])),
+    antigravity_model: agyPicker.value() || defaultAgy,
+  });
+  let savedSnapshot = JSON.stringify(readState());
+  const dirtyBadge = h('span', { class: 'pill dirty', hidden: true }, 'Unsaved changes');
+  const isDirty = () => JSON.stringify(readState()) !== savedSnapshot;
+  syncDirty = () => { dirtyBadge.hidden = !isDirty(); };
+  for (const el of Object.values(inputs)) {
+    el.addEventListener('input', syncDirty);
+    el.addEventListener('change', syncDirty);
+  }
+  setDirtyGuard(isDirty);
 
   const save = async () => {
     const body = Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.type === 'checkbox' ? el.checked : el.value]));
@@ -85,6 +102,8 @@ export async function settings() {
     try {
       const updated = await api(`/p/${slug}/settings`, { method: 'PUT', body });
       state.info.settings = updated;
+      savedSnapshot = JSON.stringify(readState());
+      syncDirty();
       toast('Settings saved.', 'ok');
     } catch (e) { fail(e); }
   };
@@ -105,6 +124,8 @@ export async function settings() {
           state.info.settings = updated;
           state.info.legacy_model = null;
           agyPicker.setValue(updated.antigravity_model || defaultAgy);
+          savedSnapshot = JSON.stringify(readState());
+          syncDirty();
           renderBanner();
           toast(`Switched project model to ${defaultAgyLabel}.`, 'ok');
         } catch (e) {
@@ -206,7 +227,7 @@ export async function settings() {
           h('span', { class: 'small muted' }, 'Permanently remove this project folder, database, glossary, and builds from Localie.')),
         h('button', {
           class: 'danger',
-          onclick: () => openDeleteProjectModal(state.info, () => { location.hash = '#/'; }),
+          onclick: () => openDeleteProjectModal(state.info, () => { clearDirtyGuard(); location.hash = '#/'; }),
         }, 'Delete project'))),
   };
 
@@ -232,7 +253,7 @@ export async function settings() {
   showTab(activeTab);
 
   main.append(
-    head('Settings', state.info.name, h('button', { class: 'primary', onclick: save }, 'Save')),
+    head('Settings', state.info.name, dirtyBadge, h('button', { class: 'primary', onclick: save }, 'Save')),
     bannerHost,
     tabsBar,
     panels.batches,

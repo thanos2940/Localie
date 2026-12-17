@@ -1,5 +1,5 @@
 import {
-  api, fail, field, fill, fmt, h, head, main, pill, rich, select, state, toast,
+  api, confirmLeaveIfDirty, fail, field, fill, fmt, h, head, main, pill, rich, select, setDirtyGuard, state, toast,
 } from './core.js';
 
 export async function strings(params = {}) {
@@ -16,6 +16,10 @@ export async function strings(params = {}) {
     limit: 50,
   };
   let rows = [], total = 0, selected = null;
+  let isEditorDirty = () => false;
+  let editorKeyHandler = null;
+  setDirtyGuard(() => isEditorDirty());
+
   const q = h('input', { placeholder: 'Search text or handle…', value: f.q, style: { flex: 1, minWidth: '200px' } });
   const fieldSel = select([['both', 'Source + translation'], ['source', 'Source'], ['target', 'Translation'], ['ref', 'Reference'], ['uid', 'Handle']], f.field);
   const statusSel = select([
@@ -31,6 +35,16 @@ export async function strings(params = {}) {
   const info = h('span', { class: 'muted small' });
   const editor = h('div', { class: 'card editor' }, h('div', { class: 'empty' }, 'Select a string to edit it.'));
   const pager = h('div', { class: 'pager' });
+
+  function resetEditor() {
+    selected = null;
+    isEditorDirty = () => false;
+    if (editorKeyHandler) {
+      editor.removeEventListener('keydown', editorKeyHandler);
+      editorKeyHandler = null;
+    }
+    fill(editor, h('div', { class: 'empty' }, 'Select a string to edit it.'));
+  }
 
   async function load() {
     Object.assign(f, {
@@ -51,7 +65,7 @@ export async function strings(params = {}) {
     info.textContent = `${fmt(total)} strings${f.code ? ` · issue: ${f.code}` : ''}`;
     tbody.replaceChildren(...rows.map((u) => h('tr', {
       class: `clickable${selected === u.id ? ' selected' : ''}`,
-      onclick: () => open(u.id),
+      onclick: () => open(u.id).catch(fail),
     },
     h('td', {}, h('div', { class: 'cell-text' }, rich(u.source))),
     h('td', {}, u.target
@@ -70,21 +84,68 @@ export async function strings(params = {}) {
     const pages = Math.max(1, Math.ceil(total / f.limit));
     pager.replaceChildren(
       h('span', { class: 'muted small' }, `Page ${page} of ${fmt(pages)}`),
-      h('button', { disabled: f.offset === 0, onclick: () => { f.offset = Math.max(0, f.offset - f.limit); load().catch(fail); } }, '‹ Prev'),
-      h('button', { disabled: f.offset + f.limit >= total, onclick: () => { f.offset += f.limit; load().catch(fail); } }, 'Next ›'));
+      h('button', {
+        disabled: f.offset === 0,
+        onclick: () => {
+          if (!confirmLeaveIfDirty()) return;
+          if (isEditorDirty()) resetEditor();
+          f.offset = Math.max(0, f.offset - f.limit);
+          load().catch(fail);
+        },
+      }, '‹ Prev'),
+      h('button', {
+        disabled: f.offset + f.limit >= total,
+        onclick: () => {
+          if (!confirmLeaveIfDirty()) return;
+          if (isEditorDirty()) resetEditor();
+          f.offset += f.limit;
+          load().catch(fail);
+        },
+      }, 'Next ›'));
   }
 
-  async function open(id) {
+  async function open(id, { force = false } = {}) {
+    if (!force) {
+      if (id === selected) return false;
+      if (!confirmLeaveIfDirty()) return false;
+    }
     selected = id;
     [...tbody.children].forEach((tr, idx) => tr.classList.toggle('selected', rows[idx]?.id === id));
     const u = await api(`/p/${state.slug}/units/${id}`);
     renderEditor(u);
+    return true;
   }
 
-  function move(delta) {
+  async function move(delta) {
+    if (!delta) return;
     const idx = rows.findIndex((r) => r.id === selected);
-    const next = rows[idx + delta];
-    if (next) open(next.id).catch(fail);
+    if (idx === -1) {
+      if (rows.length) {
+        await open(delta > 0 ? rows[0].id : rows[rows.length - 1].id);
+      } else if (delta < 0 && f.offset > 0) {
+        if (!confirmLeaveIfDirty()) return;
+        f.offset = Math.max(0, f.offset - f.limit);
+        await load();
+        if (rows.length) await open(rows[rows.length - 1].id, { force: true });
+      }
+      return;
+    }
+    const nextIdx = idx + delta;
+    if (nextIdx >= 0 && nextIdx < rows.length) {
+      await open(rows[nextIdx].id);
+      return;
+    }
+    if (delta > 0 && f.offset + f.limit < total) {
+      if (!confirmLeaveIfDirty()) return;
+      f.offset += f.limit;
+      await load();
+      if (rows.length) await open(rows[0].id, { force: true });
+    } else if (delta < 0 && f.offset > 0) {
+      if (!confirmLeaveIfDirty()) return;
+      f.offset = Math.max(0, f.offset - f.limit);
+      await load();
+      if (rows.length) await open(rows[rows.length - 1].id, { force: true });
+    }
   }
 
   function renderEditor(u) {
@@ -100,6 +161,26 @@ export async function strings(params = {}) {
     });
     const issuesEl = h('div', { class: 'issues' });
     const note = h('input', { value: u.note || '', placeholder: 'Note for yourself / reviewers' });
+    const statusPill = pill(u.status);
+    const dirtyPill = h('span', { class: 'pill dirty', hidden: true }, 'Unsaved changes');
+    const saveBtn = h('button', {
+      onclick: () => save(undefined),
+      title: 'Saves your text in place without approving it (Ctrl+S)',
+    }, 'Save');
+
+    let saved = {
+      target: u.target || '',
+      target_f: u.target_f || '',
+      note: u.note || '',
+    };
+    const checkDirty = () => ta.value !== saved.target || taF.value !== saved.target_f || note.value !== saved.note;
+    const syncDirty = () => {
+      const dirty = checkDirty();
+      dirtyPill.hidden = !dirty;
+      saveBtn.classList.toggle('dirty', dirty);
+    };
+    isEditorDirty = checkDirty;
+
     const showIssues = (list) => issuesEl.replaceChildren(...(list.length
       ? list.map((x) => h('div', { class: `issue ${x.level}` }, x.msg))
       : [ta.value ? h('div', { class: 'issue ok' }, 'No problems found.') : '']));
@@ -118,8 +199,9 @@ export async function strings(params = {}) {
         } catch (e) { fail(e); }
       }, 350);
     };
-    ta.addEventListener('input', validate);
-    taF.addEventListener('input', validate);
+    ta.addEventListener('input', () => { syncDirty(); validate(); });
+    taF.addEventListener('input', () => { syncDirty(); validate(); });
+    note.addEventListener('input', syncDirty);
 
     async function save(approve, force = false) {
       try {
@@ -132,35 +214,48 @@ export async function strings(params = {}) {
           if (confirm('This translation has errors (see the list). Save it anyway?')) return save(approve, true);
           return;
         }
+        saved = { target: ta.value, target_f: taF.value, note: note.value };
+        syncDirty();
+        if (r.status) {
+          statusPill.className = `pill ${r.status}`;
+          statusPill.textContent = r.status;
+        }
+        if (Array.isArray(r.issues)) showIssues(r.issues);
         toast(`Saved${r.propagated ? ` (+${r.propagated} identical strings)` : ''}.`, 'ok');
         await load();
-        move(1);
+        if (approve) await move(1);
       } catch (e) { fail(e); }
     }
 
     async function act(action) {
+      if (action !== 'reset' && !confirmLeaveIfDirty()) return;
       try {
         await api(`/p/${state.slug}/units/${u.id}`, { method: 'PUT', body: { action } });
+        isEditorDirty = () => false;
         await load();
-        open(u.id);
+        await open(u.id, { force: true });
       } catch (e) { fail(e); }
     }
 
-    ta.addEventListener('keydown', (e) => {
-      if (e.ctrlKey && e.key === 'Enter') { e.preventDefault(); save(true); }
-      else if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); save(undefined); }
-      else if (e.altKey && e.key === 'ArrowDown') { e.preventDefault(); move(1); }
-      else if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
-    });
+    if (editorKeyHandler) editor.removeEventListener('keydown', editorKeyHandler);
+    editorKeyHandler = (e) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key === 'Enter') { e.preventDefault(); save(true); }
+      else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save(undefined); }
+      else if (e.altKey && e.key === 'ArrowDown') { e.preventDefault(); move(1).catch(fail); }
+      else if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); move(-1).catch(fail); }
+    };
+    editor.addEventListener('keydown', editorKeyHandler);
 
     fill(editor,
       h('div', { class: 'row between' },
         h('div', { class: 'row' },
-          pill(u.status),
+          statusPill,
+          dirtyPill,
           h('span', { class: 'muted small' }, `${i.kind_labels[u.kind] || u.kind}${u.speaker ? ' · ' + u.speaker : ''} · ${u.uid}`)),
         h('div', { class: 'row' },
-          h('button', { class: 'small', onclick: () => move(-1) }, '↑'),
-          h('button', { class: 'small', onclick: () => move(1) }, '↓'))),
+          h('button', { class: 'small', onclick: () => move(-1).catch(fail) }, '↑'),
+          h('button', { class: 'small', onclick: () => move(1).catch(fail) }, '↓'))),
       h('h3', {}, `Source (${i.source_lang})`),
       h('div', { class: 'text-block' }, rich(u.source)),
       u.twins > 1 ? h('div', { class: 'small muted', style: { marginTop: '4px' } }, `Identical text appears ${u.twins}× in the game — saving updates the untranslated copies too.`) : null,
@@ -175,7 +270,7 @@ export async function strings(params = {}) {
       h('div', { style: { margin: '8px 0' } }, issuesEl),
       h('div', { class: 'row' },
         h('button', { class: 'primary', onclick: () => save(true), title: 'Saves your text and marks it approved by you, then opens the next string (Ctrl+Enter)' }, 'Approve & next'),
-        h('button', { onclick: () => save(undefined), title: 'Saves your text without approving it — come back to it later (Ctrl+S)' }, 'Save'),
+        saveBtn,
         u.status === 'skip'
           ? h('button', { onclick: () => act('unskip') }, 'Un-skip')
           : h('button', { onclick: () => act('skip') }, 'Skip'),
@@ -183,9 +278,9 @@ export async function strings(params = {}) {
           ? h('button', { class: 'danger', onclick: () => confirm('Clear this translation and send it back to the queue?') && act('reset') }, 'Reset')
           : null),
       h('div', { class: 'small muted', style: { marginTop: '6px' } },
-        h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'Enter'), ' save + mark approved, next · ',
-        h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'S'), ' save, not approved yet · ',
-        h('kbd', {}, 'Alt'), '+', h('kbd', {}, '↑↓'), ' move'),
+        h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'Enter'), ' approve & next · ',
+        h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'S'), ' save in place · ',
+        h('kbd', {}, 'Alt'), '+', h('kbd', {}, '↑↓'), ' move across pages'),
       field('Note', note),
       u.conversation
         ? h('div', {},
@@ -224,7 +319,21 @@ export async function strings(params = {}) {
     ta.focus();
   }
 
-  const go = () => { f.offset = 0; f.code = ''; load().catch(fail); };
+  const go = () => {
+    if (!confirmLeaveIfDirty()) {
+      q.value = f.q;
+      fieldSel.value = f.field;
+      statusSel.value = f.status;
+      kindSel.value = f.kind;
+      flagged.checked = f.flagged;
+      byRisk.checked = f.sort === 'risk';
+      return;
+    }
+    if (isEditorDirty()) resetEditor();
+    f.offset = 0;
+    f.code = '';
+    load().catch(fail);
+  };
   q.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
   [fieldSel, statusSel, kindSel, flagged, byRisk].forEach((el) => el.addEventListener('change', go));
 

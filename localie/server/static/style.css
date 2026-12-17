@@ -195,6 +195,8 @@ button.danger, .btn.danger { color: var(--err); }
 button.danger:hover, .btn.danger:hover { border-color: var(--err); background: var(--err-bg); }
 button.ghost { border-color: transparent; background: transparent; }
 button.small, .small-btn, .btn.small { padding: 3px 8px; font-size: 12px; }
+button.dirty, .btn.dirty { border-color: var(--warn); background: color-mix(in srgb, var(--warn-bg) 55%, var(--panel)); }
+button.dirty:hover, .btn.dirty:hover { border-color: var(--warn); background: var(--warn-bg); }
 button:disabled { opacity: .5; cursor: default; }
 input, select, textarea { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--border);
   border-radius: 8px; padding: 6px 9px; }
@@ -226,6 +228,8 @@ td input, td select { width: 100%; padding: 4px 6px; }
 .pill.skip, .pill.rejected, .pill.released, .pill.stopped, .pill.idle { background: var(--panel-2); color: var(--muted); }
 .pill.skip, .pill.rejected, .pill.released, .pill.stopped { text-decoration: line-through; }
 .pill.error { background: var(--err-bg); color: var(--err); }
+.pill.dirty { background: var(--warn-bg); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); }
+[hidden] { display: none !important; }
 
 .issues { display: flex; flex-direction: column; gap: 4px; }
 .issue { padding: 5px 9px; border-radius: 7px; font-size: 13px; }

@@ -13,6 +13,28 @@ export const state = {
   onStateChange: null,
 };
 
+let dirtyCheck = null;
+
+export function setDirtyGuard(checkFn) {
+  dirtyCheck = typeof checkFn === 'function' ? checkFn : null;
+}
+
+export function clearDirtyGuard() {
+  dirtyCheck = null;
+}
+
+export function confirmLeaveIfDirty(msg = 'You have unsaved changes. Leave without saving?') {
+  if (!dirtyCheck || !dirtyCheck()) return true;
+  return confirm(msg);
+}
+
+window.addEventListener('beforeunload', (e) => {
+  if (dirtyCheck && dirtyCheck()) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
 export const fmt = (n) => (n ?? 0).toLocaleString();
 export const mb = (n) => `${((n ?? 0) / 1048576).toFixed((n ?? 0) > 10485760 ? 0 : 1)} MB`;
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -464,6 +486,7 @@ export async function openRescanModal(info) {
           toast(`Removed "${name}" — ready to re-scan.`, 'ok');
         }
         closeFn();
+        clearDirtyGuard();
         const qs = new URLSearchParams();
         if (gameDir) qs.set('rescan', gameDir);
         if (info.target_code) qs.set('lang', info.target_code);

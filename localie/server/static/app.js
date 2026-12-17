@@ -1,6 +1,6 @@
 // Localie GUI — zero-build ES module entry point (API & SSE requests authenticate via X-Localie-Token in ./js/core.js).
 import {
-  $, api, connectEvents, fill, fmt, h, initTheme, main, renderThemeSwitcher, select, state,
+  $, api, clearDirtyGuard, confirmLeaveIfDirty, connectEvents, fill, fmt, h, initTheme, main, renderThemeSwitcher, select, state,
 } from './js/core.js';
 import { home } from './js/home.js';
 import { overview } from './js/overview.js';
@@ -77,7 +77,16 @@ async function renderSidebar(page) {
 
   const sw = $('#project-switch');
   sw.replaceChildren(select([['', 'All projects…'], ...projects.map((p) => [p.slug, p.name])], state.slug || '', {
-    onchange: (e) => { location.hash = e.target.value ? `#/p/${e.target.value}/overview` : '#/'; },
+    onchange: (e) => {
+      const targetHash = e.target.value ? `#/p/${e.target.value}/overview` : '#/';
+      if (targetHash === (location.hash || '#/')) return;
+      if (!confirmLeaveIfDirty()) {
+        e.target.value = state.slug || '';
+        return;
+      }
+      clearDirtyGuard();
+      location.hash = targetHash;
+    },
   }));
 
   const nav = $('#nav');
@@ -120,7 +129,27 @@ function renderTools() {
     h('div', { class: 'small', style: { marginTop: '6px' } }, `Localie ${state.meta.version}`));
 }
 
+let lastHash = location.hash || '#/';
+let revertingHash = false;
+
 async function route() {
+  if (revertingHash) {
+    revertingHash = false;
+    return;
+  }
+  const nextHash = location.hash || '#/';
+  if (nextHash !== lastHash && !confirmLeaveIfDirty()) {
+    const swSel = $('#project-switch select');
+    if (swSel) swSel.value = state.slug || '';
+    if (location.hash !== lastHash) {
+      revertingHash = true;
+      location.hash = lastHash;
+    }
+    return;
+  }
+  clearDirtyGuard();
+  lastHash = nextHash;
+
   state.timers.forEach(clearInterval);
   state.timers = [];
   state.onStateChange = null;
