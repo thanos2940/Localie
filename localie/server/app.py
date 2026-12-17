@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from .. import __version__, adapters
 from ..adapters.bg3 import lslib
 from ..core import build as builder
-from ..core import context, db, gamefiles, glossary, langs, markup, qa, retention, sections, tasks
+from ..core import context, db, gamefiles, glossary, langs, markup, qa, retention, risk, sections, tasks
 from ..core.project import (
     DEFAULT_SETTINGS,
     LEGACY_ANTIGRAVITY_MODELS,
@@ -574,7 +574,13 @@ def unit_detail(slug: str, uid: int):
         m = glossary.matcher(p.conn, p.vocab()).find(r["source"])
         hist = p.conn.execute("SELECT target, origin, at FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
                               (uid,)).fetchall()
-        twins = p.conn.execute("SELECT count(*) FROM units WHERE source_hash=?", (r["source_hash"],)).fetchone()[0]
+        ctx = r["context_key"] or ""
+        twins = p.conn.execute(
+            "SELECT count(*) FROM units WHERE source_hash=? AND coalesce(context_key, '')=?",
+            (r["source_hash"], ctx)).fetchone()[0]
+        other_context_twins = p.conn.execute(
+            "SELECT count(*) FROM units WHERE source_hash=? AND coalesce(context_key, '')!=?",
+            (r["source_hash"], ctx)).fetchone()[0]
         similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid] if r["kind"] != "name" else []
         issues = _validate(p, r["source"], r["target"], r["kind"], m, uid=r["uid"]) if r["target"] else []
         conversation = None
@@ -585,7 +591,8 @@ def unit_detail(slug: str, uid: int):
                 (r["grp"], r["ord"] or 0)).fetchall()
             conversation = {"group": r["grp"], "synopsis": d["synopsis"] if d else None, "trigger": d["trigger"] if d else None,
                             "lines": sorted((dict(x) for x in around), key=lambda x: (x["ord"] or 0, x["id"]))}
-        return {**_row(r), "glossary": m, "history": [dict(h) for h in hist], "twins": twins,
+        return {**_row(r), "glossary": m, "history": [dict(h) for h in hist],
+                "twins": twins, "other_context_twins": other_context_twins,
                 "similar": similar, "issues": issues, "conversation": conversation}
 
 
@@ -638,34 +645,60 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
             if r["task_id"]:
                 raise ValueError(f"this string is part of open task {r['task_id']}; release the task first")
             p.conn.execute("UPDATE units SET status=?, target=CASE WHEN ?='reset' THEN NULL ELSE target END, "
-                           "target_f=CASE WHEN ?='reset' THEN NULL ELSE target_f END, flags=NULL, risk=0, updated_at=? WHERE id=?",
-                           (status, action, action, stamp, uid))
+                           "target_f=CASE WHEN ?='reset' THEN NULL ELSE target_f END, "
+                           "origin=CASE WHEN ?='reset' THEN NULL ELSE origin END, "
+                           "copied_from=CASE WHEN ?='reset' THEN NULL ELSE copied_from END, "
+                           "flags=NULL, risk=0, updated_at=? WHERE id=?",
+                           (status, action, action, action, action, stamp, uid))
             return {"ok": True, "status": status}
         target = _trim_breaks(body.get("target", ""), r["source"])
         if body.get("target_f"):
             body["target_f"] = _trim_breaks(body["target_f"], r["source"])
         target_f = body.get("target_f") or None
-        issues = _validate(p, r["source"], target, r["kind"], uid=r["uid"])
+        matches = glossary.matcher(p.conn, p.vocab()).find(r["source"])
+        issues = _validate(p, r["source"], target, r["kind"], matches=matches, uid=r["uid"])
         if markup.has_errors(issues) and not body.get("force"):
             return {"ok": False, "issues": issues}
         status = "reviewed" if body.get("approve") else ("translated" if r["status"] not in TRANSLATED else r["status"])
         if body.get("approve") is False and r["status"] == "reviewed":
             status = "translated"
         warns = [i for i in issues if i["level"] != "error"] or None
+        flags_json = json.dumps(warns, ensure_ascii=False) if warns else None
         with db.Tx(p.conn):
             if r["task_id"]:
                 raise ValueError(f"this string is part of open task {r['task_id']}; edit it there or release the task")
-            p.conn.execute("UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
-                           "attempts=0, risk=0 WHERE id=?", (target, target_f, status, json.dumps(warns, ensure_ascii=False) if warns else None,
-                                         body.get("note", r["note"]), stamp, uid))
+            p.conn.execute(
+                "UPDATE units SET target=?, target_f=?, status=?, origin='human', copied_from=NULL, flags=?, note=?, "
+                "updated_at=?, attempts=0, risk=0 WHERE id=?",
+                (target, target_f, status, flags_json, body.get("note", r["note"]), stamp, uid))
             p.conn.execute("INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)", (uid, target, "human", stamp))
             propagated = 0
             if body.get("propagate", True):
-                propagated = p.conn.execute(
-                    "UPDATE units SET target=?, target_f=?, status=CASE WHEN status='new' THEN 'translated' ELSE status END, "
-                    "origin='propagated', updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
-                    "AND (status='new' OR origin='propagated')",
-                    (target, target_f, stamp, r["source_hash"], uid)).rowcount
+                ctx = r["context_key"] or ""
+                copies = p.conn.execute(
+                    "SELECT id, uid, source, kind FROM units "
+                    "WHERE id != ? AND task_id IS NULL "
+                    "AND ((source_hash=? AND coalesce(context_key, '')=?) OR copied_from=?) "
+                    "AND (status='new' OR (status IN ('translated','checked') AND origin='propagated'))",
+                    (uid, r["source_hash"], ctx, uid)).fetchall()
+                has_uid_checks = bool(getattr(p.adapter, "free_line_breaks", None) or getattr(p.adapter, "stored_as", None))
+                updates = []
+                for c in copies:
+                    if c["kind"] == r["kind"] and not has_uid_checks:
+                        c_flags_json = flags_json
+                    else:
+                        c_issues = _validate(p, c["source"], target, c["kind"], matches=matches, uid=c["uid"])
+                        c_warns = [i for i in c_issues if i["level"] != "error"] or None
+                        c_flags_json = json.dumps(c_warns, ensure_ascii=False) if c_warns else None
+                    updates.append((target, target_f, uid, c_flags_json, stamp, c["id"]))
+                if updates:
+                    p.conn.executemany(
+                        "UPDATE units SET target=?, target_f=?, "
+                        "status=CASE WHEN status='new' THEN 'translated' ELSE status END, "
+                        "origin='propagated', copied_from=?, flags=?, updated_at=? WHERE id=?",
+                        updates)
+                    propagated = len(updates)
+            risk.rescore_with_copies(p.conn, [uid])
         return {"ok": True, "status": status, "issues": issues, "propagated": propagated}
 
 

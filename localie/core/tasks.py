@@ -321,7 +321,16 @@ def around_lines(entries: list) -> list[str]:
     return [f"#   (already translated) {sp + ': ' if sp else ''}{escape(src)} → {escape(tgt)}" for sp, src, tgt in entries]
 
 
-def _context_notes(project: Project, u, twins: int) -> list[str]:
+def _slot_label(ck: str) -> str:
+    if not ck:
+        return "other"
+    kind, _, slot = ck.partition(":")
+    if slot and slot != "-":
+        return f"{slot} ({kind})"
+    return kind
+
+
+def _context_notes(project: Project, u, twins: int, other_slots: list[tuple[str, int]] | None = None) -> list[str]:
     notes = []
     if u["speaker"]:
         notes.append(f"# {u['speaker']}:")
@@ -330,6 +339,9 @@ def _context_notes(project: Project, u, twins: int) -> list[str]:
         notes.append(f"#   ({label}: {escape(u['context'])[:300]})")
     if twins >= 3:
         notes.append(f"#   (this exact text is used {twins}× in the game)")
+    if other_slots and (u["context_key"] or ""):
+        parts = [f"{_slot_label(ck)} ×{cnt}" for ck, cnt in sorted(other_slots, key=lambda x: (-x[1], x[0]))[:6]]
+        notes.append(f"# also used as: {', '.join(parts)}")
     if project.settings.get("include_reference") and u["ref"]:
         notes.append(f"#   old machine translation (may be wrong): {escape(u['ref'])}")
     if u["target"] and "[source changed" in (u["note"] or ""):
@@ -360,7 +372,8 @@ def claim(project: Project, kind: str = "translate", unit_kind: str | None = Non
         # high, medium, then the rest; inside a band conversations stay together and in story order
         order = "CASE WHEN risk >= 70 THEN 0 WHEN risk >= 40 THEN 1 WHEN risk >= 1 THEN 2 ELSE 3 END, " + order
     with db.Tx(conn):
-        busy = {r[0] for r in conn.execute("SELECT DISTINCT source_hash FROM units WHERE task_id IS NOT NULL")}
+        busy = {(r[0], r[1] or "") for r in conn.execute(
+            "SELECT DISTINCT source_hash, coalesce(context_key, '') FROM units WHERE task_id IS NOT NULL")}
         params: list = [want_status]
         where = "status=? AND task_id IS NULL"
         if kind == "review":  # your own edits are never re-reviewed by an agent, approved or not
@@ -369,17 +382,19 @@ def claim(project: Project, kind: str = "translate", unit_kind: str | None = Non
                 where += " AND risk >= ?"
                 params.append(min_risk)
         if max_attempts is not None and kind == "translate":
-            where += " AND source_hash NOT IN (SELECT source_hash FROM units WHERE attempts >= ?)"
+            where += (" AND NOT EXISTS (SELECT 1 FROM units u2 WHERE u2.source_hash = units.source_hash "
+                      "AND coalesce(u2.context_key, '') = coalesce(units.context_key, '') AND u2.attempts >= ?)")
             params.append(max_attempts)
         if unit_kind:
             where += " AND kind=?"
             params.append(unit_kind)
         rows = conn.execute(f"SELECT * FROM units WHERE {where} ORDER BY {order} LIMIT ?",
                             (*params, max_units * 25)).fetchall()
-        picked, hashes, chars = [], set(), 0
+        picked, seen_keys, chars = [], set(), 0
         first_kind = None
         for r in rows:
-            if r["source_hash"] in busy or r["source_hash"] in hashes:
+            key = (r["source_hash"], r["context_key"] or "")
+            if key in busy or key in seen_keys:
                 continue
             lane = "dialog" if r["grp"] else r["kind"]
             if first_kind is None:
@@ -391,7 +406,7 @@ def claim(project: Project, kind: str = "translate", unit_kind: str | None = Non
                 if not r["grp"] or r["grp"] != picked[-1]["grp"] or len(picked) >= max_units * 1.5:
                     break
             picked.append(r)
-            hashes.add(r["source_hash"])
+            seen_keys.add(key)
             chars += size
         if not picked:
             return None
@@ -404,10 +419,18 @@ def claim(project: Project, kind: str = "translate", unit_kind: str | None = Non
                          [(task_id, i, r["id"]) for i, r in enumerate(picked, 1)])
         conn.execute("INSERT INTO tasks(id, kind, status, agent, filter, unit_count, path, created_at) VALUES (?,?,?,?,?,?,?,?)",
                      (task_id, kind, "open", agent, unit_kind or "", len(picked), str(folder), db.now()))
-    twins = {r[0]: r[1] for r in conn.execute(
-        f"SELECT source_hash, count(*) FROM units WHERE source_hash IN ({','.join('?' * len(hashes))}) GROUP BY source_hash",
-        list(hashes))}
-    _write_workspace(project, task_id, kind, picked, twins, commands)
+    hashes = list({h for h, _ in seen_keys})
+    by_hash_ctx: dict[str, dict[str, int]] = {}
+    for i in range(0, len(hashes), 500):
+        chunk = hashes[i:i + 500]
+        for h, ck, cnt in conn.execute(
+            f"SELECT source_hash, coalesce(context_key, ''), count(*) FROM units "
+            f"WHERE source_hash IN ({','.join('?' * len(chunk))}) AND status != 'obsolete' "
+            f"GROUP BY source_hash, coalesce(context_key, '')",
+            chunk,
+        ):
+            by_hash_ctx.setdefault(h, {})[ck] = cnt
+    _write_workspace(project, task_id, kind, picked, by_hash_ctx, commands)
     return task_info(project, task_id)
 
 
@@ -468,7 +491,11 @@ def _write_workspace(project: Project, task_id: str, kind: str, units: list, twi
             lines += block
             src_lines += block
         near = around.get(str(n), {})
-        notes = around_lines(near.get("before", [])) + _context_notes(project, u, twins.get(u["source_hash"], 1))
+        u_ck = u["context_key"] or ""
+        slot_counts = twins.get(u["source_hash"], {})
+        same_twins = slot_counts.get(u_ck, 1) if isinstance(slot_counts, dict) else slot_counts
+        other_slots = [(ck, cnt) for ck, cnt in slot_counts.items() if ck != u_ck] if isinstance(slot_counts, dict) else []
+        notes = around_lines(near.get("before", [])) + _context_notes(project, u, same_twins, other_slots)
         if kind == "review":
             notes.append(f"#   EN: {escape(u['source'])}")
             body = escape(u["target"] or "")
@@ -771,19 +798,36 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                 warns = report["warnings"].get(n, [])
                 flags = json.dumps(warns, ensure_ascii=False) if warns else None
                 review_origin = (f"review:{agent}" if line["changed"] else None) if task["kind"] == "review" else origin
+                clear_copy = task["kind"] == "translate" or line["changed"]
                 conn.execute(
-                    "UPDATE units SET target=?, target_f=?, status=?, origin=coalesce(?, origin), task_id=NULL, flags=?, "
+                    "UPDATE units SET target=?, target_f=?, status=?, origin=coalesce(?, origin), "
+                    "copied_from=CASE WHEN ? THEN NULL ELSE copied_from END, task_id=NULL, flags=?, "
                     "updated_at=? WHERE id=?",
-                    (line["text"], line.get("f"), new_status, review_origin, flags, stamp, uid))
-                if task["kind"] == "translate" or line["changed"]:
+                    (line["text"], line.get("f"), new_status, review_origin, int(clear_copy), flags, stamp, uid))
+                if clear_copy:
                     conn.execute("INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
                                  (uid, line["text"], review_origin or origin, stamp))
-                    conn.execute(
-                        "UPDATE units SET target=?, target_f=?, status='translated', origin='propagated', flags=?, updated_at=? "
-                        "WHERE source_hash=(SELECT source_hash FROM units WHERE id=?) AND id != ? AND task_id IS NULL "
-                        "AND status IN ('new'" + (",'translated'" if task["kind"] == "review" else "") + ") "
-                        "AND (status='new' OR origin='propagated')",
-                        (line["text"], line.get("f"), flags, stamp, uid, uid))
+                    u_row = conn.execute(
+                        "SELECT source_hash, coalesce(context_key, '') AS context_key FROM units WHERE id=?",
+                        (uid,)).fetchone()
+                    if task["kind"] == "review":
+                        conn.execute(
+                            "UPDATE units SET target=?, target_f=?, status='translated', origin='propagated', "
+                            "copied_from=?, flags=?, updated_at=? "
+                            "WHERE id != ? AND task_id IS NULL "
+                            "AND ((source_hash=? AND coalesce(context_key, '')=?) OR copied_from=?) "
+                            "AND (status='new' OR (status IN ('translated','checked') AND origin='propagated'))",
+                            (line["text"], line.get("f"), uid, flags, stamp, uid,
+                             u_row["source_hash"], u_row["context_key"], uid))
+                    else:
+                        conn.execute(
+                            "UPDATE units SET target=?, target_f=?, status='translated', origin='propagated', "
+                            "copied_from=?, flags=?, updated_at=? "
+                            "WHERE id != ? AND task_id IS NULL "
+                            "AND source_hash=? AND coalesce(context_key, '')=? "
+                            "AND (status='new' OR (status='translated' AND origin='propagated'))",
+                            (line["text"], line.get("f"), uid, flags, stamp, uid,
+                             u_row["source_hash"], u_row["context_key"]))
                 saved += 1
                 saved_ids.append(uid)
             risk.rescore_with_copies(conn, saved_ids)

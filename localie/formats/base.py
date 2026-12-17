@@ -125,6 +125,7 @@ STYLE_CLOSERS = {"</b>": "b", "</i>": "i", "</u>": "u", "</B>": "b", "</I>": "i"
                  "{/b}": "rb", "{/i}": "ri", "{/u}": "ru"}
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:/\\#@$-]+$")
+_KEY_SPLIT = re.compile(r"[._/\\:\-\s]+|(?<=[a-z])(?=[A-Z])")
 
 
 def informative_key(key: str) -> str:
@@ -133,9 +134,20 @@ def informative_key(key: str) -> str:
     k = key.split("#")[0]
     if not k or len(k) > 80 or re.fullmatch(r"[0-9a-fA-F-]{8,}|\d+|row\d+", k):
         return ""
-    words = [w for w in re.split(r"[._/\\:\-\s]+|(?<=[a-z])(?=[A-Z])", k) if w]
+    words = [w for w in _KEY_SPLIT.split(k) if w]
     english = sum(1 for w in words if re.fullmatch(r"[A-Za-z]{3,}", w) and w.lower() in _KEY_WORDS)
     return k if english >= 1 and _IDENTIFIER.match(k) else ""
+
+
+def informative_key_token(key: str) -> str:
+    """First informative English slot token from an identifier-like key, lowercased, or ''."""
+    inf = informative_key(key)
+    if not inf:
+        return ""
+    for w in _KEY_SPLIT.split(inf):
+        if re.fullmatch(r"[A-Za-z]{3,}", w) and w.lower() in _KEY_WORDS:
+            return w.lower()
+    return ""
 
 
 _KEY_WORDS = set("""menu option options setting settings audio video sound music volume graphics display control controls

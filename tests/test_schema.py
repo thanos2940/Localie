@@ -14,9 +14,47 @@ def test_a_new_database_is_at_the_current_version(tmp_path):
     conn = db.connect(tmp_path / "a.db")
     db.init(conn)
     assert db.schema_version(conn) == db.SCHEMA_VERSION
-    assert {"attempts", "context", "risk"} <= columns(conn, "units")
+    assert {"attempts", "context", "risk", "context_key", "copied_from"} <= columns(conn, "units")
     assert "sense" in columns(conn, "glossary")
     db.init(conn)                                    # opening again changes nothing
+    assert db.schema_version(conn) == db.SCHEMA_VERSION
+
+
+def test_v4_database_migrates_and_backfills_context_key(tmp_path):
+    conn = db.connect(tmp_path / "v4.db")
+    conn.executescript(db.SCHEMA)
+    for step in db.MIGRATIONS[:4]:
+        step(conn)
+    db.set_meta(conn, "schema_version", 4)
+    conn.execute(
+        "INSERT INTO units(uid, source, source_hash, kind, context) VALUES (?, ?, ?, ?, ?)",
+        ("1:menu.open", "Open", "h_open", "name", None),
+    )
+    conn.execute(
+        "INSERT INTO units(uid, source, source_hash, kind, context) VALUES (?, ?, ?, ?, ?)",
+        ("h0001", "Open", "h_open", "dialogue", None),
+    )
+    conn.execute(
+        "INSERT INTO units(uid, source, source_hash, kind, context) VALUES (?, ?, ?, ?, ?)",
+        ("h0002", "Open the heavy iron chest right now.", "h_long", "dialogue", "menu.open"),
+    )
+    assert "context_key" not in columns(conn, "units")
+    assert "copied_from" not in columns(conn, "units")
+
+    db.init(conn)
+    assert db.schema_version(conn) == db.SCHEMA_VERSION
+    assert {"context_key", "copied_from"} <= columns(conn, "units")
+    indexes = {r[1] for r in conn.execute("PRAGMA index_list(units)")}
+    assert {"ix_units_hash_ctx", "ix_units_copied_from"} <= indexes
+
+    rows = {r["uid"]: dict(r) for r in conn.execute("SELECT uid, context_key, copied_from FROM units")}
+    assert rows["1:menu.open"]["context_key"] == "name:menu"
+    assert rows["1:menu.open"]["copied_from"] is None
+    assert rows["h0001"]["context_key"] == "dialogue:-"
+    assert rows["h0002"]["context_key"] == ""
+
+    # Running migration again is idempotent
+    db.init(conn)
     assert db.schema_version(conn) == db.SCHEMA_VERSION
 
 

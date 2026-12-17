@@ -1,6 +1,7 @@
 """SQLite storage for one localization project (one game, one target language)."""
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -168,9 +169,48 @@ def _add_column(conn: sqlite3.Connection, table: str, column: str, definition: s
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+_TAG_RE = re.compile(r"<[^>]+>")
+_RID_RE = re.compile(r"^r\d+:")
+DEFAULT_SHORT_TWIN_WORDS = 4
+
+
+def compute_context_key(
+    source: str,
+    kind: str,
+    uid: str = "",
+    context: str | None = None,
+    max_words: int = DEFAULT_SHORT_TWIN_WORDS,
+) -> str:
+    """Context key for twin scoping: ``<kind>:<slot>`` for short strings, ``''`` for longer ones."""
+    if max_words <= 0:
+        return ""
+    words = _TAG_RE.sub(" ", source or "").split()
+    if len(words) > max_words:
+        return ""
+    from ..formats.base import informative_key_token
+
+    raw_uid = _RID_RE.sub("", uid or "")
+    slot = informative_key_token(raw_uid) or informative_key_token(context or "") or "-"
+    return f"{kind}:{slot}"
+
+
 def _risk(conn: sqlite3.Connection) -> None:
     _add_column(conn, "units", "risk", "INTEGER NOT NULL DEFAULT 0")   # 0-100: how likely the translation is wrong
     conn.execute("CREATE INDEX IF NOT EXISTS ix_units_risk ON units(status, risk)")
+
+
+def _context_key(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "units", "context_key", "TEXT NOT NULL DEFAULT ''")
+    _add_column(conn, "units", "copied_from", "INTEGER")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_hash_ctx ON units(source_hash, context_key)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_copied_from ON units(copied_from)")
+    updates = []
+    for r in conn.execute("SELECT id, uid, source, kind, context, context_key FROM units"):
+        ck = compute_context_key(r["source"], r["kind"], r["uid"], r["context"])
+        if ck != (r["context_key"] or ""):
+            updates.append((ck, r["id"]))
+    if updates:
+        conn.executemany("UPDATE units SET context_key=? WHERE id=?", updates)
 
 
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
@@ -181,6 +221,7 @@ MIGRATIONS = [
     lambda conn: _add_column(conn, "units", "context", "TEXT"),
     lambda conn: _add_column(conn, "glossary", "sense", "TEXT"),   # the sense in which an ambiguous word is this term
     _risk,
+    _context_key,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

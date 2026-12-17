@@ -183,14 +183,33 @@ def ensure(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda m:
 
 
 def rescore_with_copies(conn: sqlite3.Connection, ids: list[int]) -> None:
-    """Score these strings and the copies made from them for identical originals."""
+    """Score these strings and the copies made from them."""
     ids = list(dict.fromkeys(ids))
+    if not ids:
+        return
+    seen = set(ids)
     twins: list[int] = []
-    for i in range(0, len(ids), 500):
-        chunk = ids[i:i + 500]
-        twins += [r[0] for r in conn.execute(
-            "SELECT id FROM units WHERE origin='propagated' AND source_hash IN "
-            f"(SELECT source_hash FROM units WHERE id IN ({','.join('?' * len(chunk))}))", chunk)]
+    frontier = list(ids)
+    while frontier:
+        next_frontier: list[int] = []
+        for i in range(0, len(frontier), 500):
+            chunk = frontier[i:i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            for (cid,) in conn.execute(
+                f"SELECT DISTINCT c.id FROM units c JOIN units o ON o.id IN ({placeholders}) "
+                "WHERE c.id != o.id AND ("
+                "  c.copied_from = o.id "
+                "  OR (c.copied_from IS NULL AND c.origin = 'propagated' "
+                "      AND c.source_hash = o.source_hash "
+                "      AND coalesce(c.context_key, '') = coalesce(o.context_key, ''))"
+                ")",
+                chunk,
+            ):
+                if cid not in seen:
+                    seen.add(cid)
+                    twins.append(cid)
+                    next_frontier.append(cid)
+        frontier = next_frontier
     rescore(conn, ids=ids + twins)
 
 

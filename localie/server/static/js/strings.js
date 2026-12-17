@@ -163,7 +163,11 @@ export async function strings(params = {}) {
           h('button', { class: 'small', onclick: () => move(1) }, '↓'))),
       h('h3', {}, `Source (${i.source_lang})`),
       h('div', { class: 'text-block' }, rich(u.source)),
-      u.twins > 1 ? h('div', { class: 'small muted', style: { marginTop: '4px' } }, `Identical text appears ${u.twins}× in the game — saving updates the untranslated copies too.`) : null,
+      (u.twins > 1 || u.other_context_twins > 0) ? h('div', { class: 'small muted', style: { marginTop: '4px' } },
+        [
+          u.twins > 1 ? `Identical text appears ${u.twins}× in this context — saving updates those copies too.` : '',
+          u.other_context_twins > 0 ? `Also appears ${u.other_context_twins}× in other contexts (kept separate).` : '',
+        ].filter(Boolean).join(' ')) : null,
       u.ref ? h('details', {},
         h('summary', { class: 'small muted', style: { cursor: 'pointer', marginTop: '8px' } }, 'Reference translation'),
         h('div', { class: 'text-block small' }, rich(u.ref))) : null,

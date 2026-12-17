@@ -22,6 +22,7 @@ export async function settings() {
     review_units: h('input', { type: 'number', min: 10, value: s.review_units }),
     glossary_units: h('input', { type: 'number', min: 10, value: s.glossary_units }),
     tm_examples: h('input', { type: 'number', min: 0, value: s.tm_examples }),
+    short_twin_words: h('input', { type: 'number', min: 0, max: 20, value: s.short_twin_words ?? 4 }),
     include_reference: h('input', { type: 'checkbox', checked: s.include_reference }),
     stage_notes: h('input', { type: 'checkbox', checked: s.stage_notes }),
     claude_model: h('input', { value: s.claude_model || '', placeholder: 'e.g. opus, sonnet' }),
@@ -162,7 +163,8 @@ export async function settings() {
         field('Share to review (%)', h('div', { class: 'row' }, reviewRange, inputs.review_share),
           'The review agent reads this share of the translations, the riskiest first. 100 reviews everything.'),
         field('Terms per glossary batch', inputs.glossary_units),
-        field('Similar translated lines shown per batch', inputs.tm_examples, 'Translation memory: keeps wording consistent with earlier batches.')),
+        field('Similar translated lines shown per batch', inputs.tm_examples, 'Translation memory: keeps wording consistent with earlier batches.'),
+        field('Context-scoped short twins (max words)', inputs.short_twin_words, 'Strings up to this many words only share translations within the same kind/slot (default 4; lower to 2 if queue grows too much; 0 = off).')),
       h('label', { class: 'check' }, inputs.include_reference, 'Show the reference (old) translation to agents as a hint'),
       h('label', { class: 'check' }, inputs.stage_notes, 'Include the game’s stage notes for dialogue lines (better tone, ~25% more tokens)')),
 

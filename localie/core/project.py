@@ -33,6 +33,7 @@ DEFAULT_SETTINGS = {
     "include_reference": False,  # show the old machine translation to agents as a hint
     "stage_notes": True,         # include the game's stage directions for dialogue lines (more tokens, better tone)
     "tm_examples": 18,           # similar already-translated lines shown in each brief
+    "short_twin_words": 4,       # strings up to this many words only deduplicate within the same kind/slot (0 = off)
     "build_fallback": "reference",  # untranslated strings in a build: reference | source
     "game_dir": "",              # the game's install folder; its files are read and written in place
     "game_source_file": "",      # override: the game's localization file (default: from the game folder)
@@ -109,6 +110,11 @@ def text_hash(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
 
+def context_key(source: str, kind: str, uid: str = "", context: str | None = None,
+                max_words: int = db.DEFAULT_SHORT_TWIN_WORDS) -> str:
+    return db.compute_context_key(source, kind, uid, context, max_words=max_words)
+
+
 class Project:
     def __init__(self, folder: Path):
         self.folder = Path(folder)
@@ -154,6 +160,7 @@ class Project:
         self.config_path.write_text(json.dumps(self.config, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def update_settings(self, changes: dict) -> dict:
+        old_short_words = self.settings.get("short_twin_words", db.DEFAULT_SHORT_TWIN_WORDS)
         for k, v in changes.items():
             if k not in DEFAULT_SETTINGS:
                 continue
@@ -166,7 +173,25 @@ class Project:
                 v = str(v)
             self.settings[k] = v
         self.save_config()
+        if (self.settings.get("short_twin_words", db.DEFAULT_SHORT_TWIN_WORDS) != old_short_words
+                and (self.folder / "localie.db").is_file()):
+            self.refresh_context_keys()
+            _STATS.pop(str(self.folder), None)
         return self.settings
+
+    def refresh_context_keys(self) -> int:
+        """Recompute units.context_key for all rows using the current short_twin_words setting."""
+        max_words = self.settings.get("short_twin_words", db.DEFAULT_SHORT_TWIN_WORDS)
+        conn = self.conn
+        updates = []
+        for r in conn.execute("SELECT id, uid, source, kind, context, context_key FROM units"):
+            ck = context_key(r["source"], r["kind"], r["uid"], r["context"], max_words=max_words)
+            if ck != (r["context_key"] or ""):
+                updates.append((ck, r["id"]))
+        if updates:
+            with db.Tx(conn):
+                conn.executemany("UPDATE units SET context_key=? WHERE id=?", updates)
+        return len(updates)
 
     def path(self, *parts: str) -> Path:
         return self.folder.joinpath(*parts)
@@ -271,10 +296,12 @@ class Project:
         entries = list(latest.values())
         progress(f"Syncing {len(entries):,} strings…")
         conn = self.conn
-        existing = {r["uid"]: r for r in conn.execute("SELECT id, uid, version, source_hash, status, kind, grp FROM units")}
+        max_words = self.settings.get("short_twin_words", db.DEFAULT_SHORT_TWIN_WORDS)
+        existing = {r["uid"]: r for r in conn.execute(
+            "SELECT id, uid, version, source_hash, status, kind, grp, context, context_key FROM units")}
         seen = set()
         stamp = db.now()
-        inserts, changes, versions, reclass, extras = [], [], [], [], []
+        inserts, changes, versions, reclass, extras, ck_updates = [], [], [], [], [], []
         for e in entries:
             seen.add(e.uid)
             h = text_hash(e.text)
@@ -282,12 +309,15 @@ class Project:
             # generic projects: the reader already judged the kind and knows context, group and speaker
             kind = getattr(e, "kind", "") or self.adapter.classify(e.text)
             status = "skip" if kind in SKIP_KINDS else "new"
+            note = (e.note or None) if hasattr(e, "note") else (row["context"] if row is not None else None)
             if hasattr(e, "note"):
                 extras.append((e.note or None, e.group or None, e.order, e.speaker or None, e.uid))
             if row is None:
-                inserts.append((e.uid, e.version, e.text, h, kind, status, stamp))
+                ck = context_key(e.text, kind, e.uid, note, max_words=max_words)
+                inserts.append((e.uid, e.version, e.text, h, kind, status, ck, stamp))
             elif row["source_hash"] != h:
-                changes.append((e.version, e.text, h, kind, status, stamp[:10], stamp, row["id"]))
+                ck = context_key(e.text, kind, e.uid, note, max_words=max_words)
+                changes.append((e.version, e.text, h, kind, status, ck, stamp[:10], stamp, row["id"]))
             else:
                 if row["version"] != e.version:
                     versions.append((e.version, row["id"]))
@@ -295,23 +325,32 @@ class Project:
                 # Lines placed in a conversation keep the kind the conversation gave them (unless they are
                 # developer text) — the game's own data knows better than text heuristics.
                 if row["kind"] != kind and row["status"] in ("new", "skip") and (not row["grp"] or kind in SKIP_KINDS):
-                    reclass.append((kind, status, row["id"]))
+                    ck = context_key(e.text, kind, e.uid, note, max_words=max_words)
+                    reclass.append((kind, status, ck, row["id"]))
+                else:
+                    ck = context_key(e.text, row["kind"], e.uid, note, max_words=max_words)
+                    if ck != (row["context_key"] or ""):
+                        ck_updates.append((ck, row["id"]))
         gone = [r["id"] for uid, r in existing.items() if uid not in seen and r["status"] != "obsolete"]
         bulk = len(inserts) > 5000
         with db.Tx(conn):
             if bulk:  # indexing row by row is slow; rebuild the search index once instead
                 conn.execute("DROP TRIGGER IF EXISTS units_ai")
             conn.executemany(
-                "INSERT INTO units(uid, version, source, source_hash, kind, status, updated_at) VALUES (?,?,?,?,?,?,?)",
+                "INSERT INTO units(uid, version, source, source_hash, kind, status, context_key, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
                 inserts)
             if bulk:
                 progress("Building the search index…")
                 conn.execute("INSERT INTO units_fts(units_fts) VALUES ('rebuild')")
             conn.executemany(
-                "UPDATE units SET version=?, source=?, source_hash=?, kind=?, status=?, task_id=NULL, "
+                "UPDATE units SET version=?, source=?, source_hash=?, kind=?, status=?, context_key=?, "
+                "copied_from=NULL, task_id=NULL, "
                 "note=trim(coalesce(note,'') || ' [source changed ' || ? || ']'), updated_at=? WHERE id=?", changes)
             conn.executemany("UPDATE units SET version=? WHERE id=?", versions)
-            conn.executemany("UPDATE units SET kind=?, status=? WHERE id=? AND task_id IS NULL", reclass)
+            conn.executemany("UPDATE units SET kind=?, status=?, context_key=? WHERE id=? AND task_id IS NULL", reclass)
+            if ck_updates:
+                conn.executemany("UPDATE units SET context_key=? WHERE id=?", ck_updates)
             conn.executemany("UPDATE units SET status='obsolete' WHERE id=?", [(i,) for i in gone])
             if extras:
                 conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=? WHERE uid=?", extras)
@@ -386,7 +425,8 @@ class Project:
             "SELECT sum(length(source) - length(replace(source, ' ', '')) + 1) FROM units "
             "WHERE status NOT IN ('skip','obsolete')").fetchone()[0] or 0
         unique_left = conn.execute(
-            "SELECT count(DISTINCT source_hash) FROM units WHERE status IN ('new','claimed')").fetchone()[0]
+            "SELECT count(*) FROM (SELECT DISTINCT source_hash, coalesce(context_key, '') "
+            "FROM units WHERE status IN ('new','claimed'))").fetchone()[0]
         gloss = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
         tasks = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
         flagged = conn.execute("SELECT count(*) FROM units WHERE flags IS NOT NULL AND flags != '[]'").fetchone()[0]

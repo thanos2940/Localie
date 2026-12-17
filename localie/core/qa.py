@@ -32,15 +32,16 @@ RETRANSLATE = ("shifted", "markup", "script", "newlines", "untranslated", "empty
 
 def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> dict:
     conn = project.conn
-    rows = conn.execute("SELECT id, uid, source, source_hash, target, target_f, kind FROM units "
-                        "WHERE status IN ('translated','checked','reviewed') AND target IS NOT NULL").fetchall()
+    rows = conn.execute(
+        "SELECT id, uid, source, source_hash, coalesce(context_key, '') AS context_key, target, target_f, kind "
+        "FROM units WHERE status IN ('translated','checked','reviewed') AND target IS NOT NULL").fetchall()
     progress(f"Checking {len(rows):,} translated strings…")
     vocab = project.vocab()
     m = glossary.matcher(conn, vocab)
     keep = {r["term"] for r in glossary.usable_rows(conn) if r["keep_original"]}
-    by_hash: dict[str, set] = defaultdict(set)
+    by_key: dict[tuple[str, str], set] = defaultdict(set)
     for r in rows:
-        by_hash[r["source_hash"]].add(langs.fold(r["target"].strip()))
+        by_key[(r["source_hash"], r["context_key"])].add(langs.fold(r["target"].strip()))
     free = getattr(project.adapter, "free_line_breaks", None)
     flags: dict[int, list] = {}
     for i, r in enumerate(rows):
@@ -54,9 +55,10 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
             issues.append(markup.issue(markup.WARNING, "kept", "left unchanged — check that it should stay in the original language"))
         if r["target"].strip() != r["source"].strip():  # a line kept as it is has no renderings to check
             issues += glossary.check_terms(r["target"], m.find(r["source"]), project.lang)
-        if len(by_hash[r["source_hash"]]) > 1:
+        key = (r["source_hash"], r["context_key"])
+        if len(by_key[key]) > 1:
             issues.append(markup.issue(markup.WARNING, "inconsistent",
-                                       f"this text has {len(by_hash[r['source_hash']])} different translations"))
+                                       f"this text has {len(by_key[key])} different translations"))
         flags[r["id"]] = issues
     stored_as = getattr(project.adapter, "stored_as", None)
     if stored_as:
@@ -99,15 +101,21 @@ def alignment(project: Project, flags: dict[int, list], progress: Callable[[str]
         for i, issue in align.check_lines(project, lines, model).items():
             found.setdefault(rows[i]["id"], issue)
     if found:  # copies made for identical originals carry the same mistake
-        ids = list(found)
-        for i in range(0, len(ids), 500):
-            chunk = ids[i:i + 500]
-            for r in conn.execute(
-                    f"SELECT c.id, o.id AS orig FROM units o JOIN units c ON c.source_hash = o.source_hash "
-                    f"AND c.target = o.target AND c.id != o.id AND c.origin = 'propagated' "
-                    f"WHERE o.id IN ({','.join('?' * len(chunk))})", chunk):
-                if r["id"] in flags and r["id"] not in found:
-                    found[r["id"]] = found[r["orig"]]
+        frontier = list(found)
+        while frontier:
+            next_frontier: list[int] = []
+            for i in range(0, len(frontier), 500):
+                chunk = frontier[i:i + 500]
+                placeholders = ",".join("?" * len(chunk))
+                for r in conn.execute(
+                        f"SELECT c.id, o.id AS orig FROM units o JOIN units c ON c.id != o.id AND c.origin = 'propagated' "
+                        f"AND (c.copied_from = o.id OR (c.copied_from IS NULL AND c.source_hash = o.source_hash "
+                        f"AND coalesce(c.context_key, '') = coalesce(o.context_key, '') AND c.target = o.target)) "
+                        f"WHERE o.id IN ({placeholders})", chunk):
+                    if r["id"] in flags and r["id"] not in found:
+                        found[r["id"]] = found[r["orig"]]
+                        next_frontier.append(r["id"])
+            frontier = next_frontier
     return found
 
 
@@ -143,8 +151,8 @@ def requeue(conn, ids: list[int]) -> int:
     stamp = db.now()
     conn.executemany("INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
                      [(r["id"], r["target"], r["origin"], stamp) for r in rows])
-    conn.executemany("UPDATE units SET status='new', target=NULL, target_f=NULL, origin=NULL, flags=NULL, "
-                     "attempts=0, risk=0, updated_at=? WHERE id=?", [(stamp, r["id"]) for r in rows])
+    conn.executemany("UPDATE units SET status='new', target=NULL, target_f=NULL, origin=NULL, copied_from=NULL, "
+                     "flags=NULL, attempts=0, risk=0, updated_at=? WHERE id=?", [(stamp, r["id"]) for r in rows])
     return len(rows)
 
 
