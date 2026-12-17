@@ -10,12 +10,12 @@ import re
 from collections import defaultdict
 
 from . import db
+from .langs import is_prose
 from .project import SKIP_KINDS, Project
 
 MIN_SHOWN = 5             # smaller sections are not listed (they are not worth a decision)
 MAX_LISTED = 400
 SUGGEST_MIN = 30          # a section must be this large before Localie switches it off by itself
-_SENTENCE_END = re.compile(r"[.!?…:;»”\"')\]]$")
 # names of things a player sees: such a section is never switched off automatically
 _SHOWN_NAME = re.compile(r"UMG|WBP|W_|UI|HUD|GUI|Menu|Widget|Subtitle|Dialog|Quest|Item|Note|Story|Credit|Tutorial|"
                          r"Objective|Hint|Cutscene|Message|Mail|Letter|Journal|Achievement", re.I)
@@ -24,12 +24,6 @@ _SHOWN_LABEL = re.compile(
     r"Graphics|Subtitles|Language|Quit|Exit|Resume|Pause|Main Menu|Credits)$",
     re.I,
 )
-
-
-def _is_sentence(text: str) -> bool:
-    t = (text or "").strip()
-    words = t.split()
-    return len(words) >= 4 or (len(words) >= 2 and bool(_SENTENCE_END.search(t)))
 
 
 def _section_of(row) -> str:
@@ -68,7 +62,7 @@ def listing(project: Project) -> list[dict]:
     for section, rows in by.items():
         if len(rows) < MIN_SHOWN:
             continue
-        sentences = sum(1 for r in rows if _is_sentence(r["source"]))
+        sentences = sum(1 for r in rows if is_prose(r["source"]))
         skipped = sum(1 for r in rows if r["status"] == "skip")
         title = _title(project, section)
         rid = section[5:] if section.startswith("file:") else section.split(":", 1)[0]

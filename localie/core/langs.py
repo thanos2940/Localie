@@ -111,3 +111,60 @@ def mixed_script_words(text: str, lang: Language) -> list[str]:
 
 def has_target_script(text: str, lang: Language) -> bool:
     return bool(lang.script and lang.script.search(text))
+
+
+_SPACELESS_CHAR = re.compile(
+    r"[\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff\uff66-\uff9f"
+    r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    r"\u0e01-\u0e3a\u0e40-\u0e4e"
+    r"\u0e81-\u0edf"
+    r"\u1780-\u17d3"
+    r"\u1000-\u103f]"
+)
+_SPACELESS_STRONG_MARK = re.compile(r"[。！？…「」『』။។!?]")
+_SPACELESS_CLAUSE_MARK = re.compile(r"[；、，]")
+_SPACELESS_END_MARK = re.compile(r"[；：;:.\u104a]$")
+_SENTENCE_END = re.compile(r"[.!?…:;,»”\"')\]。！？；：」』]$")
+_OPEN_TRIM = "\"'([{¡¿«“‘"
+_CLOSE_TRIM = "\"')]}»”’"
+_SPOKEN_END = re.compile(r"[!?…]+$|\.+$")
+_NATURAL_WORD = re.compile(r"^[^\W\d_]+(?:['’-][^\W\d_]+)*$")
+
+
+def _is_natural_spoken_word(token: str) -> bool:
+    core = token.lstrip(_OPEN_TRIM).rstrip(_CLOSE_TRIM)
+    m = _SPOKEN_END.search(core)
+    if not m:
+        return False
+    stem = core[:m.start()]
+    if not stem or not _NATURAL_WORD.match(stem):
+        return False
+    if sum(1 for c in stem if unicodedata.category(c).startswith("L")) < 2:
+        return False
+    if stem.isupper() and stem != stem.lower():
+        return False
+    parts = re.split(r"['’-]", stem)
+    if any(p[1:] != p[1:].lower() for p in parts if len(p) > 1):
+        return False
+    return True
+
+
+def is_prose(text: str) -> bool:
+    """A sentence or a spoken line in any script, not a UI label, constant, or code identifier."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    spaceless = len(_SPACELESS_CHAR.findall(t))
+    if spaceless:
+        if (
+            spaceless >= 10
+            or (spaceless >= 1 and _SPACELESS_STRONG_MARK.search(t))
+            or (spaceless >= 4 and _SPACELESS_CLAUSE_MARK.search(t))
+            or (spaceless >= 2 and _SPACELESS_END_MARK.search(t))
+        ):
+            return True
+    words = t.split()
+    if len(words) >= 4 or (len(words) >= 2 and bool(_SENTENCE_END.search(t))):
+        return True
+    return len(words) == 1 and _is_natural_spoken_word(words[0])
+
