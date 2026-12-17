@@ -25,6 +25,7 @@ DEFAULT_SETTINGS = {
     "batch_units": 300,          # max strings per translation batch (bigger = less fixed overhead per string)
     "batch_chars": 20000,        # max source characters per batch
     "review_units": 300,
+    "review_chars": 50000,       # max source+target characters per review batch
     "review_share": 20,          # the review phase takes this percent of the translations, riskiest first (100 = all)
     "keep_work_days": 30,        # finished batch folders older than this are packed into a monthly zip
     "keep_history": 3,           # earlier model translations kept per string (your own edits are always kept)
