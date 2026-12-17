@@ -47,13 +47,14 @@ def build(project: Project, fallback: str | None = None, verify_lslib: bool = Tr
     mismatches = sum(1 for uid, t in texts.items() if back.get(uid) != t)
     report.update(counts=counts, path=str(out), size=out.stat().st_size, verified=mismatches == 0,
                   mismatches=mismatches, fallback=fallback, at=db.now())
-    if verify_lslib:
+    verify = getattr(project.adapter, "verify_build", None)
+    if verify_lslib and callable(verify):
         try:
-            from ..adapters.bg3 import lslib
-            if project.config["game"] == "bg3" and lslib.available():
-                report["lslib_files"] = len(lslib.list_package(out))
-        except Exception as exc:  # LSLib is a cross-check only
-            report["lslib_error"] = str(exc)[:300]
+            extra = verify(out)
+            if isinstance(extra, dict):
+                report.update(extra)
+        except Exception as exc:  # external verification is a cross-check only
+            report["verify_error"] = str(exc)[:300]
     return report
 
 
@@ -70,10 +71,9 @@ def list_builds(project: Project) -> list[dict]:
 
 def install(project: Project, built: str, game_dir: str) -> dict:
     """Copy a built file into the game, keeping a one-time backup of the original."""
-    if project.config.get("game") == "generic":   # many files, each with its own way back: export them
-        from . import gamefiles
-        project.update_settings({"game_dir": game_dir})
-        return gamefiles.export_to_game(project, reason="install")
+    hook = getattr(project.adapter, "install", None)
+    if callable(hook):
+        return hook(project, built, game_dir)
     built_path = Path(built)
     if not built_path.is_file():
         raise FileNotFoundError(built)
@@ -90,9 +90,9 @@ def install(project: Project, built: str, game_dir: str) -> dict:
 
 
 def restore(project: Project, game_dir: str, name: str) -> dict:
-    if project.config.get("game") == "generic":
-        from . import gamefiles
-        return gamefiles.restore_original(project)
+    hook = getattr(project.adapter, "restore", None)
+    if callable(hook):
+        return hook(project, game_dir, name)
     dest = project.adapter.install_target(Path(game_dir), name)
     backup = dest.with_name(dest.name + ".localie-original")
     if not backup.is_file():

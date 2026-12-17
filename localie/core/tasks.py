@@ -34,18 +34,15 @@ KIND_LABEL = {
     "dialogue": "Dialogue", "narration": "Narration", "book": "Books, letters & notes",
 }
 KIND_NOTES = {
-    "name": "Item, spell, location and UI names. Short, idiomatic, consistent with the glossary. "
-            "Capitalise like a title only where the target language does so; no final full stop.",
-    "rules": "Game-mechanics text. Precise and consistent wording; every <LSTag> term is a game "
-             "keyword — translate the words inside the tag using the glossary, declined to fit the sentence. "
-             "[1], [2] are numbers/values filled in by the game: keep them exactly.",
-    "description": "Item lore, journal and codex text. Written register, consistent tense.",
-    "dialogue": "Spoken lines. Natural spoken language for the speaker's personality; keep the "
-                "address form (singular/plural, familiar/formal) consistent between the same characters.",
-    "narration": "The narrator (the Dungeon Master voice) speaking to the player in the second person, "
-                 "wrapped in *asterisks*. Keep the asterisks and the narrator's literary tone.",
-    "book": "Whole in-game texts (books, letters, notes). Keep <br> line breaks where they are; keep the "
-            "author's voice and the document's register.",
+    "name": "Names and labels: items, places, characters, buttons, menu entries, short UI texts. Short, consistent "
+            "with the glossary; follow the target language's conventions for menus and buttons; no final full stop.",
+    "rules": "Game-mechanics text (skills, effects, battle or system messages). Precise, consistent wording; keep "
+             "every placeholder exactly.",
+    "description": "Descriptions, tooltips, journal, quest and lore text. Written register, consistent tense.",
+    "dialogue": "Spoken lines and player choices. Natural spoken language for the speaker; keep the address form "
+                "(familiar/polite, singular/plural) consistent between the same characters.",
+    "narration": "Narration addressed to the player. Keep the narrator's literary tone and any surrounding symbols.",
+    "book": "Long texts (books, letters, notes, help pages). Keep line breaks where they are and the document's register.",
 }
 LINE = re.compile(r"^(\d+)(\.f)?\|[ \t]?(.*)$")
 
@@ -210,10 +207,10 @@ def _brief(project: Project, task_id: str, kind: str, units: list, matches: list
                    f"the listed lines, then `{py} submit {task_id}`. Then `{py} next` for the next batch.\n")
     else:
         out.append("5. When every line is done, reply DONE. Do not run commands or create other files.\n")
-    bg3 = project.config.get("game") == "bg3"
-    markup_rule = ("Keep markup exactly: `<LSTag …>` … `</LSTag>` (translate only the words between them and decline "
-                   "them to fit the sentence), `<i>` `</i>` `<b>` `</b>` `<br>` and `[1]`-style placeholders."
-                   if bg3 else getattr(project.adapter, "MARKUP_HELP", "Keep every tag and placeholder exactly as written."))
+    extras = getattr(project.adapter, "PROMPT_EXTRAS", None) or {}
+    markup_rule = extras.get("brief_markup") or getattr(
+        project.adapter, "MARKUP_HELP", "Keep every tag and placeholder exactly as written."
+    )
     out.append("### Format rules for the work file\n")
     out.append("- One string per `N|` line; keep every number exactly once and do not merge or split lines.\n"
                f"- {markup_rule}\n"
@@ -221,9 +218,7 @@ def _brief(project: Project, task_id: str, kind: str, units: list, matches: list
                "- Lines starting with `#` are notes and are ignored.\n"
                "- `N| =` keeps the original text unchanged — only for strings that must stay as they are "
                "(symbols, codes, a name deliberately kept in Latin letters).\n"
-               + (f"- When a line must change for a **female player character** (adjectives/participles about the "
-                  f"player), first try a wording that works for any gender. If impossible, write the masculine form "
-                  f"on `N|` and add the feminine form on a line `N.f| …` directly below it.\n" if bg3 else ""))
+               + extras.get("brief_format_extra", ""))
     guide = project.read_text("context_guide.md").strip()
     out.append("## Game context\n")
     out.append((guide or "_No context guide yet._") + "\n")
@@ -326,7 +321,7 @@ def _context_notes(project: Project, u, twins: int) -> list[str]:
     if u["speaker"]:
         notes.append(f"# {u['speaker']}:")
     if u["context"]:
-        label = "stage note" if project.config.get("game") == "bg3" else "context"
+        label = getattr(project.adapter, "NOTE_LABEL", "context")
         notes.append(f"#   ({label}: {escape(u['context'])[:300]})")
     if twins >= 3:
         notes.append(f"#   (this exact text is used {twins}× in the game)")
@@ -433,7 +428,7 @@ def _write_workspace(project: Project, task_id: str, kind: str, units: list, twi
         "speakers": [u["speaker"] for u in units],
         "groups": [u["grp"] for u in units],
         "notes": [u["context"] for u in units] if project.settings.get("stage_notes", True) else [],
-        "note_label": "stage note" if project.config.get("game") == "bg3" else "context (id, comment or column from the game's file)",
+        "note_label": getattr(project.adapter, "PROMPT_NOTE_LABEL", None) or getattr(project.adapter, "NOTE_LABEL", "context"),
         "dialogs": _dialog_info(project, units),
         "group_label": group_label(project),
         "group_titles": {g: group_title(project, g) for g in {u["grp"] for u in units if u["grp"]}},
@@ -539,7 +534,7 @@ def claim_glossary(project: Project, agent: str = "manual", max_units: int | Non
              "- `N| -` rejects a candidate that is not a real term (an ordinary capitalised word or phrase).\n",
              "Use the example sentences under each term to understand what it is. "
              "Translate meaning for descriptive names (e.g. places like 'Emerald Grove'), transliterate personal "
-             "names, and use established terminology for D&D/game mechanics.",
+             f"names, and use established terminology for {(getattr(project.adapter, 'PROMPT_EXTRAS', None) or {}).get('glossary_mechanics', 'game mechanics')}.",
              ]
     if commands:
         py = r".venv\Scripts\python.exe -m localie"
