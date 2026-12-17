@@ -909,11 +909,7 @@ def runner_action(slug: str, action: str, body: dict = Body(default={})):
     if action == "stop-now":
         return r.stop(now=True)
     if action == "resume-now":  # forget quota pauses and try again immediately
-        with r.lock:
-            r.pauses.clear()
-        r._save()
-        r.log("Pauses cleared by you; trying again now.", "warn")
-        return r.info()
+        return r.resume_now()
     raise HTTPException(404)
 
 

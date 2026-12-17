@@ -310,3 +310,33 @@ def test_parse_reply_and_apply(tmp_path):
     tasks.apply_lines(tmp_path, "translate", updates)
     assert (tmp_path / tasks.WORK).read_text(encoding="utf-8") == \
         "# head\n1| Πρώτο\n\n# note\n2| Δεύτερο\\nμε αλλαγή\n2.f| Δεύτερη\n3| Three\n"
+
+
+def test_resume_now_wakes_sleeping_lane(project):
+    import threading
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.pauses["fake-1"] = time.time() + 3600
+    r.recovering["fake-1"] = None
+    started = threading.Event()
+
+    def _sleeper() -> None:
+        started.set()
+        r._sleep(60)
+
+    t = threading.Thread(target=_sleeper, daemon=True)
+    t.start()
+    assert started.wait(timeout=1.0)
+    time.sleep(0.05)
+
+    t0 = time.monotonic()
+    info = r.resume_now()
+    t.join(timeout=1.0)
+    elapsed = time.monotonic() - t0
+
+    assert not t.is_alive(), "sleeping lane did not wake within 1 second"
+    assert elapsed < 1.0
+    assert r.pauses == {}
+    assert info["pauses"] == {}
+    assert any("Pauses cleared by you" in e["text"] for e in r.log_lines)
+

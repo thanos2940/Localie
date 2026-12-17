@@ -211,3 +211,36 @@ def test_sse_events_stream(tmp_path: Path, monkeypatch):
         assert "active_runners" in payload
     finally:
         runner.drop(slug)
+
+
+def test_runner_resume_now_wakes_sleeping_lane(tmp_path: Path, monkeypatch):
+    import threading
+    import time
+
+    slug, folder, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Resume Game")
+    try:
+        r = runner.get(folder)
+        r.pauses["gemini-3.8-flash-low"] = time.time() + 3600
+        started = threading.Event()
+
+        def _sleeper() -> None:
+            started.set()
+            r._sleep(60)
+
+        t = threading.Thread(target=_sleeper, daemon=True)
+        t.start()
+        assert started.wait(timeout=1.0)
+        time.sleep(0.05)
+
+        t0 = time.monotonic()
+        status, body = _call("POST", f"/api/p/{slug}/runner/resume-now", headers=AUTH)
+        t.join(timeout=1.0)
+        elapsed = time.monotonic() - t0
+
+        assert status == 200
+        assert json.loads(body)["pauses"] == {}
+        assert not t.is_alive(), "resume-now did not wake sleeping lane within 1 second"
+        assert elapsed < 1.0
+    finally:
+        runner.drop(slug)
+
