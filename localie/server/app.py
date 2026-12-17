@@ -371,6 +371,7 @@ def project_info(slug: str):
             "qa": qa_last,
             "kinds": tasks.KIND_ORDER,
             "kind_labels": tasks.KIND_LABEL,
+            "protected_pattern": p.adapter.PROTECTED.pattern,
             "default_models": {"antigravity": DEFAULT_SETTINGS["antigravity_model"]},
             "legacy_model": legacy_model,
             "runner": {"running": r.running(), "status": r.status, "message": r.message},
@@ -575,7 +576,7 @@ def unit_detail(slug: str, uid: int):
         hist = p.conn.execute("SELECT target, origin, at FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
                               (uid,)).fetchall()
         twins = p.conn.execute("SELECT count(*) FROM units WHERE source_hash=?", (r["source_hash"],)).fetchone()[0]
-        similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid] if r["kind"] != "name" else []
+        similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid]
         issues = _validate(p, r["source"], r["target"], r["kind"], m, uid=r["uid"]) if r["target"] else []
         conversation = None
         if r["grp"]:
@@ -587,6 +588,44 @@ def unit_detail(slug: str, uid: int):
                             "lines": sorted((dict(x) for x in around), key=lambda x: (x["ord"] or 0, x["id"]))}
         return {**_row(r), "glossary": m, "history": [dict(h) for h in hist], "twins": twins,
                 "similar": similar, "issues": issues, "conversation": conversation}
+
+
+@app.get("/api/p/{slug}/concordance")
+def concordance(slug: str, q: str = "", limit: int = 20):
+    """Read-only translation memory concordance search backed by units_fts (max 20 results)."""
+    query_text = (q or "").strip()
+    cap = max(1, min(int(limit or 20), 20))
+    if not query_text:
+        return {"query": "", "results": []}
+    tokens = [t for t in re.findall(r"[^\W_]+", query_text) if t][:10]
+    with opened(slug) as p:
+        rows = []
+        if tokens:
+            fts_query = " ".join(f'"{t}"*' for t in tokens)
+            try:
+                rows = p.conn.execute(
+                    "SELECT u.id, u.uid, u.source, u.target, u.status, u.kind "
+                    "FROM units_fts f JOIN units u ON u.id = f.rowid "
+                    "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') "
+                    "AND u.target IS NOT NULL AND u.target != '' "
+                    "ORDER BY f.rank, CASE u.status WHEN 'reviewed' THEN 0 WHEN 'checked' THEN 1 ELSE 2 END, u.id "
+                    "LIMIT ?",
+                    (fts_query, cap),
+                ).fetchall()
+            except Exception:
+                rows = []
+        if not rows:
+            like_src = f"%{query_text}%"
+            like_tgt = f"%{langs.fold(query_text)}%"
+            rows = p.conn.execute(
+                "SELECT id, uid, source, target, status, kind FROM units "
+                "WHERE status IN ('translated','checked','reviewed') AND target IS NOT NULL AND target != '' "
+                "AND (source LIKE ? OR fold(target) LIKE ?) "
+                "ORDER BY CASE status WHEN 'reviewed' THEN 0 WHEN 'checked' THEN 1 ELSE 2 END, id "
+                "LIMIT ?",
+                (like_src, like_tgt, cap),
+            ).fetchall()
+        return {"query": query_text, "results": [dict(r) for r in rows]}
 
 
 def _trim_breaks(text: str, source: str) -> str:

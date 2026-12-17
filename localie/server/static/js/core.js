@@ -93,15 +93,82 @@ export async function runJob(jobId, statusEl) {
   }
 }
 
-const TOKEN = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]/g;
-export function rich(text) {
+const FALLBACK_TOKEN_PATTERN =
+  '<LSTag\\b[^>]*>|<\\/LSTag>|<\\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\\s*\\/?>|\\[\\d+\\]'
+  + '|\\[[A-Za-z][A-Za-z0-9]*_[\\w-]+\\]'
+  + '|\\[(?:\\d+_)?[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\\]';
+
+let _cachedPatternStr = null;
+let _cachedPatternRe = null;
+
+export function getTokenRegex() {
+  const pat = state.info?.protected_pattern || FALLBACK_TOKEN_PATTERN;
+  if (pat !== _cachedPatternStr || !_cachedPatternRe) {
+    try {
+      _cachedPatternRe = new RegExp(pat, 'g');
+      _cachedPatternStr = pat;
+    } catch {
+      _cachedPatternRe = new RegExp(FALLBACK_TOKEN_PATTERN, 'g');
+      _cachedPatternStr = FALLBACK_TOKEN_PATTERN;
+    }
+  }
+  return new RegExp(_cachedPatternRe.source, 'g');
+}
+
+export function extractTokens(text) {
+  const out = [];
+  if (!text) return out;
+  for (const m of String(text).matchAll(getTokenRegex())) {
+    if (m[0]) out.push(m[0]);
+  }
+  return out;
+}
+
+export function rich(text, opts = {}) {
   const frag = document.createDocumentFragment();
+  const str = text || '';
+  const { onTokenClick, renderPlain } = opts || {};
+  const appendPlain = (slice) => {
+    if (!slice) return;
+    if (!renderPlain) {
+      frag.append(slice);
+      return;
+    }
+    const rendered = renderPlain(slice);
+    if (Array.isArray(rendered)) {
+      for (const item of rendered) {
+        if (item !== null && item !== undefined && item !== false) frag.append(item);
+      }
+    } else if (rendered !== null && rendered !== undefined && rendered !== false) {
+      frag.append(rendered);
+    }
+  };
   let last = 0;
-  for (const m of (text || '').matchAll(TOKEN)) {
-    frag.append(text.slice(last, m.index), h('span', { class: 'tok' }, m[0]));
+  for (const m of str.matchAll(getTokenRegex())) {
+    if (!m[0]) continue;
+    appendPlain(str.slice(last, m.index));
+    if (onTokenClick) {
+      const tok = m[0];
+      frag.append(h('span', {
+        class: 'tok tok-btn',
+        role: 'button',
+        tabindex: '0',
+        title: `Click to insert ${tok}`,
+        onmousedown: (e) => e.preventDefault(),
+        onclick: (e) => { e.stopPropagation(); onTokenClick(tok); },
+        onkeydown: (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onTokenClick(tok);
+          }
+        },
+      }, tok));
+    } else {
+      frag.append(h('span', { class: 'tok' }, m[0]));
+    }
     last = m.index + m[0].length;
   }
-  frag.append((text || '').slice(last));
+  appendPlain(str.slice(last));
   return frag;
 }
 

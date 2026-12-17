@@ -10,6 +10,7 @@ Task kinds
 """
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import shutil
@@ -133,6 +134,16 @@ _STOP = set("that this with have from they them their there what when where whic
             "your yours been were will just like into than then only some more very also here want know".split())
 
 
+def _normalize_tm(text: str) -> str:
+    plain = re.sub(r"<[^>]+>", " ", text or "")
+    return re.sub(r"\s+", " ", plain).strip(" \t\r\n.,!?;:\"'`()[]").lower()
+
+
+def _short_words(text: str) -> set[str]:
+    plain = re.sub(r"<[^>]+>", " ", text or "")
+    return {w.lower() for w in re.findall(r"[A-Za-z0-9À-ÖØ-öø-ÿ]{2,}", plain)}
+
+
 def similar_examples(project: Project, units: list, limit: int) -> list[dict]:
     """Already-translated lines that share vocabulary with this batch (translation memory)."""
     if limit <= 0:
@@ -140,31 +151,69 @@ def similar_examples(project: Project, units: list, limit: int) -> list[dict]:
     conn = project.conn
     batch_ids = {u["id"] for u in units}
     scored: dict[int, tuple[float, dict]] = {}
-    sample = [u for u in units if u["kind"] != "name"][:80]
+    sample = list(units)[:80]
+    single_lookup = len(units) == 1
     for u in sample:
-        words = [w for w in _plain_words(u["source"]) if len(w) >= 4 and w not in _STOP]
-        if len(words) < 2:
+        src = u["source"] or ""
+        norm_mine = _normalize_tm(src)
+        if not norm_mine:
             continue
-        words = sorted(words, key=len, reverse=True)[:10]
-        query = "source : (" + " OR ".join(f'"{w}"' for w in words) + ")"
-        try:
-            rows = conn.execute(
-                "SELECT u.id, u.source, u.target, u.status FROM units_fts f JOIN units u ON u.id = f.rowid "
-                "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') ORDER BY f.rank LIMIT 4",
-                (query,)).fetchall()
-        except Exception:
-            continue
-        mine = _plain_words(u["source"])
+        words = [w for w in _plain_words(src) if len(w) >= 4 and w not in _STOP]
+        use_fallback = u["kind"] == "name" or len(words) < 2
+        rows = []
+        if len(words) >= 2:
+            qwords = sorted(words, key=len, reverse=True)[:10]
+            query = "source : (" + " OR ".join(f'"{w}"' for w in qwords) + ")"
+            try:
+                rows = conn.execute(
+                    "SELECT u.id, u.source, u.target, u.status FROM units_fts f JOIN units u ON u.id = f.rowid "
+                    "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') ORDER BY f.rank LIMIT 8",
+                    (query,)).fetchall()
+            except Exception:
+                rows = []
+        if use_fallback and not rows:
+            swords = sorted(_short_words(src), key=len, reverse=True)[:8]
+            if swords:
+                query = "source : (" + " OR ".join(f'"{w}"*' for w in swords) + ")"
+                try:
+                    rows = conn.execute(
+                        "SELECT u.id, u.source, u.target, u.status FROM units_fts f JOIN units u ON u.id = f.rowid "
+                        "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') ORDER BY f.rank LIMIT 12",
+                        (query,)).fetchall()
+                except Exception:
+                    rows = []
+            if not rows and single_lookup:
+                rows = conn.execute(
+                    "SELECT id, source, target, status FROM units "
+                    "WHERE status IN ('translated','checked','reviewed') AND target IS NOT NULL AND target != '' "
+                    "AND lower(source) LIKE ? LIMIT 12",
+                    (f"%{norm_mine}%",)).fetchall()
+        mine = _plain_words(src)
+        mine_short = _short_words(src)
         for r in rows:
             if r["id"] in batch_ids or not r["target"] or len(r["source"]) > 400:
                 continue  # long passages make poor, expensive examples
-            theirs = _plain_words(r["source"])
-            sim = len(mine & theirs) / max(1, len(mine | theirs))
-            if sim < 0.3:
-                continue
+            norm_theirs = _normalize_tm(r["source"])
+            if norm_mine == norm_theirs:
+                sim = 1.0
+            elif use_fallback:
+                theirs_short = _short_words(r["source"])
+                w_sim = len(mine_short & theirs_short) / max(1, len(mine_short | theirs_short))
+                seq_sim = difflib.SequenceMatcher(None, norm_mine, norm_theirs).ratio()
+                sim = max(w_sim, seq_sim)
+                if sim < 0.4:
+                    continue
+            else:
+                theirs = _plain_words(r["source"])
+                sim = len(mine & theirs) / max(1, len(mine | theirs))
+                if sim < 0.3:
+                    continue
             bonus = {"reviewed": 0.3, "checked": 0.1}.get(r["status"], 0)
-            if r["id"] not in scored or scored[r["id"]][0] < sim + bonus:
-                scored[r["id"]] = (sim + bonus, dict(r))
+            rank_score = sim + bonus
+            if r["id"] not in scored or scored[r["id"]][0] < rank_score:
+                item = dict(r)
+                item["similarity_pct"] = int(round(min(1.0, max(0.0, sim)) * 100))
+                scored[r["id"]] = (rank_score, item)
     best = sorted(scored.values(), key=lambda x: -x[0])[:limit]
     return [r for _, r in best]
 

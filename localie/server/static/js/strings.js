@@ -1,6 +1,32 @@
 import {
-  api, fail, field, fill, fmt, h, head, main, pill, rich, select, state, toast,
+  api, extractTokens, fail, field, fill, fmt, h, head, main, pill, rich, select, state, toast,
 } from './core.js';
+
+function escapeRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildGlossaryMatcher(g) {
+  const raw = (g.term || '').trim();
+  if (!raw) return null;
+  let body = escapeRe(raw).replace(/\\['’]/g, "['’]").replace(/['’]/g, "['’]").replace(/\s+/g, '\\s+');
+  if (/[A-Za-z]y$/i.test(raw) && raw.length > 3) {
+    body = `${body.slice(0, -1)}(?:y|ies)(?:['’]s)?`;
+  } else if (/[A-Za-z]$/.test(raw)) {
+    body = `${body}(?:es|s)?(?:['’]s)?`;
+  }
+  const lead = /^[A-Za-z0-9_]/.test(raw) ? '(?<![A-Za-z0-9_])' : '';
+  const tail = /[A-Za-z0-9_]$/.test(raw) ? '(?![A-Za-z0-9_])' : '';
+  try {
+    return new RegExp(`${lead}${body}${tail}`, g.case_sensitive ? 'g' : 'gi');
+  } catch {
+    return null;
+  }
+}
+
+function glossaryTarget(g) {
+  return g.keep_original ? g.term : (g.translation || g.term);
+}
 
 export async function strings(params = {}) {
   const i = state.info;
@@ -16,6 +42,9 @@ export async function strings(params = {}) {
     limit: 50,
   };
   let rows = [], total = 0, selected = null;
+  let currentActions = null;
+  let drawerEl = null;
+
   const q = h('input', { placeholder: 'Search text or handle…', value: f.q, style: { flex: 1, minWidth: '200px' } });
   const fieldSel = select([['both', 'Source + translation'], ['source', 'Source'], ['target', 'Translation'], ['ref', 'Reference'], ['uid', 'Handle']], f.field);
   const statusSel = select([
@@ -31,6 +60,143 @@ export async function strings(params = {}) {
   const info = h('span', { class: 'muted small' });
   const editor = h('div', { class: 'card editor' }, h('div', { class: 'empty' }, 'Select a string to edit it.'));
   const pager = h('div', { class: 'pager' });
+
+  function closeConcordance(refocus = true) {
+    if (drawerEl) {
+      drawerEl.remove();
+      drawerEl = null;
+    }
+    if (refocus) currentActions?.focusActive?.();
+  }
+
+  function openConcordance(initialQuery = '') {
+    closeConcordance(false);
+    const searchInput = h('input', {
+      type: 'search',
+      value: initialQuery,
+      placeholder: 'Search translated phrases in source or target…',
+      style: { flex: 1 },
+    });
+    const metaEl = h('div', { class: 'small muted' }, 'Up to 20 matches from translated strings.');
+    const listEl = h('div', { class: 'concordance-list' });
+    let searchTimer = null;
+    let reqSeq = 0;
+
+    async function runSearch(term) {
+      const cleaned = (term || '').trim();
+      const mySeq = ++reqSeq;
+      if (!cleaned) {
+        metaEl.textContent = 'Type a word or phrase to search translated strings.';
+        fill(listEl, h('div', { class: 'empty small' }, 'Enter a query to search translation memory.'));
+        return;
+      }
+      metaEl.textContent = 'Searching…';
+      try {
+        const res = await api(`/p/${state.slug}/concordance?q=${encodeURIComponent(cleaned)}&limit=20`);
+        if (mySeq !== reqSeq) return;
+        const items = res.results || [];
+        metaEl.textContent = `${items.length} match${items.length === 1 ? '' : 'es'}${items.length === 20 ? ' (max 20)' : ''}`;
+        if (!items.length) {
+          fill(listEl, h('div', { class: 'empty small' }, `No translated matches for “${cleaned}”.`));
+          return;
+        }
+        fill(listEl, items.map((item) => h('div', {
+          class: 'concordance-item',
+          onclick: () => {
+            currentActions?.insertText?.(item.target);
+            closeConcordance(true);
+          },
+        },
+        h('div', { class: 'concordance-item-body' },
+          h('div', { class: 'row between', style: { gap: '6px' } },
+            h('span', { class: 'small muted mono' }, item.uid),
+            pill(item.status)),
+          h('div', { class: 'tm-src' }, rich(item.source)),
+          h('div', { class: 'tm-tgt' }, rich(item.target))),
+        h('button', {
+          type: 'button',
+          class: 'small primary',
+          onmousedown: (e) => e.preventDefault(),
+          onclick: (e) => {
+            e.stopPropagation();
+            currentActions?.insertText?.(item.target);
+            closeConcordance(true);
+          },
+        }, 'Insert'))));
+      } catch (e) {
+        if (mySeq !== reqSeq) return;
+        fail(e);
+        metaEl.textContent = 'Search failed.';
+      }
+    }
+
+    searchInput.addEventListener('input', () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => runSearch(searchInput.value), 220);
+    });
+    searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        clearTimeout(searchTimer);
+        runSearch(searchInput.value);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeConcordance(true);
+      }
+    });
+
+    const back = h('div', {
+      class: 'drawer-back',
+      onclick: (e) => { if (e.target === back) closeConcordance(true); },
+    },
+    h('aside', { class: 'drawer', role: 'dialog', 'aria-label': 'Concordance search' },
+      h('header', { class: 'drawer-head' },
+        h('div', {},
+          h('h2', { style: { margin: 0 } }, 'Concordance search'),
+          h('div', { class: 'small muted' }, 'Search translated strings without losing your current draft')),
+        h('button', { type: 'button', class: 'small', onclick: () => closeConcordance(true) }, 'Close')),
+      h('div', { class: 'drawer-search' },
+        searchInput,
+        h('button', { type: 'button', class: 'small', onclick: () => runSearch(searchInput.value) }, 'Search')),
+      h('div', { class: 'drawer-meta' }, metaEl),
+      listEl));
+
+    drawerEl = back;
+    document.body.append(back);
+    searchInput.focus();
+    searchInput.select();
+    runSearch(initialQuery);
+  }
+
+  function onDocKeydown(e) {
+    if (!document.body.contains(editor)) {
+      closeConcordance(false);
+      document.removeEventListener('keydown', onDocKeydown);
+      return;
+    }
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    if (e.key === 'Escape' && drawerEl) {
+      e.preventDefault();
+      closeConcordance(true);
+      return;
+    }
+    if (!currentActions) return;
+    if (mod && !e.shiftKey && key === 'g') {
+      e.preventDefault();
+      currentActions.openConcordance();
+      return;
+    }
+    if (drawerEl) return;
+    if (mod && e.shiftKey && key === 's') {
+      e.preventDefault();
+      currentActions.copySource();
+    } else if (mod && e.shiftKey && key === 'p') {
+      e.preventDefault();
+      currentActions.insertNextTag();
+    }
+  }
+  document.addEventListener('keydown', onDocKeydown);
 
   async function load() {
     Object.assign(f, {
@@ -98,6 +264,13 @@ export async function strings(params = {}) {
       placeholder: 'Feminine form (only when the line must change for a female player character)',
       rows: 2,
     });
+    const taFDetails = h('details', { open: !!u.target_f },
+      h('summary', { class: 'small muted', style: { cursor: 'pointer', margin: '6px 0' } }, 'Feminine variant for the player'),
+      taF);
+    let activeTa = ta;
+    ta.addEventListener('focus', () => { activeTa = ta; });
+    taF.addEventListener('focus', () => { activeTa = taF; });
+
     const issuesEl = h('div', { class: 'issues' });
     const note = h('input', { value: u.note || '', placeholder: 'Note for yourself / reviewers' });
     const showIssues = (list) => issuesEl.replaceChildren(...(list.length
@@ -120,6 +293,81 @@ export async function strings(params = {}) {
     };
     ta.addEventListener('input', validate);
     taF.addEventListener('input', validate);
+
+    function ensureActiveVisible() {
+      const targetEl = activeTa || ta;
+      if (targetEl === taF) taFDetails.open = true;
+      return targetEl;
+    }
+
+    function insertAtCursor(text) {
+      if (text === null || text === undefined) return;
+      const el = ensureActiveVisible();
+      const val = el.value || '';
+      const start = Number.isInteger(el.selectionStart) ? el.selectionStart : val.length;
+      const end = Number.isInteger(el.selectionEnd) ? el.selectionEnd : start;
+      const nextVal = val.slice(0, start) + text + val.slice(end);
+      el.value = nextVal;
+      const caret = start + text.length;
+      el.focus();
+      el.setSelectionRange(caret, caret);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    function replaceAll(text) {
+      const el = ensureActiveVisible();
+      const nextVal = text || '';
+      el.value = nextVal;
+      el.focus();
+      el.setSelectionRange(nextVal.length, nextVal.length);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    function copySource() {
+      replaceAll(u.source || '');
+    }
+
+    function insertNextTag() {
+      const srcTokens = extractTokens(u.source || '');
+      if (!srcTokens.length) {
+        toast('No tags or placeholders in source.', '');
+        ensureActiveVisible().focus();
+        return;
+      }
+      const el = ensureActiveVisible();
+      const haveCounts = new Map();
+      for (const tok of extractTokens(el.value || '')) {
+        haveCounts.set(tok, (haveCounts.get(tok) || 0) + 1);
+      }
+      let nextTok = null;
+      for (const tok of srcTokens) {
+        const rem = haveCounts.get(tok) || 0;
+        if (rem > 0) haveCounts.set(tok, rem - 1);
+        else { nextTok = tok; break; }
+      }
+      if (!nextTok) {
+        toast('All source tags are already in the translation.', '');
+        el.focus();
+        return;
+      }
+      insertAtCursor(nextTok);
+    }
+
+    function getSelectedSnippet() {
+      const el = activeTa || ta;
+      if (el && Number.isInteger(el.selectionStart) && el.selectionEnd > el.selectionStart) {
+        return el.value.slice(el.selectionStart, el.selectionEnd).trim();
+      }
+      return (window.getSelection?.()?.toString() || '').trim();
+    }
+
+    currentActions = {
+      copySource,
+      insertNextTag,
+      insertText: insertAtCursor,
+      openConcordance: () => openConcordance(getSelectedSnippet()),
+      focusActive: () => (activeTa || ta).focus(),
+    };
 
     async function save(approve, force = false) {
       try {
@@ -146,12 +394,154 @@ export async function strings(params = {}) {
       } catch (e) { fail(e); }
     }
 
-    ta.addEventListener('keydown', (e) => {
-      if (e.ctrlKey && e.key === 'Enter') { e.preventDefault(); save(true); }
-      else if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); save(undefined); }
+    const onTaKeydown = (e) => {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (mod && e.key === 'Enter') { e.preventDefault(); save(true); }
+      else if (mod && !e.shiftKey && key === 's') { e.preventDefault(); save(undefined); }
       else if (e.altKey && e.key === 'ArrowDown') { e.preventDefault(); move(1); }
       else if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
-    });
+    };
+    ta.addEventListener('keydown', onTaKeydown);
+    taF.addEventListener('keydown', onTaKeydown);
+
+    // Inline glossary popover + plain-text matcher (never runs inside protected tag spans)
+    const sourceWrap = h('div', { class: 'source-wrap' });
+    let activePopover = null;
+    let activeAnchor = null;
+    let pinnedPopover = false;
+    let hideTimer = null;
+
+    function hidePopover(force = false) {
+      clearTimeout(hideTimer);
+      if (!force && pinnedPopover) return;
+      if (activePopover) {
+        activePopover.remove();
+        activePopover = null;
+      }
+      activeAnchor = null;
+      pinnedPopover = false;
+    }
+
+    function scheduleHide() {
+      if (pinnedPopover) return;
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => hidePopover(false), 180);
+    }
+
+    function showGlossaryPopover(g, anchorEl, pin = false) {
+      clearTimeout(hideTimer);
+      if (pin && activePopover && activeAnchor === anchorEl && pinnedPopover) {
+        hidePopover(true);
+        return;
+      }
+      hidePopover(true);
+      pinnedPopover = pin;
+      activeAnchor = anchorEl;
+      const insText = glossaryTarget(g);
+      const meta = [g.type, g.gender, g.status === 'proposed' ? 'proposed' : ''].filter(Boolean).join(' · ');
+      const pop = h('div', {
+        class: 'glossary-popover',
+        role: 'dialog',
+        'aria-label': `Glossary term ${g.term}`,
+        onmouseenter: () => clearTimeout(hideTimer),
+        onmouseleave: () => scheduleHide(),
+        onclick: (e) => e.stopPropagation(),
+      },
+      h('div', { class: 'glossary-popover-info' },
+        h('div', { class: 'glossary-popover-title' }, `${g.term} → ${insText}`),
+        meta ? h('div', { class: 'glossary-popover-meta' }, meta) : null,
+        g.note ? h('div', { class: 'glossary-popover-note' }, g.note) : null),
+      h('button', {
+        type: 'button',
+        class: 'primary small',
+        onmousedown: (e) => e.preventDefault(),
+        onclick: () => {
+          insertAtCursor(insText);
+          hidePopover(true);
+        },
+      }, 'Insert'));
+      sourceWrap.append(pop);
+      const wrapRect = sourceWrap.getBoundingClientRect();
+      const termRect = anchorEl.getBoundingClientRect();
+      const top = termRect.bottom - wrapRect.top + 6;
+      const desiredLeft = termRect.left - wrapRect.left;
+      const maxLeft = Math.max(0, wrapRect.width - pop.offsetWidth);
+      pop.style.top = `${top}px`;
+      pop.style.left = `${Math.min(Math.max(0, desiredLeft), maxLeft)}px`;
+      activePopover = pop;
+    }
+
+    const glossaryMatchers = (u.glossary || [])
+      .slice()
+      .sort((a, b) => (b.term || '').length - (a.term || '').length)
+      .map((g) => ({ g, re: buildGlossaryMatcher(g) }))
+      .filter((x) => x.re);
+
+    function renderGlossaryInline(plainSlice) {
+      if (!glossaryMatchers.length || !plainSlice) return plainSlice;
+      const hits = [];
+      for (const { g, re } of glossaryMatchers) {
+        re.lastIndex = 0;
+        for (const m of plainSlice.matchAll(re)) {
+          if (!m[0]) continue;
+          hits.push({ start: m.index, end: m.index + m[0].length, text: m[0], g });
+        }
+      }
+      if (!hits.length) return plainSlice;
+      hits.sort((a, b) => (a.start - b.start) || ((b.end - b.start) - (a.end - a.start)));
+      const picked = [];
+      let cursor = 0;
+      for (const hit of hits) {
+        if (hit.start < cursor) continue;
+        picked.push(hit);
+        cursor = hit.end;
+      }
+      const nodes = [];
+      let pos = 0;
+      for (const hit of picked) {
+        if (hit.start > pos) nodes.push(plainSlice.slice(pos, hit.start));
+        const span = h('span', {
+          class: 'glossary-term',
+          tabindex: '0',
+          role: 'button',
+          'aria-label': `Glossary: ${hit.g.term}`,
+          onmouseenter: () => showGlossaryPopover(hit.g, span, false),
+          onmouseleave: () => scheduleHide(),
+          onmousedown: (e) => e.preventDefault(),
+          onclick: (e) => {
+            e.stopPropagation();
+            showGlossaryPopover(hit.g, span, true);
+          },
+          onkeydown: (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              showGlossaryPopover(hit.g, span, true);
+            } else if (e.key === 'Escape') {
+              hidePopover(true);
+            }
+          },
+        }, hit.text);
+        nodes.push(span);
+        pos = hit.end;
+      }
+      if (pos < plainSlice.length) nodes.push(plainSlice.slice(pos));
+      return nodes;
+    }
+
+    const sourceBlock = h('div', {
+      class: 'text-block',
+      onclick: () => hidePopover(true),
+    }, rich(u.source, {
+      onTokenClick: insertAtCursor,
+      renderPlain: renderGlossaryInline,
+    }));
+    sourceWrap.append(sourceBlock);
+
+    const onEditorOutsideClick = (e) => {
+      if (activePopover && !sourceWrap.contains(e.target)) hidePopover(true);
+    };
+    editor.onclick = onEditorOutsideClick;
 
     fill(editor,
       h('div', { class: 'row between' },
@@ -159,19 +549,41 @@ export async function strings(params = {}) {
           pill(u.status),
           h('span', { class: 'muted small' }, `${i.kind_labels[u.kind] || u.kind}${u.speaker ? ' · ' + u.speaker : ''} · ${u.uid}`)),
         h('div', { class: 'row' },
-          h('button', { class: 'small', onclick: () => move(-1) }, '↑'),
-          h('button', { class: 'small', onclick: () => move(1) }, '↓'))),
-      h('h3', {}, `Source (${i.source_lang})`),
-      h('div', { class: 'text-block' }, rich(u.source)),
+          h('button', { class: 'small', onclick: () => move(-1), title: 'Previous string (Alt+↑)' }, '↑'),
+          h('button', { class: 'small', onclick: () => move(1), title: 'Next string (Alt+↓)' }, '↓'))),
+      h('div', { class: 'row between editor-section-head' },
+        h('h3', { style: { margin: 0 } }, `Source (${i.source_lang})`),
+        h('div', { class: 'row', style: { gap: '6px' } },
+          h('button', {
+            type: 'button',
+            class: 'small',
+            title: 'Copy full source string into active translation box (Ctrl+Shift+S)',
+            onmousedown: (e) => e.preventDefault(),
+            onclick: () => copySource(),
+          }, 'Copy source'),
+          h('button', {
+            type: 'button',
+            class: 'small',
+            title: 'Search translation memory concordance (Ctrl+G)',
+            onmousedown: (e) => e.preventDefault(),
+            onclick: () => openConcordance(getSelectedSnippet()),
+          }, 'Concordance'))),
+      sourceWrap,
       u.twins > 1 ? h('div', { class: 'small muted', style: { marginTop: '4px' } }, `Identical text appears ${u.twins}× in the game — saving updates the untranslated copies too.`) : null,
       u.ref ? h('details', {},
         h('summary', { class: 'small muted', style: { cursor: 'pointer', marginTop: '8px' } }, 'Reference translation'),
         h('div', { class: 'text-block small' }, rich(u.ref))) : null,
-      h('h3', {}, `Translation (${i.target_lang})`),
+      h('div', { class: 'row between editor-section-head' },
+        h('h3', { style: { margin: 0 } }, `Translation (${i.target_lang})`),
+        h('button', {
+          type: 'button',
+          class: 'small',
+          title: 'Insert next missing tag or placeholder at cursor (Ctrl+Shift+P)',
+          onmousedown: (e) => e.preventDefault(),
+          onclick: () => insertNextTag(),
+        }, 'Insert next tag')),
       ta,
-      h('details', { open: !!u.target_f },
-        h('summary', { class: 'small muted', style: { cursor: 'pointer', margin: '6px 0' } }, 'Feminine variant for the player'),
-        taF),
+      taFDetails,
       h('div', { style: { margin: '8px 0' } }, issuesEl),
       h('div', { class: 'row' },
         h('button', { class: 'primary', onclick: () => save(true), title: 'Saves your text and marks it approved by you, then opens the next string (Ctrl+Enter)' }, 'Approve & next'),
@@ -185,18 +597,26 @@ export async function strings(params = {}) {
       h('div', { class: 'small muted', style: { marginTop: '6px' } },
         h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'Enter'), ' save + mark approved, next · ',
         h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'S'), ' save, not approved yet · ',
-        h('kbd', {}, 'Alt'), '+', h('kbd', {}, '↑↓'), ' move'),
+        h('kbd', {}, 'Alt'), '+', h('kbd', {}, '↑↓'), ' move · ',
+        h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'Shift'), '+', h('kbd', {}, 'S'), ' copy source · ',
+        h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'Shift'), '+', h('kbd', {}, 'P'), ' next tag · ',
+        h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'G'), ' concordance'),
       field('Note', note),
       u.conversation
         ? h('div', {},
             h('h3', {}, `Conversation · ${u.conversation.group}`),
             u.conversation.synopsis ? h('div', { class: 'small muted', style: { marginBottom: '6px' } }, u.conversation.synopsis) : null,
             h('div', { class: 'text-block small', style: { whiteSpace: 'normal' } }, u.conversation.lines.map((x) => h('div', {
-              style: {
-                padding: '3px 0',
-                fontWeight: x.id === u.id ? '600' : '400',
-                borderLeft: x.id === u.id ? '3px solid var(--accent)' : '3px solid transparent',
-                paddingLeft: '6px',
+              class: `conv-line${x.id === u.id ? ' current' : ''}`,
+              role: 'button',
+              tabindex: '0',
+              title: x.id === u.id ? 'Current string' : 'Open this line in the editor',
+              onclick: () => open(x.id).catch(fail),
+              onkeydown: (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  open(x.id).catch(fail);
+                }
               },
             },
             h('span', { class: 'muted' }, `${x.speaker || '—'}: `),
@@ -207,14 +627,40 @@ export async function strings(params = {}) {
       u.glossary.length
         ? h('div', {},
             h('h3', {}, 'Glossary terms'),
-            u.glossary.map((g) => h('span', { class: 'chip', title: [g.type, g.gender, g.note].filter(Boolean).join(' · ') },
-              h('b', {}, g.term), '→', g.keep_original ? g.term : g.translation,
-              g.status === 'proposed' ? h('span', { class: 'muted' }, '(proposed)') : null)))
+            u.glossary.map((g) => {
+              const targetText = glossaryTarget(g);
+              const meta = [g.type, g.gender, g.note].filter(Boolean).join(' · ');
+              return h('button', {
+                type: 'button',
+                class: 'chip clickable',
+                title: `Click to insert “${targetText}”${meta ? ` · ${meta}` : ''}`,
+                onmousedown: (e) => e.preventDefault(),
+                onclick: () => insertAtCursor(targetText),
+              },
+              h('b', {}, g.term), '→', targetText,
+              g.status === 'proposed' ? h('span', { class: 'muted' }, '(proposed)') : null);
+            }))
         : null,
       u.similar.length
         ? h('div', {},
             h('h3', {}, 'Similar translated lines'),
-            u.similar.map((s) => h('div', { class: 'small', style: { marginBottom: '6px' } }, h('div', { class: 'muted' }, s.source), h('div', {}, s.target))))
+            h('div', { class: 'tm-list' }, u.similar.map((s) => {
+              const pctVal = Number.isFinite(s.similarity_pct) ? s.similarity_pct : null;
+              const tone = pctVal === null ? 'low' : pctVal >= 80 ? 'high' : pctVal >= 50 ? 'mid' : 'low';
+              return h('div', { class: 'tm-row' },
+                h('div', { class: 'tm-body' },
+                  pctVal !== null ? h('span', { class: `tm-pct ${tone}` }, `${pctVal}%`) : null,
+                  h('div', { class: 'tm-text' },
+                    h('div', { class: 'tm-src' }, s.source),
+                    h('div', { class: 'tm-tgt' }, s.target))),
+                h('button', {
+                  type: 'button',
+                  class: 'small',
+                  title: 'Fill the active translation box with this translation',
+                  onmousedown: (e) => e.preventDefault(),
+                  onclick: () => replaceAll(s.target),
+                }, 'Use'));
+            })))
         : null,
       u.history.length
         ? h('details', {},
