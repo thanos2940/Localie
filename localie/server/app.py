@@ -136,10 +136,67 @@ def index():
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
+_DOCTOR_GROUP_BY_NAME = {
+    "Python": "runtime",
+    "projects_dir": "storage",
+    "antigravity": "agents",
+    "claude": "agents",
+    "gemini": "agents",
+}
+
+
+def _doctor_payload() -> dict:
+    from ..cli import doctor_report
+
+    raw = doctor_report()
+    eng = runner.engine_status()
+    groups: dict[str, list[dict]] = {
+        "runtime": [],
+        "agents": [],
+        "extractors": [],
+        "storage": [],
+    }
+    checks: list[dict] = []
+    for item in raw:
+        entry = {
+            "name": item["name"],
+            "ok": bool(item["ok"]),
+            "detail": item["detail"],
+            "fix": item["fix"],
+        }
+        group = _DOCTOR_GROUP_BY_NAME.get(entry["name"], "extractors")
+        if group == "agents" and not entry["ok"] and eng.get(entry["name"]):
+            entry["ok"] = True
+            entry["detail"] = eng[entry["name"]]
+            entry["fix"] = ""
+        groups[group].append(entry)
+        checks.append(entry)
+
+    agents_ready = any(c["ok"] for c in groups["agents"])
+    runtime_missing = sum(1 for c in groups["runtime"] if not c["ok"])
+    storage_missing = sum(1 for c in groups["storage"] if not c["ok"])
+    missing_required = runtime_missing + storage_missing + (0 if agents_ready else 1)
+    missing_optional = sum(1 for c in groups["extractors"] if not c["ok"])
+    required_ok = missing_required == 0
+
+    return {
+        "runtime": groups["runtime"],
+        "agents": groups["agents"],
+        "extractors": groups["extractors"],
+        "storage": groups["storage"],
+        "checks": checks,
+        "agents_ready": agents_ready,
+        "required_ok": required_ok,
+        "missing_required": missing_required,
+        "missing_optional": missing_optional,
+    }
+
+
 # ---- meta / projects -----------------------------------------------------------------------
 @app.get("/api/meta")
 def meta():
     eng = runner.engine_status()
+    agents_ready = any(bool(eng.get(k)) for k in ("antigravity", "claude", "gemini"))
     from .. import paths
     from ..archives import base as abase, oodle
     eng["zstd"] = "installed" if abase.has_zstd() else None
@@ -150,6 +207,7 @@ def meta():
                 "antigravity": runner.antigravity_models(),
                 "default_antigravity": DEFAULT_SETTINGS["antigravity_model"],
             },
+            "agents_ready": agents_ready,
             "tools": {
                 "lslib": str(LSLIB_DIVINE) if lslib.available() else None,
                 "aesdumpster": paths.aesdumpster_exe(),
@@ -157,6 +215,11 @@ def meta():
                 **eng,
             },
             "projects_dir": str(PROJECTS_DIR)}
+
+
+@app.get("/api/doctor")
+def doctor():
+    return _doctor_payload()
 
 
 @app.get("/api/models")

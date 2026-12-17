@@ -1,6 +1,7 @@
 import {
   antigravityModelSelect, api, bar, every, fail, field, fill, fmt, h, head, main, modal, pill, select, state, toast,
 } from './core.js';
+import { ensureDoctor, renderMissingEngineCallout } from './doctor.js';
 
 function formatElapsed(since) {
   if (!since) return '—';
@@ -17,11 +18,13 @@ function formatElapsed(since) {
 
 export async function agentsPage() {
   const i = state.info;
-  const t = state.meta.tools;
   const s = i.settings;
   const slug = state.slug;
 
-  let info = await api(`/p/${slug}/runner`);
+  let [info] = await Promise.all([
+    api(`/p/${slug}/runner`),
+    ensureDoctor().catch(() => null),
+  ]);
   const cfg = info.config;
 
   const engines = [
@@ -29,7 +32,16 @@ export async function agentsPage() {
     ['claude', 'Claude Code'],
     ['gemini', 'Gemini CLI (needs an API key)'],
   ];
-  const engine = select(engines.map(([k, l]) => [k, `${l}${t[k] ? '' : ' — not found'}`]), cfg.engine);
+  const engine = select(engines.map(([k, l]) => [k, `${l}${state.meta?.tools?.[k] ? '' : ' — not found'}`]), cfg.engine);
+  const engineCalloutHost = h('div');
+
+  const updateEngineOptions = () => {
+    const tools = state.meta?.tools || {};
+    [...engine.options].forEach((opt) => {
+      const def = engines.find(([k]) => k === opt.value);
+      if (def) opt.textContent = `${def[1]}${tools[def[0]] ? '' : ' — not found'}`;
+    });
+  };
 
   // Model & review model controls (dropdown + custom for Antigravity, input for other engines)
   const agyModelPicker = antigravityModelSelect({
@@ -86,6 +98,7 @@ export async function agentsPage() {
   };
   fallbacks.addEventListener('input', renderFallbackChips);
 
+  let syncEngineGuard = () => {};
   const syncEngineControls = () => {
     const isAgy = engine.value === 'antigravity';
     fill(modelHost, isAgy ? agyModelPicker.el : textModelInput);
@@ -93,6 +106,7 @@ export async function agentsPage() {
     textModelInput.placeholder = info.default_models?.[engine.value] || 'CLI default';
     fallbacks.placeholder = s[`${engine.value}_fallbacks`] ? `default: ${s[`${engine.value}_fallbacks`]}` : 'optional';
     renderFallbackChips();
+    syncEngineGuard();
   };
   engine.addEventListener('change', syncEngineControls);
   syncEngineControls();
@@ -197,6 +211,10 @@ export async function agentsPage() {
   const startBtn = h('button', {
     class: 'primary',
     onclick: async () => {
+      if (!state.meta?.tools?.[engine.value]) {
+        syncEngineGuard();
+        return;
+      }
       try {
         await api(`/p/${slug}/runner/start`, { method: 'POST', body: config() });
         toast(info.running ? 'Changes apply from the next batch.' : 'Continuous translation started.', 'ok');
@@ -204,6 +222,22 @@ export async function agentsPage() {
       } catch (e) { fail(e); }
     },
   }, 'Start');
+
+  syncEngineGuard = () => {
+    const installed = Boolean(state.meta?.tools?.[engine.value]);
+    startBtn.disabled = !installed;
+    renderMissingEngineCallout(engineCalloutHost, engine.value, {
+      onRechecked: () => {
+        updateEngineOptions();
+        syncEngineGuard();
+      },
+    });
+  };
+  syncEngineGuard();
+  state.onDoctorRefresh = () => {
+    updateEngineOptions();
+    syncEngineGuard();
+  };
 
   const stopBtn = h('button', {
     class: 'danger',
@@ -464,6 +498,7 @@ export async function agentsPage() {
       h('div', { class: 'grid g2' },
         field('Engine', engine),
         field('Model', modelHost, 'Empty = default from Settings.')),
+      engineCalloutHost,
       h('div', { style: { marginTop: '10px' } },
         field('Fallback models', h('div', { class: 'stack', style: { gap: '4px' } }, fallbacks, fallbackChipsHost),
           'Used in order while the main model is out of quota. Click chips to toggle.')),
