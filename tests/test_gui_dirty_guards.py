@@ -18,6 +18,8 @@ def test_frontend_dirty_guards_and_keyboard_navigation():
         cwd=str(ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
     )
     assert res.returncode == 0, f"JS tests failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
