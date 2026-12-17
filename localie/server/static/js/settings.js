@@ -1,0 +1,243 @@
+import {
+  antigravityModelSelect, api, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, runJob, state, toast,
+} from './core.js';
+
+export async function settings() {
+  const i = state.info;
+  const s = i.settings;
+  const slug = state.slug;
+  const defaultAgy = i.default_models?.antigravity || state.meta?.models?.default_antigravity || 'gemini-4-hydrogen-low';
+  const defaultEntry = (state.meta?.models?.antigravity || []).find((m) => m.id === defaultAgy);
+  const defaultAgyLabel = defaultEntry ? `${defaultEntry.name}` : 'Gemini 4 Hydrogen (Low)';
+
+  const agyPicker = antigravityModelSelect({
+    value: s.antigravity_model || '',
+    defaultLabel: defaultAgy,
+    includeDefaultOption: false,
+  });
+
+  const inputs = {
+    batch_units: h('input', { type: 'number', min: 20, value: s.batch_units }),
+    batch_chars: h('input', { type: 'number', min: 500, value: s.batch_chars }),
+    review_units: h('input', { type: 'number', min: 10, value: s.review_units }),
+    glossary_units: h('input', { type: 'number', min: 10, value: s.glossary_units }),
+    tm_examples: h('input', { type: 'number', min: 0, value: s.tm_examples }),
+    include_reference: h('input', { type: 'checkbox', checked: s.include_reference }),
+    stage_notes: h('input', { type: 'checkbox', checked: s.stage_notes }),
+    claude_model: h('input', { value: s.claude_model || '', placeholder: 'e.g. opus, sonnet' }),
+    antigravity_fallbacks: h('input', { value: s.antigravity_fallbacks || '', placeholder: 'e.g. claude-sonnet-5-5-low' }),
+    gemini_model: h('input', { value: s.gemini_model || '', placeholder: 'empty = the CLI default' }),
+    api_fallbacks: h('input', { value: s.api_fallbacks || '', placeholder: 'e.g. api:gemini:gemini-3.8-flash, api:anthropic:claude-sonnet-5-5' }),
+    cli_only: h('input', { type: 'checkbox', checked: !!s.cli_only }),
+    review_share: h('input', { type: 'number', min: 0, max: 100, value: s.review_share ?? 20, style: { width: '90px' } }),
+    keep_work_days: h('input', { type: 'number', min: 0, value: s.keep_work_days ?? 30 }),
+    keep_history: h('input', { type: 'number', min: 0, value: s.keep_history ?? 3 }),
+    keep_builds: h('input', { type: 'number', min: 0, value: s.keep_builds ?? 3 }),
+  };
+
+  // Batch size presets + synced slider for review_share
+  const batchPresets = [150, 250, 350, 500];
+  const presetHost = h('div', { class: 'preset-group', style: { marginTop: '4px' } });
+  const renderPresets = () => {
+    const cur = Number(inputs.batch_units.value) || 0;
+    fill(presetHost, batchPresets.map((n) => h('button', {
+      type: 'button',
+      class: `preset-btn${cur === n ? ' active' : ''}`,
+      onclick: () => { inputs.batch_units.value = String(n); renderPresets(); },
+    }, String(n))));
+  };
+  inputs.batch_units.addEventListener('input', renderPresets);
+  renderPresets();
+
+  const reviewRange = h('input', { type: 'range', min: 0, max: 100, value: s.review_share ?? 20, style: { flex: 1 } });
+  reviewRange.addEventListener('input', () => { inputs.review_share.value = reviewRange.value; });
+  inputs.review_share.addEventListener('input', () => { reviewRange.value = inputs.review_share.value || 0; });
+
+  // Antigravity fallback chips
+  const fallbackChips = h('div', { class: 'chip-picker' });
+  const parseFb = () => inputs.antigravity_fallbacks.value.split(',').map((x) => x.trim()).filter(Boolean);
+  const renderFbChips = () => {
+    const models = state.meta?.models?.antigravity || [];
+    const current = new Set(parseFb());
+    const known = new Set(models.map((m) => m.id));
+    const chips = [
+      ...models.map((m) => ({ id: m.id, label: m.name })),
+      ...[...current].filter((id) => !known.has(id)).map((id) => ({ id, label: id })),
+    ];
+    fill(fallbackChips, chips.map((c) => h('button', {
+      type: 'button',
+      class: `chip-btn${current.has(c.id) ? ' active' : ''}`,
+      title: c.id,
+      onclick: () => {
+        const list = parseFb();
+        const next = current.has(c.id) ? list.filter((x) => x !== c.id) : [...list, c.id];
+        inputs.antigravity_fallbacks.value = next.join(', ');
+        renderFbChips();
+      },
+    }, current.has(c.id) ? `✓ ${c.label}` : `+ ${c.label}`)));
+  };
+  inputs.antigravity_fallbacks.addEventListener('input', renderFbChips);
+  renderFbChips();
+
+  const save = async () => {
+    const body = Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.type === 'checkbox' ? el.checked : el.value]));
+    body.antigravity_model = agyPicker.value() || defaultAgy;
+    try {
+      const updated = await api(`/p/${slug}/settings`, { method: 'PUT', body });
+      state.info.settings = updated;
+      toast('Settings saved.', 'ok');
+    } catch (e) { fail(e); }
+  };
+
+  // Legacy model upgrade banner
+  const bannerHost = h('div');
+  const renderBanner = () => {
+    if (!state.info.legacy_model) {
+      fill(bannerHost);
+      return;
+    }
+    const upgradeBtn = h('button', {
+      class: 'primary',
+      onclick: async () => {
+        upgradeBtn.disabled = true;
+        try {
+          const updated = await api(`/p/${slug}/migrate-model`, { method: 'POST', body: { model: defaultAgy } });
+          state.info.settings = updated;
+          state.info.legacy_model = null;
+          agyPicker.setValue(updated.antigravity_model || defaultAgy);
+          renderBanner();
+          toast(`Switched project model to ${defaultAgyLabel}.`, 'ok');
+        } catch (e) {
+          fail(e);
+          upgradeBtn.disabled = false;
+        }
+      },
+    }, `Switch to ${defaultAgyLabel}`);
+    fill(bannerHost, h('div', { class: 'upgrade-banner' },
+      h('div', { class: 'stack', style: { gap: '2px' } },
+        h('b', {}, `Legacy model configured: ${state.info.legacy_model}`),
+        h('span', { class: 'small muted' }, `Upgrade to the recommended default (${defaultAgy}) for better quality and quota reliability.`)),
+      upgradeBtn));
+  };
+  renderBanner();
+
+  // Storage card
+  const storageEl = h('div', { class: 'small' }, 'Measuring…');
+  const cleanStatus = h('span', { class: 'progress-msgs' });
+  const showStorage = (z) => fill(storageEl,
+    h('div', { class: 'grid g4' },
+      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Whole project'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.total))),
+      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Database'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.database)), h('div', { class: 'sub' }, `${fmt(z.history)} history rows`)),
+      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Batch folders'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.work.bytes)), h('div', { class: 'sub' }, `${fmt(z.work.folders)} folders, ${z.work.archives} zips`)),
+      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Builds & Backups'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.builds.bytes + z.backups)), h('div', { class: 'sub' }, `${z.builds.count} builds · src ${mb(z.source)}`))));
+  api(`/p/${slug}/storage`).then(showStorage).catch(() => fill(storageEl, 'Could not measure the folder.'));
+
+  const cleanBtn = h('button', {
+    title: 'Packs finished batch folders into monthly zip files, removes old history rows and old builds as set above, and compacts the database. Translations, your own edits and backups of game files are never removed.',
+    onclick: async (e) => {
+      e.target.disabled = true;
+      try {
+        await save();
+        const { job } = await api(`/p/${slug}/storage/clean`, { method: 'POST', body: {} });
+        const r = await runJob(job, cleanStatus);
+        showStorage(r.after);
+        cleanStatus.textContent = '';
+        toast(`Freed ${mb(Math.max(0, r.freed))}.`, 'ok');
+      } catch (err) { fail(err); }
+      e.target.disabled = false;
+    },
+  }, 'Clean up now');
+
+  const t = state.meta.tools;
+
+  // Tab panels (all stay mounted so Save preserves edits across tabs)
+  const panels = {
+    batches: h('div', { class: 'card stack' },
+      h('h2', {}, 'Translation & Batches'),
+      h('div', { class: 'grid g2' },
+        field('Strings per translation batch', h('div', { class: 'stack', style: { gap: '4px' } }, inputs.batch_units, presetHost),
+          'How many lines are sent in one model request. Quick presets: 150–500.'),
+        field('Max source characters per batch', inputs.batch_chars, 'Keeps long books and letters in smaller batches.'),
+        field('Strings per review batch', inputs.review_units),
+        field('Share to review (%)', h('div', { class: 'row' }, reviewRange, inputs.review_share),
+          'The review agent reads this share of the translations, the riskiest first. 100 reviews everything.'),
+        field('Terms per glossary batch', inputs.glossary_units),
+        field('Similar translated lines shown per batch', inputs.tm_examples, 'Translation memory: keeps wording consistent with earlier batches.')),
+      h('label', { class: 'check' }, inputs.include_reference, 'Show the reference (old) translation to agents as a hint'),
+      h('label', { class: 'check' }, inputs.stage_notes, 'Include the game’s stage notes for dialogue lines (better tone, ~25% more tokens)')),
+
+    models: h('div', { class: 'card stack' },
+      h('h2', {}, 'Models & Agents'),
+      field('Antigravity model', agyPicker.el, 'Default model used by the Antigravity CLI runner.'),
+      field('Antigravity fallback models', h('div', { class: 'stack', style: { gap: '4px' } }, inputs.antigravity_fallbacks, fallbackChips),
+        'Used while the main model’s quota is used up, whenever the Agents panel leaves fallbacks empty. Comma-separated.'),
+      h('div', { class: 'grid g2' },
+        field('Claude Code model', inputs.claude_model),
+        field('Gemini CLI model', inputs.gemini_model)),
+      h('h3', {}, 'API models as a fallback'),
+      field('API fallback models', inputs.api_fallbacks, 'Used only when the agents above cannot work: every model is out of quota, or the agent’s safety filter refused lines. Written api:<gemini|anthropic|openai>:<model>, comma-separated. Keys come from GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY (or "keys" in localie.json); OPENAI_BASE_URL points at any OpenAI-compatible server.'),
+      h('label', { class: 'check' }, inputs.cli_only, 'CLI only: never call an API model, even if one is listed'),
+      h('h3', {}, 'Detected tools'),
+      h('div', { class: 'small stack', style: { gap: '3px' } },
+        [['lslib', 'LSLib'], ['aesdumpster', 'AESDumpster (Unreal AES)'], ['retoc', 'retoc (UE5 IoStore)'], ['claude', 'Claude Code'], ['antigravity', 'Antigravity CLI'], ['gemini', 'Gemini CLI']].map(([k, l]) =>
+          h('div', {}, h('span', { class: `dot ${t[k] ? 'on' : 'off'}` }), `${l}: `, t[k] || 'not found'))),
+      h('h3', {}, 'Project folder'),
+      h('div', { class: 'small mono' }, `${state.meta.projects_dir}\\${slug}`)),
+
+    storage: h('div', { class: 'card stack' },
+      h('h2', {}, 'Storage & Cleanup'),
+      storageEl,
+      h('div', { class: 'grid g3', style: { marginTop: '6px' } },
+        field('Pack batch folders after (days)', inputs.keep_work_days, 'Finished batches older than this go into one zip file per month. 0 keeps the folders.'),
+        field('Earlier model translations kept per string', inputs.keep_history, 'Your own edits are always kept. 0 keeps everything.'),
+        field('Builds kept', inputs.keep_builds, '0 keeps every build.')),
+      h('div', { class: 'row', style: { marginTop: '6px' } }, cleanBtn, cleanStatus)),
+
+    danger: h('div', { class: 'card stack danger-zone' },
+      h('h2', { style: { color: 'var(--err)' } }, 'Danger Zone'),
+      h('div', { class: 'row between', style: { padding: '10px 0', borderBottom: '1px solid var(--border)' } },
+        h('div', { class: 'stack', style: { gap: '2px', flex: 1 } },
+          h('b', {}, 'Re-scan & start anew'),
+          h('span', { class: 'small muted' }, 'Delete this project (optionally restoring original game files) and open the folder scanner pre-filled with this game.')),
+        h('button', { onclick: () => openRescanModal(state.info) }, 'Re-scan & start anew')),
+      h('div', { class: 'row between', style: { padding: '10px 0' } },
+        h('div', { class: 'stack', style: { gap: '2px', flex: 1 } },
+          h('b', {}, 'Delete project'),
+          h('span', { class: 'small muted' }, 'Permanently remove this project folder, database, glossary, and builds from Localie.')),
+        h('button', {
+          class: 'danger',
+          onclick: () => openDeleteProjectModal(state.info, () => { location.hash = '#/'; }),
+        }, 'Delete project'))),
+  };
+
+  const tabDefs = [
+    ['batches', 'Translation & Batches'],
+    ['models', 'Models & Agents'],
+    ['storage', 'Storage'],
+    ['danger', 'Danger Zone'],
+  ];
+  let activeTab = 'batches';
+  const tabsBar = h('div', { class: 'tabs' });
+  const showTab = (id) => {
+    activeTab = id;
+    fill(tabsBar, tabDefs.map(([tid, label]) => h('button', {
+      type: 'button',
+      class: tid === activeTab ? 'active' : '',
+      onclick: () => showTab(tid),
+    }, label)));
+    for (const [tid, el] of Object.entries(panels)) {
+      el.style.display = tid === activeTab ? '' : 'none';
+    }
+  };
+  showTab(activeTab);
+
+  main.append(
+    head('Settings', state.info.name, h('button', { class: 'primary', onclick: save }, 'Save')),
+    bannerHost,
+    tabsBar,
+    panels.batches,
+    panels.models,
+    panels.storage,
+    panels.danger,
+  );
+}

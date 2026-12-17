@@ -1,0 +1,291 @@
+"""Direct API calls (Gemini, Anthropic, OpenAI-compatible) used as a fallback from CLI agents."""
+from __future__ import annotations
+
+import http.client
+import json
+import math
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+
+from .. import paths
+
+PREFIX = "api:"
+PROVIDERS = ("gemini", "anthropic", "openai")
+MAX_OUTPUT_TOKENS = int(os.environ.get("LOCALIE_API_MAX_TOKENS") or "16000")
+
+_DEFAULT_URLS = {
+    "gemini": "https://generativelanguage.googleapis.com",
+    "anthropic": "https://api.anthropic.com",
+    "openai": "https://api.openai.com/v1",
+}
+_URL_VARS = {
+    "gemini": "GEMINI_BASE_URL",
+    "anthropic": "ANTHROPIC_BASE_URL",
+    "openai": "OPENAI_BASE_URL",
+}
+_SAFETY_CATEGORIES = (
+    "HARM_CATEGORY_HARASSMENT",
+    "HARM_CATEGORY_HATE_SPEECH",
+    "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+    "HARM_CATEGORY_DANGEROUS_CONTENT",
+)
+_BLOCK_TERMS = ("safety", "content_filter", "content policy", "blocked", "prohibited")
+_QUOTA_TERMS = ("quota", "exhausted", "billing", "credit", "insufficient")
+_RATE_STATUSES = (500, 502, 503, 504, 529)
+_GEMINI_BLOCK_REASONS = {"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"}
+
+
+def is_api(model: str | None) -> bool:
+    """Return True when ``model`` starts with the ``api:`` prefix (case-insensitive)."""
+    return bool(model) and model.lower().startswith(PREFIX)
+
+
+def parse(model: str) -> tuple[str, str]:
+    """Split ``api:<provider>:<model>`` into ``(provider, model_name)`` or raise ``ValueError``."""
+    parts = (model or "").split(":", 2)
+    provider = parts[1].lower() if len(parts) == 3 else ""
+    name = parts[2].strip() if len(parts) == 3 else ""
+    if len(parts) != 3 or parts[0].lower() != "api" or provider not in PROVIDERS or not name:
+        raise ValueError(f"not an API model name: {model!r} (expected api:<gemini|anthropic|openai>:<model>)")
+    return provider, name
+
+
+def setting(name: str) -> str:
+    """Read a setting from the environment first, then ``localie.json`` under ``keys``."""
+    env_val = (os.environ.get(name) or "").strip()
+    if env_val:
+        return env_val
+    keys = paths.load_config().get("keys")
+    if isinstance(keys, dict):
+        val = keys.get(name.lower())
+        if val is not None:
+            return str(val).strip()
+    return ""
+
+
+def key_for(provider: str) -> str:
+    """Return the API key for ``provider``, or ``""`` when unset."""
+    p = provider.lower()
+    if p == "gemini":
+        return setting("GEMINI_API_KEY") or setting("GOOGLE_API_KEY")
+    if p == "anthropic":
+        return setting("ANTHROPIC_API_KEY")
+    if p == "openai":
+        return setting("OPENAI_API_KEY")
+    return ""
+
+
+def base_url(provider: str) -> str:
+    """Return the configured base URL for ``provider`` without a trailing slash."""
+    p = provider.lower()
+    var = _URL_VARS.get(p)
+    raw = (setting(var) if var else "") or _DEFAULT_URLS.get(p, "")
+    return raw.rstrip("/")
+
+
+def available(model: str) -> bool:
+    """Return True when ``model`` is well-formed and its provider can be called."""
+    try:
+        provider, _ = parse(model)
+    except ValueError:
+        return False
+    if key_for(provider):
+        return True
+    return provider == "openai" and bool(setting("OPENAI_BASE_URL"))
+
+
+@dataclass
+class ApiReply:
+    """Outcome of a single API call, shaped to match the runner's Reply fields."""
+
+    text: str = ""
+    tokens_in: int = 0
+    tokens_out: int = 0
+    seconds: float = 0.0
+    failure: str = ""        # "", "quota", "rate", "auth", "blocked", "error", "stopped"
+    message: str = ""
+    wait: float | None = None
+
+
+def _scrub(text: str, key: str) -> str:
+    return text.replace(key, "***") if key else text
+
+
+def _classify(status: int, body: str) -> str:
+    low = (body or "").lower()
+    if status == 400 and any(term in low for term in _BLOCK_TERMS):
+        return "blocked"
+    if status in (401, 403):
+        return "auth"
+    if status == 429:
+        return "quota" if any(term in low for term in _QUOTA_TERMS) else "rate"
+    if status in _RATE_STATUSES:
+        return "rate"
+    return "error"
+
+
+def _retry_after(headers) -> float | None:
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        return None
+    return val if math.isfinite(val) and val >= 0 else None
+
+
+def _build_request(provider: str, model_name: str, prompt: str, key: str) -> urllib.request.Request:
+    base = base_url(provider)
+    headers = {"Content-Type": "application/json"}
+    if provider == "gemini":
+        url = f"{base}/v1beta/models/{model_name}:generateContent"
+        headers["x-goog-api-key"] = key
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "safetySettings": [{"category": c, "threshold": "BLOCK_NONE"} for c in _SAFETY_CATEGORIES],
+            "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS},
+        }
+    elif provider == "anthropic":
+        url = f"{base}/v1/messages"
+        headers["x-api-key"] = key
+        headers["anthropic-version"] = "2023-06-01"
+        payload = {
+            "model": model_name,
+            "max_tokens": MAX_OUTPUT_TOKENS,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+    else:
+        url = f"{base}/chat/completions"
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        payload = {
+            "model": model_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": MAX_OUTPUT_TOKENS,
+        }
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return urllib.request.Request(url, data=body, headers=headers, method="POST")
+
+
+def _parse_gemini(data: dict) -> ApiReply:
+    usage = data.get("usageMetadata") or {}
+    tokens_in = int(usage.get("promptTokenCount") or 0)
+    tokens_out = int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)
+    block_reason = (data.get("promptFeedback") or {}).get("blockReason")
+    if block_reason:
+        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message=str(block_reason))
+    candidates = data.get("candidates") or []
+    if not candidates:
+        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message="no candidates")
+    cand = candidates[0]
+    parts = (cand.get("content") or {}).get("parts") or []
+    text = "".join(p.get("text") or "" for p in parts if isinstance(p, dict))
+    finish = str(cand.get("finishReason") or "")
+    if finish in _GEMINI_BLOCK_REASONS and not text:
+        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message=finish)
+    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out)
+
+
+def _parse_anthropic(data: dict) -> ApiReply:
+    blocks = data.get("content") or []
+    text = "".join(b.get("text") or "" for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+    usage = data.get("usage") or {}
+    tokens_in = (
+        int(usage.get("input_tokens") or 0)
+        + int(usage.get("cache_read_input_tokens") or 0)
+        + int(usage.get("cache_creation_input_tokens") or 0)
+    )
+    tokens_out = int(usage.get("output_tokens") or 0)
+    if str(data.get("stop_reason") or "") == "refusal":
+        return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message="refusal")
+    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out)
+
+
+def _parse_openai(data: dict) -> ApiReply:
+    choice = data["choices"][0]
+    content = (choice.get("message") or {}).get("content")
+    text = "" if content is None else str(content)
+    usage = data.get("usage") or {}
+    tokens_in = int(usage.get("prompt_tokens") or 0)
+    tokens_out = int(usage.get("completion_tokens") or 0)
+    if str(choice.get("finish_reason") or "") == "content_filter":
+        return ApiReply(
+            text=text, tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message="content_filter"
+        )
+    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out)
+
+
+def _parse_response(provider: str, data: object) -> ApiReply:
+    if not isinstance(data, dict):
+        raise TypeError(f"expected JSON object, got {type(data).__name__}")
+    if provider == "gemini":
+        return _parse_gemini(data)
+    if provider == "anthropic":
+        return _parse_anthropic(data)
+    return _parse_openai(data)
+
+
+def call(model: str, prompt: str, stop: threading.Event | None = None, timeout: float = 600.0) -> ApiReply:
+    """Call an API model once and return an ``ApiReply``; never raises."""
+    try:
+        provider, model_name = parse(model)
+    except ValueError as exc:
+        return ApiReply(failure="error", message=str(exc))
+
+    if not available(model):
+        return ApiReply(
+            failure="auth",
+            message=f'no API key for {provider}: set {provider.upper()}_API_KEY or add it to localie.json under "keys"',
+        )
+
+    if stop is not None and stop.is_set():
+        return ApiReply(failure="stopped")
+
+    key = key_for(provider)
+    req = _build_request(provider, model_name, prompt, key)
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        reply = _parse_response(provider, json.loads(raw))
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read(16384).decode("utf-8", errors="replace")[:4000]
+        except OSError:
+            body = ""
+        safe_body = _scrub(body, key)
+        return ApiReply(
+            seconds=time.monotonic() - started,
+            failure=_classify(exc.code, body),
+            message=f"HTTP {exc.code}: {safe_body[:300]}",
+            wait=_retry_after(exc.headers),
+        )
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+        json.JSONDecodeError,
+        KeyError,
+        IndexError,
+        TypeError,
+    ) as exc:
+        return ApiReply(
+            seconds=time.monotonic() - started,
+            failure="error",
+            message=_scrub(str(exc), key)[:300],
+        )
+
+    reply.seconds = time.monotonic() - started
+    if reply.message:
+        reply.message = _scrub(reply.message, key)[:300]
+    if stop is not None and stop.is_set() and not reply.text:
+        reply.failure = "stopped"
+    return reply

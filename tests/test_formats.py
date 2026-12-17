@@ -1,0 +1,388 @@
+"""File formats: read -> write translations -> read back, and nothing else in the file changes."""
+from __future__ import annotations
+
+import codecs
+import json
+import struct
+
+import pytest
+
+from localie import formats
+from localie.formats import language
+from localie.formats.locres import MAGIC
+
+
+def tr(text: str) -> str:
+    """A stand-in translation: Greek letters in front, line breaks kept."""
+    return "\n".join("Ελ " + line if line.strip() else line for line in text.split("\n"))
+
+
+def roundtrip(fid: str, name: str, data: bytes, opts: dict | None = None, only: set | None = None):
+    fmt = formats.get(fid)
+    opts = {**fmt.detect(data, name), **(opts or {})}
+    entries = fmt.read(data, opts)
+    assert entries, "nothing read"
+    assert fmt.write(data, {}, opts) == data, "writing no changes must give the same bytes"
+    texts = {e.key: tr(e.text) for e in entries if only is None or e.key in only}
+    out = fmt.write(data, texts, opts)
+    back = {e.key: e.text for e in fmt.read(out, {**opts, "view": "written"})}
+    for k, t in texts.items():
+        assert back[k] == t, (k, back.get(k), t)
+    return entries, out, opts
+
+
+# ---- CSV ---------------------------------------------------------------------------------------
+SEVEN_DAYS = (
+    'Key,File,Type,UsedInMainMenu,NoTranslate,english,Context / Alternate English,german\r\n'
+    'ui_start,UI,Button,x,,Start Game,,Spiel starten\r\n'
+    'item_desc,items,Item,,,"A sword, sharp ""and"" old\r\nsecond line",Worn by guards,Ein Schwert\r\n'
+    'dev_key,UI,Label,,TRUE,devText_01,,devText_01\r\n'
+).encode("utf-8")
+
+
+def test_csv_language_table():
+    entries, out, opts = roundtrip("csv", "Localization.txt", SEVEN_DAYS)
+    assert opts["text_col"] == 5 and opts["key_col"] == 0 and opts["languages"] == ["de", "en"]
+    by = {e.key: e for e in entries}
+    assert by["item_desc"].text == 'A sword, sharp "and" old\nsecond line'
+    assert "Worn by guards" in by["item_desc"].note and "File: items" in by["item_desc"].note
+    assert by["dev_key"].kind == "dev"
+    text = out.decode("utf-8")
+    assert "Spiel starten" in text and "Ein Schwert" in text           # other languages untouched
+    assert '"Ελ A sword, sharp ""and"" old\r\nΕλ second line"' in text  # quoting and CRLF kept
+
+
+def test_csv_write_into_another_column():
+    fmt = formats.get("csv")
+    opts = {**fmt.detect(SEVEN_DAYS, "Localization.txt"), "write_col": 7}
+    out = fmt.write(SEVEN_DAYS, {"ui_start": "Έναρξη"}, opts).decode("utf-8")
+    assert "ui_start,UI,Button,x,,Start Game,,Έναρξη" in out
+
+
+def test_csv_pipe_without_header_and_tsv_quotes():
+    entries, _, opts = roundtrip("csv", "quick_strings.csv", b"qstr_hello|Hello there\nqstr_bye|Good bye\n")
+    assert opts["delimiter"] == "|" and [e.key for e in entries] == ["qstr_hello", "qstr_bye"]
+    tsv = 'id\ttext\nl1\t"Hello," he said.\nl2\tFine\n'.encode("utf-8")
+    entries, _, opts = roundtrip("csv", "dialog.tsv", tsv)
+    assert opts["quoting"] is False and entries[0].text == '"Hello," he said.'
+
+
+# ---- JSON --------------------------------------------------------------------------------------
+def test_json_nested_keeps_layout():
+    src = '{\n  "menu": {\n    "start": "Start {0}",\n    "icon": "ui/start.png"\n  },\n  "count": 3,\n  "bye": "Bye!"\n}\n'
+    entries, out, _ = roundtrip("json", "en.json", src.encode())
+    assert [e.key for e in entries] == ["menu.start", "bye"]          # the path and number are not text
+    assert out.decode().startswith('{\n  "menu": {\n    "start": "Ελ Start {0}",\n    "icon": "ui/start.png"')
+
+
+def test_json_language_fields_and_records():
+    multi = json.dumps({"start": {"en": "Start", "de": "Starten"}, "quit": {"en": "Quit", "de": "Beenden"}}).encode()
+    entries, out, opts = roundtrip("json", "texts.json", multi)
+    assert opts["mode"] == "langfield" and [e.key for e in entries] == ["start", "quit"]
+    assert json.loads(out)["start"]["de"] == "Starten"
+    records = json.dumps([{"id": "greet", "text": "Hello there", "comment": "first line"},
+                          {"id": "farewell", "text": "Goodbye"}], indent=1).encode()
+    entries, _, opts = roundtrip("json", "strings.json", records)
+    assert opts["mode"] == "records"
+    assert entries[0].key == "[greet].text" and entries[0].note == "first line"
+
+
+def test_json_yes_no_is_not_norwegian():
+    opts = formats.get("json").detect(b'{"yes": "Yes", "no": "No"}', "dialog.json")
+    assert opts.get("mode") != "langfield"
+
+
+# ---- Paradox -------------------------------------------------------------------------------------
+def test_paradox_yml():
+    src = ('﻿l_english:\n # comment\n GAME_TITLE:0 "Hearts of Iron IV"\n tooltip_key: "§YYellow§! and $VAR$ [Root.GetName]"\n'
+           ' quoted:1 "He said "no""\n').encode("utf-8")
+    entries, out, opts = roundtrip("paradox_yml", "foo_l_english.yml", src)
+    assert opts["language"] == "en" and out.startswith(codecs.BOM_UTF8)
+    assert [e.text for e in entries][2] == 'He said "no"'
+    pattern = formats.protected_pattern(["paradox_yml"])
+    assert pattern.findall(entries[1].text) == ["§Y", "§!", "$VAR$", "[Root.GetName]"]
+
+
+# ---- INI -----------------------------------------------------------------------------------------
+def test_ue3_int_utf16_with_structs():
+    src = '[Menu]\r\nStart=Start game\r\nTitle="Main Menu"\r\nTips=(Text="Press X to jump",Icon=3)\r\nScale=1.5\r\n'
+    data = codecs.BOM_UTF16_LE + src.encode("utf-16-le")
+    entries, out, _ = roundtrip("ini", "Core.int", data)
+    assert [e.key for e in entries] == ["Menu/Start", "Menu/Title", "Menu/Tips.Text"]
+    assert out.startswith(codecs.BOM_UTF16_LE)
+    assert 'Tips=(Text="Ελ Press X to jump",Icon=3)' in out[2:].decode("utf-16-le")
+
+
+def test_properties_escapes():
+    src = b"greeting=Hello \\u00e9l\\u00e8ve\nmulti=First \\\n    second\nkey\\=x=Value\n"
+    fmt = formats.get("ini")
+    opts = fmt.detect(src, "messages.properties")
+    entries = fmt.read(src, opts)
+    assert entries[0].text == "Hello élève" and entries[1].text == "First second"
+    out = fmt.write(src, {"greeting": "Γεια"}, opts)
+    assert out.startswith(b"greeting=\\u0393\\u03b5\\u03b9\\u03b1\n")   # stays ASCII with \u escapes
+
+
+def test_plain_ini_skips_settings():
+    src = b"[Video]\nWidth=1920\nFullscreen=true\n[Text]\nWelcome=Welcome, traveller!\n"
+    entries = formats.get("ini").read(src, formats.get("ini").detect(src, "game.ini"))
+    assert [e.key for e in entries] == ["Text/Welcome"]
+
+
+# ---- XML -----------------------------------------------------------------------------------------
+KCD = ('<Table>\n<Row><Cell>abli_hello_rHzD</Cell><Cell>Henry!</Cell><Cell>Henry!</Cell></Row>\n'
+       '<Row><Cell>ui_save</Cell><Cell>Save &amp; quit</Cell><Cell>Save &amp; quit</Cell></Row>\n</Table>').encode()
+
+
+def test_kcd_rows_write_the_shown_cell():
+    entries, out, opts = roundtrip("xml_table", "text_ui_dialog.xml", KCD)
+    assert opts["layout"] == "rows" and opts["text_cell"] == 2
+    assert entries[1].text == "Save & quit"
+    assert "<Cell>Save &amp; quit</Cell><Cell>Ελ Save &amp; quit</Cell>" in out.decode()  # the original cell stays
+    tokens = formats.protected_pattern(["xml_table"]).findall(
+        "<head>Attacking</head><body>Press {$attack_primary_mouse;|$attack_primary;} or $block; to defend, 50% faster</body>")
+    assert tokens == ["<head>", "</head>", "<body>", "{$attack_primary_mouse;|$attack_primary;}", "$block;", "</body>"]
+
+
+def test_android_resx_xliff_and_attributes():
+    android = b'<resources>\n <string name="app">Game</string>\n <string name="ref">@string/app</string>\n' \
+              b' <string-array name="days"><item>Monday</item><item>Tuesday</item></string-array>\n</resources>'
+    entries, _, _ = roundtrip("xml_table", "strings.xml", android)
+    assert [e.key for e in entries] == ["app", "days[0]", "days[1]"]
+    resx = b'<?xml version="1.0"?><root><data name="Hello" xml:space="preserve"><value>Hello!</value>' \
+           b'<comment>greeting</comment></data><data name="Img" type="System.Drawing.Bitmap"><value>AAA</value></data></root>'
+    entries, _, _ = roundtrip("xml_table", "Strings.resx", resx)
+    assert [(e.key, e.note) for e in entries] == [("Hello", "greeting")]
+    xliff = b'<xliff version="1.2"><file source-language="en"><body>' \
+            b'<trans-unit id="a"><source>Open the door</source></trans-unit>' \
+            b'<trans-unit id="b"><source>Close it</source><target>old</target></trans-unit></body></file></xliff>'
+    fmt = formats.get("xml_table")
+    opts = fmt.detect(xliff, "game.xlf")
+    out = fmt.write(xliff, {"a": "Άνοιξε", "b": "Κλείσ' το"}, opts).decode()
+    assert "<source>Open the door</source><target>Άνοιξε</target>" in out and "<target>Κλείσ' το</target>" in out
+    attrs = b'<Strings>\n  <String Key="menu_start" Value="Start game"/>\n  <String Key="menu_quit" Value="Quit &amp; leave"/>\n</Strings>'
+    entries, out, opts = roundtrip("xml_table", "loc.xml", attrs)
+    assert opts["layout"] == "elements" and entries[1].text == "Quit & leave"
+    assert b'Value="\xce\x95\xce\xbb Quit &amp; leave"' in out
+
+
+# ---- gettext -------------------------------------------------------------------------------------
+PO = '''msgid ""
+msgstr ""
+"Language: en\\n"
+"Content-Type: text/plain; charset=UTF-8\\n"
+
+#. Main menu button
+#: menu.gd:12
+msgid "Start"
+msgstr ""
+
+msgctxt "verb"
+msgid "Open"
+msgstr ""
+
+msgid "%d apple"
+msgid_plural "%d apples"
+msgstr[0] ""
+msgstr[1] ""
+
+msgid ""
+"A long line that "
+"continues"
+msgstr ""
+'''
+
+
+def test_po_with_context_plurals_and_continuations():
+    entries, out, _ = roundtrip("po", "en.po", PO.encode())
+    by = {e.key: e for e in entries}
+    assert by["Start"].note.startswith("Main menu button")
+    assert "verb|Open" in by and "%d apple#plural" in by
+    assert by["A long line that continues"].text == "A long line that continues"
+    text = out.decode()
+    assert 'msgstr[0] "Ελ %d apple"' in text and 'msgstr[1] "Ελ %d apples"' in text
+
+
+def test_po_keyed_godot_style_and_mo():
+    keyed = 'msgid "MENU_START"\nmsgstr "Start the game"\n\nmsgid "MENU_QUIT"\nmsgstr "Quit"\n'.encode()
+    entries, _, opts = roundtrip("po", "en.po", keyed)
+    assert opts["source"] == "msgstr" and entries[0].key == "MENU_START" and entries[0].text == "Start the game"
+    mo = _mo([("", "Content-Type: text/plain; charset=UTF-8\n"), ("Hello", "Hello"), ("Bye", "Bye")])
+    entries, _, _ = roundtrip("mo", "en.mo", mo)
+    assert [e.key for e in entries] == ["Bye", "Hello"]
+
+
+def _mo(pairs):
+    pairs = sorted(pairs)
+    n = len(pairs)
+    blob, heads, theads = b"", [], []
+    off = 28 + 16 * n
+    for o, _ in pairs:
+        heads.append((len(o.encode()), off + len(blob)))
+        blob += o.encode() + b"\0"
+    for _, t in pairs:
+        theads.append((len(t.encode()), off + len(blob)))
+        blob += t.encode() + b"\0"
+    out = struct.pack("<7I", 0x950412DE, 0, n, 28, 28 + 8 * n, 0, off)
+    return out + b"".join(struct.pack("<2I", *h) for h in heads + theads) + blob
+
+
+# ---- binary tables -------------------------------------------------------------------------------
+def _strings(entries, lengthed):
+    body, directory = b"", []
+    for sid, text in entries:
+        raw = text.encode("cp1252")
+        directory.append((sid, len(body)))
+        body += (struct.pack("<I", len(raw) + 1) if lengthed else b"") + raw + b"\0"
+    return struct.pack("<2I", len(entries), len(body)) + b"".join(struct.pack("<2I", *d) for d in directory) + body
+
+
+def test_bethesda_strings():
+    data = _strings([(1, "Iron Sword"), (2, "Whiterun"), (0x10, "Café")], lengthed=False)
+    entries, out, opts = roundtrip("bethesda_strings", "Skyrim_English.STRINGS", data)
+    assert opts["encoding"] == "cp1252" and entries[0].key == "00000001" and entries[2].text == "Café"
+    dl = _strings([(5, "A long description.\nSecond line.")], lengthed=True)
+    entries, _, _ = roundtrip("bethesda_strings", "Skyrim_English.DLSTRINGS", dl)
+    assert entries[0].kind == "description"
+
+
+def _fs(s):
+    if not s:
+        return struct.pack("<i", 0)
+    try:
+        b = s.encode("ascii")
+        return struct.pack("<i", len(b) + 1) + b + b"\0"
+    except UnicodeEncodeError:
+        b = s.encode("utf-16-le")
+        return struct.pack("<i", -(len(b) // 2 + 1)) + b + b"\0\0"
+
+
+def _locres(version, namespaces):
+    if version == 0:
+        out = struct.pack("<I", len(namespaces))
+        for ns, keys in namespaces:
+            out += _fs(ns) + struct.pack("<I", len(keys))
+            for k, t in keys:
+                out += _fs(k) + struct.pack("<I", 0xABCD) + _fs(t)
+        return out
+    strings, idx = [], {}
+    body = b""
+    count = 0
+    for ns, keys in namespaces:
+        body += (struct.pack("<I", 0x1111) if version >= 2 else b"") + _fs(ns) + struct.pack("<I", len(keys))
+        for k, t in keys:
+            if t not in idx:
+                idx[t] = len(strings)
+                strings.append(t)
+            body += (struct.pack("<I", 0x2222) if version >= 2 else b"") + _fs(k) + struct.pack("<I", 0xABCD) + struct.pack("<i", idx[t])
+            count += 1
+    head = MAGIC + bytes([version])
+    pre = struct.pack("<I", count) if version >= 2 else b""
+    offset = len(head) + 8 + len(pre) + 4 + len(body)
+    table = struct.pack("<i", len(strings)) + b"".join(_fs(s) + (struct.pack("<i", 1) if version >= 2 else b"") for s in strings)
+    return head + struct.pack("<q", offset) + pre + struct.pack("<I", len(namespaces)) + body + table
+
+
+@pytest.mark.parametrize("version", [0, 1, 2, 3])
+def test_locres_versions(version):
+    data = _locres(version, [("", [("Title", "Silent Hill")]), ("Menu", [("Start", "Start"), ("Again", "Start"), ("Quit", "Quit")])])
+    entries, out, _ = roundtrip("locres", "Game.locres", data)
+    assert [e.key for e in entries] == ["Title", "Menu::Start", "Menu::Again", "Menu::Quit"]
+    fmt = formats.get("locres")
+    out = fmt.write(data, {"Menu::Start": "Έναρξη"}, {})                # one shared string, now two different ones
+    back = {e.key: e.text for e in fmt.read(out, {})}
+    assert back["Menu::Start"] == "Έναρξη" and back["Menu::Again"] == "Start"
+
+
+def test_total_war_loc():
+    def s(t):
+        b = t.encode("utf-16-le")
+        return struct.pack("<H", len(b) // 2) + b
+    rows = [("land_units_onscreen_name_swordsmen", "Swordsmen"), ("ui_text_replacements_localised_text_x", "[[col:yellow]]Gold[[/col]]")]
+    data = b"\xff\xfeLOC\x00" + struct.pack("<2I", 1, len(rows)) + b"".join(s(k) + s(t) + b"\x00" for k, t in rows)
+    entries, _, _ = roundtrip("tw_loc", "units.loc", data)
+    assert entries[0].note == "land_units_onscreen_name_swordsmen"
+    assert formats.protected_pattern(["tw_loc"]).findall(entries[1].text) == ["[[col:yellow]]", "[[/col]]"]
+
+
+# ---- scripts ---------------------------------------------------------------------------------------
+RENPY = '''define e = Character("Eileen", color="#c8ffc8")
+define config.name = _("My Visual Novel")
+
+label start:
+    scene bg room
+    play music "theme.ogg"
+    "It was a quiet morning."
+    e happy "Hello, [player_name]! {i}Finally{/i}."
+    e "Say \\"hi\\" for me."
+    menu:
+        "Go outside":
+            jump outside
+        "Stay home" if not tired:
+            e "Okay."
+    return
+
+screen hud():
+    text "Day [day]"
+    textbutton "Menu" action ShowMenu()
+
+init python:
+    def f():
+        renpy.notify(_("Saved"))
+'''
+
+
+def test_renpy_dialogue_menus_screens():
+    entries, out, _ = roundtrip("renpy", "script.rpy", RENPY.encode())
+    texts = [(e.text, e.kind, e.speaker) for e in entries]
+    assert ("It was a quiet morning.", "dialogue", "Narrator") in texts
+    assert ("Hello, [player_name]! {i}Finally{/i}.", "dialogue", "Eileen") in texts
+    assert ('Say "hi" for me.', "dialogue", "Eileen") in texts
+    assert ("Go outside", "dialogue", "Player") in texts and ("Stay home", "dialogue", "Player") in texts
+    assert ("Day [day]", "name", "") in texts and ("Menu", "name", "") in texts
+    assert ("My Visual Novel", "name", "") in texts and ("Saved", "name", "") in texts
+    assert not any(t == "theme.ogg" for t, _, _ in texts)
+    o = out.decode()
+    assert 'e "Ελ Say \\"hi\\" for me."' in o and '"Ελ Stay home" if not tired:' in o
+    groups = {e.group for e in entries if e.kind == "dialogue"}
+    assert groups == {"start"}
+
+
+def test_rpgmaker_events_choices_and_database():
+    mv_map = {"displayName": "Old Town", "events": [None, {"id": 1, "name": "EV001", "pages": [{"list": [
+        {"code": 101, "indent": 0, "parameters": ["Actor1", 0, 0, 2, "Harold"]},
+        {"code": 401, "indent": 0, "parameters": ["Welcome to \\C[2]Old Town\\C[0]!"]},
+        {"code": 401, "indent": 0, "parameters": ["Rest a while."]},
+        {"code": 102, "indent": 0, "parameters": [["Yes", "No"], 1, 0, 2, 0]},
+        {"code": 402, "indent": 0, "parameters": [0, "Yes"]},
+        {"code": 402, "indent": 0, "parameters": [1, "No"]},
+        {"code": 0, "indent": 0, "parameters": []}]}]}]}
+    data = json.dumps(mv_map, ensure_ascii=False).encode()
+    entries, out, _ = roundtrip("rpgmaker_mv", "www/data/Map001.json", data)
+    by = {e.text: e for e in entries}
+    msg = by["Welcome to \\C[2]Old Town\\C[0]!\nRest a while."]
+    assert msg.kind == "dialogue" and msg.speaker == "Harold" and msg.group == "Map001.ev1p1"
+    back = json.loads(out)
+    cmds = back["events"][1]["pages"][0]["list"]
+    assert cmds[1]["parameters"][0] == "Ελ Welcome to \\C[2]Old Town\\C[0]!" and cmds[2]["parameters"][0] == "Ελ Rest a while."
+    assert cmds[3]["parameters"][0] == ["Ελ Yes", "Ελ No"] and cmds[4]["parameters"][1] == "Ελ Yes"
+    items = json.dumps([None, {"id": 1, "name": "Potion", "description": "Restores 500 HP.", "note": "<tag>"}]).encode()
+    entries, _, _ = roundtrip("rpgmaker_mv", "data/Items.json", items)
+    assert [(e.key, e.kind) for e in entries] == [("Items1.name", "name"), ("Items1.description", "description")]
+
+
+# ---- registry / language -------------------------------------------------------------------------
+def test_sniffing_picks_the_specific_format():
+    assert formats.best("www/data/System.json", b'{"gameTitle":"x"}').id == "rpgmaker_mv"
+    assert formats.best("lang/en.json", b'{"a":"b"}').id == "json"
+    assert formats.best("foo_l_english.yml", "﻿l_english:\n".encode()).id == "paradox_yml"
+    assert formats.best("Game.locres", MAGIC + b"\x02").id == "locres"
+    assert formats.best("text_ui_menu.xml", KCD).id == "xml_table"
+
+
+def test_language_names():
+    assert language.from_path("Localization/English_xml.pak") == "en"
+    assert language.from_path("data/local_ge.pack") == "de"
+    assert language.from_path("data/item_id.csv") is None
+    assert language.tag("Localization/German_xml.pak") == language.tag("Localization/English_xml.pak")
+    assert language.detect(["Where were you last night? I was at the station with the others."]) == "en"

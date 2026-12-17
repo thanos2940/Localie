@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "localie"
+dynamic = ["version"]
+description = "Context-aware game translation with AI agents: point it at a game folder, it finds the text, translates it with context, glossary and checks, and writes it back into the game."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+keywords = ["game", "localization", "translation", "unity", "unreal", "llm"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Operating System :: Microsoft :: Windows",
+    "Topic :: Games/Entertainment",
+    "Topic :: Software Development :: Localization",
+]
+
+[project.urls]
+Homepage = "https://github.com/thanos2940/Localie"
+Repository = "https://github.com/thanos2940/Localie"
+Issues = "https://github.com/thanos2940/Localie/issues"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "lz4>=4.3",
+]
+
+[project.optional-dependencies]
+unity = ["UnityPy>=1.25", "TypeTreeGeneratorAPI>=0.0.10"]
+unreal = ["pyooz>=0.0.8", "cryptography>=42"]
+totalwar = ["zstandard>=0.22"]
+all = ["localie[unity,unreal,totalwar]"]
+dev = ["localie[all]", "pytest>=8"]
+
+[project.scripts]
+localie = "localie.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "localie.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["localie*"]
+
+[tool.setuptools.package-data]
+localie = ["defaults/*.md", "core/*.json", "server/static/*", "server/static/js/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

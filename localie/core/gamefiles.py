@@ -1,0 +1,211 @@
+"""The game's own files, used where they are: the original is kept as a backup next to the game's
+file, the project reads its source from that backup, and exports go straight into the game."""
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from . import db
+from .build import collect_texts
+from .project import Project
+
+_LOCKS: dict[str, threading.Lock] = {}
+_LANG_CACHE: dict[tuple, str] = {}
+
+
+class GameLocked(Exception):
+    """The game holds the file open (it is running)."""
+
+
+def _lock(project: Project) -> threading.Lock:
+    return _LOCKS.setdefault(project.slug, threading.Lock())
+
+
+def paths(project: Project) -> dict:
+    s = project.settings
+    game_dir = s.get("game_dir")
+    if not game_dir or not hasattr(project.adapter, "game_paths"):
+        return {}
+    p = project.adapter.game_paths(game_dir)
+    if s.get("game_source_file"):
+        p["source"] = Path(s["game_source_file"])
+    if s.get("game_context_files"):
+        p["context"] = [Path(x.strip()) for x in s["game_context_files"].split(";") if x.strip()]
+    suffix = getattr(project.adapter, "BACKUP_SUFFIX", ".localie-original")
+    p["backup"] = p["source"].with_name(p["source"].name + suffix)
+    p["work"] = Path(s.get("work_dir") or project.adapter.default_work_dir(game_dir))
+    return p
+
+
+def _hash(path: Path) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def file_language(project: Project, path: Path) -> str | None:
+    """'source' (the original text), 'translated' (target-language text), 'other', or None if missing.
+    Judged by comparing a sample with the project's own strings, so it also works for Latin targets."""
+    path = Path(path)
+    if not path.is_file():
+        return None
+    st = path.stat()
+    key = (str(path), st.st_size, st.st_mtime)
+    if key in _LANG_CACHE:
+        return _LANG_CACHE[key]
+    try:
+        entries = [e for e in project.adapter.extract(path) if e.text.strip()]
+    except Exception:
+        return "other"
+    sample = entries[:: max(1, len(entries) // 3000)]
+    known = {r["uid"]: (r["source"], r["target"], r["ref"]) for r in project.conn.execute(
+        f"SELECT uid, source, target, ref FROM units WHERE uid IN ({','.join('?' * len(sample))})", [e.uid for e in sample])}
+    same_source = sum(1 for e in sample if e.uid in known and known[e.uid][0] == e.text)
+    translated = sum(1 for e in sample if e.uid in known and e.text in (known[e.uid][1], known[e.uid][2]))
+    script = project.lang.script
+    in_target = sum(1 for e in sample if script and script.search(e.text))
+    n = max(1, len(sample))
+    if same_source / n >= 0.6:
+        verdict = "source"
+    elif translated / n >= 0.3 or (script and in_target / n >= 0.2):
+        verdict = "translated"
+    else:
+        verdict = "other"
+    _LANG_CACHE[key] = verdict
+    return verdict
+
+
+def _file_info(project: Project, path: Path | None) -> dict | None:
+    if path is None:
+        return None
+    path = Path(path)
+    if not path.is_file():
+        return {"path": str(path), "exists": False}
+    st = path.stat()
+    return {"path": str(path), "exists": True, "size": st.st_size,
+            "modified": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds")}
+
+
+def _generic(project: Project) -> bool:
+    return project.config.get("game") == "generic"
+
+
+def status(project: Project) -> dict:
+    if _generic(project):
+        from . import gamefolder
+        return gamefolder.status(project)
+    s = project.settings
+    detected = project.adapter.detect_game_dirs() if hasattr(project.adapter, "detect_game_dirs") else []
+    p = paths(project)
+    out = {"game_dir": s.get("game_dir", ""), "detected": detected, "configured": bool(p),
+           "export_mode": s.get("export_mode"), "export_min_gap": s.get("export_min_gap"),
+           "export_interval": s.get("export_interval"), "project_source": project.config.get("source_path", ""),
+           "last_export": db.get_meta(project.conn, "last_export"), "context": db.get_meta(project.conn, "context_mined")}
+    if not p:
+        return out
+    src, backup = _file_info(project, p["source"]), _file_info(project, p["backup"])
+    if src.get("exists"):
+        src["language"] = file_language(project, p["source"])
+    if backup.get("exists"):
+        backup["language"] = file_language(project, p["backup"])
+    out.update(source=src, backup=backup, work_dir=str(p["work"]),
+               context_files=[_file_info(project, c) for c in p["context"]],
+               using_backup=Path(project.config.get("source_path") or "-").resolve() == p["backup"].resolve())
+    return out
+
+
+def ensure_original(project: Project, candidate: str | None = None) -> dict:
+    """Keep a copy of the original-language file next to the game's file and read the source from it.
+    The original is taken from the game's file if it is still the original, else from ``candidate``
+    or the project's current source file — never from a translated file."""
+    p = paths(project)
+    if not p:
+        raise ValueError("set the game folder first")
+    backup = p["backup"]
+    made = None
+    if not (backup.is_file() and file_language(project, backup) == "source"):
+        for c in [p["source"], candidate, project.config.get("source_path")]:
+            if c and Path(c).is_file() and Path(c).resolve() != backup.resolve() and file_language(project, Path(c)) == "source":
+                shutil.copy2(c, backup)
+                made = str(c)
+                break
+        else:
+            raise ValueError(f"No original {p['source'].name} found: the game's file is not the original and no other copy "
+                             f"was given. Restore it (Steam/GOG 'verify game files'), or pick an original copy.")
+    project.config["source_path"] = str(backup)
+    project.save_config()
+    return {"backup": str(backup), "copied_from": made}
+
+
+def export_to_game(project: Project, fallback: str | None = None, reason: str = "manual",
+                   progress: Callable[[str], None] = lambda m: None) -> dict:
+    """Build the translated file and put it in the game's place (atomic replace on the game's disk)."""
+    lock = _lock(project)
+    if not lock.acquire(blocking=False):
+        raise RuntimeError("an export is already running")
+    try:
+        if _generic(project):
+            from . import gamefolder
+            return gamefolder.export(project, fallback, reason, progress)
+        p = paths(project)
+        if not p:
+            raise ValueError("set the game folder first")
+        live, backup = p["source"], p["backup"]
+        if not backup.is_file():
+            ensure_original(project)
+        result: dict = {"reason": reason}
+        last = db.get_meta(project.conn, "last_export") or {}
+        if live.is_file():
+            st = live.stat()
+            ours = (last.get("size"), last.get("mtime")) == (st.st_size, st.st_mtime)
+            if not ours and file_language(project, live) == "source" and _hash(live) != _hash(backup):
+                # the game put a new original in place (a patch, or "verify game files")
+                progress("The game's file was replaced by a new original — refreshing the backup and re-importing…")
+                shutil.copy2(backup, backup.with_name(backup.name + ".prev"))
+                shutil.copy2(live, backup)
+                result["game_updated"] = project.import_source(str(backup), progress=progress)
+        progress("Collecting translations…")
+        texts, counts = collect_texts(project, fallback)
+        tmp = live.with_name(live.name + ".localie-tmp")
+        progress(f"Writing {live.name} ({counts['translated']:,} translated strings)…")
+        report = project.adapter.build(backup, tmp, texts, fast=True)
+        back = {e.uid: e.text for e in project.adapter.extract(tmp)}
+        bad = sum(1 for uid, t in texts.items() if back.get(uid) != t)
+        if bad:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"the new file did not verify ({bad} strings differ); the game's file was not touched")
+        try:
+            os.replace(tmp, live)
+        except PermissionError:
+            tmp.unlink(missing_ok=True)
+            raise GameLocked(f"{live.name} is in use — is the game running? The export will be retried later.") from None
+        st = live.stat()
+        info = {"at": db.now(), "path": str(live), "size": st.st_size, "mtime": st.st_mtime, "counts": counts,
+                "reason": reason, "entries": report["entries"]}
+        db.set_meta(project.conn, "last_export", info)
+        result.update(info)
+        return result
+    finally:
+        lock.release()
+
+
+def restore_original(project: Project) -> dict:
+    if _generic(project):
+        from . import gamefolder
+        return gamefolder.restore(project)
+    p = paths(project)
+    if not p or not p["backup"].is_file():
+        raise FileNotFoundError("no backup of the original next to the game's file")
+    try:
+        shutil.copy2(p["backup"], p["source"])
+    except PermissionError:
+        raise GameLocked(f"{p['source'].name} is in use — close the game first.") from None
+    db.set_meta(project.conn, "last_export", None)
+    return {"restored": str(p["source"])}

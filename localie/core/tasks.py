@@ -1,0 +1,953 @@
+"""Agent tasks: claim a batch, build its workspace, check it, ingest it.
+
+A workspace is a folder of plain text files. The agent (Claude Code, Gemini CLI,
+Antigravity, or a human) only edits text; everything else happens here.
+
+Task kinds
+  translate  strings with status 'new'           -> translation.txt
+  review     strings with status 'translated'    -> translation.txt (EN shown as notes)
+  glossary   glossary candidates                 -> glossary.txt
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+from collections import Counter
+from pathlib import Path
+
+from . import align, db, glossary, langs, markup, retention, risk
+from .project import TRANSLATED, Project
+
+WORK = "translation.txt"
+SOURCE = "source.txt"
+GLOSSARY_WORK = "glossary.txt"
+BRIEF = "BRIEF.md"
+TERMS = "new_terms.json"
+SUMMARY = "notes.md"
+MANIFEST = "task.json"
+CONTEXT = "context.json"
+
+KIND_ORDER = ["name", "rules", "description", "dialogue", "narration", "book"]
+KIND_LABEL = {
+    "name": "Names & labels", "rules": "Rules & tooltips", "description": "Descriptions",
+    "dialogue": "Dialogue", "narration": "Narration", "book": "Books, letters & notes",
+}
+KIND_NOTES = {
+    "name": "Item, spell, location and UI names. Short, idiomatic, consistent with the glossary. "
+            "Capitalise like a title only where the target language does so; no final full stop.",
+    "rules": "Game-mechanics text. Precise and consistent wording; every <LSTag> term is a game "
+             "keyword — translate the words inside the tag using the glossary, declined to fit the sentence. "
+             "[1], [2] are numbers/values filled in by the game: keep them exactly.",
+    "description": "Item lore, journal and codex text. Written register, consistent tense.",
+    "dialogue": "Spoken lines. Natural spoken language for the speaker's personality; keep the "
+                "address form (singular/plural, familiar/formal) consistent between the same characters.",
+    "narration": "The narrator (the Dungeon Master voice) speaking to the player in the second person, "
+                 "wrapped in *asterisks*. Keep the asterisks and the narrator's literary tone.",
+    "book": "Whole in-game texts (books, letters, notes). Keep <br> line breaks where they are; keep the "
+            "author's voice and the document's register.",
+}
+LINE = re.compile(r"^(\d+)(\.f)?\|[ \t]?(.*)$")
+
+
+class TaskError(Exception):
+    pass
+
+
+# ---- text escaping for one-line-per-string files ---------------------------------------
+def escape(text: str) -> str:
+    return (text or "").replace("\\", "\\\\").replace("\r\n", "\n").replace("\n", "\\n").replace("\t", "\\t")
+
+
+def unescape(text: str) -> str:
+    out, i = [], 0
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and i + 1 < len(text):
+            nxt = text[i + 1]
+            out.append({"n": "\n", "t": "\t", "\\": "\\"}.get(nxt, "\\" + nxt))
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def parse_work(text: str) -> tuple[dict[int, dict], list[str]]:
+    entries: dict[int, dict] = {}
+    problems: list[str] = []
+    for ln, raw in enumerate(text.splitlines(), 1):
+        line = raw.rstrip()
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = LINE.match(line)
+        if not m:
+            problems.append(f"file line {ln}: missing the 'N|' prefix: {line[:70]}")
+            continue
+        n, fem, body = int(m.group(1)), bool(m.group(2)), unescape(m.group(3))
+        slot = entries.setdefault(n, {})
+        key = "f" if fem else "text"
+        if key in slot:
+            problems.append(f"number {n}{'.f' if fem else ''} appears twice")
+        slot[key] = body
+    return entries, problems
+
+
+# ---- helpers ---------------------------------------------------------------------------
+def _new_task_id(conn, kind: str, label: str = "") -> str:
+    n = conn.execute("SELECT count(*) FROM tasks").fetchone()[0] + 1
+    return f"t{n:04d}-{label or kind}"
+
+
+def _manifest(folder: Path) -> dict:
+    return json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
+
+
+def _task_row(project: Project, task_id: str | None, open_only: bool = True):
+    conn = project.conn
+    if task_id:
+        row = conn.execute("SELECT * FROM tasks WHERE id=? OR id LIKE ?", (task_id, f"{task_id}-%")).fetchone()
+        if row is None:
+            raise TaskError(f"no task '{task_id}'")
+        return row
+    rows = conn.execute("SELECT * FROM tasks WHERE status='open' ORDER BY created_at").fetchall()
+    if len(rows) == 1:
+        return rows[0]
+    if not rows:
+        raise TaskError("no open tasks — run 'next' first")
+    raise TaskError("several open tasks; pass the task id: " + ", ".join(r["id"] for r in rows))
+
+
+def _header(project: Project, task_id: str, count: int, what: str) -> list[str]:
+    c = project.config
+    return [
+        f"# Localie · {project.adapter.GAME_NAME} · {c.get('source_lang', 'English')} → {c['target_lang']} · task {task_id} · {count} {what}",
+    ]
+
+
+def _plain_words(text: str) -> set[str]:
+    return {w.lower() for w in re.findall(r"[A-Za-z]{3,}", re.sub(r"<[^>]+>", " ", text))}
+
+
+_STOP = set("that this with have from they them their there what when where which would could should about "
+            "your yours been were will just like into than then only some more very also here want know".split())
+
+
+def similar_examples(project: Project, units: list, limit: int) -> list[dict]:
+    """Already-translated lines that share vocabulary with this batch (translation memory)."""
+    if limit <= 0:
+        return []
+    conn = project.conn
+    batch_ids = {u["id"] for u in units}
+    scored: dict[int, tuple[float, dict]] = {}
+    sample = [u for u in units if u["kind"] != "name"][:80]
+    for u in sample:
+        words = [w for w in _plain_words(u["source"]) if len(w) >= 4 and w not in _STOP]
+        if len(words) < 2:
+            continue
+        words = sorted(words, key=len, reverse=True)[:10]
+        query = "source : (" + " OR ".join(f'"{w}"' for w in words) + ")"
+        try:
+            rows = conn.execute(
+                "SELECT u.id, u.source, u.target, u.status FROM units_fts f JOIN units u ON u.id = f.rowid "
+                "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') ORDER BY f.rank LIMIT 4",
+                (query,)).fetchall()
+        except Exception:
+            continue
+        mine = _plain_words(u["source"])
+        for r in rows:
+            if r["id"] in batch_ids or not r["target"] or len(r["source"]) > 400:
+                continue  # long passages make poor, expensive examples
+            theirs = _plain_words(r["source"])
+            sim = len(mine & theirs) / max(1, len(mine | theirs))
+            if sim < 0.3:
+                continue
+            bonus = {"reviewed": 0.3, "checked": 0.1}.get(r["status"], 0)
+            if r["id"] not in scored or scored[r["id"]][0] < sim + bonus:
+                scored[r["id"]] = (sim + bonus, dict(r))
+    best = sorted(scored.values(), key=lambda x: -x[0])[:limit]
+    return [r for _, r in best]
+
+
+def _brief(project: Project, task_id: str, kind: str, units: list, matches: list[dict], examples: list[dict],
+           commands: bool = True) -> str:
+    c = project.config
+    lang, src_lang = c["target_lang"], c.get("source_lang", "English")
+    kinds = Counter(u["kind"] for u in units)
+    kinds_txt = ", ".join(f"{KIND_LABEL.get(k, k)}: {n}" for k, n in kinds.most_common())
+    out = []
+    if kind == "review":
+        out.append(f"# Review {len(units)} {lang} translations — {project.adapter.GAME_NAME}\n")
+        out.append(f"Task `{task_id}` · {kinds_txt}\n")
+        out.append("## How to do this task\n")
+        out.append(f"1. Read this whole brief: game context, style rules, glossary terms.\n"
+                   f"2. In `{WORK}`, each `N|` line holds the current {lang} translation; the line above it, "
+                   f"starting with `#   EN:`, is the {src_lang} original.\n"
+                   f"3. Fix any line that is wrong, unnatural, inconsistent with the glossary or the rest of the "
+                   f"batch, or that breaks a style rule. Leave good lines exactly as they are.\n"
+                   f"4. Report glossary problems or new recurring terms in `{TERMS}` (see the format below).\n")
+    else:
+        out.append(f"# Translate {len(units)} strings — {project.adapter.GAME_NAME} — {src_lang} → {lang}\n")
+        out.append(f"Task `{task_id}` · {kinds_txt}\n")
+        out.append("## How to do this task\n")
+        out.append(f"1. Read this whole brief: game context, style rules, glossary terms and similar lines.\n"
+                   f"2. Edit `{WORK}`: replace the {src_lang} after each `N|` with {lang}. `{SOURCE}` keeps an untouched "
+                   f"copy of the original. Long files: read everything first, then write in passes of ~100 lines; "
+                   f"lines still in {src_lang} are simply not done yet.\n"
+                   f"3. Add every **new** recurring name, place, organisation, creature, item or game term that is not "
+                   f"in the glossary to `{TERMS}` — never everyday words, and never a rendering that only fits one "
+                   f"scene (a nickname, an insult, someone's way of addressing another).\n")
+    out.append(f"   Format: `[{{\"term\": \"Gauntlet of Shar\", \"translation\": \"…\", \"type\": \"location\", "
+               f"\"gender\": \"neuter\", \"note\": \"why\"}}]` — types: {', '.join(glossary.TYPES)}. "
+               f"`term` and `translation` are bare dictionary forms: no article (\"Absolute\", not \"The Absolute\"), "
+               f"nominative singular, normal accents. "
+               f"`gender` is the grammatical gender of the {lang} noun (or the person's gender). "
+               f"For a word that also means something else, add `\"sense\": \"…\"` (the sense in which it is the term, "
+               f"e.g. \"the menu command\"). To correct an existing glossary term add `\"update\": true`.\n")
+    if commands:
+        py = r".venv\Scripts\python.exe -m localie"
+        out.append(f"5. From the Localie folder run `{py} check {task_id}` (reports problems, changes nothing), fix "
+                   f"the listed lines, then `{py} submit {task_id}`. Then `{py} next` for the next batch.\n")
+    else:
+        out.append("5. When every line is done, reply DONE. Do not run commands or create other files.\n")
+    bg3 = project.config.get("game") == "bg3"
+    markup_rule = ("Keep markup exactly: `<LSTag …>` … `</LSTag>` (translate only the words between them and decline "
+                   "them to fit the sentence), `<i>` `</i>` `<b>` `</b>` `<br>` and `[1]`-style placeholders."
+                   if bg3 else getattr(project.adapter, "MARKUP_HELP", "Keep every tag and placeholder exactly as written."))
+    out.append("### Format rules for the work file\n")
+    out.append("- One string per `N|` line; keep every number exactly once and do not merge or split lines.\n"
+               f"- {markup_rule}\n"
+               "- `\\n` is a line break inside the string: keep the same number of them.\n"
+               "- Lines starting with `#` are notes and are ignored.\n"
+               "- `N| =` keeps the original text unchanged — only for strings that must stay as they are "
+               "(symbols, codes, a name deliberately kept in Latin letters).\n"
+               + (f"- When a line must change for a **female player character** (adjectives/participles about the "
+                  f"player), first try a wording that works for any gender. If impossible, write the masculine form "
+                  f"on `N|` and add the feminine form on a line `N.f| …` directly below it.\n" if bg3 else ""))
+    guide = project.read_text("context_guide.md").strip()
+    out.append("## Game context\n")
+    out.append((guide or "_No context guide yet._") + "\n")
+    style = project.read_text("style_rules.md").strip()
+    if style:
+        out.append("## Style rules\n")
+        out.append(style + "\n")
+    present = [k for k in KIND_ORDER if k in kinds]
+    if present:
+        out.append("## Notes for the kinds of text in this batch\n")
+        notes = getattr(project.adapter, "KIND_NOTES", KIND_NOTES)
+        for k in present:
+            out.append(f"- **{KIND_LABEL[k]}** — {notes.get(k, KIND_NOTES[k])}")
+        out.append("")
+    out.append("## Glossary terms in this batch\n")
+    if matches:
+        out.append(f"Use these renderings where a line uses the word as this game term, declined for case/number as "
+                   f"the sentence needs. Where the word means something else (an everyday word, a verb, an idiom), "
+                   f"translate it by its meaning in the sentence; a term marked \"only as …\" applies only in that sense. "
+                   f"`[proposed]` terms are not reviewed yet but must still be used consistently.\n")
+        out.extend(glossary.brief_lines(matches))
+        out.append("")
+    else:
+        out.append("_No glossary terms found in this batch._\n")
+    if examples:
+        out.append("## Similar lines already translated (stay consistent with these)\n")
+        for e in examples:
+            out.append(f"- EN: {escape(e['source'])}\n  {lang}: {escape(e['target'])}")
+        out.append("")
+    return "\n".join(out)
+
+
+def _dialog_info(project: Project, units: list) -> dict:
+    groups = sorted({u["grp"] for u in units if u["grp"]})
+    if not groups:
+        return {}
+    rows = project.conn.execute(f"SELECT grp, synopsis, trigger FROM dialogs WHERE grp IN ({','.join('?' * len(groups))})",
+                                groups).fetchall()
+    return {r["grp"]: {"synopsis": r["synopsis"] or "", "trigger": r["trigger"] or ""} for r in rows}
+
+
+def group_label(project: Project) -> str:
+    """What a group of lines is: a conversation read from the game's scene data, or a section of a file."""
+    return getattr(project.adapter, "GROUP_LABEL", "Conversation")
+
+
+def group_title(project: Project, grp: str) -> str:
+    title = getattr(project.adapter, "group_title", None)
+    return title(grp) if title else grp
+
+
+def _speaker_genders(project: Project, units: list) -> dict:
+    """Speaker -> gender, from the glossary's character entries (for agreement in gendered languages)."""
+    names = sorted({u["speaker"] for u in units if u["speaker"] and not u["speaker"].startswith(("Player", "Narrator"))})
+    if not names:
+        return {}
+    rows = project.conn.execute(
+        f"SELECT term, gender FROM glossary WHERE gender IS NOT NULL AND gender != '' AND status IN ('approved','proposed') "
+        f"AND lower(term) IN ({','.join('?' * len(names))})", [n.lower() for n in names]).fetchall()
+    by_term = {r["term"].lower(): r["gender"] for r in rows}
+    return {n: by_term[n.lower()] for n in names if n.lower() in by_term}
+
+
+AROUND = 2  # translated lines shown before/after a line whose conversation is not all in the batch
+
+
+def _around(project: Project, units: list) -> dict[str, dict]:
+    """For a batch that holds only part of a conversation (strings sent back to be translated
+    again, leftovers), the already translated lines next to each of its lines, so the model still
+    sees the exchange: {n: {"before": [[speaker, source, translation], ...], "after": [...]}}."""
+    by_grp: dict[str, list[tuple[int, int]]] = {}
+    batch = {u["id"] for u in units}
+    for n, u in enumerate(units, 1):
+        if u["grp"] and u["ord"] is not None:
+            by_grp.setdefault(u["grp"], []).append((u["ord"], n))
+    out: dict[str, dict] = {}
+    for grp, items in by_grp.items():
+        items.sort()
+        rows = [r for r in project.conn.execute(
+            "SELECT id, ord, speaker, source, target FROM units WHERE grp=? AND target IS NOT NULL "
+            "AND status IN ('translated','checked','reviewed') ORDER BY ord", (grp,)) if r["id"] not in batch]
+        if not rows:
+            continue
+        for k, (o, n) in enumerate(items):
+            lo = o - AROUND if k == 0 else max(o - AROUND, items[k - 1][0] + AROUND + 1)
+            hi = o + AROUND if k + 1 == len(items) else min(o + AROUND, items[k + 1][0] - 1)
+            pick = lambda a, b: [[r["speaker"] or "", r["source"], r["target"]] for r in rows if a <= r["ord"] <= b]  # noqa: E731
+            before, after = pick(lo, o - 1), pick(o + 1, hi)
+            if before or after:
+                out[str(n)] = {"before": before, "after": after}
+    return out
+
+
+def around_lines(entries: list) -> list[str]:
+    return [f"#   (already translated) {sp + ': ' if sp else ''}{escape(src)} → {escape(tgt)}" for sp, src, tgt in entries]
+
+
+def _context_notes(project: Project, u, twins: int) -> list[str]:
+    notes = []
+    if u["speaker"]:
+        notes.append(f"# {u['speaker']}:")
+    if u["context"]:
+        label = "stage note" if project.config.get("game") == "bg3" else "context"
+        notes.append(f"#   ({label}: {escape(u['context'])[:300]})")
+    if twins >= 3:
+        notes.append(f"#   (this exact text is used {twins}× in the game)")
+    if project.settings.get("include_reference") and u["ref"]:
+        notes.append(f"#   old machine translation (may be wrong): {escape(u['ref'])}")
+    if u["target"] and "[source changed" in (u["note"] or ""):
+        notes.append(f"#   translation of the previous version of this text: {escape(u['target'])}")
+    return notes
+
+
+# ---- claim ----------------------------------------------------------------------------
+def claim(project: Project, kind: str = "translate", unit_kind: str | None = None, agent: str = "manual",
+          max_units: int | None = None, max_chars: int | None = None, commands: bool = True,
+          max_attempts: int | None = None, min_risk: int = 0) -> dict | None:
+    """Claim the next batch. ``max_attempts`` skips strings that already failed that many times
+    (the runner uses it so one impossible line cannot burn quota forever). A review batch takes the
+    riskiest translations first, and with ``min_risk`` none below that score."""
+    if kind == "glossary":
+        return claim_glossary(project, agent=agent, max_units=max_units, commands=commands)
+    conn = project.conn
+    s = project.settings
+    max_units = max_units or (s["review_units"] if kind == "review" else s["batch_units"])
+    max_chars = max_chars or s["batch_chars"]
+    want_status = "translated" if kind == "review" else "new"
+    kind_rank = "CASE kind " + " ".join(f"WHEN '{k}' THEN {i}" for i, k in enumerate(KIND_ORDER)) + " ELSE 99 END"
+    # standalone names first (they feed the glossary), then whole conversations in story order,
+    # then everything else one kind of text at a time
+    order = (f"CASE WHEN grp IS NULL AND kind='name' THEN 0 WHEN grp IS NOT NULL THEN 1 ELSE 2 END, "
+             f"grp, ord, {kind_rank}, id")
+    if kind == "review":
+        # high, medium, then the rest; inside a band conversations stay together and in story order
+        order = "CASE WHEN risk >= 70 THEN 0 WHEN risk >= 40 THEN 1 WHEN risk >= 1 THEN 2 ELSE 3 END, " + order
+    with db.Tx(conn):
+        busy = {r[0] for r in conn.execute("SELECT DISTINCT source_hash FROM units WHERE task_id IS NOT NULL")}
+        params: list = [want_status]
+        where = "status=? AND task_id IS NULL"
+        if kind == "review":  # your own edits are never re-reviewed by an agent, approved or not
+            where += " AND coalesce(origin, '') != 'human'"
+            if min_risk > 0:
+                where += " AND risk >= ?"
+                params.append(min_risk)
+        if max_attempts is not None and kind == "translate":
+            where += " AND source_hash NOT IN (SELECT source_hash FROM units WHERE attempts >= ?)"
+            params.append(max_attempts)
+        if unit_kind:
+            where += " AND kind=?"
+            params.append(unit_kind)
+        rows = conn.execute(f"SELECT * FROM units WHERE {where} ORDER BY {order} LIMIT ?",
+                            (*params, max_units * 25)).fetchall()
+        picked, hashes, chars = [], set(), 0
+        first_kind = None
+        for r in rows:
+            if r["source_hash"] in busy or r["source_hash"] in hashes:
+                continue
+            lane = "dialog" if r["grp"] else r["kind"]
+            if first_kind is None:
+                first_kind = lane
+            if lane != first_kind:
+                break  # conversations together; other text one kind at a time
+            size = len(r["source"]) + (len(r["target"] or "") if kind == "review" else 0)
+            if picked and (len(picked) >= max_units or chars + size > max_chars):
+                if not r["grp"] or r["grp"] != picked[-1]["grp"] or len(picked) >= max_units * 1.5:
+                    break
+            picked.append(r)
+            hashes.add(r["source_hash"])
+            chars += size
+        if not picked:
+            return None
+        label = f"{'review-' if kind == 'review' else ''}{first_kind}"
+        task_id = _new_task_id(conn, kind, label)
+        folder = project.path("work", task_id)
+        conn.executemany("UPDATE units SET task_id=?, status=? WHERE id=?",
+                         [(task_id, "claimed" if kind == "translate" else r["status"], r["id"]) for r in picked])
+        conn.executemany("INSERT INTO task_items(task_id, n, ref_id) VALUES (?,?,?)",
+                         [(task_id, i, r["id"]) for i, r in enumerate(picked, 1)])
+        conn.execute("INSERT INTO tasks(id, kind, status, agent, filter, unit_count, path, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                     (task_id, kind, "open", agent, unit_kind or "", len(picked), str(folder), db.now()))
+    twins = {r[0]: r[1] for r in conn.execute(
+        f"SELECT source_hash, count(*) FROM units WHERE source_hash IN ({','.join('?' * len(hashes))}) GROUP BY source_hash",
+        list(hashes))}
+    _write_workspace(project, task_id, kind, picked, twins, commands)
+    return task_info(project, task_id)
+
+
+def _write_workspace(project: Project, task_id: str, kind: str, units: list, twins: dict, commands: bool) -> None:
+    folder = project.path("work", task_id)
+    if folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+    m = glossary.matcher(project.conn, project.vocab())
+    matches: dict[int, dict] = {}
+    for u in units:
+        for hit in m.find(u["source"]):
+            matches[hit["id"]] = hit
+    examples = similar_examples(project, units, project.settings["tm_examples"]) if kind == "translate" else []
+    around = _around(project, units)
+    (folder / BRIEF).write_text(_brief(project, task_id, kind, units, list(matches.values()), examples, commands),
+                                encoding="utf-8")
+    # what the brief was built from, so prompts for this batch (and resumed batches) stay identical
+    (folder / CONTEXT).write_text(json.dumps({
+        "glossary": list(matches.values()),
+        "examples": [{"source": e["source"], "target": e["target"]} for e in examples],
+        "kinds": [u["kind"] for u in units],
+        "speakers": [u["speaker"] for u in units],
+        "groups": [u["grp"] for u in units],
+        "notes": [u["context"] for u in units] if project.settings.get("stage_notes", True) else [],
+        "note_label": "stage note" if project.config.get("game") == "bg3" else "context (id, comment or column from the game's file)",
+        "dialogs": _dialog_info(project, units),
+        "group_label": group_label(project),
+        "group_titles": {g: group_title(project, g) for g in {u["grp"] for u in units if u["grp"]}},
+        "genders": _speaker_genders(project, units),
+        "refs": [u["ref"] for u in units] if project.settings.get("include_reference") else [],
+        "around": around,
+    }, ensure_ascii=False), encoding="utf-8")
+    what = "translations to review" if kind == "review" else "strings"
+    lines = _header(project, task_id, len(units), what)
+    if kind == "review":
+        lines.append(f"# Each '#   EN:' note shows the original; the 'N|' line below it is the current translation. "
+                     f"Fix the 'N|' lines that need it and leave the rest exactly as they are.")
+    else:
+        lines.append(f"# Replace the text after each 'N|' with {project.config['target_lang']}. Keep every number exactly once.")
+    lines.append("# Keep all tags/placeholders exactly. '\\n' = line break. Lines starting with # are ignored.")
+    src_lines = list(lines)
+    current_kind = current_grp = None
+    dinfo = _dialog_info(project, units)
+    for n, u in enumerate(units, 1):
+        if u["kind"] != current_kind and not u["grp"]:
+            current_kind = u["kind"]
+            count = sum(1 for x in units if x["kind"] == current_kind)
+            block = ["", f"# ===== {KIND_LABEL.get(current_kind, current_kind)} ({count}) ====="]
+            lines += block
+            src_lines += block
+        if u["grp"] and u["grp"] != current_grp:
+            current_grp = u["grp"]
+            block = ["", f"# === {group_label(project)}: {group_title(project, current_grp)} ==="]
+            info = dinfo.get(current_grp) or {}
+            if info.get("synopsis"):
+                block.append(f"# About: {escape(info['synopsis'])[:500]}")
+            lines += block
+            src_lines += block
+        near = around.get(str(n), {})
+        notes = around_lines(near.get("before", [])) + _context_notes(project, u, twins.get(u["source_hash"], 1))
+        if kind == "review":
+            notes.append(f"#   EN: {escape(u['source'])}")
+            body = escape(u["target"] or "")
+            if u["target_f"]:
+                body += f"\n{n}.f| {escape(u['target_f'])}"
+            flags = json.loads(u["flags"] or "[]")
+            if flags:
+                notes.append("#   QA: " + "; ".join(f["msg"] for f in flags)[:300])
+        else:
+            body = escape(u["source"])
+        after = around_lines(near.get("after", []))
+        lines += notes + [f"{n}| {body}"] + after
+        src_lines += notes + [f"{n}| {escape(u['source'])}"] + after
+    (folder / WORK).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if kind == "translate":
+        (folder / SOURCE).write_text("\n".join(src_lines) + "\n", encoding="utf-8")
+    (folder / TERMS).write_text("[]\n", encoding="utf-8")
+    manifest = {"task_id": task_id, "kind": kind, "project": project.slug, "created_at": db.now(),
+                "items": {str(n): u["id"] for n, u in enumerate(units, 1)},
+                "sources": {str(n): u["source"] for n, u in enumerate(units, 1)},
+                "before": {str(n): (u["target"] or "") for n, u in enumerate(units, 1)} if kind == "review" else {}}
+    (folder / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def claim_glossary(project: Project, agent: str = "manual", max_units: int | None = None,
+                   commands: bool = True) -> dict | None:
+    conn = project.conn
+    max_units = max_units or project.settings["glossary_units"]
+    with db.Tx(conn):
+        rows = conn.execute(
+            "SELECT * FROM glossary WHERE status='candidate' AND id NOT IN ("
+            " SELECT ti.ref_id FROM task_items ti JOIN tasks t ON t.id = ti.task_id WHERE t.kind='glossary' AND t.status='open')"
+            " ORDER BY freq DESC, term LIMIT ?", (max_units,)).fetchall()
+        if not rows:
+            return None
+        task_id = _new_task_id(conn, "glossary")
+        folder = project.path("work", task_id)
+        conn.executemany("INSERT INTO task_items(task_id, n, ref_id) VALUES (?,?,?)",
+                         [(task_id, i, r["id"]) for i, r in enumerate(rows, 1)])
+        conn.execute("INSERT INTO tasks(id, kind, status, agent, filter, unit_count, path, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                     (task_id, "glossary", "open", agent, "", len(rows), str(folder), db.now()))
+    if folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+    c = project.config
+    lang = c["target_lang"]
+    known = conn.execute("SELECT term, translation, type, gender, status, keep_original, note, sense FROM glossary "
+                         "WHERE status IN ('approved','proposed') ORDER BY status='approved' DESC, freq DESC LIMIT 400").fetchall()
+    brief = [f"# Build the glossary — {project.adapter.GAME_NAME} — {c.get('source_lang', 'English')} → {lang}\n",
+             f"Task `{task_id}` · {len(rows)} candidate terms, most frequent first.\n",
+             "## How to do this task\n",
+             f"Every later translation batch will be told to use these renderings, so accuracy and consistency "
+             f"matter more than speed. For each `N|` line in `{GLOSSARY_WORK}` replace the English term with:\n",
+             f"`N| translation | type | gender | note | used as`\n",
+             f"- **translation** — the {lang} rendering in its dictionary form: nominative singular, no article, "
+             f"normal accents; for names, the established {lang} transliteration.",
+             f"- **type** — one of: {', '.join(glossary.TYPES)}.",
+             f"- **gender** — masculine, feminine, neuter or plural: grammatical gender of the {lang} noun, "
+             f"or the gender of the person.",
+             "- **note** — optional, short (e.g. why this rendering, or a usage hint).",
+             "- **used as** — only when the word also has everyday or other meanings (\"Load\", \"Hold\", "
+             "\"Lady\"): in a few words, the sense in which it is this game term (\"the menu command\", \"the "
+             "spell\", \"a noblewoman's title before her name\"). Translators then use your rendering only there "
+             "and translate the other meanings by context. Leave it out for names and unambiguous terms.",
+             "- Give the rendering that fits the term's game meaning everywhere — not one that only fits a single "
+             "scene (a nickname, an insult, one character's way of addressing someone).",
+             "- `N| =` keeps the term exactly as written in the original (Latin letters).",
+             "- `N| -` rejects a candidate that is not a real term (an ordinary capitalised word or phrase).\n",
+             "Use the example sentences under each term to understand what it is. "
+             "Translate meaning for descriptive names (e.g. places like 'Emerald Grove'), transliterate personal "
+             "names, and use established terminology for D&D/game mechanics.",
+             ]
+    if commands:
+        py = r".venv\Scripts\python.exe -m localie"
+        brief.append(f"\nWhen done: `{py} check {task_id}`, fix what it lists, then `{py} submit {task_id}`.\n")
+    else:
+        brief.append("\nWhen every line is done, reply DONE. Do not run commands or create other files.\n")
+    guide = project.read_text("context_guide.md").strip()
+    brief += ["## Game context\n", guide or "_No context guide yet._", ""]
+    style = project.read_text("style_rules.md").strip()
+    if style:
+        brief += ["## Style rules (for reference)\n", style, ""]
+    if known:
+        brief.append("## Terms already in the glossary (stay consistent with their style)\n")
+        brief.extend(glossary.brief_lines([dict(k) for k in known]))
+    (folder / BRIEF).write_text("\n".join(brief) + "\n", encoding="utf-8")
+    lines = _header(project, task_id, len(rows), "glossary candidates")
+    lines.append("# Replace each term with:  translation | type | gender | note | used as     ('=' keep as is, '-' reject)")
+    for n, r in enumerate(rows, 1):
+        lines.append("")
+        info = [f"seen in {r['freq']} strings"]
+        if r["translation"]:
+            info.append(f"currently {r['translation']}" + (f" (used as {r['sense']})" if r["sense"] else ""))
+        if r["note"]:
+            info.append(glossary.clean_note(r["note"]))
+        lines.append(f"#   {' · '.join(info)}")
+        for ex in json.loads(r["examples"] or "[]")[:3]:
+            lines.append(f"#   e.g. {ex}")
+        lines.append(f"{n}| {r['term']}")
+    (folder / GLOSSARY_WORK).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    manifest = {"task_id": task_id, "kind": "glossary", "project": project.slug, "created_at": db.now(),
+                "items": {str(n): r["id"] for n, r in enumerate(rows, 1)},
+                "sources": {str(n): r["term"] for n, r in enumerate(rows, 1)}}
+    (folder / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    return task_info(project, task_id)
+
+
+# ---- check / submit / release ------------------------------------------------------------
+def _glossary_line(body: str) -> dict | None:
+    b = body.strip()
+    if b == "-":
+        return {"reject": True}
+    if b == "=":
+        return {"keep": True}
+    parts = [p.strip() for p in b.split("|")]
+    if not parts[0]:
+        return None
+    return {"translation": parts[0], "type": (parts[1] if len(parts) > 1 else "").lower(),
+            "gender": (parts[2] if len(parts) > 2 else "").lower(), "note": parts[3] if len(parts) > 3 else "",
+            "sense": " | ".join(parts[4:]).strip()}
+
+
+def _useful_note(note: str, term: str) -> str:
+    """Drop notes that only repeat the term (models like to do that)."""
+    n = note.strip(" .;,-").lower()
+    t = term.lower()
+    return "" if not n or n in (t, f"the {t}") or n.startswith(t + ",") and len(n) < len(t) + 4 else note.strip()
+
+
+def check(project: Project, task_id: str | None = None) -> dict:
+    task = _task_row(project, task_id)
+    folder = Path(task["path"])
+    manifest = _manifest(folder)
+    kind = task["kind"]
+    work = folder / (GLOSSARY_WORK if kind == "glossary" else WORK)
+    entries, problems = parse_work(work.read_text(encoding="utf-8"))
+    items = {int(k): v for k, v in manifest["items"].items()}
+    sources = {int(k): v for k, v in manifest["sources"].items()}
+    report = {"task_id": task["id"], "kind": kind, "status": task["status"], "total": len(items), "done": 0,
+              "remaining": [], "errors": {}, "warnings": {}, "problems": problems, "lines": {}}
+    unknown = sorted(n for n in entries if n not in items)
+    if unknown:
+        problems.append("numbers that are not part of this task: " + ", ".join(map(str, unknown[:20])))
+    if kind == "glossary":
+        for n, term in sources.items():
+            e = entries.get(n, {}).get("text")
+            if e is None:
+                report["errors"][n] = [markup.issue(markup.ERROR, "missing", "line is missing")]
+                continue
+            parsed = _glossary_line(e)
+            if parsed is None or (not parsed.get("reject") and not parsed.get("keep")
+                                  and parsed["translation"].strip() == term.strip()):
+                report["remaining"].append(n)
+                continue
+            errs = []
+            if parsed.get("type") and parsed["type"] not in glossary.TYPES:
+                errs.append(markup.issue(markup.WARNING, "type", f"unknown type '{parsed['type']}'"))
+            if parsed.get("gender") and parsed["gender"] not in glossary.GENDERS:
+                errs.append(markup.issue(markup.WARNING, "gender", f"unknown gender '{parsed['gender']}'"))
+            if errs:
+                report["warnings"][n] = errs
+            report["lines"][n] = parsed
+            report["done"] += 1
+        return report
+
+    conn = project.conn
+    units = {r["id"]: r for r in conn.execute(
+        f"SELECT * FROM units WHERE id IN ({','.join('?' * len(items))})", list(items.values()))}
+    vocab = project.vocab()
+    m = glossary.matcher(conn, vocab)
+    keep = {r["term"] for r in glossary.usable_rows(conn) if r["keep_original"]}
+    before = {int(k): v for k, v in manifest.get("before", {}).items()}
+    free = getattr(project.adapter, "free_line_breaks", None)
+    for n, uid in items.items():
+        u = units.get(uid)
+        e = entries.get(n)
+        if u is None:
+            problems.append(f"{n}: string no longer exists in the project")
+            continue
+        if not e or "text" not in e:
+            report["errors"][n] = [markup.issue(markup.ERROR, "missing", "line is missing from the file")]
+            continue
+        text = e["text"]
+        if text.strip() == "=":
+            report["done"] += 1
+            report["lines"][n] = {"text": u["source"], "f": None, "changed": True, "kept": True}
+            plain = project.adapter.PROTECTED.sub(" ", u["source"])
+            if len(plain.split()) >= 3 and langs.looks_like_english(plain, vocab):
+                report["warnings"][n] = [markup.issue(markup.WARNING, "kept",
+                                                      "left unchanged although it looks like English — check it")]
+            continue
+        if kind == "translate" and text.strip() == u["source"].strip() and u["kind"] not in ("empty",):
+            report["remaining"].append(n)
+            continue
+        strict = not (free and free(u["uid"]))
+        issues = markup.validate(u["source"], text, project.adapter, project.lang, u["kind"],
+                                 allow_latin=keep, vocab=vocab, strict_breaks=strict)
+        if e.get("f"):
+            issues += [dict(i, msg="feminine variant: " + i["msg"]) for i in
+                       markup.validate(u["source"], e["f"], project.adapter, project.lang, u["kind"],
+                                       allow_latin=keep, vocab=vocab, strict_breaks=strict)
+                       if i["level"] == markup.ERROR]
+        issues += glossary.check_terms(text, m.find(u["source"]), project.lang)
+        errs = [i for i in issues if i["level"] == markup.ERROR]
+        warns = [i for i in issues if i["level"] != markup.ERROR]
+        if errs:
+            report["errors"][n] = errs
+        if warns:
+            report["warnings"][n] = warns
+        if not errs:
+            report["done"] += 1
+        report["lines"][n] = {"text": text, "f": e.get("f"), "changed": text != before.get(n, None)}
+    stored_as = getattr(project.adapter, "stored_as", None)
+    if stored_as:
+        pending = {units[items[n]]["uid"]: n for n, line in report["lines"].items()
+                   if n not in report["errors"] and not line.get("kept") and items[n] in units}
+        texts = {uid: report["lines"][n]["text"] for uid, n in pending.items()}
+        for uid, stored in (stored_as(texts) if texts else {}).items():
+            n = pending[uid]
+            report["errors"][n] = [markup.format_issue(stored)]
+            report["done"] -= 1
+    _check_alignment(project, report, items, units)
+    return report
+
+
+def _check_alignment(project: Project, report: dict, items: dict[int, int], units: dict) -> None:
+    """Translations that sit on the wrong line (a reply that lost its place) are errors."""
+    order = sorted(items)
+    lines = []
+    for n in order:
+        u, line = units.get(items[n]), report["lines"].get(n)
+        ok = u is not None and line is not None and not line.get("kept") and n not in report["errors"]
+        lines.append((u["source"] if u else "", line["text"] if ok else None, u["ref"] if u else None))
+    for i, problem in align.check_lines(project, lines).items():
+        report["errors"].setdefault(order[i], []).append(problem)
+        report["done"] -= 1
+
+
+def submit(project: Project, task_id: str | None = None, partial: bool = False, agent: str | None = None,
+           count_untranslated: bool = True) -> dict:
+    """Validate and save a batch. With ``partial`` the valid lines are saved and the rest goes back to
+    the queue; each returned string counts a failed attempt (strings left untranslated only when
+    ``count_untranslated``, i.e. not when the batch was merely interrupted)."""
+    task = _task_row(project, task_id)
+    if task["status"] != "open":
+        raise TaskError(f"task {task['id']} is already {task['status']}")
+    report = check(project, task["id"])
+    blocking = report["remaining"] or report["errors"] or report["problems"]
+    if blocking and not partial:
+        report["ok"] = False
+        return report
+    agent = (agent or task["agent"] or "manual").removeprefix("runner:")
+    origin = f"agent:{agent}" if agent not in ("human", "manual") else agent
+    conn = project.conn
+    folder = Path(task["path"])
+    manifest = _manifest(folder)
+    items = {int(k): v for k, v in manifest["items"].items()}
+    stamp = db.now()
+    terms_result = {}
+    with db.Tx(conn):
+        if task["kind"] == "glossary":
+            for n, gid in items.items():
+                parsed = report["lines"].get(n)
+                if parsed is None:
+                    continue
+                if parsed.get("reject"):
+                    conn.execute("UPDATE glossary SET status='rejected', origin=?, updated_at=? WHERE id=?", (origin, stamp, gid))
+                elif parsed.get("keep"):
+                    conn.execute("UPDATE glossary SET translation=term, keep_original=1, status='proposed', origin=?, "
+                                 "updated_at=? WHERE id=?", (origin, stamp, gid))
+                else:
+                    ctype = parsed["type"] if parsed["type"] in glossary.TYPES else ""
+                    note = _useful_note(parsed["note"], manifest["sources"].get(str(n), ""))
+                    sense = _useful_note(parsed.get("sense", ""), manifest["sources"].get(str(n), ""))
+                    conn.execute(
+                        "UPDATE glossary SET translation=?, type=coalesce(nullif(?,''), type), gender=nullif(?,''), "
+                        "note=CASE WHEN ?='' THEN note ELSE ? END, sense=CASE WHEN ?='' THEN sense ELSE ? END, "
+                        "status='proposed', case_sensitive=?, origin=?, updated_at=? WHERE id=?",
+                        (parsed["translation"], ctype, parsed["gender"], note, note, sense, sense,
+                         int(ctype in glossary.CASE_SENSITIVE_TYPES), origin, stamp, gid))
+            saved = len(report["lines"])
+            released = 0
+        else:
+            new_status = "checked" if task["kind"] == "review" else "translated"
+            saved = released = 0
+            saved_ids: list[int] = []
+            for n, uid in items.items():
+                line = report["lines"].get(n)
+                ok = line is not None and n not in report["errors"]
+                if not ok:
+                    back = "translated" if task["kind"] == "review" else "new"
+                    errs = report["errors"].get(n, [])
+                    failed = 1 if (errs or count_untranslated) and task["kind"] == "translate" else 0
+                    conn.execute("UPDATE units SET task_id=NULL, status=?, attempts=attempts+?, "
+                                 "flags=CASE WHEN ? IS NULL THEN flags ELSE ? END WHERE id=? AND task_id=?",
+                                 (back, failed, json.dumps(errs, ensure_ascii=False) if errs else None,
+                                  json.dumps(errs, ensure_ascii=False) if errs else None, uid, task["id"]))
+                    released += 1
+                    continue
+                warns = report["warnings"].get(n, [])
+                flags = json.dumps(warns, ensure_ascii=False) if warns else None
+                review_origin = (f"review:{agent}" if line["changed"] else None) if task["kind"] == "review" else origin
+                conn.execute(
+                    "UPDATE units SET target=?, target_f=?, status=?, origin=coalesce(?, origin), task_id=NULL, flags=?, "
+                    "updated_at=? WHERE id=?",
+                    (line["text"], line.get("f"), new_status, review_origin, flags, stamp, uid))
+                if task["kind"] == "translate" or line["changed"]:
+                    conn.execute("INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                                 (uid, line["text"], review_origin or origin, stamp))
+                    conn.execute(
+                        "UPDATE units SET target=?, target_f=?, status='translated', origin='propagated', flags=?, updated_at=? "
+                        "WHERE source_hash=(SELECT source_hash FROM units WHERE id=?) AND id != ? AND task_id IS NULL "
+                        "AND status IN ('new'" + (",'translated'" if task["kind"] == "review" else "") + ") "
+                        "AND (status='new' OR origin='propagated')",
+                        (line["text"], line.get("f"), flags, stamp, uid, uid))
+                saved += 1
+                saved_ids.append(uid)
+            risk.rescore_with_copies(conn, saved_ids)
+        terms_file = folder / TERMS
+        if terms_file.is_file():
+            try:
+                items_json = json.loads(terms_file.read_text(encoding="utf-8") or "[]")
+                if isinstance(items_json, list):
+                    terms_result = glossary.ingest_new_terms(conn, items_json, origin, project.vocab())
+            except json.JSONDecodeError as exc:
+                report["problems"].append(f"{TERMS} is not valid JSON and was ignored: {exc}")
+        conn.execute("UPDATE tasks SET status='submitted', finished_at=?, report=? WHERE id=?",
+                     (stamp, json.dumps({"saved": saved, "released": released, "terms": terms_result}), task["id"]))
+    retention.trim_task(project.path("work", task["id"]))   # the brief and the context are not read again
+    report.update(ok=True, saved=saved, released=released, terms=terms_result)
+    return report
+
+
+def release(project: Project, task_id: str | None = None) -> dict:
+    task = _task_row(project, task_id)
+    if task["status"] != "open":
+        raise TaskError(f"task {task['id']} is already {task['status']}")
+    conn = project.conn
+    with db.Tx(conn):
+        if task["kind"] == "translate":
+            conn.execute("UPDATE units SET task_id=NULL, status='new' WHERE task_id=?", (task["id"],))
+        elif task["kind"] == "review":
+            conn.execute("UPDATE units SET task_id=NULL WHERE task_id=?", (task["id"],))
+        conn.execute("UPDATE tasks SET status='released', finished_at=? WHERE id=?", (db.now(), task["id"]))
+    return {"task_id": task["id"], "released": task["unit_count"]}
+
+
+# ---- replies from direct model calls ---------------------------------------------------------
+_REPLY_LINE = re.compile(r"^\s*(?:[-*]\s*)?(\d+)(\.f)?\s*\|[ \t]?(.*?)\s*$")
+_TERM_LINE = re.compile(r"^\s*\+\s*(.+?)\s*\|\s*(.+?)\s*(?:\|\s*([^|]*?)\s*)?(?:\|\s*([^|]*?)\s*)?(?:\|\s*(.*?))?\s*$")
+
+
+def parse_reply(text: str, allowed: set[int] | None = None) -> tuple[dict[int, dict], list[dict]]:
+    """Lines 'N| text' / 'N.f| text' and new terms '+ term | translation | type | gender | note'
+    from a model's reply. Code fences and chatter around them are ignored."""
+    updates: dict[int, dict] = {}
+    terms: list[dict] = []
+    for raw in (text or "").splitlines():
+        line = raw.rstrip()
+        if not line.strip() or line.strip().startswith("```"):
+            continue
+        t = _TERM_LINE.match(line)
+        if t and not _REPLY_LINE.match(line):
+            terms.append({k: v for k, v in zip(("term", "translation", "type", "gender", "note"), t.groups()) if v})
+            continue
+        m = _REPLY_LINE.match(line)
+        if not m:
+            continue
+        n = int(m.group(1))
+        if allowed is not None and n not in allowed:
+            continue
+        updates.setdefault(n, {})["f" if m.group(2) else "text"] = unescape(m.group(3))
+    return updates, terms
+
+
+def mark_kept(updates: dict[int, dict], sources: dict[int, str], adapter, vocab: set[str] | None = None) -> int:
+    """A model that returns a line unchanged means 'keep it' when the original is not English prose
+    (key names, Latin incantations, codes): record that as '=' so it is not mistaken for unfinished."""
+    from .langs import looks_like_english
+    kept = 0
+    for n, upd in updates.items():
+        text = upd.get("text")
+        src = sources.get(n, "")
+        if text is not None and text.strip() == src.strip() and not looks_like_english(adapter.PROTECTED.sub(" ", src), vocab):
+            upd["text"] = "="
+            kept += 1
+    return kept
+
+
+def apply_lines(task_path: str | Path, kind: str, updates: dict[int, dict]) -> int:
+    """Write replies into the work file in place, keeping notes, order and untouched lines."""
+    folder = Path(task_path)
+    work = folder / (GLOSSARY_WORK if kind == "glossary" else WORK)
+    out, changed, done_f = [], 0, set()
+    lines = work.read_text(encoding="utf-8").splitlines()
+    for i, raw in enumerate(lines):
+        m = LINE.match(raw)
+        if not m:
+            out.append(raw)
+            continue
+        n, fem = int(m.group(1)), bool(m.group(2))
+        upd = updates.get(n)
+        if fem and upd and "f" in upd:
+            out.append(f"{n}.f| {escape(upd['f'])}")
+            done_f.add(n)
+            changed += 1
+            continue
+        if not fem and upd and "text" in upd:
+            out.append(f"{n}| {escape(upd['text'])}")
+            changed += 1
+            nxt = lines[i + 1] if i + 1 < len(lines) else ""
+            if upd.get("f") and not nxt.startswith(f"{n}.f|"):
+                out.append(f"{n}.f| {escape(upd['f'])}")
+                done_f.add(n)
+            continue
+        out.append(raw)
+    work.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return changed
+
+
+def append_terms(task_path: str | Path, items: list[dict]) -> int:
+    if not items:
+        return 0
+    f = Path(task_path) / TERMS
+    try:
+        current = json.loads(f.read_text(encoding="utf-8") or "[]")
+        if not isinstance(current, list):
+            current = []
+    except (OSError, json.JSONDecodeError):
+        current = []
+    seen = {str(x.get("term", "")).lower() for x in current}
+    added = [x for x in items if x.get("term") and x["term"].lower() not in seen]
+    f.write_text(json.dumps(current + added, ensure_ascii=False, indent=1), encoding="utf-8")
+    return len(added)
+
+
+def batch_context(task) -> dict:
+    folder = Path(task["path"])
+    try:
+        return json.loads((folder / CONTEXT).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"glossary": [], "examples": [], "kinds": [], "speakers": [], "refs": []}
+
+
+def open_runner_tasks(project: Project) -> list:
+    return project.conn.execute(
+        "SELECT * FROM tasks WHERE status='open' AND agent LIKE 'runner:%' ORDER BY created_at").fetchall()
+
+
+# ---- listing ------------------------------------------------------------------------------
+def progress(task) -> dict:
+    """Lines done so far, read straight from the workspace (cheap; no validation)."""
+    folder = Path(task["path"])
+    try:
+        manifest = _manifest(folder)
+        work = folder / (GLOSSARY_WORK if task["kind"] == "glossary" else WORK)
+        entries, _ = parse_work(work.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"done": 0, "total": task["unit_count"]}
+    sources = manifest["sources"]
+    if task["kind"] == "review":
+        before = manifest.get("before", {})
+        changed = sum(1 for n, e in entries.items() if e.get("text") != before.get(str(n)))
+        return {"done": None, "changed": changed, "total": task["unit_count"]}
+    done = sum(1 for n, e in entries.items() if e.get("text") is not None and e["text"].strip() != sources.get(str(n), "").strip())
+    return {"done": done, "total": task["unit_count"]}
+
+
+def task_info(project: Project, task_id: str) -> dict:
+    row = project.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+    info = dict(row)
+    info["report"] = json.loads(row["report"]) if row["report"] else None
+    if row["status"] == "open":
+        info["progress"] = progress(row)
+    info["work_file"] = str(Path(row["path"]) / (GLOSSARY_WORK if row["kind"] == "glossary" else WORK))
+    return info
+
+
+def list_tasks(project: Project, status: str | None = None, limit: int = 200) -> list[dict]:
+    q = "SELECT id FROM tasks" + (" WHERE status=?" if status else "") + " ORDER BY created_at DESC LIMIT ?"
+    args = (status, limit) if status else (limit,)
+    return [task_info(project, r["id"]) for r in project.conn.execute(q, args)]

@@ -1,0 +1,92 @@
+"""The glossary's "where is it used" view counts every string, not the first few thousand candidates."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from localie.core import db
+from localie.core.project import Project
+from localie.server import app as server
+
+from .fixtures import make_english_pak
+from .test_server_guard import GOOD, TOKEN, call
+
+FILLER = 40          # strings that share the term's first word but not the term
+
+
+@pytest.fixture()
+def project(tmp_path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(server, "PROJECTS_DIR", tmp_path / "projects")
+    strings = [(f"f{i:03}", f"The Emerald necklace number {i} is for sale.") for i in range(FILLER)]
+    strings += [("g001", "The Emerald Grove is no longer safe."), ("g002", "Meet me at the Emerald Grove."),
+                ("g003", "Emerald Grove"), ("g004", "Who guards the Emerald Grove?"),
+                ("l001", "The ladies of the court are waiting."), ("l002", "A lady never tells.")]
+    pak = make_english_pak(tmp_path / "English.pak", strings)
+    p = Project.create("Usage Test", "bg3", "Greek", "el", source_path=str(pak))
+    p.import_source()
+    conn = p.conn
+    with db.Tx(conn):
+        conn.execute("INSERT INTO glossary(term, translation, type, status) VALUES "
+                     "('Emerald Grove', 'Σμαραγδένιο Άλσος', 'location', 'approved')")
+        conn.execute("INSERT INTO glossary(term, translation, type, status, sense) VALUES "
+                     "('Lady', 'Αρχόντισσα', 'title', 'approved', 'a title')")
+        for uid, target in (("g001", "Το Σμαραγδένιο Άλσος δεν είναι πια ασφαλές."),
+                            ("g002", "Συνάντησέ με στο δάσος."), ("g003", "Πράσινο Δάσος")):
+            conn.execute("UPDATE units SET target=?, status='translated', origin='agent:test' WHERE uid=?", (target, uid))
+    yield p
+    p.close()
+
+
+def get(path: str) -> dict:
+    status, body = call("GET", path, {**GOOD, **TOKEN})
+    assert status == 200, body
+    return json.loads(body)
+
+
+def term_id(project, term: str) -> int:
+    return project.conn.execute("SELECT id FROM glossary WHERE term=?", (term,)).fetchone()[0]
+
+
+def test_usage_counts_every_string_and_shows_the_missing_first(project):
+    gid = term_id(project, "Emerald Grove")
+    r = get(f"/api/p/{project.slug}/glossary/{gid}/usage")
+    assert r["total"] == 4                                   # the 40 necklaces are not uses of the term
+    assert r["counts"] == {"used": 1, "missing": 2, "context": 0, "untranslated": 1}
+    assert [x["uses_term"] for x in r["rows"][:2]] == [False, False]
+
+
+def test_usage_finds_plural_forms(project):
+    gid = term_id(project, "Lady")
+    r = get(f"/api/p/{project.slug}/glossary/{gid}/usage")
+    assert r["total"] == 2, r
+
+
+def test_strings_can_be_listed_riskiest_first(project):
+    conn = project.conn
+    conn.execute("UPDATE units SET risk=40 WHERE uid='g002'")
+    conn.execute("UPDATE units SET risk=90 WHERE uid='g003'")
+    r = get(f"/api/p/{project.slug}/units")
+    assert r["total"] == FILLER + 6
+    status, body = call("GET", f"/api/p/{project.slug}/units", {**GOOD, **TOKEN})
+    assert status == 200
+    from localie.server.app import units
+    r = units(project.slug, sort="risk")
+    assert [x["uid"] for x in r["rows"]] == ["g003", "g002"] and r["rows"][0]["risk"] == 90
+
+
+def test_storage_is_measured_and_cleaned(project):
+    z = get(f"/api/p/{project.slug}/storage")
+    assert z["total"] >= z["database"] > 0 and z["work"]["folders"] == 0
+    from localie.core import retention
+    r = retention.clean(project, vacuum=True)
+    assert r["after"]["total"] > 0 and r["history_rows"] == 0
+
+
+def test_requeue_sends_back_every_miss(project):
+    gid = term_id(project, "Emerald Grove")
+    status, body = call("POST", f"/api/p/{project.slug}/glossary/{gid}/requeue", {**GOOD, **TOKEN})
+    assert status == 200 and json.loads(body) == {"count": 2}
+    left = get(f"/api/p/{project.slug}/glossary/{gid}/usage")["counts"]
+    assert left == {"used": 1, "missing": 0, "context": 0, "untranslated": 3}

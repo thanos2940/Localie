@@ -1,0 +1,236 @@
+[
+  {
+    "id": "eb-garamond-regular",
+    "file": "EBGaramond-Regular.ttf",
+    "name": "EB Garamond Regular",
+    "style": "serif",
+    "weight": "regular",
+    "greek_coverage": 1.0,
+    "description": "Classic 16th-century book serif, great for readable body text, notes, and historical UI"
+  },
+  {
+    "id": "gfs-didot",
+    "file": "GFSDidot-Regular.ttf",
+    "name": "GFS Didot Regular",
+    "style": "serif-display",
+    "weight": "regular",
+    "greek_coverage": 1.0,
+    "description": "Neoclassical Greek Didot serif, sharp and formal for titles and menus"
+  },
+  {
+    "id": "alegreya-regular",
+    "file": "Alegreya-Regular.ttf",
+    "name": "Alegreya Regular",
+    "style": "serif",
+    "weight": "regular",
+    "greek_coverage": 1.0,
+    "description": "Dynamic calligraphic book serif with warm medieval/narrative character"
+  },
+  {
+    "id": "alegreya-sc-regular",
+    "file": "AlegreyaSC-Regular.ttf",
+    "name": "Alegreya SC Regular",
+    "style": "serif-display",
+    "weight": "regular",
+    "greek_coverage": 1.0,
+    "description": "Small-caps engraved serif, close match for Cinzel and monumental titles"
+  },
+  {
+    "id": "alegreya-sc-bold",
+    "file": "AlegreyaSC-Bold.ttf",
+    "name": "Alegreya SC Bold",
+    "style": "serif-display",
+    "weight": "bold",
+    "greek_coverage": 1.0,
+    "description": "Bold small-caps engraved serif, close match for Cinzel Bold and Constantine"
+  },
+  {
+    "id": "noto-sans-regular",
+    "file": "NotoSans-Regular.ttf",
+    "name": "Noto Sans Regular",
+    "style": "sans",
+    "weight": "regular",
+    "greek_coverage": 1.0,
+    "description": "Neutral modern sans-serif with complete Greek coverage for clean UI and subtitles"
+  },
+  {
+    "id": "roboto-regular",
+    "file": "Roboto-Regular.ttf",
+    "name": "Roboto Regular",
+    "style": "sans",
+    "weight": "regular",
+    "greek_coverage": 1.0,
+    "description": "Geometric grotesque sans-serif, standard game UI and HUD font"
+  },
+  {
+    "id": "roboto-mono-regular",
+    "file": "RobotoMono-Regular.ttf",
+    "name": "Roboto Mono Regular",
+    "style": "mono",
+    "weight": "regular",
+    "greek_coverage": 1.0,
+    "description": "Clean monospace font for terminals, computers, and HUD readouts"
+  },
+  {
+    "id": "press-start-2p",
+    "file": "PressStart2P-Regular.ttf",
+    "name": "Press Start 2P Regular",
+    "style": "pixel",
+    "weight": "regular",
+    "greek_coverage": 1.0,
+    "description": "Retro 8-bit / CRT pixel monospace font, great match for VCR OSD Mono"
+  },
+  {
+    "id": "gfs-neohellenic-regular",
+    "file": "GFSNeohellenic-Regular.ttf",
+    "name": "GFS Neohellenic Regular",
+    "style": "serif",
+    "weight": "regular",
+    "greek_coverage": 1.0,
+    "description": "Clean humanist Greek serif, stylish and legible for menus and dialogue"
+  },
+  {
+    "id": "gfs-neohellenic-bold",
+    "file": "GFSNeohellenic-Bold.ttf",
+    "name": "GFS Neohellenic Bold",
+    "style": "serif",
+    "weight": "bold",
+    "greek_coverage": 1.0,
+    "description": "Bold humanist Greek serif for headers and menu titles"
+  },
+  {
+    "id": "playpen-sans",
+    "file": "PlaypenSans-Regular.ttf",
+    "name": "Playpen Sans Regular",
+    "style": "handwriting",
+    "weight": "regular",
+    "greek_coverage": 1.0,
+    "description": "Handwritten script font with full Greek support for notes, letters, and diaries"
+  },
+  {
+    "id": "comfortaa-regular",
+    "file": "Comfortaa-Regular.ttf",
+    "name": "Comfortaa Regular",
+    "style": "sans-rounded",
+    "weight": "regular",
+    "greek_coverage": 1.0,
+    "description": "Rounded friendly modern sans-serif with full Greek support"
+  },
+  {
+    "id": "caudex-regular",
+    "file": "Caudex-Regular.ttf",
+    "name": "Caudex",
+    "style": "serif-display",
+    "weight": "regular",
+    "greek_coverage": 1.0,
+    "description": "Medieval / Gothic serif with full Greek support, great for dark fantasy and horror"
+  },
+  {
+    "id": "caudex-bold",
+    "file": "Caudex-Bold.ttf",
+    "name": "Caudex Bold",
+    "style": "serif-display",
+    "weight": "bold",
+    "greek_coverage": 1.0,
+    "description": "Bold medieval / Gothic serif with full Greek support, great for dark fantasy and horror titles"
+  },
+  {
+    "id": "noto-serif-bold",
+    "file": "NotoSerif-Bold.ttf",
+    "name": "Noto Serif Bold",
+    "style": "serif",
+    "weight": "bold",
+    "greek_coverage": 1.0,
+    "description": "Bold classic serif with complete proportional Greek coverage for readable dialogue and menus"
+  },
+  {
+    "id": "noto-sans-bold",
+    "file": "NotoSans-Bold.ttf",
+    "name": "Noto Sans Bold",
+    "style": "sans",
+    "weight": "bold",
+    "greek_coverage": 1.0,
+    "description": "Bold neutral modern sans-serif with complete Greek coverage for UI headers and emphasized text"
+  },
+  {
+    "id": "roboto-bold",
+    "file": "Roboto-Bold.ttf",
+    "name": "Roboto Bold",
+    "style": "sans",
+    "weight": "bold",
+    "greek_coverage": 1.0,
+    "description": "Bold geometric grotesque sans-serif for game HUD headers and buttons"
+  },
+  {
+    "id": "open-sans-regular",
+    "file": "OpenSans-Regular.ttf",
+    "name": "Open Sans Regular",
+    "style": "sans",
+    "weight": "regular",
+    "greek_coverage": 1.0,
+    "description": "Friendly humanist sans-serif with clean Greek proportions for modern UI, menus, and subtitles"
+  },
+  {
+    "id": "open-sans-bold",
+    "file": "OpenSans-Bold.ttf",
+    "name": "Open Sans Bold",
+    "style": "sans",
+    "weight": "bold",
+    "greek_coverage": 1.0,
+    "description": "Bold humanist sans-serif for modern game UI headings and prompts"
+  },
+  {
+    "id": "roboto-condensed-regular",
+    "file": "RobotoCondensed-Regular.ttf",
+    "name": "Roboto Condensed Regular",
+    "style": "sans-condensed",
+    "weight": "regular",
+    "greek_coverage": 1.0,
+    "description": "Narrow condensed sans-serif for tight UI boxes, badges, and compact menus"
+  },
+  {
+    "id": "roboto-condensed-bold",
+    "file": "RobotoCondensed-Bold.ttf",
+    "name": "Roboto Condensed Bold",
+    "style": "sans-condensed",
+    "weight": "bold",
+    "greek_coverage": 1.0,
+    "description": "Bold narrow condensed sans-serif, great match for Anton, Oswald, and tall display banners"
+  },
+  {
+    "id": "roboto-mono-bold",
+    "file": "RobotoMono-Bold.ttf",
+    "name": "Roboto Mono Bold",
+    "style": "mono",
+    "weight": "bold",
+    "greek_coverage": 1.0,
+    "description": "Bold monospace font for terminal headings, computer screens, and HUD readouts"
+  },
+  {
+    "id": "jura-bold",
+    "file": "Jura-Bold.ttf",
+    "name": "Jura Bold",
+    "style": "sans-scifi",
+    "weight": "bold",
+    "greek_coverage": 1.0,
+    "description": "Angular geometric tech/sci-fi sans-serif with full Greek support for futuristic interfaces"
+  },
+  {
+    "id": "eb-garamond-bold",
+    "file": "EBGaramond-Bold.ttf",
+    "name": "EB Garamond Bold",
+    "style": "serif",
+    "weight": "bold",
+    "greek_coverage": 1.0,
+    "description": "Bold classic 16th-century book serif for literary titles, chapter headers, and historical menus"
+  },
+  {
+    "id": "comfortaa-bold",
+    "file": "Comfortaa-Bold.ttf",
+    "name": "Comfortaa Bold",
+    "style": "sans-rounded",
+    "weight": "bold",
+    "greek_coverage": 1.0,
+    "description": "Bold rounded modern geometric sans-serif with full Greek coverage"
+  }
+]

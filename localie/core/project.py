@@ -1,0 +1,396 @@
+"""A localization project: one game source file, one target language, one folder."""
+from __future__ import annotations
+
+import difflib
+import gc
+import hashlib
+import json
+import re
+import shutil
+import sqlite3
+import time
+import unicodedata
+from pathlib import Path
+from typing import Callable
+
+from .. import adapters
+from ..paths import DEFAULTS_DIR, PROJECTS_DIR
+from . import db, langs
+
+STUCK_AFTER = 3  # failed batches after which the runner leaves a string to a person
+_VOCAB: dict[tuple, set[str]] = {}
+_STATS: dict[str, tuple[float, dict]] = {}   # project folder -> (when counted, the counts)
+
+DEFAULT_SETTINGS = {
+    "batch_units": 300,          # max strings per translation batch (bigger = less fixed overhead per string)
+    "batch_chars": 20000,        # max source characters per batch
+    "review_units": 300,
+    "review_share": 20,          # the review phase takes this percent of the translations, riskiest first (100 = all)
+    "keep_work_days": 30,        # finished batch folders older than this are packed into a monthly zip
+    "keep_history": 3,           # earlier model translations kept per string (your own edits are always kept)
+    "keep_builds": 3,            # build folders kept
+    "glossary_units": 250,
+    "include_reference": False,  # show the old machine translation to agents as a hint
+    "stage_notes": True,         # include the game's stage directions for dialogue lines (more tokens, better tone)
+    "tm_examples": 18,           # similar already-translated lines shown in each brief
+    "build_fallback": "reference",  # untranslated strings in a build: reference | source
+    "game_dir": "",              # the game's install folder; its files are read and written in place
+    "game_source_file": "",      # override: the game's localization file (default: from the game folder)
+    "game_context_files": "",    # override: ';'-separated data files with conversations
+    "work_dir": "",              # scratch folder on the game's disk (default: next to the game folder)
+    "export_mode": "manual",     # manual | batch (after translation batches) | interval
+    "export_min_gap": 3,         # minutes between automatic exports in 'batch' mode
+    "export_interval": 15,       # minutes between exports in 'interval' mode
+    "claude_model": "",
+    "antigravity_model": "gemini-4-hydrogen-low",
+    "antigravity_fallbacks": "claude-sonnet-5-5-low",  # used while the main model's quota group is used up
+    "api_fallbacks": "",         # api:<provider>:<model>, comma-separated: used when the CLI models are out of
+                                 # quota or their safety filter refuses lines (keys: environment or localie.json)
+    "cli_only": False,           # never use an API model, even if one is listed
+    "claude_fallbacks": "",
+    "gemini_fallbacks": "",
+    "gemini_model": "",
+}
+TRANSLATED = ("translated", "checked", "reviewed")
+SKIP_KINDS = ("dev", "empty")
+LEGACY_ANTIGRAVITY_MODELS = ("gemini-3.8-flash-low", "gemini-hydrogen-low")
+
+
+def clear_caches(folder: Path) -> None:
+    """Drop in-memory stats and vocab caches for a project folder."""
+    key = str(Path(folder))
+    _STATS.pop(key, None)
+    for k in [k for k in _VOCAB if k[0] == key]:
+        _VOCAB.pop(k, None)
+
+
+def delete_project(folder: Path) -> None:
+    """Clear caches and remove a project folder from disk.
+
+    Removes ``project.json`` first so concurrent readers (SSE/project list) stop opening
+    ``localie.db``, then retries ``shutil.rmtree`` briefly on Windows sharing violations
+    while any in-flight SQLite handle finishes closing.
+    """
+    folder = Path(folder)
+    clear_caches(folder)
+    if not folder.exists():
+        return
+    try:
+        (folder / "project.json").unlink(missing_ok=True)
+    except OSError:
+        pass
+    for attempt in range(25):
+        gc.collect()
+        try:
+            shutil.rmtree(folder)
+            return
+        except PermissionError:
+            if attempt == 24:
+                raise
+            time.sleep(0.1)
+
+
+_GREEK_LATIN = str.maketrans({
+    "α": "a", "β": "v", "γ": "g", "δ": "d", "ε": "e", "ζ": "z", "η": "i", "θ": "th", "ι": "i", "κ": "k", "λ": "l",
+    "μ": "m", "ν": "n", "ξ": "x", "ο": "o", "π": "p", "ρ": "r", "σ": "s", "ς": "s", "τ": "t", "υ": "y", "φ": "f",
+    "χ": "ch", "ψ": "ps", "ω": "o"})
+
+
+def slugify(name: str) -> str:
+    """A folder name for a project: lower-case ASCII with dashes. Accents are dropped and Greek letters are
+    written in Latin ("Μάντισον — Ελληνικά" -> "mantison-ellinika"); a name with no usable letters gets a short
+    code of its own, so two such projects never share a folder."""
+    plain = "".join(c for c in unicodedata.normalize("NFD", name.lower()) if unicodedata.category(c) != "Mn")
+    s = re.sub(r"[^a-z0-9]+", "-", plain.translate(_GREEK_LATIN)).strip("-")
+    return s or "project-" + hashlib.sha1(name.encode("utf-8")).hexdigest()[:6]
+
+
+def text_hash(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
+class Project:
+    def __init__(self, folder: Path):
+        self.folder = Path(folder)
+        self.config_path = self.folder / "project.json"
+        if not self.config_path.is_file():
+            raise FileNotFoundError(f"no project at {self.folder}")
+        self.config = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.config["settings"] = {**DEFAULT_SETTINGS, **self.config.get("settings", {})}
+        self.adapter = adapters.for_project(self.config, self.folder)
+        self.lang = langs.get(self.config["target_code"], self.config["target_lang"])
+        self._conn: sqlite3.Connection | None = None
+
+    # ---- basics -------------------------------------------------------------
+    @property
+    def slug(self) -> str:
+        return self.folder.name
+
+    @property
+    def name(self) -> str:
+        return self.config["name"]
+
+    @property
+    def settings(self) -> dict:
+        return self.config["settings"]
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self._conn = db.connect(self.folder / "localie.db")
+            db.init(self._conn)
+        return self._conn
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    @staticmethod
+    def delete(folder: Path) -> None:
+        delete_project(folder)
+
+    def save_config(self) -> None:
+        self.config_path.write_text(json.dumps(self.config, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def update_settings(self, changes: dict) -> dict:
+        for k, v in changes.items():
+            if k not in DEFAULT_SETTINGS:
+                continue
+            default = DEFAULT_SETTINGS[k]
+            if isinstance(default, bool):
+                v = v if isinstance(v, bool) else str(v).lower() in ("1", "true", "yes", "on")
+            elif isinstance(default, int):
+                v = int(v)
+            else:
+                v = str(v)
+            self.settings[k] = v
+        self.save_config()
+        return self.settings
+
+    def path(self, *parts: str) -> Path:
+        return self.folder.joinpath(*parts)
+
+    def read_text(self, name: str) -> str:
+        p = self.path(name)
+        return p.read_text(encoding="utf-8") if p.is_file() else ""
+
+    def write_text(self, name: str, text: str) -> None:
+        self.path(name).write_text(text, encoding="utf-8")
+
+    def summary(self) -> dict:
+        c = self.config
+        return {"slug": self.slug, "name": c["name"], "game": c["game"], "game_name": self.adapter.GAME_NAME,
+                "source_lang": c.get("source_lang", "English"), "target_lang": c["target_lang"],
+                "target_code": c["target_code"], "source_path": c.get("source_path", ""),
+                "reference_path": c.get("reference_path", ""), "created_at": c.get("created_at"),
+                "imported_at": c.get("imported_at")}
+
+    # ---- creation / lookup --------------------------------------------------
+    @classmethod
+    def create(cls, name: str, game: str, target_lang: str, target_code: str,
+               source_path: str = "", reference_path: str = "", source_lang: str = "English",
+               extra_config: dict | None = None) -> "Project":
+        adapters.get(game)
+        folder = PROJECTS_DIR / slugify(name)
+        if folder.exists():
+            raise FileExistsError(f"a project named '{folder.name}' already exists")
+        folder.mkdir(parents=True)
+        (folder / "work").mkdir()
+        (folder / "build").mkdir()
+        config = {"name": name, "game": game, "source_lang": source_lang, "target_lang": target_lang,
+                  "target_code": target_code, "source_path": source_path, "reference_path": reference_path,
+                  "created_at": db.now(), "settings": dict(DEFAULT_SETTINGS)}
+        (folder / "project.json").write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
+        if extra_config:
+            config.update(extra_config)
+            (folder / "project.json").write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
+        style = next((s for s in (f"style_{target_code}_{game}.md", f"style_{target_code}.md")
+                      if (DEFAULTS_DIR / s).is_file()), "style_default.md")
+        for src, dst in ((f"context_{game}.md", "context_guide.md"), (style, "style_rules.md")):
+            default = DEFAULTS_DIR / src
+            if default.is_file():
+                shutil.copyfile(default, folder / dst)
+            else:
+                (folder / dst).write_text("", encoding="utf-8")
+        p = cls(folder)
+        p.conn  # creates the database
+        return p
+
+    @staticmethod
+    def all() -> list["Project"]:
+        if not PROJECTS_DIR.is_dir():
+            return []
+        return [Project(d) for d in sorted(PROJECTS_DIR.iterdir()) if (d / "project.json").is_file()]
+
+    @staticmethod
+    def find(query: str | None) -> "Project":
+        projects = Project.all()
+        if not projects:
+            raise LookupError("no projects yet — create one in the Localie GUI")
+        if not query:
+            if len(projects) == 1:
+                return projects[0]
+            raise LookupError("several projects exist; pass -p <name>: " + ", ".join(p.slug for p in projects))
+        q = query.lower()
+        for p in projects:
+            if q in (p.slug, p.name.lower()):
+                return p
+        hits = [p for p in projects if q in p.slug or q in p.name.lower()]
+        if len(hits) == 1:
+            return hits[0]
+        close = difflib.get_close_matches(q, [p.slug for p in projects], n=1, cutoff=0.4)
+        if close:
+            return next(p for p in projects if p.slug == close[0])
+        raise LookupError(f"no project matches '{query}'")
+
+    # ---- import -------------------------------------------------------------
+    def check_source_language(self, entries) -> None:
+        """Refuse a 'source' file that is already in the target language."""
+        if self.lang.script is None:
+            return
+        sample = [e.text for e in entries[:: max(1, len(entries) // 2000)] if e.text.strip()]
+        in_target = sum(1 for t in sample if self.lang.script.search(t))
+        if sample and in_target / len(sample) > 0.2:
+            raise ValueError(
+                f"{in_target}/{len(sample)} sampled strings are already in {self.lang.name}. "
+                f"This file looks like a translation, not the {self.config.get('source_lang', 'English')} source. "
+                f"Use it as the reference file instead.")
+
+    def import_source(self, path: str | None = None, progress: Callable[[str], None] = lambda m: None) -> dict:
+        path = path or self.config.get("source_path")
+        if not path:
+            raise ValueError("no source file set for this project")
+        progress(f"Reading {Path(path).name}…")
+        entries = self.adapter.extract(path)
+        self.check_source_language(entries)
+        latest: dict = {}
+        for e in entries:  # a handle can appear twice; keep the highest version
+            if e.uid not in latest or e.version >= latest[e.uid].version:
+                latest[e.uid] = e
+        entries = list(latest.values())
+        progress(f"Syncing {len(entries):,} strings…")
+        conn = self.conn
+        existing = {r["uid"]: r for r in conn.execute("SELECT id, uid, version, source_hash, status, kind, grp FROM units")}
+        seen = set()
+        stamp = db.now()
+        inserts, changes, versions, reclass, extras = [], [], [], [], []
+        for e in entries:
+            seen.add(e.uid)
+            h = text_hash(e.text)
+            row = existing.get(e.uid)
+            # generic projects: the reader already judged the kind and knows context, group and speaker
+            kind = getattr(e, "kind", "") or self.adapter.classify(e.text)
+            status = "skip" if kind in SKIP_KINDS else "new"
+            if hasattr(e, "note"):
+                extras.append((e.note or None, e.group or None, e.order, e.speaker or None, e.uid))
+            if row is None:
+                inserts.append((e.uid, e.version, e.text, h, kind, status, stamp))
+            elif row["source_hash"] != h:
+                changes.append((e.version, e.text, h, kind, status, stamp[:10], stamp, row["id"]))
+            else:
+                if row["version"] != e.version:
+                    versions.append((e.version, row["id"]))
+                # classification rules improve over time: re-sort strings nobody has worked on yet.
+                # Lines placed in a conversation keep the kind the conversation gave them (unless they are
+                # developer text) — the game's own data knows better than text heuristics.
+                if row["kind"] != kind and row["status"] in ("new", "skip") and (not row["grp"] or kind in SKIP_KINDS):
+                    reclass.append((kind, status, row["id"]))
+        gone = [r["id"] for uid, r in existing.items() if uid not in seen and r["status"] != "obsolete"]
+        bulk = len(inserts) > 5000
+        with db.Tx(conn):
+            if bulk:  # indexing row by row is slow; rebuild the search index once instead
+                conn.execute("DROP TRIGGER IF EXISTS units_ai")
+            conn.executemany(
+                "INSERT INTO units(uid, version, source, source_hash, kind, status, updated_at) VALUES (?,?,?,?,?,?,?)",
+                inserts)
+            if bulk:
+                progress("Building the search index…")
+                conn.execute("INSERT INTO units_fts(units_fts) VALUES ('rebuild')")
+            conn.executemany(
+                "UPDATE units SET version=?, source=?, source_hash=?, kind=?, status=?, task_id=NULL, "
+                "note=trim(coalesce(note,'') || ' [source changed ' || ? || ']'), updated_at=? WHERE id=?", changes)
+            conn.executemany("UPDATE units SET version=? WHERE id=?", versions)
+            conn.executemany("UPDATE units SET kind=?, status=? WHERE id=? AND task_id IS NULL", reclass)
+            conn.executemany("UPDATE units SET status='obsolete' WHERE id=?", [(i,) for i in gone])
+            if extras:
+                conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=? WHERE uid=?", extras)
+        if bulk:
+            db.init(conn)  # restores the insert trigger
+        added, changed = len(inserts), len(changes)
+        self.config["source_path"] = str(path)
+        self.config["imported_at"] = db.now()
+        self.save_config()
+        return {"total": len(entries), "added": added, "changed": changed, "obsolete": len(gone),
+                "reclassified": len(reclass)}
+
+    def import_reference(self, path: str | None = None, progress: Callable[[str], None] = lambda m: None) -> dict:
+        path = path or self.config.get("reference_path")
+        if not path:
+            return {"matched": 0}
+        if not Path(path).is_file():  # already imported earlier; the file itself is not needed any more
+            return {"matched": 0, "missing": str(path)}
+        progress(f"Reading reference {Path(path).name}…")
+        ref = {e.uid: e.text for e in self.adapter.extract(path)}
+        conn = self.conn
+        ids = {r["uid"]: r["id"] for r in conn.execute("SELECT id, uid FROM units")}
+        with db.Tx(conn):
+            conn.executemany("UPDATE units SET ref=? WHERE id=?",
+                             [(text, ids[uid]) for uid, text in ref.items() if uid in ids])
+        self.config["reference_path"] = str(path)
+        self.save_config()
+        return {"matched": sum(1 for uid in ref if uid in ids), "reference_total": len(ref)}
+
+    def vocab(self) -> set[str]:
+        """Frequent lowercase words of the source text (cached per project and process)."""
+        key = (str(self.folder), self.config.get("imported_at"))
+        if key not in _VOCAB:
+            from collections import Counter
+            counts: Counter = Counter()
+            total = 0
+            for (src,) in self.conn.execute("SELECT source FROM units WHERE kind NOT IN ('dev','empty')"):
+                ws = re.findall(r"\b[a-z][a-z']+\b", src)
+                counts.update(ws)
+                total += len(ws)
+            floor = max(5, total // 200_000)
+            _VOCAB[key] = {w for w, n in counts.items() if n >= floor}
+        return _VOCAB[key]
+
+    # ---- stats --------------------------------------------------------------
+    def stats(self, max_age: float = 0) -> dict:
+        """Counts for the overview. They take about ten passes over every string, so pages that only show
+        progress (the project list, the runner's status poll) pass ``max_age`` seconds and get a recent copy."""
+        key = str(self.folder)
+        if max_age > 0:
+            hit = _STATS.get(key)
+            if hit and time.time() - hit[0] <= max_age:
+                return hit[1]
+        out = self._count()
+        _STATS[key] = (time.time(), out)
+        return out
+
+    def _count(self) -> dict:
+        conn = self.conn
+        by_status = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM units GROUP BY status")}
+        by_kind: dict[str, dict] = {}
+        for kind, status, n, chars in conn.execute(
+                "SELECT kind, status, count(*), sum(length(source)) FROM units GROUP BY kind, status"):
+            k = by_kind.setdefault(kind, {"total": 0, "chars": 0})
+            k[status] = n
+            k["total"] += n
+            k["chars"] += chars or 0
+        total = sum(v for k, v in by_status.items() if k != "obsolete")
+        active = total - by_status.get("skip", 0)
+        done = sum(by_status.get(s, 0) for s in TRANSLATED)
+        words = conn.execute(
+            "SELECT sum(length(source) - length(replace(source, ' ', '')) + 1) FROM units "
+            "WHERE status NOT IN ('skip','obsolete')").fetchone()[0] or 0
+        unique_left = conn.execute(
+            "SELECT count(DISTINCT source_hash) FROM units WHERE status IN ('new','claimed')").fetchone()[0]
+        gloss = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
+        tasks = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
+        flagged = conn.execute("SELECT count(*) FROM units WHERE flags IS NOT NULL AND flags != '[]'").fetchone()[0]
+        stuck = conn.execute(f"SELECT count(*) FROM units WHERE status='new' AND attempts >= {STUCK_AFTER}").fetchone()[0]
+        return {"total": total, "active": active, "done": done, "by_status": by_status, "by_kind": by_kind,
+                "words": words, "unique_left": unique_left, "glossary": gloss, "tasks": tasks, "flagged": flagged,
+                "stuck": stuck, "percent": round(100 * done / active, 2) if active else 0.0}

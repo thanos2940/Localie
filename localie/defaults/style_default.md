@@ -1,0 +1,11 @@
+<!-- localie:default-style — general rules; the first run replaces them with rules written for the target language -->
+- **Glossary for game terms, with judgment.** Where a line uses a word as a game term (a name, place, item, skill, rule), use the glossary rendering, inflected as the sentence needs (case, number, gender, article). Where the same word is used in another sense, translate it by its meaning in the sentence.
+- **Natural language, not calques.** Translate meaning, tone and register. Idioms, phrasal verbs and discourse markers ("fair enough", "come on", "you know") get the expression a native speaker would use, never a word-for-word rendering.
+- **Register follows the character and the scene.** Slang and casual particles only for casual characters in casual moments; elevated vocabulary for nobles, ancient beings and formal speech; a neutral literary voice for narration.
+- **Second person.** English "you" hides number and formality: decide from context whether one or several people are addressed and whether the tone is familiar or polite, and keep each speaker–listener pair consistent. Menus, buttons and instructions use the form the target language's software conventions use.
+- **The player character's gender may be unknown.** Prefer wording that works for any gender where the language allows it.
+- **Names.** Personal names follow the target language's established transliteration or spelling conventions; descriptive names (places, factions, titles) are translated when their meaning matters. Follow the glossary once a name is decided.
+- **Capitalisation and punctuation** follow the target language's rules, not English Title Case or English punctuation (quotation marks, question marks, decimal separators, spacing before punctuation).
+- **Profanity and humour** keep their strength and effect with authentic equivalents.
+- **Translation purity.** Write only the translation: no source text left next to it, no notes, no alternatives.
+- **Length.** UI labels, buttons and names must stay short: game menus have little room.

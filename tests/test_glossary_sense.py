@@ -1,0 +1,122 @@
+"""Glossary terms are used with judgment: a word is the game term only in its sense."""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+from localie.core import glossary, langs, prompts, tasks
+from localie.core.project import Project
+
+from .fixtures import make_english_pak
+
+EL = langs.get("el")
+ORDINARY = {"load", "hold", "lady", "light", "carry", "heavy"}
+ROWS = [
+    {"id": 1, "term": "Load", "translation": "Φόρτωση", "type": "mechanic", "case_sensitive": 0,
+     "sense": "the menu command (loading a saved game)"},
+    {"id": 2, "term": "Hold", "translation": "Ακινητοποίηση", "type": "mechanic", "case_sensitive": 0},
+    {"id": 3, "term": "Risen Road", "translation": "Υψωμένος Δρόμος", "type": "location", "case_sensitive": 1},
+    {"id": 4, "term": "Lady", "translation": "Λαίδη", "type": "title", "case_sensitive": 0,
+     "note": "a goddess: Κυρά | agent:x suggested: Κυρία"},
+]
+
+
+def find(text):
+    return {h["term"]: h for h in glossary.Matcher(ROWS, ORDINARY).find(text)}
+
+
+def test_everyday_uses_are_not_matched_and_terms_know_they_are_ambiguous():
+    assert find("You carry a heavy load.") == {}                       # the everyday word: not the term
+    assert find("Hold on, Karlach!") == {}                              # sentence start: an ordinary word
+    hits = find("Press Load to continue.")
+    assert hits["Load"]["ambiguous"] and not hits["Load"]["in_tag"]
+    tagged = find('The target is <LSTag Type="Status" Tooltip="HOLD_PERSON">Held</LSTag> in place by Hold.')
+    assert tagged["Hold"]["ambiguous"]
+    assert find('Cast <LSTag Tooltip="X">Hold</LSTag> now.')["Hold"]["in_tag"]
+    assert not find("We met on the Risen Road.")["Risen Road"]["ambiguous"]
+
+
+def test_ambiguous_terms_are_only_checked_inside_tags():
+    # outside a tag the translator decides: "Lady Shar" is rightly «Κυρά Σαρ», not «Λαίδη»
+    assert not glossary.check_terms("Αφιερωμένο στην Κυρά Σαρ.", list(find("Dedicated to Lady Shar.").values()), EL)
+    hits = list(find('Cast <LSTag Tooltip="X">Hold</LSTag> now.').values())
+    assert glossary.check_terms("Ρίξε Ξόρκι τώρα.", hits, EL)                  # inside the tag it is the term
+    assert not glossary.check_terms("Ρίξε Ακινητοποίηση τώρα.", hits, EL)
+
+
+def test_declined_greek_terms_are_recognised():
+    hits = list(find("They attacked us on the Risen Road.").values())
+    assert not glossary.check_terms("Μας επιτέθηκαν στον Υψωμένο Δρόμο.", hits, EL)   # accusative of -ος words
+    assert glossary.check_terms("Μας επιτέθηκαν στον Παλιό Δρόμο.", hits, EL)
+
+
+def test_brief_says_in_which_sense_and_hides_other_agents_suggestions():
+    lines = glossary.brief_lines(list(find("Press Load. Ask Lady Jannath.").values()))
+    load = next(x for x in lines if x.startswith("- Load"))
+    lady = next(x for x in lines if x.startswith("- Lady"))
+    assert "only as the menu command (loading a saved game)" in load
+    assert "only as a title or form of address" in lady and "Κυρά" in lady and "suggested" not in lady
+
+
+def test_accented_words_and_game_variables_are_not_split_into_terms():
+    rows = [{"id": 1, "term": "Ches", "translation": "Τσες", "case_sensitive": 0},
+            {"id": 2, "term": "Jergal", "translation": "Τζέργκαλ", "case_sensitive": 1}]
+    m = glossary.Matcher(rows)
+    assert not m.find("one of your crèches")
+    assert not m.find("I want to resurrect [CAMP_Jergal_PlayerToResurrect_2_b1161c91-1bde-6a1c].")
+    assert m.find("Jergal speaks")
+
+
+@pytest.fixture()
+def project(tmp_path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    p = Project.create("Sense", "bg3", "Greek", "el", source_path=str(make_english_pak(tmp_path / "English.pak")))
+    p.import_source()
+    yield p
+    p.close()
+
+
+def test_agents_cannot_add_everyday_words_or_revive_rejected_terms(project):
+    vocab = {"hold", "petal"}
+    project.conn.execute("INSERT INTO glossary(term, translation, status) VALUES ('Grit', 'Τσαγανό', 'rejected')")
+    res = glossary.ingest_new_terms(project.conn, [
+        {"term": "petal", "translation": "ζουζουνάκι", "type": "other"},             # one scene's nickname
+        {"term": "Hold", "translation": "Ακινητοποίηση", "type": "mechanic", "sense": "the spell's effect"},
+        {"term": "Grit", "translation": "Πείσμα"},                                    # rejected stays rejected
+        {"term": "Gauntlet of Shar", "translation": "Δοκιμασία της Σαρ", "type": "location"},
+    ], "agent:test", vocab)
+    assert res == {"added": 2, "changed": 0, "conflicts": 0, "skipped": 2}
+    g = {r["term"]: dict(r) for r in project.conn.execute("SELECT * FROM glossary")}
+    assert "petal" not in g and g["Grit"]["status"] == "rejected" and g["Hold"]["sense"] == "the spell's effect"
+
+
+def test_glossary_task_records_the_sense_and_prompts_explain_it(project):
+    glossary.bootstrap(project.conn, min_freq=2)
+    info = tasks.claim(project, kind="glossary", agent="test")
+    work = Path(info["path"]) / tasks.GLOSSARY_WORK
+    text = work.read_text(encoding="utf-8")
+    assert "used as" in text
+    nums = {term: int(n) for n, term in re.findall(r"^(\d+)\| (.+)$", text, re.M)}
+    out = []
+    for line in text.splitlines():
+        m = re.match(r"^(\d+)\| (.+)$", line)
+        if m and m.group(2) == "Disadvantage":
+            line = f"{m.group(1)}| Μειονέκτημα | mechanic | neuter | κανόνας D&D | the dice rule (roll twice, keep the lower)"
+        elif m:
+            line = f"{m.group(1)}| -"
+        out.append(line)
+    work.write_text("\n".join(out) + "\n", encoding="utf-8")
+    assert "Disadvantage" in nums and tasks.submit(project, info["id"])["ok"]
+    row = project.conn.execute("SELECT * FROM glossary WHERE term='Disadvantage'").fetchone()
+    assert row["note"] == "κανόνας D&D" and row["sense"] == "the dice rule (roll twice, keep the lower)"
+    # translation prompts explain how to use the glossary
+    project.conn.execute("UPDATE glossary SET status='rejected' WHERE status='candidate'")
+    info = tasks.claim(project, agent="test", unit_kind="rules")
+    ctx = tasks.batch_context(project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone())
+    import json
+    sources = {int(k): v for k, v in json.loads((Path(info["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))["sources"].items()}
+    prompt = prompts.translate_prompt(project, ctx, sorted(sources), sources)
+    assert "## How to translate" in prompt and "translate it by its" in prompt
+    assert "only as the dice rule (roll twice, keep the lower)" in prompt

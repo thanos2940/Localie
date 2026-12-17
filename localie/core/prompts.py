@@ -1,0 +1,266 @@
+"""Prompts for direct model calls: one request per batch, all context inline, no tool use.
+
+Every prompt starts with a static block (role, output format, game context, style rules) that is
+identical for all batches of the same kind, so the CLIs' prompt caching can reuse it; the batch-
+specific part (glossary hits, examples, lines) comes last. Fix rounds resend only broken lines.
+"""
+from __future__ import annotations
+
+import json
+import re
+
+from . import glossary
+from .project import Project
+from .tasks import KIND_LABEL, KIND_NOTES, around_lines, escape
+
+ROLES = {"translate": "translating", "review": "reviewing the translation of", "glossary": "building the terminology for"}
+
+
+def _static(project: Project, kind: str) -> str:
+    c = project.config
+    src, lang = c.get("source_lang", "English"), c["target_lang"]
+    game = project.adapter.GAME_NAME
+    markup = getattr(project.adapter, "MARKUP_HELP", "Keep every tag and placeholder exactly as written.")
+    out = [f"You are an expert video-game localizer {ROLES[kind]} {game} from {src} into {lang}. "
+           f"Accuracy, natural {lang} and consistency matter more than speed.",
+           "Do not use tools and do not open or write files: everything you need is in this message. "
+           "Answer with plain text only, in exactly the format below."]
+    if kind in ("translate", "review"):
+        out.append("## How to translate\n"
+                   "- Translate what each line means in its scene, not word by word. Read the whole conversation "
+                   "first: a line answers the one before it, and who speaks to whom, their mood and the situation decide "
+                   "the wording, the register and the address form.\n"
+                   "- The glossary gives the agreed rendering of game terms (names, places, spells, rules). Use it where "
+                   "the line uses the word as that term, declined to fit the sentence. The same English word can also be "
+                   "an everyday word, a verb, part of an idiom or a different thing altogether (\"a heavy load\" is "
+                   "not the \"Load\" menu command; \"hold on\" is not the Hold spell): then translate it by its "
+                   "meaning in the sentence. A term marked \"only as …\" applies only in that sense.")
+    if kind == "translate":
+        out.append("## Answer format\n"
+                   f"- One answer line per input line: `N| translation`, with the same number N. Never skip, merge, "
+                   f"split or reorder lines. No code fences, no comments, no {src} text in the answer.\n"
+                   "- Before each answer, look again at the line with that number: if one line is skipped, every "
+                   "later answer lands on the wrong line.\n"
+                   f"- {markup}\n"
+                   "- `\\n` inside a line is a line break in the game: keep the same number of them.\n"
+                   + ("- When a line must change for a female player character (adjectives/participles about the player), "
+                      "first try a wording that works for any gender. Only if impossible, give the masculine on `N|` and add "
+                      "the feminine on a line `N.f| …` right after it.\n" if c.get("game") == "bg3" else "")
+                   + "- A line that must stay exactly as it is (key names, codes, names, Latin incantations, invented "
+                   "languages) is answered `N| =` — do not copy it. Everything else is translated.\n"
+                   "- At the very end you may list recurring names or game terms that are NOT in the glossary below, one "
+                   f"per line: `+ term | translation | type | gender | note` (term/translation in dictionary form, no "
+                   f"article; type: {', '.join(glossary.TYPES)}; gender of the {lang} noun or person). Only names and "
+                   "fixed game terms — not everyday words, and not a rendering that only fits this scene (a nickname, "
+                   "an insult, one character's way of addressing another).")
+    elif kind == "review":
+        out.append("## Answer format\n"
+                   f"- Each item shows the {src} original (`N EN:`) and the current {lang} translation (`N TR:`).\n"
+                   f"- Fix mistranslations, missing meaning, unnatural or literal {lang}, glossary inconsistencies, wrong "
+                   "address form (singular/plural, familiar/polite) or gender, broken tags, and style-rule violations.\n"
+                   f"- A translation that does not match its {src} line at all (it belongs to another line) is "
+                   "translated again from that line.\n"
+                   "- Answer ONLY with corrected lines, `N| corrected translation`, for the items that need a change. "
+                   "Leave out items that are fine. If nothing needs a change, answer `OK`.\n"
+                   f"- {markup}\n"
+                   "- You may add new recurring terms at the end as `+ term | translation | type | gender | note`.")
+    else:
+        out.append("## Answer format\n"
+                   "- One answer line per term: `N| translation | type | gender | note | used as`.\n"
+                   f"- translation: the {lang} rendering in dictionary form (nominative singular, no article, normal accents); "
+                   f"for personal names the established {lang} transliteration; translate the meaning of descriptive "
+                   "names (places, titles, factions); use established terminology for D&D/game rules.\n"
+                   f"- type: one of {', '.join(glossary.TYPES)}. gender: masculine, feminine, neuter or plural "
+                   f"(of the {lang} noun, or the person's gender). note: optional and short — only something useful for "
+                   "translators (e.g. 'indeclinable', 'title, used before names'); leave it empty otherwise and never "
+                   "repeat the term there.\n"
+                   "- used as: only when the word also has everyday or other meanings ('Load', 'Hold', 'Lady'): in a few "
+                   "words, the sense in which it is this game term ('the menu command', 'the spell', 'a noblewoman's "
+                   "title before her name'). Translators use your rendering only there and translate other meanings by "
+                   "context. Leave it out for names and unambiguous terms.\n"
+                   "- Give the rendering that fits the term's game meaning everywhere, not one that only fits one scene "
+                   "(a nickname, an insult, one character's way of addressing someone). A term marked 'currently …' "
+                   "already has a rendering that was questioned: confirm it, correct it or reject the term.\n"
+                   "- `N| =` keeps the term exactly as written (Latin letters). `N| -` rejects a candidate that is not a "
+                   "real term (an ordinary capitalised word or phrase).")
+    guide = project.read_text("context_guide.md").strip()
+    if guide:
+        out.append("## Game context\n" + guide)
+    style = project.read_text("style_rules.md").strip()
+    if style:
+        out.append(f"## {lang} style rules\n" + style)
+    return "\n\n".join(out)
+
+
+def _glossary_section(matches: list[dict]) -> str:
+    if not matches:
+        return ""
+    return ("## Glossary terms in these lines\n"
+            "Use these renderings where a line uses the word as this game term, declined as the sentence needs; "
+            "where it means something else, translate it by context.\n"
+            + "\n".join(glossary.brief_lines(matches)))
+
+
+def translate_prompt(project: Project, ctx: dict, items: list[int], sources: dict[int, str]) -> str:
+    kinds = ctx.get("kinds") or []
+    present = []
+    for n in items:
+        k = kinds[n - 1] if n - 1 < len(kinds) else ""
+        if k and k not in present:
+            present.append(k)
+    parts = [_static(project, "translate")]
+    if present:
+        parts.append("## Kinds of text in this batch\n" + "\n".join(
+            f"- {KIND_LABEL.get(k, k)}: {getattr(project.adapter, 'KIND_NOTES', KIND_NOTES).get(k, KIND_NOTES.get(k, ''))}"
+            for k in present))
+    g = _glossary_section(ctx.get("glossary") or [])
+    if g:
+        parts.append(g)
+    ex = ctx.get("examples") or []
+    if ex:
+        parts.append("## Lines translated earlier (stay consistent with their wording)\n" + "\n".join(
+            f"- {escape(e['source'])} → {escape(e['target'])}" for e in ex))
+    groups = ctx.get("groups") or []
+    if any(groups[n - 1] for n in items if n - 1 < len(groups)):
+        parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
+    parts.append("\n".join([f"## Lines to translate ({len(items)})", *_line_block(ctx, items, sources)]))
+    return "\n\n".join(parts) + "\n"
+
+
+CONVERSATION_NOTES = (
+    "## Conversations\n"
+    "Lines from the same conversation are grouped under `# === Conversation ===`, in the order they are spoken "
+    "(branches follow each other), with what the scene is about. `# Name:` says who speaks the next line and, "
+    "when known, their gender — use it for first-person adjectives and participles. `Player (choice)` lines are "
+    "the player's dialogue options; `Player` lines are spoken by the player character — the player's gender is "
+    "unknown (see the answer format). `Narrator` lines are the narrator. Stage notes describe what happens on "
+    "screen; they help with tone and are not translated. `(already translated)` lines are neighbouring lines of the "
+    "same conversation, shown for context only — do not answer them.")
+
+SECTION_NOTES = (
+    "## Sections\n"
+    "Lines that follow each other in the game's file are grouped under `# === Section ===`, in the order of the "
+    "file. Read a section as one passage before translating it — a conversation, a scene, the pages of a note, "
+    "the steps of a tutorial — so that its lines fit together: who speaks to whom, the same form of address, "
+    "the same words for the same things, sentences that continue from one line to the next. `# Name:` says who "
+    "speaks the next line and, when known, their gender. `(already translated)` lines are neighbouring lines of "
+    "the same section, shown for context only — do not answer them.")
+
+_GENDER_TAG = {"masculine": "m", "feminine": "f", "neuter": "n", "plural": "pl"}
+
+
+def _line_block(ctx: dict, items: list[int], sources: dict[int, str], current: dict[int, str] | None = None) -> list[str]:
+    kinds = ctx.get("kinds") or []
+    speakers = ctx.get("speakers") or []
+    groups = ctx.get("groups") or []
+    notes = ctx.get("notes") or []
+    refs = ctx.get("refs") or []
+    dialogs = ctx.get("dialogs") or {}
+    genders = ctx.get("genders") or {}
+    around = ctx.get("around") or {}
+
+    def at(seq, n):
+        return seq[n - 1] if n - 1 < len(seq) else None
+
+    out: list[str] = []
+    cur_kind = cur_group = None
+    for n in items:
+        g = at(groups, n)
+        if g:
+            if g != cur_group:
+                cur_group, cur_kind = g, None
+                title = (ctx.get("group_titles") or {}).get(g) or g
+                out.append(f"# === {ctx.get('group_label') or 'Conversation'}: {title} ===")
+                info = dialogs.get(g) or {}
+                if info.get("synopsis"):
+                    out.append(f"# About: {escape(info['synopsis'])[:500]}")
+        else:
+            k = at(kinds, n) or ""
+            if k != cur_kind or cur_group:
+                cur_kind, cur_group = k, None
+                out.append(f"# {KIND_LABEL.get(k, k)}")
+        near = around.get(str(n)) or {}
+        out += around_lines(near.get("before", []))
+        sp = at(speakers, n)
+        if sp:
+            tag = _GENDER_TAG.get(genders.get(sp, ""), "")
+            out.append(f"# {sp}{f' ({tag})' if tag else ''}:")
+        note = at(notes, n)
+        if note:
+            out.append(f"#   {ctx.get('note_label') or 'stage note'}: {escape(note)[:300]}")
+        ref = at(refs, n)
+        if ref:
+            out.append(f"#   old machine translation (often wrong): {escape(ref)}")
+        if current is not None:
+            out.append(f"{n} EN: {escape(sources[n])}")
+            out.append(f"{n} TR: {escape(current.get(n, ''))}")
+        else:
+            out.append(f"{n}| {escape(sources[n])}")
+        out += around_lines(near.get("after", []))
+    return out
+
+
+def fix_prompt(project: Project, kind: str, ctx: dict, report: dict, sources: dict[int, str],
+               current: dict[int, str]) -> str:
+    """Only the lines that are missing or failed validation, with the reason."""
+    parts = [_static(project, "translate" if kind == "translate" else kind)]
+    g = _glossary_section(ctx.get("glossary") or [])
+    if g:
+        parts.append(g)
+    lines = ["## Lines to fix",
+             "Your previous answer left these lines missing or wrong. Answer with the corrected lines only, in the "
+             "same format."]
+    for n in sorted(set(report["remaining"]) | set(report["errors"])):
+        lines.append(f"{n}| {escape(sources[n])}")
+        prev = current.get(n)
+        if n in report["errors"] and prev is not None:
+            lines.append(f"#   your answer: {escape(prev)}")
+            lines.append("#   problem: " + "; ".join(i["msg"] for i in report["errors"][n]))
+        else:
+            lines.append("#   problem: not translated yet")
+    parts.append("\n".join(lines))
+    return "\n\n".join(parts) + "\n"
+
+
+def review_prompt(project: Project, ctx: dict, items: list[int], sources: dict[int, str],
+                  current: dict[int, str], flags: dict[int, list]) -> str:
+    parts = [_static(project, "review")]
+    g = _glossary_section(ctx.get("glossary") or [])
+    if g:
+        parts.append(g)
+    groups = ctx.get("groups") or []
+    if any(groups[n - 1] for n in items if n - 1 < len(groups)):
+        parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
+    block = _line_block(ctx, items, sources, current)
+    lines = [f"## Items to review ({len(items)})"]
+    for line in block:  # add the automatic-check notes after each item's TR line
+        lines.append(line)
+        m = re.match(r"^(\d+) TR: ", line)
+        if m and flags.get(int(m.group(1))):
+            lines.append("#   automatic check: " + "; ".join(f["msg"] for f in flags[int(m.group(1))])[:300])
+    parts.append("\n".join(lines))
+    return "\n\n".join(parts) + "\n"
+
+
+def glossary_prompt(project: Project, rows: list, items: list[int]) -> str:
+    parts = [_static(project, "glossary")]
+    known = project.conn.execute(
+        "SELECT term, translation, type, gender, status, keep_original, note, sense FROM glossary "
+        "WHERE status IN ('approved','proposed') ORDER BY status='approved' DESC, freq DESC LIMIT 150").fetchall()
+    if known:
+        parts.append("## Terms already decided (keep the same style)\n" + "\n".join(glossary.brief_lines([dict(k) for k in known])))
+    by_n = dict(zip(range(1, len(rows) + 1), rows))
+    lines = [f"## Candidate terms ({len(items)})"]
+    for n in items:
+        r = by_n[n]
+        info = [f"seen in {r['freq']} strings"]
+        if r["translation"]:
+            info.append(f"currently {r['translation']}" + (f" (used as {r['sense']})" if r["sense"] else ""))
+        if glossary.clean_note(r["note"]):
+            info.append(glossary.clean_note(r["note"]))
+        lines.append(f"{n}| {r['term']}")
+        lines.append(f"#   {' · '.join(info)}")
+        for ex in json.loads(r["examples"] or "[]")[:2]:
+            lines.append(f"#   e.g. {ex}")
+    parts.append("\n".join(lines))
+    return "\n\n".join(parts) + "\n"

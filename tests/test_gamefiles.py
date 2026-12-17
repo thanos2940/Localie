@@ -1,0 +1,159 @@
+"""Game files in place: original backup, export into the game, game updates, conversations."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from localie.adapters import bg3
+from localie.adapters.bg3.loca import LocaEntry, write_loca
+from localie.adapters.bg3.pak import write_pak
+from localie.core import context, db, gamefiles, glossary, prompts, tasks
+from localie.core.project import Project
+from localie.server import runner as runner_mod
+from localie.server.runner import Runner
+
+from .fixtures import STRINGS, make_game
+
+FAKE = [sys.executable, str(Path(__file__).with_name("fake_agy.py"))]
+
+
+@pytest.fixture()
+def setup(tmp_path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setenv("FAKE_STATE", str(tmp_path / "calls.txt"))
+    game = make_game(tmp_path / "Baldurs Gate 3")
+    live = game / "Data" / "Localization" / "English.pak"
+    p = Project.create("Game Test", "bg3", "Greek", "el", source_path=str(live))
+    p.import_source()
+    p.update_settings({"game_dir": str(game)})
+    yield p, game, live
+    p.close()
+
+
+def translate_all(p: Project, prefix: str = "Ελληνικά") -> None:
+    p.conn.execute("UPDATE units SET target=? || ' ' || id, status='translated' WHERE status='new'", (prefix,))
+
+
+def test_status_backup_and_source(setup):
+    p, game, live = setup
+    st = gamefiles.status(p)
+    assert st["source"]["language"] == "source" and not st["backup"]["exists"]
+    res = gamefiles.ensure_original(p)
+    backup = live.with_name("English.pak.localie-original")
+    assert backup.is_file() and res["copied_from"] == str(live)
+    assert p.config["source_path"] == str(backup)
+    assert gamefiles.status(p)["using_backup"]
+
+
+def test_never_backs_up_a_translation(setup, tmp_path):
+    p, game, live = setup
+    translate_all(p)
+    gamefiles.export_to_game(p)            # backs up the original first, then writes the translation
+    live.with_name("English.pak.localie-original").unlink()
+    p.config["source_path"] = str(live)    # pretend the only file left is the translated one
+    with pytest.raises(ValueError, match="No original"):
+        gamefiles.ensure_original(p)
+
+
+def test_export_in_place_and_game_update(setup):
+    p, game, live = setup
+    translate_all(p)
+    res = gamefiles.export_to_game(p)
+    out = {e.uid: e.text for e in bg3.extract(live)}
+    assert out["h0001"].startswith("Ελληνικά") and res["counts"]["translated"] >= 15
+    assert not live.with_name("English.pak.localie-tmp").exists()
+    assert db.get_meta(p.conn, "last_export")["size"] == live.stat().st_size
+    # a game patch replaces English.pak with a new original where one line changed
+    entries = [LocaEntry(uid, 2 if uid == "h0012" else 1, "The grove is burning!" if uid == "h0012" else text)
+               for uid, text in STRINGS]
+    time.sleep(0.05)
+    write_pak(live, [("Localization/English/english.loca", write_loca(entries))])
+    res = gamefiles.export_to_game(p)
+    assert res["game_updated"]["changed"] == 1
+    assert {e.uid: e.text for e in bg3.extract(live.with_name("English.pak.localie-original"))}["h0012"] == "The grove is burning!"
+    row = p.conn.execute("SELECT status FROM units WHERE uid='h0012'").fetchone()
+    assert row["status"] == "new"  # the changed line goes back to the queue; the rest stays translated
+    assert {e.uid: e.text for e in bg3.extract(live)}["h0012"] == "The grove is burning!"
+
+
+def test_game_running_postpones_export(setup, monkeypatch):
+    p, game, live = setup
+    translate_all(p)
+    before = live.read_bytes()
+
+    real_replace = os.replace
+
+    def locked(src, dst, *a, **k):  # the running game holds English.pak open
+        if Path(dst) == live:
+            raise PermissionError("in use")
+        return real_replace(src, dst, *a, **k)
+    monkeypatch.setattr(os, "replace", locked)
+    with pytest.raises(gamefiles.GameLocked):
+        gamefiles.export_to_game(p)
+    assert live.read_bytes() == before
+    assert not live.with_name("English.pak.localie-tmp").exists()
+
+
+def test_conversations_are_read_in_place(setup):
+    p, game, live = setup
+    glossary.ingest_new_terms(p.conn, [{"term": "Shadowheart", "translation": "Σάντοουχαρτ", "type": "character",
+                                        "gender": "feminine"}], "test")
+    dialogs = list(bg3.iter_dialogs([game / "Data" / "Gustav.pak"]))
+    assert len(dialogs) == 1 and [l.handle for l in dialogs[0].lines] == ["h0001", "h0006", "h0002", "h0019"]
+    summary = context.apply(p, dialogs, {"char-shadowheart": "Shadowheart"}, set())
+    assert summary["dialogs"] == 1 and summary["lines"] == 4
+    rows = {r["uid"]: r for r in p.conn.execute("SELECT * FROM units WHERE grp IS NOT NULL")}
+    assert rows["h0001"]["speaker"] == "Shadowheart" and rows["h0006"]["speaker"] == "Player (choice)"
+    assert rows["h0002"]["speaker"] == "Narrator" and rows["h0002"]["context"] == "The tadpole stirs."
+    assert rows["h0006"]["kind"] == "dialogue"  # was 'name'; it is a dialogue option
+    assert p.import_source()["reclassified"] == 0  # a re-import must not undo what the conversations decided
+    assert p.conn.execute("SELECT kind FROM units WHERE uid='h0006'").fetchone()[0] == "dialogue"
+    info = tasks.claim(p, agent="test", commands=False)
+    assert info["id"].endswith("-name")      # standalone names still come first
+    tasks.release(p, info["id"])
+    p.conn.execute("UPDATE units SET status='skip' WHERE grp IS NULL AND kind='name'")
+    info = tasks.claim(p, agent="test", commands=False)
+    assert info["id"].endswith("-dialog") and info["unit_count"] == 4
+    ctx = tasks.batch_context(p.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone())
+    manifest = json.loads((Path(info["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    sources = {int(k): v for k, v in manifest["sources"].items()}
+    text = prompts.translate_prompt(p, ctx, sorted(sources), sources)
+    assert "# === Conversation: Camp/CAMP_Shadowheart_Talk ===" in text
+    assert "# About: Shadowheart wants to talk about the Absolute." in text
+    assert "# Shadowheart (f):" in text and "# Player (choice):" in text and "stage note: The tadpole stirs." in text
+    lines = [l for l in text.splitlines() if l[:1].isdigit()]
+    assert [sources[int(l.split("|")[0])] for l in lines][0].startswith("Shadowheart, wait!")
+    # one line sent back to be translated again: it comes with its translated neighbours
+    tasks.release(p, info["id"])
+    p.conn.execute("UPDATE units SET status='translated', target='Μετάφραση ' || uid WHERE grp IS NOT NULL AND uid != 'h0002'")
+    info = tasks.claim(p, agent="test", commands=False)
+    assert info["unit_count"] == 1
+    ctx = tasks.batch_context(p.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone())
+    src = json.loads((Path(info["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))["sources"]["1"]
+    text = prompts.translate_prompt(p, ctx, [1], {1: src})
+    block = text.split("## Lines to translate", 1)[1].splitlines()
+    i = next(k for k, l in enumerate(block) if l.startswith("1| "))
+    assert any("(already translated) Shadowheart: Shadowheart, wait!" in l and "Μετάφραση h0001" in l for l in block[:i])
+    assert any("(already translated) Player (choice): Ask Shadowheart" in l for l in block[i + 1:])
+    work = (Path(info["path"]) / tasks.WORK).read_text(encoding="utf-8")
+    assert "(already translated) Player (choice): <i>Leave.</i> → Μετάφραση h0006" in work
+
+
+def test_runner_exports_automatically(setup):
+    p, game, live = setup
+    p.update_settings({"export_mode": "batch", "export_min_gap": 1})
+    r = Runner(p.folder, exe_override={"antigravity": FAKE})
+    r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "unit_kind": "narration"})
+    end = time.time() + 60
+    while (r.running() or (r.export_thread and r.export_thread.is_alive())) and time.time() < end:
+        time.sleep(0.2)
+    texts = {e.uid: e.text for e in bg3.extract(live)}
+    assert texts["h0002"].startswith("*") and any("α" <= c <= "ω" for c in texts["h0002"])
+    assert any("Exported to the game" in e["text"] for e in r.log_lines)
+    assert live.with_name("English.pak.localie-original").is_file()

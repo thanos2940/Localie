@@ -1,0 +1,12 @@
+# The GUI and the core
+fastapi>=0.115
+uvicorn[standard]>=0.30
+lz4>=4.3
+
+# Readers for specific engines. Each is optional (the scan says when one is missing), but together
+# they are what makes "point Localie at a game folder" work for most games.
+UnityPy>=1.25               # Unity: text inside .assets files and asset bundles
+TypeTreeGeneratorAPI>=0.0.10  # Unity: layouts of the game's script classes
+pyooz>=0.0.8                # Unreal Engine 5: Oodle-compressed text
+cryptography>=42            # Unreal: AES-encrypted paks
+zstandard>=0.22             # Total War packs

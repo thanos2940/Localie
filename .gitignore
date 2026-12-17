@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+projects/
+*.pak
+!tests/**/*.pak
+localie.json
+.env
+.DS_Store
+Thumbs.db
+
+# Optional third-party binaries & local keys (see tools/README.md)
+tools/oodle/
+tools/lslib/
+tools/retoc/
+tools/aesdumpster/
+tools/ue_keys.json
