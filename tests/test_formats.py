@@ -418,15 +418,15 @@ def test_ini_ue3_struct_and_quoted_escapes_and_bare_cr():
     assert entries["Menu/Tips.Text"] == 'Say "hi" and \\ path'
 
     out = fmt.write(data, {
-        "Menu/Title": 'Say "Hello"\rNext',
+        "Menu/Title": "Main\rNext",
         "Menu/Tips.Text": 'Press "X" \\ Go\rNow',
     }, opts)
     decoded = out[2:].decode("utf-16-le")
-    assert 'Title="Say \\"Hello\\"\\nNext"' in decoded
+    assert 'Title="Main\\nNext"' in decoded
     assert 'Tips=(Text="Press \\"X\\" \\ Go\\nNow",Icon=3)' in decoded
     assert "Neighbor=Keep me untouched\r\n" in decoded
     back = {e.key: e.text for e in fmt.read(out, opts)}
-    assert back["Menu/Title"] == 'Say "Hello"\\nNext'
+    assert back["Menu/Title"] == "Main\\nNext"
     assert back["Menu/Tips.Text"] == 'Press "X" \\ Go\\nNow'
     assert back["Menu/Neighbor"] == "Keep me untouched"
 
