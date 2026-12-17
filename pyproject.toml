@@ -17,23 +17,24 @@ classifiers = [
     "Topic :: Games/Entertainment",
     "Topic :: Software Development :: Localization",
 ]
+dependencies = [
+    "fastapi>=0.115",
+    "python-multipart>=0.0.9",
+    "uvicorn[standard]>=0.30",
+    "lz4>=4.3",
+]
 
 [project.urls]
 Homepage = "https://github.com/thanos2940/Localie"
 Repository = "https://github.com/thanos2940/Localie"
 Issues = "https://github.com/thanos2940/Localie/issues"
-dependencies = [
-    "fastapi>=0.115",
-    "uvicorn[standard]>=0.30",
-    "lz4>=4.3",
-]
 
 [project.optional-dependencies]
 unity = ["UnityPy>=1.25", "TypeTreeGeneratorAPI>=0.0.10"]
 unreal = ["pyooz>=0.0.8", "cryptography>=42"]
 totalwar = ["zstandard>=0.22"]
 all = ["localie[unity,unreal,totalwar]"]
-dev = ["localie[all]", "pytest>=8"]
+dev = ["localie[all]", "pytest>=8", "httpx>=0.27"]
 
 [project.scripts]
 localie = "localie.cli:main"
