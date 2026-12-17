@@ -1,5 +1,5 @@
 import {
-  api, fail, field, fmt, h, head, main, modal, pill, rich, runJob, select, state, toast,
+  api, fail, field, fmt, h, head, main, modal, pill, rich, runJob, select, startRunnerPhase, state, toast,
 } from './core.js';
 
 export async function glossaryPage(params = {}) {
@@ -168,9 +168,21 @@ export async function glossaryPage(params = {}) {
   q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { g.offset = 0; load().catch(fail); } });
   [typeSel, sortSel].forEach((el) => el.addEventListener('change', () => { g.offset = 0; load().catch(fail); }));
 
+  const runnerStatus = h('div', { style: { marginBottom: '10px' } });
+  const glossaryPassBtn = h('button', {
+    class: 'primary',
+    title: 'Start the agent runner on the Glossary phase to propose translations for candidates',
+    onclick: () => startRunnerPhase(state.slug, 'glossary', {
+      label: 'Glossary',
+      button: glossaryPassBtn,
+      statusEl: runnerStatus,
+    }),
+  }, 'Run glossary pass');
+
   main.append(
     head('Glossary', 'Every agent batch is told how to render the terms it contains. Approve what is right; edit what is not.',
       h('button', { onclick: bootstrap }, 'Find candidates in the source'),
+      glossaryPassBtn,
       h('button', { onclick: addTerm }, 'Add term'),
       h('button', {
         onclick: async () => {
@@ -181,11 +193,14 @@ export async function glossaryPage(params = {}) {
         },
       }, 'Approve all proposed')),
     h('div', { class: 'card small muted', style: { marginBottom: '14px' } },
-      'Flow: “Find candidates” scans the source for tooltip terms and recurring names → on Agents & tasks run a ',
-      h('b', {}, 'Glossary'),
-      ' task so an agent proposes translations with types and genders → review the Proposed tab → approve. Agents also add new terms while translating. ',
+      'Flow: “Find candidates” scans the source for tooltip terms and recurring names → click ',
+      h('b', {}, 'Run glossary pass'),
+      ' so an agent proposes translations with types and genders (view live logs on ',
+      h('a', { href: `#/p/${state.slug}/agents?tab=monitor` }, 'Agents & tasks'),
+      ') → review the Proposed tab → approve. Agents also add new terms while translating. ',
       h('b', {}, 'Used as'),
       ' marks a word that also means something else (“Load” the menu command, not “a heavy load”): translators then use the rendering only in that sense and translate the rest by context; the quality check only insists on it inside game tags.'),
+    runnerStatus,
     status,
     h('div', { class: 'card' },
       tabs,

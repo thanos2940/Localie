@@ -211,3 +211,12 @@ def test_sse_events_stream(tmp_path: Path, monkeypatch):
         assert "active_runners" in payload
     finally:
         runner.drop(slug)
+
+
+def test_meta_includes_platform():
+    import sys
+
+    status, body = _call("GET", "/api/meta", headers=AUTH)
+    assert status == 200
+    data = json.loads(body)
+    assert data["platform"] == sys.platform

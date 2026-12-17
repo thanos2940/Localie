@@ -120,12 +120,28 @@ function renderTools() {
     h('div', { class: 'small', style: { marginTop: '6px' } }, `Localie ${state.meta.version}`));
 }
 
-async function route() {
+let currentBasePath = null;
+let revertingHash = false;
+
+function runCleanups() {
   state.timers.forEach(clearInterval);
   state.timers = [];
   state.onStateChange = null;
+  state.onParamsChange = null;
+  state.beforeLeave = null;
+  const fns = state.cleanups.splice(0);
+  for (const fn of fns) {
+    try { fn(); } catch { /* ignore */ }
+  }
+}
+
+async function route() {
+  runCleanups();
 
   const { parts, params } = parseHash();
+  state.currentHash = location.hash || '#/';
+  currentBasePath = parts.join('/');
+
   try {
     if (!state.meta) {
       state.meta = await api('/meta');
@@ -174,5 +190,34 @@ async function route() {
   }
 }
 
-window.addEventListener('hashchange', route);
+function onNavigate() {
+  if (revertingHash) {
+    revertingHash = false;
+    return;
+  }
+  const nextHash = location.hash || '#/';
+  if (nextHash === state.currentHash) return;
+
+  const { parts, params } = parseHash();
+  const nextBasePath = parts.join('/');
+
+  if (nextBasePath === currentBasePath && state.onParamsChange) {
+    state.currentHash = nextHash;
+    state.onParamsChange(params);
+    return;
+  }
+
+  if (state.beforeLeave && !state.beforeLeave()) {
+    revertingHash = true;
+    location.hash = state.currentHash;
+    const swSel = $('#project-switch select');
+    if (swSel) swSel.value = state.slug || '';
+    return;
+  }
+
+  route();
+}
+
+window.addEventListener('hashchange', onNavigate);
+window.addEventListener('popstate', onNavigate);
 route();

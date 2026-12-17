@@ -1,6 +1,13 @@
 import {
-  antigravityModelSelect, api, bar, every, fail, field, fill, fmt, h, head, main, modal, pill, select, state, toast,
+  antigravityModelSelect, api, bar, copyText, every, fail, field, fill, fmt, h, head, main, modal, pill, select, state, toast,
 } from './core.js';
+
+function defaultCliOs(platform) {
+  const p = String(platform || '').toLowerCase();
+  if (p.startsWith('win')) return 'windows';
+  if (p.startsWith('darwin') || p.includes('mac')) return 'macos';
+  return 'linux';
+}
 
 function formatElapsed(since) {
   if (!since) return '—';
@@ -15,7 +22,7 @@ function formatElapsed(since) {
   return `${rem}s`;
 }
 
-export async function agentsPage() {
+export async function agentsPage(params = {}) {
   const i = state.info;
   const t = state.meta.tools;
   const s = i.settings;
@@ -171,12 +178,15 @@ export async function agentsPage() {
   };
   renderPhasePills();
 
-  const statusEl = h('div', { class: 'stack' });
-  const quotaEl = h('div', { style: { marginTop: '8px' } });
-  const lanesEl = h('div');
+  const statusEl = h('span', { class: 'row', style: { gap: '8px' } });
+  const pausesEl = h('div', { class: 'small muted' });
+  const summaryEl = h('div', { class: 'agents-summary' });
+  const quotaEl = h('div', { class: 'monitor-slot' });
+  const lanesEl = h('div', { class: 'monitor-slot' });
   const statsEl = h('div', { class: 'grid g4' });
   const usageEl = h('div');
-  const logEl = h('div', { class: 'log', style: { height: '340px' } });
+  const logPlaceholder = h('div', { class: 'log-empty' }, 'Waiting for runner output...');
+  const logEl = h('div', { class: 'log' }, logPlaceholder);
   let seq = 0;
 
   const config = () => {
@@ -305,6 +315,37 @@ export async function agentsPage() {
     });
   }
 
+  const engineNames = Object.fromEntries(engines);
+  const phaseNames = Object.fromEntries(phaseDefs.map(([id, label]) => [id, label]));
+
+  let activeTab = 'monitor';
+  let setTab = () => {};
+
+  function renderSummary() {
+    const c = info.config || cfg;
+    const engId = c.engine || 'antigravity';
+    const engLabel = engineNames[engId] || engId;
+    const effModel = c.model || info.default_models?.[engId] || s[`${engId}_model`] || 'default';
+    const laneCount = Math.max(1, Number(c.lanes) || 1);
+    const phasesList = (c.phases && c.phases.length ? c.phases : ['translate']).map((p) => phaseNames[p] || p).join(', ');
+    fill(summaryEl,
+      h('span', {}, 'Engine: ', h('strong', {}, engLabel)),
+      h('span', {}, '·'),
+      h('span', {}, 'Model: ', h('strong', {}, effModel)),
+      h('span', {}, '·'),
+      h('strong', {}, `${laneCount} ${laneCount === 1 ? 'lane' : 'lanes'}`),
+      h('span', {}, '·'),
+      h('span', {}, 'Phase: ', h('strong', {}, phasesList)),
+      h('a', {
+        href: `#/p/${slug}/agents?tab=config`,
+        style: { marginLeft: '6px', fontWeight: 500 },
+        onclick: (e) => {
+          e.preventDefault();
+          setTab('config');
+        },
+      }, 'Edit settings'));
+  }
+
   let refreshing = false;
   async function refresh() {
     if (refreshing) return;
@@ -314,11 +355,12 @@ export async function agentsPage() {
       const st = info.running ? info.status : (info.status === 'running' ? 'stopped' : info.status);
       const pauses = Object.entries(info.pauses || {});
       fill(statusEl,
-        h('div', { class: 'row' },
-          info.running ? h('span', { class: 'pulse-dot', style: { color: 'var(--ok)' } }) : null,
-          pill(st),
-          h('span', {}, info.message || (info.running ? `Working with ${(info.models || []).filter(Boolean).join(', ') || 'the default model'}.` : 'Not running.'))),
-        pauses.length ? h('div', { class: 'small muted' }, 'Paused models: ', pauses.map(([m, until]) => `${m} until ${until.slice(11, 16)}`).join(' · ')) : null);
+        info.running ? h('span', { class: 'pulse-dot', style: { color: 'var(--ok)' } }) : null,
+        pill(st),
+        h('span', { class: 'small muted' }, info.message || (info.running ? `Working with ${(info.models || []).filter(Boolean).join(', ') || 'the default model'}.` : 'Not running.')));
+      fill(pausesEl, pauses.length ? `Paused models: ${pauses.map(([m, until]) => `${m} until ${until.slice(11, 16)}`).join(' · ')}` : null);
+      pausesEl.style.display = pauses.length ? '' : 'none';
+      renderSummary();
       renderQuota();
       startBtn.textContent = info.running ? 'Apply changes' : 'Start';
       stopBtn.disabled = !info.running || info.status === 'stopping';
@@ -355,6 +397,7 @@ export async function agentsPage() {
       for (const e of info.log) {
         if (e.seq <= seq) continue;
         seq = e.seq;
+        if (logPlaceholder.parentNode === logEl) logPlaceholder.remove();
         logEl.append(h('div', { class: e.level }, h('span', { class: 't' }, e.t), e.text));
       }
       while (logEl.childElementCount > 1500) logEl.firstChild.remove();
@@ -453,14 +496,84 @@ export async function agentsPage() {
     } catch (e) { fail(e); }
   }
 
-  const py = '.venv\\Scripts\\python.exe -m localie';
-  main.append(
-    head('Agents & tasks', 'Continuous translation runs until everything is done or you stop it, waits out quota limits, and picks up where it left off — even after a restart.'),
+  // ---- Log expand / collapse
+  let logExpanded = false;
+  const expandLogBtn = h('button', {
+    type: 'button',
+    class: 'small',
+    onclick: () => {
+      logExpanded = !logExpanded;
+      logCard.classList.toggle('expanded', logExpanded);
+      expandLogBtn.textContent = logExpanded ? 'Collapse' : 'Expand';
+    },
+  }, 'Expand');
+  const logCard = h('div', { class: 'card log-card' },
+    h('div', { class: 'row between', style: { marginBottom: '10px' } },
+      h('h2', { style: { margin: 0 } }, 'Log'),
+      expandLogBtn),
+    logEl);
+
+  // ---- OS-aware CLI snippets
+  let cliOs = defaultCliOs(state.meta?.platform);
+  const cliSwitchHost = h('div', { class: 'cli-switcher', role: 'group', 'aria-label': 'Operating system' });
+  const cliListHost = h('div', { class: 'cli-list' });
+  const cliCommands = (osId) => {
+    const py = osId === 'windows' ? '.venv\\Scripts\\python.exe -m localie' : '.venv/bin/python -m localie';
+    return [
+      [`${py} run`, 'Continuous, quota-aware translation'],
+      [`${py} run --work translate,review --lanes 2`, 'Run translate and review with 2 parallel lanes'],
+      [`${py} next`, 'Claim one batch by hand'],
+      [`${py} check`, 'Validate the open batch'],
+      [`${py} submit`, 'Save valid lines from the open batch'],
+      [`${py} status`, 'Show project translation progress'],
+    ];
+  };
+  const copyAllBtn = h('button', {
+    type: 'button',
+    class: 'small',
+    onclick: () => {
+      const full = cliCommands(cliOs).map(([cmd, desc]) => `${cmd}  # ${desc}`).join('\n');
+      copyText(full, copyAllBtn);
+    },
+  }, 'Copy all');
+  function renderCli() {
+    const osDefs = [['windows', 'Windows'], ['macos', 'macOS'], ['linux', 'Linux']];
+    fill(cliSwitchHost, osDefs.map(([id, label]) => h('button', {
+      type: 'button',
+      class: cliOs === id ? 'active' : '',
+      'aria-pressed': String(cliOs === id),
+      onclick: () => { cliOs = id; renderCli(); },
+    }, label)));
+    fill(cliListHost, cliCommands(cliOs).map(([cmd, desc]) => {
+      const btn = h('button', {
+        type: 'button',
+        class: 'small',
+        onclick: () => copyText(cmd, btn),
+      }, 'Copy');
+      return h('div', { class: 'cli-row' },
+        h('div', { class: 'cli-cmd' },
+          h('code', {}, cmd),
+          h('span', { class: 'small' }, desc)),
+        btn);
+    }));
+  }
+  renderCli();
+
+  // ---- Tab panels
+  const monitorPanel = h('section', { class: 'stack', style: { gap: '14px' }, 'data-tab-panel': 'monitor' },
+    quotaEl,
+    lanesEl,
+    statsEl,
+    h('div', { class: 'grid g2' },
+      h('div', { class: 'card' },
+        h('h2', {}, 'Usage'),
+        usageEl,
+        h('p', { class: 'small muted', style: { marginTop: '10px' } }, 'One request per batch: instructions, context, glossary and lines go in a single prompt and the model answers with the translations. Only missing or broken lines are asked again. Batches are written to disk after every answer, so nothing is lost when a quota is hit, Localie closes, or you press Stop.')),
+      logCard));
+
+  const configPanel = h('section', { 'data-tab-panel': 'config' },
     h('div', { class: 'card' },
-      h('div', { class: 'row between' },
-        h('h2', { style: { margin: 0 } }, 'Continuous translation'),
-        h('div', { class: 'row' }, nowBtn, stopNowBtn, stopBtn, startBtn)),
-      h('div', { style: { margin: '10px 0' } }, statusEl, quotaEl),
+      h('h2', {}, 'Runner configuration'),
       h('div', { class: 'grid g2' },
         field('Engine', engine),
         field('Model', modelHost, 'Empty = default from Settings.')),
@@ -475,19 +588,13 @@ export async function agentsPage() {
         field('Lanes (parallel batches)', lanesCtrl),
         field('Batch size (strings)', presetHost)),
       h('div', { style: { marginTop: '12px' } },
-        field('Work phases (in order)', phasesHost)),
-      h('div', { style: { marginTop: '14px' } }, lanesEl)),
-    h('div', { style: { marginTop: '14px' } }, statsEl),
-    h('div', { class: 'grid g2', style: { marginTop: '14px' } },
+        field('Work phases (in order)', phasesHost))));
+
+  const manualPanel = h('section', { 'data-tab-panel': 'manual' },
+    h('div', { class: 'grid g2' },
       h('div', { class: 'card' },
-        h('h2', {}, 'Usage'),
-        usageEl,
-        h('p', { class: 'small muted', style: { marginTop: '10px' } }, 'One request per batch: instructions, context, glossary and lines go in a single prompt and the model answers with the translations. Only missing or broken lines are asked again. Batches are written to disk after every answer, so nothing is lost when a quota is hit, Localie closes, or you press Stop.')),
-      h('div', { class: 'card' }, h('h2', {}, 'Log'), logEl)),
-    h('div', { class: 'grid g2', style: { marginTop: '14px' } },
-      h('div', { class: 'card' },
-        h('div', { class: 'row between' },
-          h('h2', {}, 'Tasks'),
+        h('div', { class: 'row between', style: { marginBottom: '10px' } },
+          h('h2', { style: { margin: 0 } }, 'Tasks'),
           h('div', { class: 'row' },
             manualKind,
             h('button', { onclick: manualTask, title: 'Claim a batch without the runner — do it yourself or with a chat agent' }, 'Claim manually'),
@@ -496,9 +603,71 @@ export async function agentsPage() {
           h('thead', {}, h('tr', {}, h('th', {}, 'Task'), h('th', {}, 'Type'), h('th', {}, 'Agent'), h('th', {}, 'Status'), h('th', {}, 'Progress'), h('th', {}, 'Created'), h('th', {}, ''))),
           tasksBody)),
       h('div', { class: 'card' },
-        h('h2', {}, 'Chat agents (Antigravity, Claude Code)'),
-        h('p', { class: 'small' }, 'Open the Localie folder in Antigravity or Claude Code and type ', h('code', {}, '/localie-translate'), '. Without the GUI, the same continuous runner is available from a terminal:'),
-        h('pre', { class: 'file' }, `${py} run              # continuous, quota-aware\n${py} run --work translate,review --lanes 2\n${py} next             # claim one batch by hand\n${py} check / submit\n${py} status`))));
+        h('div', { class: 'row between', style: { marginBottom: '8px' } },
+          h('h2', { style: { margin: 0 } }, 'Chat agents & CLI'),
+          h('div', { class: 'row' }, cliSwitchHost, copyAllBtn)),
+        h('p', { class: 'small muted' }, 'Open the Localie folder in Antigravity or Claude Code and type ', h('code', {}, '/localie-translate'), '. Without the GUI, the same continuous runner is available from a terminal:'),
+        cliListHost)));
+
+  const TAB_DEFS = [
+    ['monitor', 'Run & Monitor', monitorPanel],
+    ['config', 'Configuration', configPanel],
+    ['manual', 'Manual & CLI', manualPanel],
+  ];
+  const validTabs = new Set(TAB_DEFS.map(([id]) => id));
+  const tabBar = h('nav', { class: 'workspace-tabs', role: 'tablist', 'aria-label': 'Agents workspace tabs' });
+  const tabButtons = new Map();
+
+  for (const [id, label] of TAB_DEFS) {
+    const btn = h('button', {
+      type: 'button',
+      role: 'tab',
+      'data-tab': id,
+      onclick: () => setTab(id, { pushUrl: true }),
+    }, label);
+    tabButtons.set(id, btn);
+    tabBar.append(btn);
+  }
+
+  setTab = (rawId, { pushUrl = true } = {}) => {
+    const id = validTabs.has(rawId) ? rawId : 'monitor';
+    activeTab = id;
+    for (const [tid, , panel] of TAB_DEFS) {
+      const on = tid === id;
+      panel.style.display = on ? '' : 'none';
+      const btn = tabButtons.get(tid);
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-selected', String(on));
+    }
+    if (pushUrl) {
+      const nextHash = `#/p/${slug}/agents?tab=${id}`;
+      if (location.hash !== nextHash) {
+        history.pushState(null, '', nextHash);
+        state.currentHash = nextHash;
+      }
+    }
+  };
+
+  setTab(params.tab || 'monitor', { pushUrl: false });
+  state.onParamsChange = (nextParams) => setTab(nextParams.tab || 'monitor', { pushUrl: false });
+
+  const headerCard = h('div', { class: 'card agents-header-card' },
+    h('div', { class: 'agents-header-row' },
+      h('div', { class: 'stack', style: { gap: '6px' } },
+        h('div', { class: 'row', style: { gap: '10px' } },
+          h('h2', { style: { margin: 0 } }, 'Continuous translation'),
+          statusEl),
+        summaryEl,
+        pausesEl),
+      h('div', { class: 'row' }, nowBtn, stopNowBtn, stopBtn, startBtn)));
+
+  main.append(
+    head('Agents & tasks', 'Continuous translation runs until everything is done or you stop it, waits out quota limits, and picks up where it left off — even after a restart.'),
+    headerCard,
+    tabBar,
+    monitorPanel,
+    configPanel,
+    manualPanel);
 
   await Promise.all([refresh(), refreshTasks()]);
 

@@ -144,7 +144,7 @@ def meta():
     from ..archives import base as abase, oodle
     eng["zstd"] = "installed" if abase.has_zstd() else None
     eng["oodle"] = oodle.backend()      # "pyooz", "dll" or None
-    return {"version": __version__, "games": adapters.available(),
+    return {"version": __version__, "platform": sys.platform, "games": adapters.available(),
             "languages": [{"code": c, "name": n} for c, n in TARGET_LANGUAGES],
             "models": {
                 "antigravity": runner.antigravity_models(),

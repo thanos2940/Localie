@@ -1,8 +1,10 @@
-import { api, fail, fmt, h, head, main, runJob, state, toast } from './core.js';
+import { api, fail, fill, fmt, h, head, main, runJob, startRunnerPhase, state, toast } from './core.js';
 
 export async function qaPage() {
   const r = await api(`/p/${state.slug}/qa`);
   const status = h('span', { class: 'progress-msgs' });
+  const runnerStatus = h('div', { style: { marginBottom: '10px' } });
+  const requeueBanner = h('div');
   const out = h('div');
 
   function render(last) {
@@ -38,10 +40,23 @@ export async function qaPage() {
   }
 
   async function sendBack(btn, code, label) {
-    if (!confirm(`Send the strings flagged “${label}” back to the translation queue? The agents translate them again (start them on Agents & tasks).`)) return;
+    if (!confirm(`Send the strings flagged “${label}” back to the translation queue?`)) return;
     btn.disabled = true;
     try {
       const res = await api(`/p/${state.slug}/qa/send-back`, { method: 'POST', body: { codes: [code] } });
+      const startNowBtn = h('button', {
+        class: 'primary small',
+        onclick: () => startRunnerPhase(state.slug, 'translate', {
+          label: 'Translate',
+          button: startNowBtn,
+          statusEl: runnerStatus,
+        }),
+      }, 'Start translation now');
+      fill(requeueBanner, h('div', { class: 'inline-banner' },
+        h('span', {}, `${fmt(res.count)} strings flagged “${label}” are back in the translation queue.`),
+        h('div', { class: 'row' },
+          startNowBtn,
+          h('a', { href: `#/p/${state.slug}/agents?tab=monitor`, class: 'small' }, 'Open Agents & tasks'))));
       toast(`${fmt(res.count)} strings are back in the translation queue.`, 'ok');
       const fresh = await api(`/p/${state.slug}/qa`);
       render(fresh.last);
@@ -50,6 +65,15 @@ export async function qaPage() {
       btn.disabled = false;
     }
   }
+
+  const reviewPassBtn = h('button', {
+    title: 'Start the agent runner on the Review phase to check the riskiest flagged translations first',
+    onclick: () => startRunnerPhase(state.slug, 'review', {
+      label: 'Review',
+      button: reviewPassBtn,
+      statusEl: runnerStatus,
+    }),
+  }, 'Run review pass');
 
   render(r.last);
   main.append(
@@ -69,7 +93,15 @@ export async function qaPage() {
           }
         },
       }, 'Run checks'),
+      reviewPassBtn,
       status),
-    h('div', { class: 'card small muted', style: { marginBottom: '14px' } }, 'Tip: on Agents & tasks, a “Review translations” task sends flagged strings first to a second agent with the original next to each line.'),
+    h('div', { class: 'card small muted', style: { marginBottom: '14px' } },
+      'Tip: click ',
+      h('b', {}, 'Run review pass'),
+      ' to send the riskiest flagged strings to a second agent with the original next to each line, or monitor live progress on ',
+      h('a', { href: `#/p/${state.slug}/agents?tab=monitor` }, 'Agents & tasks'),
+      '.'),
+    runnerStatus,
+    requeueBanner,
     out);
 }

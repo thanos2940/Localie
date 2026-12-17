@@ -11,6 +11,10 @@ export const state = {
   sseAbort: null,
   sseConnected: false,
   onStateChange: null,
+  onParamsChange: null,
+  beforeLeave: null,
+  cleanups: [],
+  currentHash: location.hash || '#/',
 };
 
 export const fmt = (n) => (n ?? 0).toLocaleString();
@@ -65,6 +69,77 @@ export function toast(msg, kind = '') {
 }
 
 export const fail = (e) => toast(e?.message || String(e), 'error');
+
+export async function copyText(text, btn) {
+  let ok = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch { /* fallback below */ }
+  if (!ok) {
+    const ta = h('textarea', { value: text, style: { position: 'fixed', left: '-9999px', top: '0' } });
+    document.body.append(ta);
+    ta.select();
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    ta.remove();
+  }
+  if (!ok) {
+    toast('Could not copy to clipboard.', 'error');
+    return false;
+  }
+  if (btn) {
+    const orig = btn.dataset.origLabel || btn.textContent;
+    btn.dataset.origLabel = orig;
+    btn.textContent = 'Copied';
+    clearTimeout(btn._copyTimer);
+    btn._copyTimer = setTimeout(() => { btn.textContent = orig; }, 1600);
+  } else {
+    toast('Copied to clipboard.', 'ok');
+  }
+  return true;
+}
+
+export async function startRunnerPhase(slug, phase, { label = phase, button = null, statusEl = null } = {}) {
+  if (button) button.disabled = true;
+  if (statusEl) fill(statusEl, h('span', { class: 'muted small' }, `Starting ${label.toLowerCase()} pass…`));
+  try {
+    const info = await api(`/p/${slug}/runner`);
+    if (info.running) {
+      const curPhases = (info.config?.phases || []).join(', ') || 'active';
+      const ok = confirm(
+        `Continuous translation is already running (${curPhases}). Change its active phase to "${label}"?`,
+      );
+      if (!ok) {
+        if (statusEl) fill(statusEl);
+        return false;
+      }
+    }
+    const body = { ...(info.config || {}), phases: [phase] };
+    await api(`/p/${slug}/runner/start`, { method: 'POST', body });
+    const agentsHref = `#/p/${slug}/agents?tab=monitor`;
+    const msg = info.running
+      ? `Updated runner phase to ${label}.`
+      : `${label} pass started.`;
+    toast([msg, ' ', h('a', { href: agentsHref, style: { fontWeight: 600 } }, 'Open Agents & tasks')], 'ok');
+    if (statusEl) {
+      fill(statusEl,
+        h('span', { class: 'inline-status-ok' },
+          h('span', { class: 'pulse-dot', style: { color: 'var(--ok)' } }),
+          h('span', {}, `${msg} `),
+          h('a', { href: agentsHref }, 'Open Agents & tasks')));
+    }
+    if (state.onSidebarRefresh) state.onSidebarRefresh();
+    return true;
+  } catch (e) {
+    if (statusEl) fill(statusEl);
+    fail(e);
+    return false;
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
 
 export async function runJob(jobId, statusEl) {
   let stop = null;
