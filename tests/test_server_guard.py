@@ -13,20 +13,28 @@ def call(method: str, path: str, headers: dict | None = None, body: bytes = b"")
     scope = {"type": "http", "method": method, "path": path, "raw_path": path.encode(), "query_string": b"",
              "headers": hdrs, "scheme": "http", "server": ("127.0.0.1", 8765), "client": ("127.0.0.1", 50000),
              "http_version": "1.1", "asgi": {"version": "3.0"}, "root_path": ""}
-    sent: list[dict] = []
-    done = False
+    async def run() -> list[dict]:
+        sent: list[dict] = []
+        req_sent = False
+        resp_done = asyncio.Event()
 
-    async def receive():
-        nonlocal done
-        if done:
+        async def receive():
+            nonlocal req_sent
+            if not req_sent:
+                req_sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await resp_done.wait()
             return {"type": "http.disconnect"}
-        done = True
-        return {"type": "http.request", "body": body, "more_body": False}
 
-    async def send(message):
-        sent.append(message)
+        async def send(message):
+            sent.append(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                resp_done.set()
 
-    asyncio.run(server.app(scope, receive, send))
+        await server.app(scope, receive, send)
+        return sent
+
+    sent = asyncio.run(run())
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
     return status, b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
 
