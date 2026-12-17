@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+import xml.etree.ElementTree as ET
 from collections import Counter
 
 from . import language, xmlspan
@@ -250,6 +251,13 @@ class XmlTableFormat(Format):
             if body != old_raw:
                 edits.append((start, end, body))
         return encode(doc, splice(doc.text, edits))[0]
+
+    def validate(self, data: bytes, opts: dict | None = None) -> None:
+        doc = decode(data, (opts or {}).get("encoding"))
+        try:
+            ET.fromstring(doc.text)
+        except ET.ParseError as exc:
+            raise FormatError(f"invalid XML: {exc}") from exc
 
     @staticmethod
     def _xliff_target(text: str, seg, new: str, raw: bool, newline: str):

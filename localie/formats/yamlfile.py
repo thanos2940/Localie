@@ -647,3 +647,23 @@ class YamlFormat(Format):
         spliced = splice(doc.text, edits)
         out_bytes, _ = encode(doc, spliced)
         return out_bytes
+
+    def validate(self, data: bytes, opts: dict | None = None) -> None:
+        doc = decode(data, (opts or {}).get("encoding"))
+        items, _ = _scan(doc.text)
+        for item in items:
+            if item.style == "plain":
+                if item.text.endswith(":"):
+                    raise FormatError(f"YAML plain scalar ends with ':' ({item.key})")
+                if "\t" in item.text:
+                    raise FormatError(f"YAML plain scalar contains tab ({item.key})")
+                if ": " in item.text or ":\t" in item.text:
+                    raise FormatError(f"YAML plain scalar contains ': ' ({item.key})")
+        try:
+            import yaml  # type: ignore[import-untyped]
+        except ImportError:
+            return
+        try:
+            list(yaml.safe_load_all(doc.text))
+        except Exception as exc:
+            raise FormatError(f"invalid YAML: {exc}") from exc

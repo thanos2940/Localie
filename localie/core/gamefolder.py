@@ -238,17 +238,21 @@ def _write_resource(p: Project, r: dict, base: Path, texts: dict[str, str]) -> t
     """A resource's bytes with its translations, and the strings the file format could not hold
     (uid -> what it would have stored). Those keep their original text; if the file still does not read
     back right without them, the whole resource stays in its original language."""
-    prefix = r["id"] + ":"
-    own = {u: t for u, t in texts.items() if u.startswith(prefix)}
-    if not own:
-        return p.adapter.translated_bytes(r, base, {}), {}
-    lost = p.adapter.stored_as(own)
-    if not lost:
-        return p.adapter.translated_bytes(r, base, own), {}
-    keep = {u: t for u, t in own.items() if u not in lost}
-    if p.adapter.stored_as(keep):
-        return p.adapter.translated_bytes(r, base, {}), {u: None for u in own}
-    return p.adapter.translated_bytes(r, base, keep), lost
+    return p.adapter.write_resource(r, base, texts)
+
+
+def _verify_unity_fonts(check, fpatches: list[dict]) -> None:
+    if not fpatches:
+        return
+    if hasattr(check, "verify_font_patches"):
+        errors = check.verify_font_patches(fpatches)
+        if errors:
+            raise RuntimeError("; ".join(errors))
+    elif hasattr(check, "font_inventory"):
+        from ..archives import unity
+        errors = unity.verify_font_inventory(check.font_inventory(), fpatches)
+        if errors:
+            raise RuntimeError("; ".join(errors))
 
 
 def _flag_not_stored(p: Project, not_stored: dict[str, str | None]) -> None:
@@ -280,6 +284,10 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
     code = p.config["target_code"]
     font_map = fontfix.saved_replacements(p)
     unity_fonts = _unity_font_patches(font_map, problems)
+    unity_font_sha1: dict[str, str] = {}
+    for fentry in font_map.values():
+        if fentry.get("install") == "unity-font" and fentry.get("path") and fentry.get("sha1"):
+            unity_font_sha1.setdefault(str(fentry["path"]), str(fentry["sha1"]))
     fonts_applied = 0
     wrote_patch_pak: set[Path] = set()
     for (install, rel), res in _targets(p).items():
@@ -321,16 +329,26 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                 tmp = live.with_name(live.name + ".localie-build")
                 is_unity = res[0].get("container") == "unity"
                 fpatches = unity_fonts.pop(rel, []) if is_unity else []
-                with archives.open_archive(backup, res[0].get("container") or None) as ar:
-                    if is_unity and fpatches:
-                        ar.rebuild(tmp, {r["member"]: new[r["id"]] for r in res}, font_patches=fpatches)
-                    else:
-                        ar.rebuild(tmp, {r["member"]: new[r["id"]] for r in res})
-                with archives.open_archive(tmp, res[0].get("container") or None) as check:
-                    for r in res:
-                        if check.read(r["member"]) != new[r["id"]]:
-                            tmp.unlink(missing_ok=True)
-                            raise RuntimeError(f"{rel}: the rebuilt archive did not verify; the game was not touched")
+                try:
+                    with archives.open_archive(backup, res[0].get("container") or None) as ar:
+                        if is_unity and fpatches:
+                            ar.rebuild(tmp, {r["member"]: new[r["id"]] for r in res}, font_patches=fpatches)
+                        else:
+                            ar.rebuild(tmp, {r["member"]: new[r["id"]] for r in res})
+                    with archives.open_archive(tmp, res[0].get("container") or None) as check:
+                        for r in res:
+                            if check.read(r["member"]) != new[r["id"]]:
+                                raise RuntimeError(f"{rel}: the rebuilt archive did not verify; the game was not touched")
+                        if is_unity and fpatches:
+                            try:
+                                _verify_unity_fonts(check, fpatches)
+                            except Exception as exc:
+                                raise RuntimeError(
+                                    f"{rel}: patched fonts did not verify ({exc}); the game was not touched"
+                                ) from None
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
                 try:
                     os.replace(tmp, live)
                 except PermissionError:
@@ -409,13 +427,24 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             problems.append(f"{frel}: not found in the game folder — is the game folder right?")
             continue
         fbackup = flive.with_name(flive.name + BACKUP)
+        expected_sha1 = unity_font_sha1.get(frel)
         if not fbackup.is_file():
+            if expected_sha1 and not _original_ok(flive, expected_sha1, None):
+                problems.append(f"{frel}: the game's archive changed since the project was made — re-scan the game")
+                continue
             shutil.copy2(flive, fbackup)
+        else:
+            orig_sha1 = expected_sha1 or _sha1_file(fbackup)
+            if flive.is_file() and not _original_ok(flive, orig_sha1, written.get(frel)):
+                problems.append(f"{frel}: changed by someone else since the last export — not overwritten")
+                continue
         ftmp = flive.with_name(flive.name + ".localie-build")
         progress(f"Patching fonts in {frel}…")
         try:
             with archives.open_archive(fbackup, "unity") as ar:
                 ar.rebuild(ftmp, {}, font_patches=fpatches)
+            with archives.open_archive(ftmp, "unity") as check:
+                _verify_unity_fonts(check, fpatches)
             try:
                 os.replace(ftmp, flive)
             except PermissionError:
@@ -441,8 +470,17 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                 problems.append(f"font {frel}: {exc}")
                 continue
             fbackup = flive.with_name(flive.name + BACKUP)
+            expected_sha1 = fentry.get("sha1")
             if not fbackup.is_file():
+                if expected_sha1 and not _original_ok(flive, expected_sha1, None):
+                    problems.append(f"{frel}: the game's file changed since the project was made (a patch?) — re-scan the game")
+                    continue
                 shutil.copy2(flive, fbackup)
+            else:
+                orig_sha1 = expected_sha1 or _sha1_file(fbackup)
+                if flive.is_file() and not _original_ok(flive, orig_sha1, written.get(frel)):
+                    problems.append(f"{frel}: changed by someone else since the last export — not overwritten")
+                    continue
             _atomic_write(flive, fdata)
             written[frel] = hashlib.sha1(fdata).hexdigest()
             fonts_applied += 1

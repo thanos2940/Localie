@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import db
-from .build import collect_texts
+from .build import collect_texts, verify_entries
 from .project import Project
 
 _LOCKS: dict[str, threading.Lock] = {}
@@ -176,8 +176,7 @@ def export_to_game(project: Project, fallback: str | None = None, reason: str = 
         tmp = live.with_name(live.name + ".localie-tmp")
         progress(f"Writing {live.name} ({counts['translated']:,} translated strings)…")
         report = project.adapter.build(backup, tmp, texts, fast=True)
-        back = {e.uid: e.text for e in project.adapter.extract(tmp)}
-        bad = sum(1 for uid, t in texts.items() if back.get(uid) != t)
+        bad = verify_entries(project.adapter.extract(backup), project.adapter.extract(tmp), texts)
         if bad:
             tmp.unlink(missing_ok=True)
             raise RuntimeError(f"the new file did not verify ({bad} strings differ); the game's file was not touched")

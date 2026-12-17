@@ -29,6 +29,28 @@ def collect_texts(project: Project, fallback: str | None = None) -> tuple[dict[s
     return texts, counts
 
 
+def _norm_nl(text: str) -> str:
+    return text.replace("\r\n", "\n")
+
+
+def verify_entries(orig_entries, back_entries, texts: dict[str, str]) -> int:
+    """Count mismatches between ``back_entries`` and ``orig_entries`` with ``texts`` applied.
+
+    Verifies total entry count, entry order/keys, duplicate keys, translated entries, and
+    untranslated entries using CRLF-normalized text comparison.
+    """
+    expected = [(e.uid, _norm_nl(texts[e.uid] if e.uid in texts else e.text)) for e in orig_entries]
+    actual = [(e.uid, _norm_nl(e.text)) for e in back_entries]
+    if actual == expected:
+        exp_keys = {k for k, _ in expected}
+        return sum(1 for uid in texts if uid not in exp_keys)
+    mismatches = abs(len(actual) - len(expected))
+    for exp_item, act_item in zip(expected, actual):
+        if exp_item != act_item:
+            mismatches += 1
+    return max(mismatches, 1)
+
+
 def build(project: Project, fallback: str | None = None, verify_lslib: bool = True,
           progress: Callable[[str], None] = lambda m: None) -> dict:
     source = project.config.get("source_path")
@@ -36,17 +58,35 @@ def build(project: Project, fallback: str | None = None, verify_lslib: bool = Tr
         raise FileNotFoundError(f"source file not found: {source}")
     texts, counts = collect_texts(project, fallback)
     fallback = counts["fallback"]
+    not_stored: dict[str, str | None] = {}
+    if hasattr(project.adapter, "filter_texts"):
+        kept_texts, not_stored = project.adapter.filter_texts(texts)
+    else:
+        kept_texts = texts
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir = project.path("build", stamp)
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / Path(source).name
     progress(f"Writing {out.name} ({counts['translated']:,} translated strings)…")
-    report = project.adapter.build(source, out, texts)
+    report = project.adapter.build(source, out, kept_texts)
     progress("Verifying the new file…")
-    back = {e.uid: e.text for e in project.adapter.extract(out)}
-    mismatches = sum(1 for uid, t in texts.items() if back.get(uid) != t)
+    if project.config.get("game") == "generic":
+        orig_entries = project.adapter.extract(source, written=True)
+    else:
+        orig_entries = project.adapter.extract(source)
+    back_entries = project.adapter.extract(out)
+    mismatches = verify_entries(orig_entries, back_entries, kept_texts)
+    problems: list[str] = []
+    if not_stored:
+        from . import gamefolder
+        problems.append(
+            f"{len(not_stored)} strings could not be stored as written in the game's file format; "
+            f"they were left in the original language (see Quality checks: “{gamefolder.FORMAT_LABEL}”)"
+        )
+        gamefolder._flag_not_stored(project, not_stored)
     report.update(counts=counts, path=str(out), size=out.stat().st_size, verified=mismatches == 0,
-                  mismatches=mismatches, fallback=fallback, at=db.now())
+                  mismatches=mismatches, fallback=fallback, at=db.now(),
+                  not_stored=sorted(not_stored)[:500], problems=problems)
     if verify_lslib:
         try:
             from ..adapters.bg3 import lslib

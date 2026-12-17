@@ -624,6 +624,12 @@ class UnityAssets(Archive):
                 continue
         return {"fonts": fonts_list, "tmp_fonts": tmp_fonts, "tmp_settings": tmp_settings}
 
+    def verify_font_patches(self, patches: list[dict]) -> list[str]:
+        """Verify that every patch in ``patches`` is present and valid in this archive's font inventory."""
+        if not patches:
+            return []
+        return verify_font_inventory(self.font_inventory(), patches)
+
     def patch_fonts(self, patches: list[dict]) -> int:
         """Apply font and TextMeshPro patches to objects in this file."""
         if not patches:
@@ -720,6 +726,65 @@ class UnityAssets(Archive):
                     sobj.save_typetree(stree)
                 changed += 1
         return changed
+
+
+def verify_font_inventory(inv: dict, patches: list[dict]) -> list[str]:
+    """Check that every patch in ``patches`` took effect in a rebuilt archive's ``font_inventory()``.
+
+    Returns a list of error strings (empty when all patched fonts and TextMeshPro targets verified).
+    """
+    errors: list[str] = []
+    fonts_by_id = {int(f["path_id"]): f for f in (inv.get("fonts") or []) if "path_id" in f}
+    tmp_by_id = {int(t["path_id"]): t for t in (inv.get("tmp_fonts") or []) if "path_id" in t}
+    tmp_settings = inv.get("tmp_settings")
+
+    for p in patches:
+        action = p.get("action") or "replace_font"
+        if action == "replace_font":
+            pid = int(p["path_id"])
+            f = fonts_by_id.get(pid)
+            if f is None:
+                errors.append(f"Font object {pid} missing after rebuild")
+            elif f.get("data") != p["data"]:
+                errors.append(f"Font object {pid} data mismatch after rebuild")
+        elif action == "tmp_multi_atlas":
+            pid = int(p["path_id"])
+            t = tmp_by_id.get(pid)
+            if t is None:
+                errors.append(f"TMP_FontAsset {pid} missing after rebuild")
+            else:
+                if not t.get("multi_atlas"):
+                    errors.append(f"TMP_FontAsset {pid} multi-atlas not enabled after rebuild")
+                src = t.get("src_font") or {}
+                if src.get("m_PathID") and int(t.get("pop_mode") or 0) != 1:
+                    errors.append(f"TMP_FontAsset {pid} atlas population mode not dynamic after rebuild")
+        elif action == "tmp_global_fallback":
+            font_pid = int(p["font_path_id"])
+            fb_pid = int(p["fallback_path_id"])
+            settings_pid = int(p["settings_path_id"])
+            f = fonts_by_id.get(font_pid)
+            if f is None:
+                errors.append(f"Fallback Font object {font_pid} missing after rebuild")
+            elif f.get("data") != p["data"]:
+                errors.append(f"Fallback Font object {font_pid} data mismatch after rebuild")
+            t = tmp_by_id.get(fb_pid)
+            if t is None:
+                errors.append(f"Fallback TMP_FontAsset {fb_pid} missing after rebuild")
+            else:
+                if int(t.get("pop_mode") or 0) != 1 or not t.get("multi_atlas"):
+                    errors.append(f"Fallback TMP_FontAsset {fb_pid} not dynamic multi-atlas after rebuild")
+            if not tmp_settings or int(tmp_settings.get("path_id") or 0) != settings_pid:
+                errors.append(f"TMP_Settings {settings_pid} missing after rebuild")
+            else:
+                wired = any(
+                    isinstance(x, dict) and x.get("m_FileID", 0) == 0 and int(x.get("m_PathID") or 0) == fb_pid
+                    for x in (tmp_settings.get("fallbacks") or [])
+                )
+                if not wired:
+                    errors.append(f"TMP_Settings {settings_pid} does not reference fallback TMP_FontAsset {fb_pid}")
+        else:
+            errors.append(f"unknown Unity font patch action: {action}")
+    return errors
 
 
 def _reset_tmp_dynamic(tree: dict) -> None:
