@@ -4,6 +4,7 @@ from __future__ import annotations
 import codecs
 import json
 import struct
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -164,6 +165,70 @@ def test_android_resx_xliff_and_attributes():
     entries, out, opts = roundtrip("xml_table", "loc.xml", attrs)
     assert opts["layout"] == "elements" and entries[1].text == "Quit & leave"
     assert b'Value="\xce\x95\xce\xbb Quit &amp; leave"' in out
+
+
+def test_xml_escaping_apostrophes_newlines_and_raw_ampersands():
+    fmt = formats.get("xml_table")
+
+    # 1. Single-quoted attribute with apostrophes and double quotes
+    single_attr = b"<Strings>\n  <String Key='k1' Value='Hello'/>\n</Strings>"
+    opts = fmt.detect(single_attr, "loc.xml")
+    wanted = "It's 'ready' & \"good\""
+    out = fmt.write(single_attr, {"k1": wanted}, opts)
+    assert b"&apos;" in out
+    root = ET.fromstring(out)
+    assert root.find("String").attrib["Value"] == wanted
+    assert {e.key: e.text for e in fmt.read(out, opts)}["k1"] == wanted
+
+    # 2. Attribute newlines must emit &#10; (not &amp;#10;)
+    nl_attr = b'<Strings>\n  <String Key="k1" Value="Hello"/>\n  <String Key=\'k2\' Value=\'World\'/>\n</Strings>'
+    opts = fmt.detect(nl_attr, "loc.xml")
+    t1 = "Line 1\nLine 2 & 'more'"
+    t2 = "First\nSecond"
+    out = fmt.write(nl_attr, {"k1": t1, "k2": t2}, opts)
+    assert b"&#10;" in out
+    assert b"&amp;#10;" not in out
+    root = ET.fromstring(out)
+    nodes = root.findall("String")
+    assert nodes[0].attrib["Value"] == t1
+    assert nodes[1].attrib["Value"] == t2
+    back = {e.key: e.text for e in fmt.read(out, opts)}
+    assert back == {"k1": t1, "k2": t2}
+
+    # 3. raw=True inline tags: escape bare ampersands without double-escaping valid entities or CDATA
+    inline_xml = (
+        b'<resources>\n'
+        b'  <string name="msg"><b>Save &amp; quit</b></string>\n'
+        b'</resources>'
+    )
+    opts = fmt.detect(inline_xml, "strings.xml")
+    raw_trans = "<b>Save & quit</b> &amp; &#10; &#x0A; &lt;ok&gt; & go <![CDATA[A & B]]>"
+    out = fmt.write(inline_xml, {"msg": raw_trans}, opts)
+    out_str = out.decode("utf-8")
+    assert "&amp;amp;" not in out_str
+    assert "&amp;#10;" not in out_str
+    assert "&amp;#x0A;" not in out_str
+    assert "&amp;lt;" not in out_str
+    assert "<b>Save &amp; quit</b>" in out_str
+    assert "<![CDATA[A & B]]>" in out_str
+    root = ET.fromstring(out)
+    msg_el = root.find("string")
+    assert "".join(msg_el.itertext()) == "Save & quit & \n \n <ok> & go A & B"
+
+    # 4. XLIFF raw=True <target> with inline tags and bare ampersands
+    xliff = (
+        b'<xliff version="1.2"><file source-language="en"><body>'
+        b'<trans-unit id="u1"><source>Press <b>A &amp; B</b></source></trans-unit>'
+        b'</body></file></xliff>'
+    )
+    opts = fmt.detect(xliff, "game.xlf")
+    out = fmt.write(xliff, {"u1": "Πάτα <b>A & B</b> &amp; C & D"}, opts)
+    out_str = out.decode("utf-8")
+    assert "&amp;amp;" not in out_str
+    assert "<target>Πάτα <b>A &amp; B</b> &amp; C &amp; D</target>" in out_str
+    root = ET.fromstring(out)
+    tgt = root.find(".//target")
+    assert "".join(tgt.itertext()) == "Πάτα A & B & C & D"
 
 
 # ---- gettext -------------------------------------------------------------------------------------
