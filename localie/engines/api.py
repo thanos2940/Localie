@@ -22,11 +22,22 @@ _DEFAULT_URLS = {
     "anthropic": "https://api.anthropic.com",
     "openai": "https://api.openai.com/v1",
 }
+_PROVIDER_LABELS = {
+    "gemini": "Gemini API",
+    "anthropic": "Anthropic API",
+    "openai": "OpenAI-compatible API",
+}
+_KEY_VARS = {
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "openai": ("OPENAI_API_KEY",),
+}
 _URL_VARS = {
     "gemini": "GEMINI_BASE_URL",
     "anthropic": "ANTHROPIC_BASE_URL",
     "openai": "OPENAI_BASE_URL",
 }
+_AUTH_ERROR_TERMS = ("api key", "api_key_invalid", "invalid_api_key", "unauthenticated", "authentication", "unauthorized")
 _SAFETY_CATEGORIES = (
     "HARM_CATEGORY_HARASSMENT",
     "HARM_CATEGORY_HATE_SPEECH",
@@ -96,6 +107,179 @@ def available(model: str) -> bool:
     if key_for(provider):
         return True
     return provider == "openai" and bool(setting("OPENAI_BASE_URL"))
+
+
+def mask_key(key: str) -> str:
+    """Return a masked preview showing at most the last 4 characters, never the full key."""
+    s = (key or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 4:
+        return "••••"
+    return f"••••••••••••{s[-4:]}"
+
+
+def _setting_with_source(name: str, keys_cfg: dict | None = None) -> tuple[str, str | None, str | None]:
+    """Return ``(value, source, env_var)`` matching ``setting()`` precedence."""
+    env_val = (os.environ.get(name) or "").strip()
+    if env_val:
+        return env_val, "env", name
+    keys = keys_cfg if keys_cfg is not None else paths.load_config().get("keys")
+    if isinstance(keys, dict):
+        val = keys.get(name.lower())
+        if val is not None:
+            cleaned = str(val).strip()
+            if cleaned:
+                return cleaned, "localie.json", None
+    return "", None, None
+
+
+def provider_info(provider: str) -> dict:
+    """Return sanitized provider credential metadata (never includes raw secrets)."""
+    p = (provider or "").strip().lower()
+    if p not in PROVIDERS:
+        raise ValueError(f"unknown provider: {provider!r} (expected one of {', '.join(PROVIDERS)})")
+
+    cfg = paths.load_config()
+    keys_cfg = cfg.get("keys") if isinstance(cfg.get("keys"), dict) else {}
+
+    active_key = ""
+    key_source: str | None = None
+    key_env_var: str | None = None
+    for var in _KEY_VARS[p]:
+        val, src, evar = _setting_with_source(var, keys_cfg)
+        if val:
+            active_key, key_source, key_env_var = val, src, evar
+            break
+
+    has_stored_key = any(bool(str(keys_cfg.get(v.lower()) or "").strip()) for v in _KEY_VARS[p])
+
+    url_var = _URL_VARS[p]
+    custom_url, url_source, url_env_var = _setting_with_source(url_var, keys_cfg)
+    has_stored_url = bool(str(keys_cfg.get(url_var.lower()) or "").strip())
+
+    configured = bool(active_key) or (p == "openai" and bool(custom_url))
+    return {
+        "id": p,
+        "name": _PROVIDER_LABELS[p],
+        "configured": configured,
+        "masked_key": mask_key(active_key),
+        "source": key_source or (url_source if configured else None),
+        "env_var": key_env_var,
+        "has_stored_key": has_stored_key,
+        "base_url": custom_url,
+        "default_base_url": _DEFAULT_URLS[p],
+        "base_url_source": url_source,
+        "base_url_env_var": url_env_var,
+        "has_stored_url": has_stored_url,
+    }
+
+
+def all_provider_info() -> list[dict]:
+    """Return sanitized credential metadata for all direct API providers."""
+    return [provider_info(p) for p in PROVIDERS]
+
+
+def _extract_error_detail(body: str) -> str:
+    text = (body or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                msg = err.get("message") or err.get("status") or err.get("type")
+                if msg:
+                    return str(msg).strip()
+            elif isinstance(err, str) and err.strip():
+                return err.strip()
+            msg = parsed.get("message")
+            if isinstance(msg, str) and msg.strip():
+                return msg.strip()
+    except json.JSONDecodeError:
+        pass
+    return text
+
+
+def test_connection(provider: str, timeout: float = 8.0) -> dict:
+    """Execute a lightweight, zero-token live check against ``provider`` (timeout <= 10s)."""
+    p = (provider or "").strip().lower()
+    if p not in PROVIDERS:
+        raise ValueError(f"unknown provider: {provider!r} (expected one of {', '.join(PROVIDERS)})")
+    limit = max(1.0, min(float(timeout), 10.0))
+
+    key = key_for(p)
+    custom_url = setting(_URL_VARS[p])
+    if not key and not (p == "openai" and custom_url):
+        return {
+            "provider": p,
+            "kind": "api",
+            "status": "not_configured",
+            "ok": False,
+            "message": f"Not configured",
+        }
+
+    base = base_url(p)
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if p == "gemini":
+        url = f"{base}/v1beta/models?pageSize=1"
+        headers["x-goog-api-key"] = key
+    elif p == "anthropic":
+        url = f"{base}/v1/models?limit=1"
+        headers["x-api-key"] = key
+        headers["anthropic-version"] = "2023-06-01"
+    else:
+        url = f"{base}/models"
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=limit) as resp:
+            resp.read(4096)
+        latency_ms = int((time.monotonic() - started) * 1000)
+        return {
+            "provider": p,
+            "kind": "api",
+            "status": "ok",
+            "ok": True,
+            "message": "Connected",
+            "latency_ms": latency_ms,
+        }
+    except urllib.error.HTTPError as exc:
+        latency_ms = int((time.monotonic() - started) * 1000)
+        try:
+            body = exc.read(16384).decode("utf-8", errors="replace")[:4000]
+        except OSError:
+            body = ""
+        detail = _scrub(_extract_error_detail(body), key)[:220]
+        low = body.lower()
+        is_auth = exc.code in (401, 403) or (
+            exc.code == 400 and any(term in low for term in _AUTH_ERROR_TERMS)
+        )
+        status = "auth_error" if is_auth else "unreachable"
+        prefix = f"Authentication failed (HTTP {exc.code})" if is_auth else f"HTTP {exc.code}"
+        msg = _scrub(f"{prefix}: {detail}" if detail else prefix, key)[:260]
+        return {
+            "provider": p,
+            "kind": "api",
+            "status": status,
+            "ok": False,
+            "message": msg,
+            "latency_ms": latency_ms,
+        }
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        latency_ms = int((time.monotonic() - started) * 1000)
+        return {
+            "provider": p,
+            "kind": "api",
+            "status": "unreachable",
+            "ok": False,
+            "message": _scrub(str(exc), key)[:260] or "Connection failed",
+            "latency_ms": latency_ms,
+        }
 
 
 @dataclass

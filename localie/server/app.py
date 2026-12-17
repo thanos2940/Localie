@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hmac
 import json
 import os
@@ -21,7 +22,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from .. import __version__, adapters
+from .. import __version__, adapters, paths
 from ..adapters.bg3 import lslib
 from ..core import build as builder
 from ..core import context, db, gamefiles, glossary, langs, markup, qa, retention, sections, tasks
@@ -34,6 +35,7 @@ from ..core.project import (
     delete_project,
     slugify,
 )
+from ..engines import api as api_engine
 from ..paths import LSLIB_DIVINE, PROJECTS_DIR, STATIC_DIR
 from . import jobs, runner
 
@@ -69,10 +71,47 @@ def _host_name(value: str) -> str:
     return s
 
 TARGET_LANGUAGES = [
-    ("el", "Greek"), ("bg", "Bulgarian"), ("cs", "Czech"), ("da", "Danish"), ("nl", "Dutch"), ("fi", "Finnish"),
-    ("hu", "Hungarian"), ("no", "Norwegian"), ("ro", "Romanian"), ("ru", "Russian"), ("sr", "Serbian"),
-    ("sv", "Swedish"), ("tr", "Turkish"), ("uk", "Ukrainian"), ("ja", "Japanese"), ("ko", "Korean"),
-    ("zh", "Chinese"),
+    ("ar", "Arabic"),
+    ("bg", "Bulgarian"),
+    ("ca", "Catalan"),
+    ("zh", "Chinese (Simplified)"),
+    ("zh-hant", "Chinese (Traditional)"),
+    ("hr", "Croatian"),
+    ("cs", "Czech"),
+    ("da", "Danish"),
+    ("nl", "Dutch"),
+    ("et", "Estonian"),
+    ("fi", "Finnish"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("he", "Hebrew"),
+    ("hi", "Hindi"),
+    ("hu", "Hungarian"),
+    ("id", "Indonesian"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("lv", "Latvian"),
+    ("lt", "Lithuanian"),
+    ("ms", "Malay"),
+    ("no", "Norwegian"),
+    ("fa", "Persian"),
+    ("pl", "Polish"),
+    ("pt", "Portuguese"),
+    ("pt-br", "Portuguese (Brazil)"),
+    ("ro", "Romanian"),
+    ("ru", "Russian"),
+    ("sr", "Serbian"),
+    ("sk", "Slovak"),
+    ("sl", "Slovenian"),
+    ("es", "Spanish"),
+    ("es-419", "Spanish (Latin America)"),
+    ("sv", "Swedish"),
+    ("th", "Thai"),
+    ("tr", "Turkish"),
+    ("uk", "Ukrainian"),
+    ("vi", "Vietnamese"),
 ]
 USER_ERRORS = (ValueError, LookupError, FileNotFoundError, FileExistsError, tasks.TaskError, KeyError, db.SchemaError)
 
@@ -167,6 +206,142 @@ def list_models(refresh: bool = False):
     }
 
 
+# ---- providers & credentials ---------------------------------------------------------------
+_PROVIDER_CACHE_LOCK = threading.Lock()
+_PROVIDER_TEST_CACHE: dict[tuple[str, str], dict] = {}
+
+
+def _provider_payload() -> dict:
+    api_rows = []
+    with _PROVIDER_CACHE_LOCK:
+        cache_snap = dict(_PROVIDER_TEST_CACHE)
+    for info in api_engine.all_provider_info():
+        last = cache_snap.get(("api", info["id"]))
+        api_rows.append({**info, "last_test": last})
+    cli_rows = []
+    for info in runner.cli_status():
+        last = cache_snap.get(("cli", info["id"]))
+        row = dict(info)
+        if last and info["installed"]:
+            row["status"] = last.get("status") or row["status"]
+            row["message"] = last.get("message") or row["message"]
+            row["ok"] = bool(last.get("ok"))
+            row["last_test"] = last
+        else:
+            row["ok"] = False
+            row["last_test"] = None
+        cli_rows.append(row)
+    return {"api": api_rows, "cli": cli_rows}
+
+
+@app.get("/api/providers")
+def get_providers():
+    return _provider_payload()
+
+
+@app.put("/api/providers/{provider}")
+def save_provider(provider: str, body: dict = Body(...)):
+    p = (provider or "").strip().lower()
+    if p not in api_engine.PROVIDERS:
+        raise HTTPException(400, f"unknown provider '{provider}' (expected one of {', '.join(api_engine.PROVIDERS)})")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "invalid request body")
+
+    cfg = paths.load_config()
+    keys = dict(cfg.get("keys") or {}) if isinstance(cfg.get("keys"), dict) else {}
+    changed = False
+
+    if "api_key" in body and body["api_key"] is not None:
+        raw_key = str(body["api_key"]).strip()
+        if raw_key:
+            keys[f"{p}_api_key"] = raw_key
+            changed = True
+
+    if "base_url" in body and body["base_url"] is not None:
+        raw_url = str(body["base_url"]).strip()
+        if raw_url:
+            if not (raw_url.startswith("http://") or raw_url.startswith("https://")):
+                raise HTTPException(400, "Base URL must start with http:// or https://")
+            keys[f"{p}_base_url"] = raw_url.rstrip("/")
+        else:
+            keys.pop(f"{p}_base_url", None)
+        changed = True
+
+    if not changed:
+        raise HTTPException(400, "enter an API key or base URL to save")
+
+    paths.save_config(keys=keys)
+    with _PROVIDER_CACHE_LOCK:
+        _PROVIDER_TEST_CACHE.pop(("api", p), None)
+    return api_engine.provider_info(p)
+
+
+@app.delete("/api/providers/{provider}")
+def delete_provider(provider: str):
+    p = (provider or "").strip().lower()
+    if p not in api_engine.PROVIDERS:
+        raise HTTPException(400, f"unknown provider '{provider}' (expected one of {', '.join(api_engine.PROVIDERS)})")
+
+    cfg = paths.load_config()
+    keys = dict(cfg.get("keys") or {}) if isinstance(cfg.get("keys"), dict) else {}
+    keys.pop(f"{p}_api_key", None)
+    keys.pop(f"{p}_base_url", None)
+    if p == "gemini":
+        keys.pop("google_api_key", None)
+    paths.save_config(keys=keys)
+    with _PROVIDER_CACHE_LOCK:
+        _PROVIDER_TEST_CACHE.pop(("api", p), None)
+    return api_engine.provider_info(p)
+
+
+def _run_one_provider_test(kind: str, prov: str, timeout: float = 8.0) -> dict:
+    if kind == "api":
+        res = api_engine.test_connection(prov, timeout=timeout)
+    else:
+        res = runner.probe_cli_auth(prov, timeout=timeout)
+    with _PROVIDER_CACHE_LOCK:
+        _PROVIDER_TEST_CACHE[(kind, prov)] = dict(res)
+    return res
+
+
+@app.post("/api/providers/test")
+def test_provider(body: dict = Body(default={})):
+    if not isinstance(body, dict):
+        raise HTTPException(400, "invalid request body")
+    raw_provider = (body.get("provider") or "all").strip().lower()
+    raw_kind = (body.get("kind") or "").strip().lower()
+    timeout = min(float(body.get("timeout") or 8.0), 10.0)
+
+    if raw_provider == "all":
+        targets = [("api", p) for p in api_engine.PROVIDERS] + [("cli", c) for c in ("antigravity", "claude", "gemini")]
+        results: dict[str, dict] = {"api": {}, "cli": {}}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            futs = {pool.submit(_run_one_provider_test, k, p, timeout): (k, p) for k, p in targets}
+            for fut, (k, p) in futs.items():
+                results[k][p] = fut.result()
+        return {"results": results, "providers": _provider_payload()}
+
+    if raw_provider.startswith("cli:"):
+        kind, prov = "cli", raw_provider.split(":", 1)[1]
+    elif raw_provider == "gemini_cli":
+        kind, prov = "cli", "gemini"
+    elif raw_kind in ("api", "cli"):
+        kind, prov = raw_kind, raw_provider
+    elif raw_provider in api_engine.PROVIDERS:
+        kind, prov = "api", raw_provider
+    elif raw_provider in runner.LOCATORS:
+        kind, prov = "cli", raw_provider
+    else:
+        raise HTTPException(400, f"unknown provider '{raw_provider}'")
+
+    if kind == "api" and prov not in api_engine.PROVIDERS:
+        raise HTTPException(400, f"unknown API provider '{prov}'")
+    if kind == "cli" and prov not in runner.LOCATORS:
+        raise HTTPException(400, f"unknown CLI provider '{prov}'")
+
+    return _run_one_provider_test(kind, prov, timeout=timeout)
+
+
 @app.get("/api/projects")
 def list_projects():
     out = []
@@ -238,7 +413,9 @@ def scan_game(body: dict = Body(...)):
     folder = (body.get("folder") or "").strip().strip('"')
     file = (body.get("file") or "").strip().strip('"')
     source = (body.get("source_lang") or "en").strip().lower()
-    target = (body.get("target_code") or "el").strip().lower()
+    target = (body.get("target_code") or "").strip().lower()
+    if not target:
+        raise HTTPException(400, "choose a target language")
     if not folder and not file:
         raise ValueError("choose the game's folder")
     if folder and not Path(folder).is_dir():

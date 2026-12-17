@@ -80,6 +80,180 @@ def engine_status() -> dict:
     return {name: (" ".join(engine_command(name) or []) or None) for name in LOCATORS}
 
 
+_CLI_LABELS = {
+    "antigravity": "Antigravity CLI",
+    "claude": "Claude Code",
+    "gemini": "Gemini CLI",
+}
+_CLI_LOGIN_HINTS = {
+    "antigravity": "Not logged in — run agy login",
+    "claude": "Not logged in — run claude login",
+    "gemini": "Not logged in — run gemini to sign in",
+}
+
+
+def _scrub_all_keys(text: str) -> str:
+    out = text or ""
+    for prov in api_engine.PROVIDERS:
+        key = api_engine.key_for(prov)
+        if key:
+            out = api_engine._scrub(out, key)
+    return out
+
+
+def probe_cli_auth(engine: str, timeout: float = 8.0) -> dict:
+    """Run a short, non-destructive auth readiness check for a CLI agent (timeout <= 10s)."""
+    eng = (engine or "").strip().lower()
+    if eng not in LOCATORS:
+        raise ValueError(f"unknown CLI engine: {engine!r}")
+    limit = max(1.0, min(float(timeout), 10.0))
+    exe = engine_command(eng)
+    if not exe:
+        return {
+            "provider": eng,
+            "kind": "cli",
+            "name": _CLI_LABELS[eng],
+            "installed": False,
+            "path": None,
+            "status": "not_configured",
+            "ok": False,
+            "message": "Not installed",
+        }
+
+    path_str = " ".join(exe)
+    flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+    started = time.monotonic()
+
+    if eng == "antigravity":
+        cmd = [*exe, "-p", "/quota", "--output-format", "json"]
+    elif eng == "claude":
+        cmd = [*exe, "auth", "status"]
+    else:
+        cmd = [*exe, "--version"]
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=limit,
+            creationflags=flags,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "provider": eng,
+            "kind": "cli",
+            "name": _CLI_LABELS[eng],
+            "installed": True,
+            "path": path_str,
+            "status": "unreachable",
+            "ok": False,
+            "message": f"Timed out after {int(limit)}s",
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+    except OSError as exc:
+        return {
+            "provider": eng,
+            "kind": "cli",
+            "name": _CLI_LABELS[eng],
+            "installed": True,
+            "path": path_str,
+            "status": "unreachable",
+            "ok": False,
+            "message": _scrub_all_keys(str(exc))[:240],
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    combined = "\n".join(part for part in (stdout, stderr) if part)
+    low = combined.lower()
+
+    if eng == "antigravity":
+        if classify_failure(combined) == "auth":
+            status, ok, msg = "auth_error", False, _CLI_LOGIN_HINTS[eng]
+        elif proc.returncode == 0:
+            status, ok, msg = "ok", True, "Logged in"
+        else:
+            detail = _scrub_all_keys(combined)[:200] or f"exited with code {proc.returncode}"
+            status, ok, msg = "unreachable", False, detail
+    elif eng == "claude":
+        logged_in: bool | None = None
+        if stdout.startswith("{"):
+            try:
+                parsed = json.loads(stdout)
+                if isinstance(parsed, dict):
+                    if "loggedIn" in parsed:
+                        logged_in = bool(parsed["loggedIn"])
+                    elif "logged_in" in parsed:
+                        logged_in = bool(parsed["logged_in"])
+                    elif "authenticated" in parsed:
+                        logged_in = bool(parsed["authenticated"])
+            except json.JSONDecodeError:
+                pass
+        if logged_in is False or "not logged in" in low or classify_failure(combined) == "auth":
+            status, ok, msg = "auth_error", False, _CLI_LOGIN_HINTS[eng]
+        elif proc.returncode == 0:
+            status, ok, msg = "ok", True, "Logged in"
+        else:
+            detail = _scrub_all_keys(combined)[:200] or f"exited with code {proc.returncode}"
+            status, ok, msg = "unreachable", False, detail
+    else:
+        # Gemini CLI: verify binary runs and either API key env or cached OAuth creds exist.
+        if proc.returncode != 0:
+            if classify_failure(combined) == "auth":
+                status, ok, msg = "auth_error", False, _CLI_LOGIN_HINTS[eng]
+            else:
+                detail = _scrub_all_keys(combined)[:200] or f"exited with code {proc.returncode}"
+                status, ok, msg = "unreachable", False, detail
+        else:
+            oauth_file = Path.home() / ".gemini" / "oauth_creds.json"
+            has_oauth = False
+            try:
+                if oauth_file.is_file() and oauth_file.stat().st_size > 2:
+                    has_oauth = True
+            except OSError:
+                pass
+            has_env = bool((os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip())
+            if has_oauth or has_env:
+                status, ok, msg = "ok", True, "Logged in"
+            else:
+                status, ok, msg = "auth_error", False, _CLI_LOGIN_HINTS[eng]
+
+    return {
+        "provider": eng,
+        "kind": "cli",
+        "name": _CLI_LABELS[eng],
+        "installed": True,
+        "path": path_str,
+        "status": status,
+        "ok": ok,
+        "message": _scrub_all_keys(msg)[:240],
+        "latency_ms": latency_ms,
+    }
+
+
+def cli_status() -> list[dict]:
+    """Installed status and executable paths for CLI agents without spawning subprocesses."""
+    out: list[dict] = []
+    for name in ("antigravity", "claude", "gemini"):
+        exe = engine_command(name)
+        path_str = " ".join(exe) if exe else None
+        out.append({
+            "id": name,
+            "name": _CLI_LABELS[name],
+            "installed": bool(path_str),
+            "path": path_str,
+            "status": "installed" if path_str else "not_installed",
+            "message": "" if path_str else "Not installed",
+        })
+    return out
+
+
 _MODELS_LOCK = threading.Lock()
 _MODELS_CACHE: tuple[float, list[dict]] | None = None
 _MODELS_TTL = 300.0
