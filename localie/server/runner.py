@@ -608,42 +608,46 @@ class Runner:
             return cached[1] if cached else {}
         return cached[1]
 
-    def _default_model(self) -> str:
-        return self._settings().get(f"{self.config['engine']}_model", "") or ""
+    def _default_model(self, settings: dict | None = None) -> str:
+        s = self._settings() if settings is None else settings
+        return s.get(f"{self.config['engine']}_model", "") or ""
 
-    def _default_fallbacks(self) -> list[str]:
-        raw = self._settings().get(f"{self.config['engine']}_fallbacks", "") or ""
+    def _default_fallbacks(self, settings: dict | None = None) -> list[str]:
+        s = self._settings() if settings is None else settings
+        raw = s.get(f"{self.config['engine']}_fallbacks", "") or ""
         return [m.strip() for m in raw.split(",") if m.strip()]
 
-    def _api_fallbacks(self) -> list[str]:
+    def _api_fallbacks(self, settings: dict | None = None) -> list[str]:
         """API models (``api:<provider>:<model>``) that take over when the CLI models cannot work: out of
         quota, or refused by the CLI's safety filter. None when the project is set to "CLI only"."""
-        s = self._settings()
+        s = self._settings() if settings is None else settings
         if s.get("cli_only"):
             return []
         return [m.strip() for m in str(s.get("api_fallbacks") or "").split(",") if api_engine.is_api(m.strip())]
 
-    def _models(self, phase: str) -> list[str]:
+    def _models(self, phase: str, settings: dict | None = None) -> list[str]:
         """Models for ``phase`` in the order they are tried: the main model, its CLI fallbacks, then the
         API fallbacks. With "CLI only", API models are left out even when the user typed one."""
-        cli_only = bool(self._settings().get("cli_only"))
-        main = (self.config.get("review_model") if phase == "review" else "") or self.config.get("model") or self._default_model()
+        s = self._settings() if settings is None else settings
+        cli_only = bool(s.get("cli_only"))
+        main = (self.config.get("review_model") if phase == "review" else "") or self.config.get("model") or self._default_model(s)
         out = [main]
-        for m in [*(self.config.get("fallback_models") or self._default_fallbacks()), *self._api_fallbacks()]:
+        for m in [*(self.config.get("fallback_models") or self._default_fallbacks(s)), *self._api_fallbacks(s)]:
             m = m.strip()
             if m and m not in out and not (cli_only and api_engine.is_api(m)):
                 out.append(m)
         return out
 
-    def _pick(self, phase: str, lane: int | None = None) -> tuple[str | None, float]:
+    def _pick(self, phase: str, lane: int | None = None, settings: dict | None = None) -> tuple[str | None, float]:
         """The first usable model for ``phase``. With ``lane`` (about to start a batch): after a pause,
         only one lane may test a model until that test succeeds, and the provider's quota is checked first."""
+        s = self._settings() if settings is None else settings
         if lane is not None:
-            self._check_quota(phase)
+            self._check_quota(phase, settings=s)
         now = time.time()
         with self.lock:
             waits = []
-            for m in self._models(phase):
+            for m in self._models(phase, s):
                 key = m or "default"
                 until = self.pauses.get(key, 0)
                 if until > now:
@@ -692,7 +696,12 @@ class Runner:
                 self.quota = {"groups": groups or [], "fetched": time.time()}  # failures are cached too
             return self.quota if self.quota and self.quota["groups"] else None
 
-    def _quota_group(self, model: str) -> tuple[dict | None, list[str]]:
+    def _configured_models(self, settings: dict | None = None) -> set[str]:
+        s = self._settings() if settings is None else settings
+        return {m for p in PHASES for m in self._models(p, s)}
+
+    def _quota_group(self, model: str, configured: set[str] | None = None,
+                     settings: dict | None = None) -> tuple[dict | None, list[str]]:
         """The provider's quota group for ``model`` and the configured models that share it."""
         q = self.quota_status()
         if not q:
@@ -700,28 +709,34 @@ class Runner:
         group = group_of(model, q["groups"])
         if not group:
             return None, [model]
-        configured = {m for p in PHASES for m in self._models(p)}
+        if configured is None:
+            configured = self._configured_models(settings)
         return group, sorted(m for m in configured if group_of(m, q["groups"]) is group) or [model]
 
-    def _check_quota(self, phase: str) -> None:
+    def _check_quota(self, phase: str, settings: dict | None = None) -> None:
         """Pause models whose quota group the provider reports as used up (no request is spent)."""
-        for m in self._models(phase):
+        s = self._settings() if settings is None else settings
+        configured: set[str] | None = None
+        for m in self._models(phase, s):
             if self.pauses.get(m or "default", 0) > time.time():
                 continue
-            group, members = self._quota_group(m)
+            if configured is None:
+                configured = self._configured_models(s)
+            group, members = self._quota_group(m, configured=configured, settings=s)
             until = exhausted_until(group) if group else None
             if until and until > time.time():
                 self._pause(m, until - time.time() + QUOTA_MARGIN, f"{group['name']}: quota used up (reported by Antigravity)",
                             group=members)
 
     # ---- batch size that follows the model ----------------------------------------------------------
-    def _batch_ceiling(self) -> int:
-        return int(self.config.get("batch_units") or 0) or int(self._settings().get("batch_units") or 300)
+    def _batch_ceiling(self, settings: dict | None = None) -> int:
+        s = self._settings() if settings is None else settings
+        return int(self.config.get("batch_units") or 0) or int(s.get("batch_units") or 300)
 
-    def _batch_size(self, model: str | None) -> int:
+    def _batch_size(self, model: str | None, settings: dict | None = None) -> int:
         """Lines per translation batch for ``model``: the configured size, or less after replies that lost
         their place or came back short (a long numbered answer is where models skip lines)."""
-        ceiling = self._batch_ceiling()
+        ceiling = self._batch_ceiling(settings)
         with self.lock:
             rec = self.batch_sizes.get(model or "default")
         return max(1, min(ceiling, int(rec["size"]))) if rec else ceiling
@@ -751,11 +766,12 @@ class Runner:
             self.log(f"Batch size for {key}: {size} → {new} lines ({why}).", "warn" if new < size else "info")
             self._save()
 
-    def _review_floor(self, project: Project) -> int:
+    def _review_floor(self, project: Project, settings: dict | None = None) -> int:
         """The lowest risk score a review batch takes now (the "review_share" setting, riskiest first)."""
         if risk.ensure(project.conn):
             self.log("Scored every translation by how likely it is wrong (once per project).")
-        share = int(self._settings().get("review_share", 20) or 0)
+        s = self._settings() if settings is None else settings
+        share = int(s.get("review_share", 20) or 0)
         floor = risk.review_floor(project.conn, share)
         if floor > 100 and not self.review_done_said:
             self.review_done_said = True
@@ -765,17 +781,18 @@ class Runner:
         return floor
 
     # ---- work selection ---------------------------------------------------------------------------
-    def _next(self, project: Project, lane: int) -> tuple:
+    def _next(self, project: Project, lane: int, settings: dict | None = None) -> tuple:
         """(task_row, phase, wait) — unfinished batches of this runner first, then new work by phase.
         ``wait`` > 0 means there may be work but its models are paused."""
         wait = 0.0
         if self._no_new_work():
             return None, None, 0.0, None
+        s = self._settings() if settings is None else settings
         for t in tasks.open_runner_tasks(project):
             with self.lock:
                 if t["id"] in self.held:
                     continue
-            model, w = self._pick(t["kind"], lane)
+            model, w = self._pick(t["kind"], lane, settings=s)
             if model is None:
                 wait = max(wait, w)
                 continue
@@ -787,18 +804,18 @@ class Runner:
                 self.started += 1
             return t, t["kind"], 0.0, model
         for phase in self.config["phases"]:
-            model, w = self._pick(phase, lane)
+            model, w = self._pick(phase, lane, settings=s)
             if model is None:
                 wait = max(wait, w)
                 continue
-            size = self._batch_size(model) if phase == "translate" else (int(self.config.get("batch_units") or 0) or None)
+            size = self._batch_size(model, settings=s) if phase == "translate" else (int(self.config.get("batch_units") or 0) or None)
             with self.lock:
                 if self._no_new_work():
                     self._release_probe(model, lane)
                     return None, None, 0.0, None
                 info = tasks.claim(project, kind=phase, unit_kind=(self.config.get("unit_kind") or None) if phase == "translate" else None,
                                    agent=f"runner:{self.config['engine']}/{model or 'default'}", max_units=size, commands=False,
-                                   max_attempts=MAX_ATTEMPTS, min_risk=self._review_floor(project) if phase == "review" else 0)
+                                   max_attempts=MAX_ATTEMPTS, min_risk=self._review_floor(project, settings=s) if phase == "review" else 0)
                 if info:
                     self.held.add(info["id"])
                     self.started += 1
@@ -824,11 +841,12 @@ class Runner:
                 while not (self.ready.is_set() or self.stop_event.is_set()):
                     self.ready.wait(1)
             while not self.stop_event.is_set():
+                settings = self._settings()
                 if lane == 0:
-                    self.maybe_export()  # 'interval' mode exports on a timer
+                    self.maybe_export(settings=settings)  # 'interval' mode exports on a timer
                 if self._no_new_work():
                     break  # stopping gracefully or batch limit reached; running batches finish in other lanes
-                phase_models = [self._pick(p) for p in self.config["phases"]]
+                phase_models = [self._pick(p, settings=settings) for p in self.config["phases"]]
                 if all(m is None for m, _ in phase_models):
                     wait = min(w for _, w in phase_models)
                     with self.lock:
@@ -837,7 +855,7 @@ class Runner:
                     self.lanes[lane].update(state="waiting", task=None)
                     self._sleep(min(wait + 1, 60))
                     continue
-                task, phase, wait, model = self._next(project, lane)
+                task, phase, wait, model = self._next(project, lane, settings=settings)
                 if task is None:
                     if self._no_new_work():
                         break
@@ -1120,14 +1138,9 @@ class Runner:
         self.maybe_export()
 
     # ---- automatic export into the game ----------------------------------------------------------
-    def maybe_export(self, final: bool = False) -> None:
+    def maybe_export(self, final: bool = False, settings: dict | None = None) -> None:
         """Export into the game when the project's export mode says it is time (never blocks a lane)."""
-        try:
-            p = Project(self.folder)
-            s = dict(p.settings)
-            p.close()
-        except Exception:
-            return
+        s = self._settings() if settings is None else settings
         mode = s.get("export_mode", "manual")
         if mode == "manual" or not s.get("game_dir"):
             return
