@@ -416,7 +416,7 @@ def _write_workspace(project: Project, task_id: str, kind: str, units: list, twi
     if folder.exists():
         shutil.rmtree(folder)
     folder.mkdir(parents=True)
-    m = glossary.matcher(project.conn, project.vocab())
+    m = glossary.matcher(project.conn, project.vocab(), adapter=project.adapter)
     matches: dict[int, dict] = {}
     for u in units:
         for hit in m.find(u["source"]):
@@ -638,7 +638,7 @@ def check(project: Project, task_id: str | None = None) -> dict:
     units = {r["id"]: r for r in conn.execute(
         f"SELECT * FROM units WHERE id IN ({','.join('?' * len(items))})", list(items.values()))}
     vocab = project.vocab()
-    m = glossary.matcher(conn, vocab)
+    m = glossary.matcher(conn, vocab, adapter=project.adapter)
     keep = {r["term"] for r in glossary.usable_rows(conn) if r["keep_original"]}
     before = {int(k): v for k, v in manifest.get("before", {}).items()}
     free = getattr(project.adapter, "free_line_breaks", None)

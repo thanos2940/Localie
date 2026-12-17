@@ -59,7 +59,7 @@ def test_rejects_target_language_source(tmp_path, monkeypatch):
 
 
 def test_glossary_bootstrap_and_task(project):
-    res = glossary.bootstrap(project.conn, min_freq=2)
+    res = glossary.bootstrap(project.conn, min_freq=2, adapter=project.adapter)
     terms = {r["term"]: dict(r) for r in project.conn.execute("SELECT * FROM glossary")}
     assert "Shadowheart" in terms and terms["Shadowheart"]["freq"] >= 3
     assert "Disadvantage" in terms and "tooltip" in (terms["Disadvantage"]["note"] or "")

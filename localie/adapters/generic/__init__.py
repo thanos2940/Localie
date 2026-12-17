@@ -40,6 +40,7 @@ KIND_NOTES = {
 }
 
 _FIRST_SECOND = re.compile(r"\b(I|I'm|I'll|I've|me|my|we|we're|us|our|you|you're|your)\b", re.I)
+_ITALIC_SEGS = re.compile(r"<i>(.*?)</i>|\[i\](.*?)\[/i\]|\{i\}(.*?)\{/i\}", re.S | re.I)
 _KEY_KIND = [(re.compile(r"(desc|description|tooltip|lore|info|body|text_long|summary|codex|journal)", re.I), "description"),
              (re.compile(r"(dialog|dialogue|line|say|speech|conversation|chat|bark|subtitle)", re.I), "dialogue"),
              (re.compile(r"(name|title|label|button|menu|btn|header|caption|option|tab)", re.I), "name")]
@@ -246,6 +247,14 @@ class GenericAdapter:
     def free_line_breaks(self, uid: str) -> bool:
         """May this string's translation have a different number of line breaks than its source?"""
         return uid.split(":", 1)[0] in self._free_breaks
+
+    def italic_segments(self, source: str) -> list[str]:
+        """Text inside italic emphasis tags (HTML, BBCode, Ren'Py) — foreign words there may stay as is."""
+        return [g for m in _ITALIC_SEGS.findall(source or "") for g in m if g]
+
+    def glossary_keywords(self, source: str) -> list[tuple[str, str, str]]:
+        """Game keywords marked in markup (none for the generic adapter by default)."""
+        return []
 
     def stored_as(self, texts: dict[str, str]) -> dict[str, str | None]:
         """What the game's file would hold for these translations, for the ones it cannot hold exactly.

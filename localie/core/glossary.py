@@ -17,8 +17,6 @@ GENDERS = ["masculine", "feminine", "neuter", "plural"]
 USABLE = ("approved", "proposed")
 
 _TOKEN = re.compile(r"[A-Za-z0-9À-ÖØ-öø-ÿ]+(?:['’][A-Za-zÀ-ÖØ-öø-ÿ]+)*")  # "Crèche", "Faerûn" stay whole words
-_LSTAG = re.compile(r"<LSTag\b([^>]*)>(.*?)</LSTag>")
-_ATTR = re.compile(r'(\w+)="([^"]*)"')
 _STOP_CAPS = set("""I I'm I'll I've I'd A An The This That These Those It It's Its You You're Your We We're Our
 They They're Their He He's His She She's Her My Me Us Them What Why How When Where Who Whom Which Yes No Not
 Oh Ah Hm Hmm Well So But And Or If Then Now Here There Just Still Very Please Thank Thanks Let Let's Do Don't
@@ -33,9 +31,12 @@ _GREEK_STOP = {langs.fold(w) for w in (
     "στον", "στα", "στις", "στους", "από", "για", "με", "σε", "ένα", "μια", "ενός", "μιας")}
 
 
-def _plain(text: str) -> str:
-    """Text without tags, number slots and game variables ([1], [CAMP_Jergal_…], [<id>])."""
-    return re.sub(r"<[^>]+>|\[\d+\]|\[[A-Za-z0-9]+_[\w-]+\]|\[[0-9a-fA-F-]{36}\]", " ", text)
+def _plain(text: str, adapter=None) -> str:
+    """Text without markup tags and placeholders."""
+    protected = getattr(adapter, "PROTECTED", None) if adapter is not None else None
+    if protected is not None:
+        return protected.sub(" ", text or "")
+    return re.sub(r"<[^>]+>", " ", text or "")
 
 
 def _singulars(word: str) -> list[str]:
@@ -84,10 +85,11 @@ class Matcher:
     that is also an everyday word ("Hold", "Light", "Hope") only counts where it is used as a term:
     capitalised inside a sentence, or inside a game tag — not in "hold on" or "Hope is a slender branch"."""
 
-    def __init__(self, rows: Iterable[dict], ordinary: set[str] | None = None):
+    def __init__(self, rows: Iterable[dict], ordinary: set[str] | None = None, adapter=None):
         self.index: dict[str, list[dict]] = defaultdict(list)
         self.max_n = 1
         self.ordinary = ordinary or set()
+        self.adapter = adapter
         self.ambiguous: dict[int, bool] = {}
         for r in rows:
             toks = _TOKEN.findall(r["term"])
@@ -110,11 +112,12 @@ class Matcher:
     def find(self, text: str) -> list[dict]:
         """The terms used in ``text``. Each hit also says whether the term is ``ambiguous`` and whether
         it stood inside a game tag (``in_tag``), where it is the game term for sure."""
-        plain = _plain(text)
+        plain = _plain(text, self.adapter)
         spans = [(m.group(0), m.start()) for m in _TOKEN.finditer(plain)]
         toks = [t for t, _ in spans]
-        tagged = ({w.lower() for seg in _LSTAG.findall(text) for w in _TOKEN.findall(seg[1])}
-                  if "<LSTag" in text else set())
+        kw_fn = getattr(self.adapter, "glossary_keywords", None)
+        tagged = ({w.lower() for _, words, _ in kw_fn(text) for w in _TOKEN.findall(words)}
+                  if kw_fn else set())
         found: dict[int, dict] = {}
         i = 0
         while i < len(toks):
@@ -151,8 +154,8 @@ def usable_rows(conn: sqlite3.Connection) -> list[dict]:
         "WHERE status IN ('approved','proposed') AND (translation IS NOT NULL AND translation != '' OR keep_original=1)")]
 
 
-def matcher(conn: sqlite3.Connection, ordinary: set[str] | None = None) -> Matcher:
-    return Matcher(usable_rows(conn), ordinary)
+def matcher(conn: sqlite3.Connection, ordinary: set[str] | None = None, adapter=None) -> Matcher:
+    return Matcher(usable_rows(conn), ordinary, adapter=adapter)
 
 
 def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[dict]:
@@ -222,7 +225,6 @@ def brief_lines(matches: list[dict]) -> list[str]:
 _NAME_SPAN = re.compile(r"[A-Z][\w'’]*(?:-[\w'’]+)*(?:[ ]+(?:(?:of|the|de|du|la|le|von|van)[ ]+)*[A-Z][\w'’]*(?:-[\w'’]+)*)*")
 _TERM_OK = re.compile(r"^[A-Za-z][A-Za-z'’\- ]*[A-Za-z]$")
 _SENTENCE_END = re.compile(r"(^|[.!?…:;\"*(\[—–-])\s*$")
-_TAG_TYPES = {"Spell": "spell", "Status": "mechanic", "Passive": "mechanic"}
 
 
 def _dictionary_form(term: str) -> str:
@@ -240,17 +242,18 @@ def _clean_term(term: str) -> str:
 
 
 def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda m: None,
-              min_freq: int = 3, limit: int = 4000, seeds: dict[str, str] | None = None) -> dict:
+              min_freq: int = 3, limit: int = 4000, seeds: dict[str, str] | None = None,
+              adapter=None) -> dict:
     """Collect glossary candidates from the source text.
 
-    - the game's own keywords: every <LSTag Tooltip="X">words</LSTag>, grouped by X;
+    - the game's own keywords: supplied by the adapter's ``glossary_keywords`` hook, grouped by id;
     - recurring proper names: runs of capitalised words, minus ordinary words that are only
       capitalised at the start of a sentence (judged by how often they appear in lowercase);
     - short name strings (items, places, spells) that are also mentioned elsewhere.
     """
     rows = conn.execute("SELECT source, kind FROM units WHERE status != 'obsolete' AND kind NOT IN ('dev','empty')").fetchall()
     progress(f"Scanning {len(rows):,} strings for terms…")
-    plains = [_plain(r["source"]) for r in rows]
+    plains = [_plain(r["source"], adapter) for r in rows]
     tok = Counter()
     for p in plains:
         tok.update(_TOKEN.findall(p))
@@ -259,20 +262,21 @@ def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda
         base = re.sub(r"['’]s$", "", word.split("-")[0])
         return base in _STOP_CAPS or base.isupper() or tok[base.lower()] >= 0.25 * max(1, tok[base])
 
-    # 1) tooltip keywords, grouped by tooltip id
+    # 1) game keywords supplied by the adapter, grouped by keyword id
     tags: dict[str, dict] = {}
-    for r in rows:
-        for attrs, inner in _LSTAG.findall(r["source"]):
-            words = _clean_term(_plain(inner))
-            if not _TERM_OK.match(words or "-"):
-                continue
-            a = dict(_ATTR.findall(attrs))
-            tid = (a.get("Tooltip") or a.get("Tootip") or a.get("Type") or words).strip()
-            t = tags.setdefault(tid.lower(), {"id": tid, "forms": Counter(), "type": _TAG_TYPES.get(a.get("Type", ""), "mechanic"),
-                                              "examples": []})
-            t["forms"][_dictionary_form(words)] += 1
-            if len(t["examples"]) < 3 and words not in " ".join(t["examples"]):
-                t["examples"].append(_snippet(r["source"], words))
+    kw_fn = getattr(adapter, "glossary_keywords", None)
+    if kw_fn:
+        for r in rows:
+            for tid, raw_words, ttype in kw_fn(r["source"]):
+                words = _clean_term(_plain(raw_words, adapter))
+                if not _TERM_OK.match(words or "-"):
+                    continue
+                tid = (tid or words).strip()
+                t = tags.setdefault(tid.lower(), {"id": tid, "forms": Counter(), "type": ttype or "mechanic",
+                                                  "examples": []})
+                t["forms"][_dictionary_form(words)] += 1
+                if len(t["examples"]) < 3 and words not in " ".join(t["examples"]):
+                    t["examples"].append(_snippet(r["source"], words, adapter=adapter))
 
     # 2) proper names and 3) name strings
     spans = Counter()
@@ -316,7 +320,7 @@ def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda
 
     progress(f"Counting usage of {len(cand):,} names…")
     names = list(cand.values())
-    m = Matcher({"id": i, "term": c["term"], "case_sensitive": True} for i, c in enumerate(names))
+    m = Matcher(({"id": i, "term": c["term"], "case_sensitive": True} for i, c in enumerate(names)), adapter=adapter)
     freq = Counter()
     examples: dict[int, list[str]] = defaultdict(list)
     for r in rows:
@@ -325,7 +329,7 @@ def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda
         for hit in m.find(r["source"]):
             freq[hit["id"]] += 1
             if len(examples[hit["id"]]) < 3:
-                examples[hit["id"]].append(_snippet(r["source"], hit["term"]))
+                examples[hit["id"]].append(_snippet(r["source"], hit["term"], adapter=adapter))
 
     scored = []  # (freq, term, type, note, case_sensitive, examples)
     for t in tags.values():
@@ -341,14 +345,14 @@ def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda
             scored.append((freq[i], c["term"], "", "", 1, examples[i]))
     if seeds:  # domain words written in lowercase (races, classes, creatures…), counted case-insensitively
         seed_list = list(seeds.items())
-        sm = Matcher({"id": i, "term": t, "case_sensitive": False} for i, (t, _) in enumerate(seed_list))
+        sm = Matcher(({"id": i, "term": t, "case_sensitive": False} for i, (t, _) in enumerate(seed_list)), adapter=adapter)
         sfreq = Counter()
         sex: dict[int, list[str]] = defaultdict(list)
         for r in rows:
             for hit in sm.find(r["source"]):
                 sfreq[hit["id"]] += 1
                 if len(sex[hit["id"]]) < 3:
-                    sex[hit["id"]].append(_snippet(r["source"], hit["term"]))
+                    sex[hit["id"]].append(_snippet(r["source"], hit["term"], adapter=adapter))
         for i, (term, ctype) in enumerate(seed_list):
             if sfreq[i] >= min_freq:
                 scored.append((sfreq[i], term, ctype, "", 0, sex[i]))
@@ -389,8 +393,8 @@ def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda
             "replaced_old": removed}
 
 
-def _snippet(text: str, term: str, width: int = 70) -> str:
-    plain = re.sub(r"\s+", " ", _plain(text)).strip()
+def _snippet(text: str, term: str, width: int = 70, adapter=None) -> str:
+    plain = re.sub(r"\s+", " ", _plain(text, adapter)).strip()
     pos = plain.lower().find(term.lower()[:max(3, len(term) - 2)])
     if pos < 0:
         return plain[: width * 2]

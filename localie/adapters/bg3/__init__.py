@@ -5,6 +5,7 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from ...core.markup import ERROR, WARNING, issue
 from .game import (BACKUP_SUFFIX, character_names, default_work_dir, detect_game_dirs, game_paths,  # noqa: F401
                    iter_dialogs, player_ids)
 from .loca import LocaEntry, read_loca, to_xml, write_loca
@@ -30,7 +31,55 @@ MARKUP_HELP = (
     "like [PERSUASION] are ordinary words and are translated."
 )
 OPENERS = {"<i>": "i", "<b>": "b", "<hl>": "hl", "<I>": "i", "<B>": "b"}
-CLOSERS = {"</i>": "i", "</b>": "b", "</hl>": "hl", "</I>": "i", "</B>": "b", "</LSTag>": "LSTag"}
+CLOSERS = {"</i>": "i", "</b>": "b", "</hl>": "hl", "</I>": "i", "</B>": "b"}
+
+_LSTAG = re.compile(r"<LSTag\b([^>]*)>(.*?)</LSTag>")
+_LSTAG_ATTR = re.compile(r'(\w+)="([^"]*)"')
+_LSTAG_TYPES = {"Spell": "spell", "Status": "mechanic", "Passive": "mechanic"}
+
+
+def balanced(toks: list[str]) -> bool:
+    """Stack-check BG3 emphasis tags and <LSTag> pairs."""
+    stack = []
+    for t in toks:
+        if t.startswith("<LSTag") and not t.endswith("/>"):
+            stack.append("LSTag")
+        elif t == "</LSTag>":
+            if not stack or stack.pop() != "LSTag":
+                return False
+        elif t in OPENERS:
+            stack.append(OPENERS[t])
+        elif t in CLOSERS:
+            if not stack or stack.pop() != CLOSERS[t]:
+                return False
+    return not stack
+
+
+def validate_extra(source: str, target: str) -> list[dict]:
+    """BG3-specific checks: non-empty <LSTag> elements and *narration* asterisks."""
+    out: list[dict] = []
+    for inner in re.findall(r"<LSTag\b[^>]*[^/]>(.*?)</LSTag>", target or ""):
+        if not inner.strip():
+            out.append(issue(ERROR, "markup", "an <LSTag> has no words inside it"))
+            break
+    s, t = (source or "").strip(), (target or "").strip()
+    if s.startswith("*") and s.endswith("*") and not (t.startswith("*") and t.endswith("*")):
+        out.append(issue(WARNING, "asterisks", "source is *narration* wrapped in asterisks; keep them"))
+    return out
+
+
+def glossary_keywords(source: str) -> list[tuple[str, str, str]]:
+    """Game keywords marked with <LSTag> tooltips: ``[(keyword_id, words, term_type), ...]``."""
+    if "<LSTag" not in (source or ""):
+        return []
+    out: list[tuple[str, str, str]] = []
+    for attrs, inner in _LSTAG.findall(source):
+        words = PROTECTED.sub(" ", inner).strip()
+        a = dict(_LSTAG_ATTR.findall(attrs))
+        tid = (a.get("Tooltip") or a.get("Tootip") or a.get("Type") or words).strip()
+        ttype = _LSTAG_TYPES.get(a.get("Type", ""), "mechanic")
+        out.append((tid, words, ttype))
+    return out
 
 # In-world words the game writes in lowercase like ordinary nouns, so frequency statistics alone
 # would miss them. They are proposed as glossary candidates only if they occur in the text.

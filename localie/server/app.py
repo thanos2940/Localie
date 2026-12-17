@@ -300,7 +300,8 @@ def start_translating(slug: str, progress=lambda m: None) -> dict:
     translation continuously (the runner first writes the context guide and style rules it lacks)."""
     progress("Collecting names and game terms for the glossary…")
     with opened(slug) as p:
-        found = glossary.bootstrap(p.conn, progress, seeds=getattr(p.adapter, "GLOSSARY_SEEDS", None))
+        found = glossary.bootstrap(p.conn, progress, seeds=getattr(p.adapter, "GLOSSARY_SEEDS", None),
+                                   adapter=p.adapter)
         folder = p.folder
     try:
         r = runner.get(folder)
@@ -571,7 +572,7 @@ def unit_detail(slug: str, uid: int):
         r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
             raise HTTPException(404)
-        m = glossary.matcher(p.conn, p.vocab()).find(r["source"])
+        m = glossary.matcher(p.conn, p.vocab(), adapter=p.adapter).find(r["source"])
         hist = p.conn.execute("SELECT target, origin, at FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
                               (uid,)).fetchall()
         twins = p.conn.execute("SELECT count(*) FROM units WHERE source_hash=?", (r["source_hash"],)).fetchone()[0]
@@ -610,7 +611,7 @@ def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid
     if uid and stored_as and target.strip() and target.strip() != source.strip():
         issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
     if matches is None:
-        matches = glossary.matcher(p.conn, p.vocab()).find(source)
+        matches = glossary.matcher(p.conn, p.vocab(), adapter=p.adapter).find(source)
     return issues + glossary.check_terms(target, matches, p.lang)
 
 
@@ -756,7 +757,7 @@ def glossary_bootstrap(slug: str, body: dict = Body(default={})):
     def work(progress):
         with opened(slug) as p:
             return glossary.bootstrap(p.conn, progress, min_freq=min_freq, limit=limit,
-                                      seeds=getattr(p.adapter, "GLOSSARY_SEEDS", None))
+                                      seeds=getattr(p.adapter, "GLOSSARY_SEEDS", None), adapter=p.adapter)
     return {"job": jobs.start("glossary", work)}
 
 
@@ -787,7 +788,7 @@ def _term_usage(p: Project, row: dict):
     # the matcher also accepts plurals ("ladies" for "Lady"), so search by each word's beginning
     stems = [re.sub(r"(ies|es|s|y)$", "", x.lower()) if len(x) > 3 else x for x in pieces]
     query = "source : (" + " AND ".join(f'"{x}" *' for x in stems if len(x) >= 2) + ")"
-    m = glossary.Matcher([row], p.vocab())
+    m = glossary.Matcher([row], p.vocab(), adapter=p.adapter)
     try:
         candidates = p.conn.execute(
             "SELECT u.id, u.uid, u.source, u.target, u.status FROM units_fts f JOIN units u ON u.id=f.rowid "

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from localie.adapters import bg3
 from localie.core import glossary, langs, prompts, tasks
 from localie.core.project import Project
 
@@ -24,7 +25,7 @@ ROWS = [
 
 
 def find(text):
-    return {h["term"]: h for h in glossary.Matcher(ROWS, ORDINARY).find(text)}
+    return {h["term"]: h for h in glossary.Matcher(ROWS, ORDINARY, adapter=bg3).find(text)}
 
 
 def test_everyday_uses_are_not_matched_and_terms_know_they_are_ambiguous():
@@ -63,7 +64,7 @@ def test_brief_says_in_which_sense_and_hides_other_agents_suggestions():
 def test_accented_words_and_game_variables_are_not_split_into_terms():
     rows = [{"id": 1, "term": "Ches", "translation": "Τσες", "case_sensitive": 0},
             {"id": 2, "term": "Jergal", "translation": "Τζέργκαλ", "case_sensitive": 1}]
-    m = glossary.Matcher(rows)
+    m = glossary.Matcher(rows, adapter=bg3)
     assert not m.find("one of your crèches")
     assert not m.find("I want to resurrect [CAMP_Jergal_PlayerToResurrect_2_b1161c91-1bde-6a1c].")
     assert m.find("Jergal speaks")
@@ -93,7 +94,7 @@ def test_agents_cannot_add_everyday_words_or_revive_rejected_terms(project):
 
 
 def test_glossary_task_records_the_sense_and_prompts_explain_it(project):
-    glossary.bootstrap(project.conn, min_freq=2)
+    glossary.bootstrap(project.conn, min_freq=2, adapter=project.adapter)
     info = tasks.claim(project, kind="glossary", agent="test")
     work = Path(info["path"]) / tasks.GLOSSARY_WORK
     text = work.read_text(encoding="utf-8")

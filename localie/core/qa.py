@@ -36,7 +36,7 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
                         "WHERE status IN ('translated','checked','reviewed') AND target IS NOT NULL").fetchall()
     progress(f"Checking {len(rows):,} translated strings…")
     vocab = project.vocab()
-    m = glossary.matcher(conn, vocab)
+    m = glossary.matcher(conn, vocab, adapter=project.adapter)
     keep = {r["term"] for r in glossary.usable_rows(conn) if r["keep_original"]}
     by_hash: dict[str, set] = defaultdict(set)
     for r in rows:
