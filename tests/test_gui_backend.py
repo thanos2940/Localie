@@ -211,3 +211,58 @@ def test_sse_events_stream(tmp_path: Path, monkeypatch):
         assert "active_runners" in payload
     finally:
         runner.drop(slug)
+
+
+def test_max_length_setting_and_validate_autofix_endpoints(tmp_path: Path, monkeypatch):
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Length Game")
+    try:
+        # Default max_length_pct is 200
+        assert proj_mod.DEFAULT_SETTINGS["max_length_pct"] == 200
+
+        # Update max_length_pct via settings endpoint (and verify clamping)
+        status, body = _call(
+            "PUT",
+            f"/api/p/{slug}/settings",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"max_length_pct": 150}).encode("utf-8"),
+        )
+        assert status == 200
+        assert json.loads(body)["max_length_pct"] == 150
+
+        # Fetch unit id
+        status, body = _call("GET", f"/api/p/{slug}/units", headers=AUTH)
+        assert status == 200
+        uid = json.loads(body)["rows"][0]["id"]
+
+        # unit_detail returns source_len and max_chars ("Hello world" = 11 chars -> 150% = 16)
+        status, body = _call("GET", f"/api/p/{slug}/units/{uid}", headers=AUTH)
+        assert status == 200
+        detail = json.loads(body)
+        assert detail["source_len"] == 11
+        assert detail["max_chars"] == 16
+
+        # validate_unit returns source_len, max_chars, autofix patches, length warning, and feminine field tags
+        status, body = _call(
+            "POST",
+            f"/api/p/{slug}/units/{uid}/validate",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({
+                "target": "Γεια σου κόσμε όμορφε? ",
+                "target_f": "Γεια σου φίλη? ",
+            }).encode("utf-8"),
+        )
+        assert status == 200
+        res = json.loads(body)
+        assert res["source_len"] == 11
+        assert res["max_chars"] == 16
+        by_code = {(i["code"], i.get("field")) for i in res["issues"]}
+        assert ("punctuation", None) in by_code
+        assert ("whitespace", None) in by_code
+        assert ("length", None) in by_code
+        assert ("punctuation", "target_f") in by_code
+        assert ("whitespace", "target_f") in by_code
+        fem_punc = next(i for i in res["issues"] if i["code"] == "punctuation" and i.get("field") == "target_f")
+        assert fem_punc["autofix"]["target"] == "Γεια σου φίλη; "
+    finally:
+        runner.drop(slug)
+

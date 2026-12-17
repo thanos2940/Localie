@@ -99,3 +99,65 @@ def test_glossary_check_handles_declension():
     assert not glossary.check_terms("Μέσα στη Δοκιμασίας της Σαρ.", hits, EL)  # genitive
     assert glossary.check_terms("Ρώτα για το Γάντι της Σαρ.", hits, EL)
     assert not m.find("ask about the gauntlet of shar")  # proper name: case-sensitive
+
+
+def test_max_length_pct_override_and_fallback():
+    src = "Hello brave traveler"  # 20 chars
+    tgt = "Γεια σου γενναίε ταξιδιώτη του κόσμου"  # 37 chars (185%)
+    # Fallback omits max_length_pct: 2.8 * 20 + 15 = 71 -> no warning
+    assert ("warning", "length") not in codes(src, tgt)
+    # With max_length_pct=150 (limit 30): warns
+    issues = markup.validate(src, tgt, bg3, EL, "dialogue", max_length_pct=150)
+    length_issues = [i for i in issues if i["code"] == "length"]
+    assert len(length_issues) == 1
+    assert "autofix" not in length_issues[0]
+    # With max_length_pct=200 (limit 40): no warning
+    assert ("warning", "length") not in codes(src, tgt, max_length_pct=200)
+    # Zero plain-character source avoids division by zero
+    assert markup.max_chars("<br>", bg3, 150) == (0, 0)
+    assert not codes("<br>", "<br>", max_length_pct=150)
+
+
+def test_autofix_punctuation_whitespace_and_asterisks():
+    # Punctuation autofix
+    issues = markup.validate("Who are you?", "Ποιος είσαι?", bg3, EL)
+    punc = next(i for i in issues if i["code"] == "punctuation")
+    assert punc["autofix"]["target"] == "Ποιος είσαι;"
+
+    # Whitespace autofix (repeated & trailing)
+    issues = markup.validate("Go now.", "Φύγε  τώρα. ", bg3, EL)
+    ws = next(i for i in issues if i["code"] == "whitespace")
+    assert ws["autofix"]["target"] == "Φύγε τώρα."
+    # Intentional trailing space in source is preserved
+    assert ("warning", "whitespace") not in codes("Go now. ", "Φύγε τώρα. ")
+
+    # Asterisks autofix
+    issues = markup.validate("*You feel a chill.*", "Νιώθεις ένα ρίγος.", bg3, EL)
+    ast = next(i for i in issues if i["code"] == "asterisks")
+    assert ast["autofix"]["target"] == "*Νιώθεις ένα ρίγος.*"
+
+    # Sequential application of overlapping fixes clears all warnings
+    src = "*Who are you?*"
+    cur = "Ποιος  είσαι? "
+    for _ in range(5):
+        cur_issues = markup.validate(src, cur, bg3, EL)
+        fixable = [i for i in cur_issues if "autofix" in i]
+        if not fixable:
+            break
+        cur = fixable[0]["autofix"]["target"]
+    assert cur == "*Ποιος είσαι;*"
+    assert not markup.validate(src, cur, bg3, EL)
+
+
+def test_autofix_preserves_protected_tokens():
+    src = 'Ask about <LSTag Tooltip="What?  Here">the relic</LSTag> [1]?'
+    tgt = 'Ρώτα για <LSTag Tooltip="What?  Here">το  κειμήλιο</LSTag> [1]? '
+    issues = markup.validate(src, tgt, bg3, EL)
+    punc = next(i for i in issues if i["code"] == "punctuation")
+    assert '<LSTag Tooltip="What?  Here">' in punc["autofix"]["target"]
+    assert punc["autofix"]["target"].endswith("[1]; ")
+    ws = next(i for i in issues if i["code"] == "whitespace")
+    assert '<LSTag Tooltip="What?  Here">' in ws["autofix"]["target"]
+    assert ">το κειμήλιο<" in ws["autofix"]["target"]
+    assert not ws["autofix"]["target"].endswith(" ")
+

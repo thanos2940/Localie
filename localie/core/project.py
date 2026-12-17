@@ -26,6 +26,7 @@ DEFAULT_SETTINGS = {
     "batch_chars": 20000,        # max source characters per batch
     "review_units": 300,
     "review_share": 20,          # the review phase takes this percent of the translations, riskiest first (100 = all)
+    "max_length_pct": 200,       # max translation length as a percent of source plain text (100–400)
     "keep_work_days": 30,        # finished batch folders older than this are packed into a monthly zip
     "keep_history": 3,           # earlier model translations kept per string (your own edits are always kept)
     "keep_builds": 3,            # build folders kept
@@ -162,6 +163,8 @@ class Project:
                 v = v if isinstance(v, bool) else str(v).lower() in ("1", "true", "yes", "on")
             elif isinstance(default, int):
                 v = int(v)
+                if k == "max_length_pct":
+                    v = max(100, min(400, v))
             else:
                 v = str(v)
             self.settings[k] = v

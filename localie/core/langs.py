@@ -14,7 +14,7 @@ class Language:
     name: str
     script: re.Pattern | None          # None = Latin-script target
     suffixes: tuple[str, ...] = ()
-    punctuation_checks: list[tuple[re.Pattern, str]] = field(default_factory=list)
+    punctuation_checks: list[tuple[re.Pattern, str, str]] = field(default_factory=list)
 
 
 GREEK_SUFFIXES = tuple(sorted({  # compared with folded words, where the final ς is σ
@@ -29,7 +29,7 @@ LANGUAGES: dict[str, Language] = {
     "el": Language(
         "el", "Greek", re.compile(r"[Ͱ-Ͽἀ-῿]"), GREEK_SUFFIXES,
         [
-            (re.compile(r"\?"), "uses the Latin question mark '?'; Greek uses ';'"),
+            (re.compile(r"\?"), "uses the Latin question mark '?'; Greek uses ';'", ";"),
         ],
     ),
     "ru": Language("ru", "Russian", re.compile(r"[Ѐ-ӿ]")),

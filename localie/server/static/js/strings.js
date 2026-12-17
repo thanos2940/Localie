@@ -87,6 +87,9 @@ export async function strings(params = {}) {
     if (next) open(next.id).catch(fail);
   }
 
+  const STRIP_TOK = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]|\[(?:\d+_)?[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\]|\{\d+\}/g;
+  const plainLen = (text) => (text || '').replace(STRIP_TOK, '').trim().length;
+
   function renderEditor(u) {
     const ta = h('textarea', {
       class: 'target',
@@ -100,26 +103,139 @@ export async function strings(params = {}) {
     });
     const issuesEl = h('div', { class: 'issues' });
     const note = h('input', { value: u.note || '', placeholder: 'Note for yourself / reviewers' });
-    const showIssues = (list) => issuesEl.replaceChildren(...(list.length
-      ? list.map((x) => h('div', { class: `issue ${x.level}` }, x.msg))
-      : [ta.value ? h('div', { class: 'issue ok' }, 'No problems found.') : '']));
-    showIssues(u.issues || []);
+
+    let srcLen = u.source_len ?? plainLen(u.source);
+    let maxChars = u.max_chars ?? 0;
+    const maxPct = i.settings?.max_length_pct ?? 200;
+
+    const makeLengthMeter = (textarea) => {
+      const left = h('span');
+      const right = h('span');
+      const fillSpan = h('span');
+      const barEl = h('div', { class: 'bar' }, fillSpan);
+      const el = h('div', { class: 'len-meter' },
+        h('div', { class: 'len-meta' }, left, right),
+        barEl);
+      const update = () => {
+        const len = plainLen(textarea.value);
+        if (srcLen > 0 && maxChars > 0) {
+          const srcPct = Math.round((len / srcLen) * 100);
+          const ratio = len / maxChars;
+          const barPct = Math.min(100, Math.round(ratio * 100));
+          left.textContent = `${fmt(len)} / ${fmt(maxChars)} chars · ${srcPct}%`;
+          right.textContent = `Max ${maxPct}%`;
+          barEl.style.display = '';
+          barEl.className = `bar${ratio > 1 ? ' err' : ratio >= 0.85 ? ' warn' : ''}`;
+          fillSpan.style.width = `${barPct}%`;
+        } else {
+          left.textContent = `${fmt(len)} chars`;
+          right.textContent = '';
+          barEl.style.display = 'none';
+        }
+      };
+      update();
+      return { el, update };
+    };
+
+    const meter = makeLengthMeter(ta);
+    const meterF = makeLengthMeter(taF);
+    const updateMeters = () => { meter.update(); meterF.update(); };
+
     let t;
+    let lastIssues = [];
+
+    const runValidateNow = async () => {
+      clearTimeout(t);
+      if (!ta.value.trim()) {
+        showIssues([]);
+        return [];
+      }
+      try {
+        const res = await api(`/p/${state.slug}/units/${u.id}/validate`, {
+          method: 'POST',
+          body: { target: ta.value, target_f: taF.value },
+        });
+        if (typeof res.source_len === 'number') srcLen = res.source_len;
+        if (typeof res.max_chars === 'number') maxChars = res.max_chars;
+        updateMeters();
+        showIssues(res.issues);
+        return res.issues;
+      } catch (e) {
+        fail(e);
+        return null;
+      }
+    };
+
+    const applyFix = async (x) => {
+      const box = x.field === 'target_f' ? taF : ta;
+      box.value = x.autofix.target;
+      updateMeters();
+      await runValidateNow();
+    };
+
+    const fixAll = async () => {
+      clearTimeout(t);
+      let current = lastIssues;
+      for (let step = 0; step < 10; step++) {
+        const next = current.find((x) => x.autofix);
+        if (!next) break;
+        const box = next.field === 'target_f' ? taF : ta;
+        if (box.value === next.autofix.target) break;
+        box.value = next.autofix.target;
+        updateMeters();
+        const refreshed = await runValidateNow();
+        if (!refreshed) break;
+        current = refreshed;
+      }
+    };
+
+    const showIssues = (list) => {
+      lastIssues = list;
+      if (!list.length) {
+        issuesEl.replaceChildren(...(ta.value ? [h('div', { class: 'issue ok' }, 'No problems found.')] : []));
+        return;
+      }
+      const fixable = list.filter((x) => x.autofix);
+      const nodes = [];
+      if (fixable.length >= 2) {
+        const fixAllBtn = h('button', {
+          type: 'button',
+          class: 'small',
+          onclick: async () => {
+            fixAllBtn.disabled = true;
+            try { await fixAll(); } catch (e) { fail(e); } finally { fixAllBtn.disabled = false; }
+          },
+        }, `Fix all (${fixable.length})`);
+        nodes.push(h('div', { class: 'issues-head' },
+          h('span', { class: 'small muted' }, `${fixable.length} fixable issues`),
+          fixAllBtn));
+      }
+      for (const x of list) {
+        nodes.push(h('div', { class: `issue ${x.level}` },
+          h('span', { class: 'issue-msg' }, x.msg),
+          x.autofix
+            ? h('button', {
+                type: 'button',
+                class: 'small issue-fix',
+                title: x.autofix.label || 'Apply fix',
+                onclick: () => applyFix(x),
+              }, 'Fix')
+            : null));
+      }
+      issuesEl.replaceChildren(...nodes);
+    };
+
+    showIssues(u.issues || []);
     const validate = () => {
       clearTimeout(t);
-      t = setTimeout(async () => {
-        if (!ta.value.trim()) return showIssues([]);
-        try {
-          const res = await api(`/p/${state.slug}/units/${u.id}/validate`, {
-            method: 'POST',
-            body: { target: ta.value, target_f: taF.value },
-          });
-          showIssues(res.issues);
-        } catch (e) { fail(e); }
-      }, 350);
+      t = setTimeout(runValidateNow, 350);
     };
-    ta.addEventListener('input', validate);
-    taF.addEventListener('input', validate);
+    const onInput = () => {
+      updateMeters();
+      validate();
+    };
+    ta.addEventListener('input', onInput);
+    taF.addEventListener('input', onInput);
 
     async function save(approve, force = false) {
       try {
@@ -169,9 +285,11 @@ export async function strings(params = {}) {
         h('div', { class: 'text-block small' }, rich(u.ref))) : null,
       h('h3', {}, `Translation (${i.target_lang})`),
       ta,
+      meter.el,
       h('details', { open: !!u.target_f },
         h('summary', { class: 'small muted', style: { cursor: 'pointer', margin: '6px 0' } }, 'Feminine variant for the player'),
-        taF),
+        taF,
+        meterF.el),
       h('div', { style: { margin: '8px 0' } }, issuesEl),
       h('div', { class: 'row' },
         h('button', { class: 'primary', onclick: () => save(true), title: 'Saves your text and marks it approved by you, then opens the next string (Ctrl+Enter)' }, 'Approve & next'),

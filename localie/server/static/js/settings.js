@@ -30,6 +30,7 @@ export async function settings() {
     api_fallbacks: h('input', { value: s.api_fallbacks || '', placeholder: 'e.g. api:gemini:gemini-3.8-flash, api:anthropic:claude-sonnet-5-5' }),
     cli_only: h('input', { type: 'checkbox', checked: !!s.cli_only }),
     review_share: h('input', { type: 'number', min: 0, max: 100, value: s.review_share ?? 20, style: { width: '90px' } }),
+    max_length_pct: h('input', { type: 'number', min: 100, max: 400, value: s.max_length_pct ?? 200 }),
     keep_work_days: h('input', { type: 'number', min: 0, value: s.keep_work_days ?? 30 }),
     keep_history: h('input', { type: 'number', min: 0, value: s.keep_history ?? 3 }),
     keep_builds: h('input', { type: 'number', min: 0, value: s.keep_builds ?? 3 }),
@@ -162,7 +163,8 @@ export async function settings() {
         field('Share to review (%)', h('div', { class: 'row' }, reviewRange, inputs.review_share),
           'The review agent reads this share of the translations, the riskiest first. 100 reviews everything.'),
         field('Terms per glossary batch', inputs.glossary_units),
-        field('Similar translated lines shown per batch', inputs.tm_examples, 'Translation memory: keeps wording consistent with earlier batches.')),
+        field('Similar translated lines shown per batch', inputs.tm_examples, 'Translation memory: keeps wording consistent with earlier batches.'),
+        field('Max translation length (% of source)', inputs.max_length_pct, 'Warn when a translation exceeds this percent of the source length (100–400%).')),
       h('label', { class: 'check' }, inputs.include_reference, 'Show the reference (old) translation to agents as a hint'),
       h('label', { class: 'check' }, inputs.stage_notes, 'Include the game’s stage notes for dialogue lines (better tone, ~25% more tokens)')),
 

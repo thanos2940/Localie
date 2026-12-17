@@ -19,6 +19,7 @@ CODES = {
     "glossary": "Glossary term not used",
     "latin": "Latin-script words left over",
     "punctuation": "Punctuation for the target language",
+    "whitespace": "Repeated or trailing whitespace",
     "asterisks": "Narration asterisks missing",
     "length": "Unusual length",
     "inconsistent": "Same source text translated differently",
@@ -47,7 +48,8 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
         if i and i % 20000 == 0:
             progress(f"Checked {i:,} / {len(rows):,}…")
         issues = markup.validate(r["source"], r["target"], project.adapter, project.lang, r["kind"],
-                                 allow_latin=keep, vocab=vocab, strict_breaks=not (free and free(r["uid"])))
+                                 allow_latin=keep, vocab=vocab, strict_breaks=not (free and free(r["uid"])),
+                                 max_length_pct=project.settings.get("max_length_pct"))
         if r["target"].strip() == r["source"].strip() and any(i["code"] == "untranslated" for i in issues):
             # saved unchanged on purpose (a translator's "keep as is": incantations, voice cues, key names)
             issues = [i for i in issues if i["code"] not in ("untranslated", "kept")]

@@ -9,8 +9,11 @@ from . import langs
 ERROR, WARNING = "error", "warning"
 
 
-def issue(level: str, code: str, msg: str) -> dict:
-    return {"level": level, "code": code, "msg": msg}
+def issue(level: str, code: str, msg: str, autofix: dict | None = None) -> dict:
+    d = {"level": level, "code": code, "msg": msg}
+    if autofix is not None:
+        d["autofix"] = autofix
+    return d
 
 
 def tokens(text: str, protected: re.Pattern) -> list[str]:
@@ -54,6 +57,85 @@ def strip_markup(text: str, protected: re.Pattern) -> str:
     return protected.sub(" ", text or "")
 
 
+def plain_length(text: str, protected: re.Pattern) -> int:
+    """Character count of plain text outside protected markup tokens."""
+    return len(protected.sub("", text or "").strip())
+
+
+def max_chars(source: str, adapter, max_length_pct: int | None = None) -> tuple[int, int]:
+    """Return ``(source_len, max_chars)`` for plain text outside protected markup."""
+    src_len = plain_length(source, adapter.PROTECTED)
+    if src_len == 0:
+        return 0, 0
+    pct = max_length_pct if max_length_pct is not None else 200
+    return src_len, max(1, round(src_len * pct / 100))
+
+
+def _sub_outside_protected(text: str, protected: re.Pattern, fn) -> str:
+    """Apply ``fn`` only to segments of ``text`` outside ``protected`` matches."""
+    parts: list[str] = []
+    last = 0
+    for m in protected.finditer(text):
+        if m.start() > last:
+            parts.append(fn(text[last:m.start()]))
+        parts.append(m.group(0))
+        last = m.end()
+    if last < len(text):
+        parts.append(fn(text[last:]))
+    return "".join(parts)
+
+
+def _fix_whitespace(target: str, source: str, protected: re.Pattern) -> tuple[str, list[str]]:
+    """Collapse repeated horizontal spaces and strip unintended leading/trailing whitespace outside protected tokens."""
+    pieces: list[tuple[bool, str]] = []
+    last = 0
+    for m in protected.finditer(target):
+        if m.start() > last:
+            pieces.append((False, target[last:m.start()]))
+        pieces.append((True, m.group(0)))
+        last = m.end()
+    if last < len(target):
+        pieces.append((False, target[last:]))
+
+    has_repeated = False
+    has_trailing = False
+    has_leading = False
+    out_pieces: list[str] = []
+    for idx, (is_prot, seg) in enumerate(pieces):
+        if is_prot:
+            out_pieces.append(seg)
+            continue
+        s = seg
+        s2 = re.sub(r"[ \t]{2,}", " ", s)
+        if s2 != s:
+            has_repeated = True
+            s = s2
+        s2 = re.sub(r"[ \t]+(?=\n)", "", s)
+        if s2 != s:
+            has_trailing = True
+            s = s2
+        if idx == len(pieces) - 1 and not source.endswith((" ", "\t")):
+            s2 = re.sub(r"[ \t]+$", "", s)
+            if s2 != s:
+                has_trailing = True
+                s = s2
+        if idx == 0 and not source.startswith((" ", "\t")):
+            s2 = re.sub(r"^[ \t]+", "", s)
+            if s2 != s:
+                has_leading = True
+                s = s2
+        out_pieces.append(s)
+
+    reasons: list[str] = []
+    if has_repeated:
+        reasons.append("repeated")
+    if has_trailing:
+        reasons.append("trailing")
+    if has_leading:
+        reasons.append("leading")
+    return "".join(out_pieces), reasons
+
+
 def format_issue(stored: str | None) -> dict:
     """Issue for a translation the game's file format cannot hold as written."""
     if stored is None:
@@ -67,11 +149,12 @@ def format_issue(stored: str | None) -> dict:
 
 def validate(source: str, target: str, adapter, lang: langs.Language, kind: str = "",
              allow_latin: set[str] | None = None, vocab: set[str] | None = None,
-             strict_breaks: bool = True) -> list[dict]:
+             strict_breaks: bool = True, max_length_pct: int | None = None) -> list[dict]:
     """Issues for one translated string. Errors block a submit; warnings are kept for QA.
 
     ``allow_latin``: words that may legitimately stay in Latin script (glossary keep-original terms).
     ``strict_breaks``: False for formats whose text may be re-wrapped (subtitles).
+    ``max_length_pct``: optional max length as a percent of source plain text (e.g. 200 = 200%).
     """
     out: list[dict] = []
     t = (target or "").strip()
@@ -149,17 +232,47 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
     mixed = langs.mixed_script_words(tgt_plain, lang)
     if mixed:
         out.append(issue(ERROR, "script", "letters of two alphabets mixed in a word: " + ", ".join(mixed[:4])))
-    for pattern, msg in lang.punctuation_checks:
+    for check in lang.punctuation_checks:
+        pattern, msg, *rest = check
+        repl = rest[0] if rest else None
         if pattern.search(tgt_plain):
-            out.append(issue(WARNING, "punctuation", msg))
+            autofix = None
+            if repl is not None:
+                fixed = _sub_outside_protected(target, protected, lambda seg, p=pattern, r=repl: p.sub(r, seg))
+                if fixed != target:
+                    autofix = {"label": f"Replace with '{repl}'", "target": fixed}
+            out.append(issue(WARNING, "punctuation", msg, autofix=autofix))
+
+    ws_fixed, ws_reasons = _fix_whitespace(target, source, protected)
+    if ws_fixed != target:
+        if ws_reasons == ["trailing"]:
+            ws_msg = "Extra trailing whitespace"
+        elif ws_reasons == ["leading"]:
+            ws_msg = "Extra leading whitespace"
+        elif ws_reasons == ["repeated"]:
+            ws_msg = "Repeated whitespace"
+        else:
+            ws_msg = "Extra " + " and ".join(ws_reasons) + " whitespace"
+        out.append(issue(WARNING, "whitespace", ws_msg, autofix={"label": "Fix whitespace", "target": ws_fixed}))
 
     s = source.strip()
     if s.startswith("*") and s.endswith("*") and not (t.startswith("*") and t.endswith("*")):
-        out.append(issue(WARNING, "asterisks", "source is *narration* wrapped in asterisks; keep them"))
+        lead = target[: len(target) - len(target.lstrip())]
+        trail = target[len(target.rstrip()):] if target.rstrip() else ""
+        inner = target.strip()
+        fixed_inner = ("*" if not inner.startswith("*") else "") + inner + ("*" if not inner.endswith("*") else "")
+        out.append(issue(WARNING, "asterisks", "source is *narration* wrapped in asterisks; keep them",
+                         autofix={"label": "Wrap in *asterisks*", "target": lead + fixed_inner + trail}))
 
-    ratio_limit = 2.2 if kind == "name" else 2.8
-    if len(src_plain) >= 8 and len(tgt_plain) > ratio_limit * len(src_plain) + 15:
-        out.append(issue(WARNING, "length", f"translation is {len(tgt_plain) / max(1, len(src_plain)):.1f}× longer than the source"))
+    if max_length_pct is not None:
+        src_len, limit = max_chars(source, adapter, max_length_pct)
+        tgt_len = plain_length(target, protected)
+        if src_len >= 8 and tgt_len > limit:
+            out.append(issue(WARNING, "length", f"translation is {tgt_len / src_len:.1f}× longer than the source (max {max_length_pct}%)"))
+    else:
+        ratio_limit = 2.2 if kind == "name" else 2.8
+        if len(src_plain) >= 8 and len(tgt_plain) > ratio_limit * len(src_plain) + 15:
+            out.append(issue(WARNING, "length", f"translation is {len(tgt_plain) / max(1, len(src_plain)):.1f}× longer than the source"))
     if kind != "book" and len(src_plain) >= 20 and len(tgt_plain) < 0.35 * len(src_plain):
         out.append(issue(WARNING, "length", "translation is much shorter than the source — something may be missing"))
     return out

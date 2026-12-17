@@ -577,6 +577,9 @@ def unit_detail(slug: str, uid: int):
         twins = p.conn.execute("SELECT count(*) FROM units WHERE source_hash=?", (r["source_hash"],)).fetchone()[0]
         similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid] if r["kind"] != "name" else []
         issues = _validate(p, r["source"], r["target"], r["kind"], m, uid=r["uid"]) if r["target"] else []
+        if r["target_f"]:
+            issues += _validate_feminine(p, r["source"], r["target_f"], r["kind"], uid=r["uid"])
+        source_len, max_chars = markup.max_chars(r["source"], p.adapter, p.settings.get("max_length_pct"))
         conversation = None
         if r["grp"]:
             d = p.conn.execute("SELECT synopsis, trigger FROM dialogs WHERE grp=?", (r["grp"],)).fetchone()
@@ -586,7 +589,8 @@ def unit_detail(slug: str, uid: int):
             conversation = {"group": r["grp"], "synopsis": d["synopsis"] if d else None, "trigger": d["trigger"] if d else None,
                             "lines": sorted((dict(x) for x in around), key=lambda x: (x["ord"] or 0, x["id"]))}
         return {**_row(r), "glossary": m, "history": [dict(h) for h in hist], "twins": twins,
-                "similar": similar, "issues": issues, "conversation": conversation}
+                "similar": similar, "issues": issues, "conversation": conversation,
+                "source_len": source_len, "max_chars": max_chars}
 
 
 def _trim_breaks(text: str, source: str) -> str:
@@ -605,7 +609,8 @@ def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid
     keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
     free = getattr(p.adapter, "free_line_breaks", None)
     issues = markup.validate(source, target, p.adapter, p.lang, kind, allow_latin=keep, vocab=p.vocab(),
-                             strict_breaks=not (uid and free and free(uid)))
+                             strict_breaks=not (uid and free and free(uid)),
+                             max_length_pct=p.settings.get("max_length_pct"))
     stored_as = getattr(p.adapter, "stored_as", None)
     if uid and stored_as and target.strip() and target.strip() != source.strip():
         issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
@@ -614,15 +619,24 @@ def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid
     return issues + glossary.check_terms(target, matches, p.lang)
 
 
+def _validate_feminine(p: Project, source: str, target_f: str, kind: str, uid: str | None = None) -> list[dict]:
+    keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+    free = getattr(p.adapter, "free_line_breaks", None)
+    raw = markup.validate(source, target_f, p.adapter, p.lang, kind, allow_latin=keep, vocab=p.vocab(),
+                          strict_breaks=not (uid and free and free(uid)),
+                          max_length_pct=p.settings.get("max_length_pct"))
+    return [dict(i, msg="feminine: " + i["msg"], field="target_f") for i in raw]
+
+
 @app.post("/api/p/{slug}/units/{uid}/validate")
 def validate_unit(slug: str, uid: int, body: dict = Body(...)):
     with opened(slug) as p:
         r = p.conn.execute("SELECT uid, source, kind FROM units WHERE id=?", (uid,)).fetchone()
         issues = _validate(p, r["source"], body.get("target", ""), r["kind"], uid=r["uid"])
         if body.get("target_f"):
-            issues += [dict(i, msg="feminine: " + i["msg"]) for i in
-                       markup.validate(r["source"], body["target_f"], p.adapter, p.lang, r["kind"]) if i["level"] == "error"]
-        return {"issues": issues}
+            issues += _validate_feminine(p, r["source"], body["target_f"], r["kind"], uid=r["uid"])
+        source_len, max_chars = markup.max_chars(r["source"], p.adapter, p.settings.get("max_length_pct"))
+        return {"issues": issues, "source_len": source_len, "max_chars": max_chars}
 
 
 @app.put("/api/p/{slug}/units/{uid}")
