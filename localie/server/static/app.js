@@ -1,6 +1,6 @@
 // Localie GUI — zero-build ES module entry point (API & SSE requests authenticate via X-Localie-Token in ./js/core.js).
 import {
-  $, api, connectEvents, fill, fmt, h, initTheme, main, renderThemeSwitcher, select, state,
+  $, api, connectEvents, disconnectEvents, fill, fmt, h, initTheme, isAbortError, main, renderThemeSwitcher, select, state,
 } from './js/core.js';
 import { home } from './js/home.js';
 import { overview } from './js/overview.js';
@@ -70,16 +70,7 @@ function updateLiveBadge(projects) {
   updateLiveBadgeFromRunners(active);
 }
 
-async function renderSidebar(page) {
-  const projects = await api('/projects');
-  state.projects = projects;
-  updateLiveBadge(projects);
-
-  const sw = $('#project-switch');
-  sw.replaceChildren(select([['', 'All projects…'], ...projects.map((p) => [p.slug, p.name])], state.slug || '', {
-    onchange: (e) => { location.hash = e.target.value ? `#/p/${e.target.value}/overview` : '#/'; },
-  }));
-
+function renderNav(page) {
   const nav = $('#nav');
   nav.replaceChildren();
   if (!state.slug || !state.info) return;
@@ -97,6 +88,20 @@ async function renderSidebar(page) {
       label,
       counts[id] ? h('span', { class: 'count' }, counts[id]) : null));
   }
+}
+
+async function renderSidebar(page, { signal } = {}) {
+  const projects = await api('/projects', { signal });
+  if (signal?.aborted) return;
+  state.projects = projects;
+  updateLiveBadge(projects);
+
+  const sw = $('#project-switch');
+  sw.replaceChildren(select([['', 'All projects…'], ...projects.map((p) => [p.slug, p.name])], state.slug || '', {
+    onchange: (e) => { location.hash = e.target.value ? `#/p/${e.target.value}/overview` : '#/'; },
+  }));
+
+  renderNav(page);
 }
 
 state.onSidebarRefresh = () => renderSidebar(parseHash().parts[2] || 'overview').catch(() => {});
@@ -120,57 +125,92 @@ function renderTools() {
     h('div', { class: 'small', style: { marginTop: '6px' } }, `Localie ${state.meta.version}`));
 }
 
+let routeGen = 0;
+let routeAbort = null;
+
 async function route() {
+  const gen = ++routeGen;
+  if (routeAbort) routeAbort.abort();
+  const controller = new AbortController();
+  routeAbort = controller;
+  const { signal } = controller;
+  const isCurrent = () => gen === routeGen && !signal.aborted;
+
+  disconnectEvents();
   state.timers.forEach(clearInterval);
   state.timers = [];
   state.onStateChange = null;
 
   const { parts, params } = parseHash();
+  const isProjectRoute = parts[0] === 'p' && Boolean(parts[1]);
+
   try {
     if (!state.meta) {
-      state.meta = await api('/meta');
+      const meta = await api('/meta', { signal });
+      if (!isCurrent()) return;
+      state.meta = meta;
       renderTools();
     }
-    if (parts[0] === 'p' && parts[1]) {
-      state.slug = parts[1];
-      state.info = await api(`/p/${state.slug}`);
+    if (isProjectRoute) {
+      const slug = parts[1];
       const page = PAGES[parts[2]] ? parts[2] : 'overview';
-      await renderSidebar(page);
+      state.slug = slug;
+      state.info = null;
+      await renderSidebar(page, { signal });
+      if (!isCurrent()) return;
+      const info = await api(`/p/${slug}`, { signal });
+      if (!isCurrent()) return;
+      state.info = info;
+      renderNav(page);
       main.replaceChildren();
-      await PAGES[page](params);
+      await PAGES[page](params, { signal });
+      if (!isCurrent()) return;
     } else {
       state.slug = null;
       state.info = null;
-      await renderSidebar(null);
+      await renderSidebar(null, { signal });
+      if (!isCurrent()) return;
       main.replaceChildren();
-      await home(params);
+      await home(params, { signal });
+      if (!isCurrent()) return;
     }
 
     // Connect SSE for live updates (runner status, active pill, page live refresh)
-    connectEvents(state.slug || '', (evName, payload) => {
-      if (evName !== 'state' || !payload || typeof payload !== 'object') return;
-      if (Array.isArray(payload.active_runners)) {
-        updateLiveBadgeFromRunners(payload.active_runners);
-      }
-      if (payload.slug && payload.slug === state.slug && state.info) {
-        if (payload.stats) state.info.stats = payload.stats;
-        if (payload.runner) {
-          state.info.runner = {
-            running: Boolean(payload.runner.running),
-            status: payload.runner.status,
-            message: payload.runner.message,
-          };
+    if (!state.sessionExpired && isCurrent()) {
+      connectEvents(state.slug || '', (evName, payload) => {
+        if (evName !== 'state' || !payload || typeof payload !== 'object') return;
+        if (Array.isArray(payload.active_runners)) {
+          updateLiveBadgeFromRunners(payload.active_runners);
         }
-      }
-      if (state.onStateChange) state.onStateChange(payload);
-    }, () => {
-      api('/projects').then((list) => {
-        state.projects = list;
-        updateLiveBadge(list);
-      }).catch(() => {});
-    });
+        if (payload.slug && payload.slug === state.slug && state.info) {
+          if (payload.stats) state.info.stats = payload.stats;
+          if (payload.runner) {
+            state.info.runner = {
+              running: Boolean(payload.runner.running),
+              status: payload.runner.status,
+              message: payload.runner.message,
+            };
+          }
+        }
+        if (state.onStateChange) state.onStateChange(payload);
+      }, () => {
+        if (state.sessionExpired) return;
+        api('/projects').then((list) => {
+          state.projects = list;
+          updateLiveBadge(list);
+        }).catch(() => {});
+      });
+    }
   } catch (e) {
-    main.replaceChildren(h('div', { class: 'card' }, h('h2', {}, 'Something went wrong'), h('p', {}, e.message)));
+    if (isAbortError(e) || !isCurrent()) return;
+    state.info = null;
+    renderNav(null);
+    main.replaceChildren(h('section', { class: 'card error-card' },
+      h('h2', {}, isProjectRoute ? 'Could not load project' : 'Something went wrong'),
+      h('p', {}, e?.message || String(e)),
+      h('div', { class: 'row error-actions' },
+        h('button', { type: 'button', class: 'primary', onclick: () => route() }, 'Retry'),
+        h('button', { type: 'button', onclick: () => { location.hash = '#/'; } }, 'Back to projects'))));
   }
 }
 

@@ -78,6 +78,21 @@ code, .mono { font-family: var(--mono); font-size: 12.5px; }
 .dot.on { background: var(--ok); } .dot.off { background: var(--err); }
 
 /* main */
+#main-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#session-banner:empty { display: none; }
+#session-banner:not(:empty) { padding: 22px 28px 0; }
+#session-banner:not(:empty) + #main { padding-top: 14px; }
+.session-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 16px; border-radius: var(--radius); border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--border));
+  background: var(--warn-bg); color: var(--warn); font-size: 13.5px; }
+.session-banner-text { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.session-banner-text strong { font-weight: 650; }
+.session-banner-btn { flex: none; background: var(--panel); color: var(--text);
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); font-size: 12.5px; font-weight: 500; padding: 5px 12px; }
+.session-banner-btn:hover { border-color: var(--warn); background: var(--panel-2); }
+.error-card { padding: 22px 24px; }
+.error-card h2 { margin: 0 0 8px; }
+.error-card .error-actions { margin-top: 16px; }
 #main { flex: 1; min-width: 0; padding: 22px 28px 60px; overflow-x: hidden; }
 .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 18px; flex-wrap: wrap; }
 .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; box-shadow: var(--shadow);
@@ -89,7 +104,7 @@ code, .mono { font-family: var(--mono); font-size: 12.5px; }
 .g4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 @media (max-width: 1100px) { .g3, .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 760px) { body { flex-direction: column; } #sidebar { width: auto; height: auto; position: static; }
-  .g2, .g3, .g4 { grid-template-columns: 1fr; } #main { padding: 16px; } }
+  .g2, .g3, .g4 { grid-template-columns: 1fr; } #session-banner:not(:empty) { padding: 16px 16px 0; } #main { padding: 16px; } }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row.between { justify-content: space-between; }
 .stack { display: flex; flex-direction: column; gap: 8px; }

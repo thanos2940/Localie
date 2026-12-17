@@ -211,3 +211,39 @@ def test_sse_events_stream(tmp_path: Path, monkeypatch):
         assert "active_runners" in payload
     finally:
         runner.drop(slug)
+
+
+def test_pick_file_error_and_cancellation(monkeypatch):
+    def fake_fail(cmd, **kwargs):
+        return SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="Traceback (most recent call last):\n_tkinter.TclError: no display name and no $DISPLAY environment variable\n",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_fail)
+    status, body = _call("POST", "/api/pick-file", headers={**AUTH, "Content-Type": "application/json"}, body=b"{}")
+    assert status == 500
+    payload = json.loads(body)
+    detail = payload.get("detail") or payload.get("error") or ""
+    assert "no display name" in detail
+    assert "file picker" in detail.lower()
+
+    # Normal cancellation (returncode 0, empty stdout) is not an error
+    def fake_cancel(cmd, **kwargs):
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_cancel)
+    status, body = _call("POST", "/api/pick-file", headers={**AUTH, "Content-Type": "application/json"}, body=b"{}")
+    assert status == 200
+    assert json.loads(body) == {"path": ""}
+
+    # Valid path selection
+    def fake_ok(cmd, **kwargs):
+        return SimpleNamespace(returncode=0, stdout="/tmp/demo/strings.json\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_ok)
+    status, body = _call("POST", "/api/pick-file", headers={**AUTH, "Content-Type": "application/json"}, body=b"{}")
+    assert status == 200
+    assert json.loads(body) == {"path": str(Path("/tmp/demo/strings.json"))}
+

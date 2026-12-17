@@ -1,5 +1,5 @@
 import {
-  api, fail, field, fmt, h, head, main, modal, pill, rich, runJob, select, state, toast,
+  api, fail, field, fmt, h, head, main, modal, pill, rich, runJob, safeAction, select, state, toast,
 } from './core.js';
 
 export async function glossaryPage(params = {}) {
@@ -52,7 +52,7 @@ export async function glossaryPage(params = {}) {
       title: 'For words that also mean something else: the sense in which this is the game term (e.g. “the menu command”). Translators use the rendering only there.',
       onchange: (e) => patch(t.id, { sense: e.target.value }),
     });
-    const setStatus = async (s) => { await patch(t.id, { status: s }); load().catch(fail); };
+    const setStatus = async (s) => { await patch(t.id, { status: s }); await load(); };
     return h('tr', {},
       h('td', {}, cb),
       h('td', { title: (t.examples || []).join('\n\n') }, h('b', {}, t.term), t.examples?.length ? h('div', { class: 'small muted cell-text' }, t.examples[0]) : null),
@@ -64,9 +64,9 @@ export async function glossaryPage(params = {}) {
       h('td', { style: { minWidth: '140px' } }, sense),
       h('td', { style: { minWidth: '140px' } }, note),
       h('td', {}, h('div', { class: 'row', style: { flexWrap: 'nowrap' } },
-        t.status !== 'approved' ? h('button', { class: 'small', title: 'Approve', onclick: () => setStatus('approved') }, '✓') : null,
-        t.status !== 'rejected' ? h('button', { class: 'small', title: 'Reject (not a term)', onclick: () => setStatus('rejected') }, '✕') : null,
-        h('button', { class: 'small', title: 'Where is it used?', onclick: () => usage(t) }, 'Usage'))));
+        t.status !== 'approved' ? h('button', { class: 'small', title: 'Approve', onclick: safeAction(() => setStatus('approved')) }, '✓') : null,
+        t.status !== 'rejected' ? h('button', { class: 'small', title: 'Reject (not a term)', onclick: safeAction(() => setStatus('rejected')) }, '✕') : null,
+        h('button', { class: 'small', title: 'Where is it used?', onclick: safeAction(() => usage(t)) }, 'Usage'))));
   }
 
   async function usage(t) {
@@ -119,7 +119,7 @@ export async function glossaryPage(params = {}) {
     if (!selected.size) return toast('Select terms first.');
     await api(`/p/${state.slug}/glossary/bulk`, { method: 'POST', body: { ids: [...selected], action } });
     selected.clear();
-    load().catch(fail);
+    await load();
   }
 
   async function bootstrap(e) {
@@ -129,7 +129,7 @@ export async function glossaryPage(params = {}) {
       const res = await runJob(r.job, status);
       toast(`${fmt(res.added)} new candidates (${fmt(res.candidates)} found).`, 'ok');
       g.status = 'candidate';
-      load();
+      await load();
     } catch (err) { fail(err); } finally {
       e.target.disabled = false;
       status.textContent = '';
@@ -158,7 +158,7 @@ export async function glossaryPage(params = {}) {
               body: { term: term.value, translation: tr.value, type: ty.value, gender: ge.value, note: note.value, sense: sense.value, keep_original: keep.checked },
             });
             close();
-            load();
+            await load();
             toast('Term added.', 'ok');
           } catch (e) { fail(e); }
         },
@@ -173,12 +173,12 @@ export async function glossaryPage(params = {}) {
       h('button', { onclick: bootstrap }, 'Find candidates in the source'),
       h('button', { onclick: addTerm }, 'Add term'),
       h('button', {
-        onclick: async () => {
+        onclick: safeAction(async () => {
           if (!confirm('Approve every proposed term?')) return;
           const r = await api(`/p/${state.slug}/glossary/bulk`, { method: 'POST', body: { action: 'approve_all_proposed' } });
           toast(`${r.count} approved.`, 'ok');
-          load();
-        },
+          await load();
+        }),
       }, 'Approve all proposed')),
     h('div', { class: 'card small muted', style: { marginBottom: '14px' } },
       'Flow: “Find candidates” scans the source for tooltip terms and recurring names → on Agents & tasks run a ',
@@ -193,20 +193,20 @@ export async function glossaryPage(params = {}) {
         q, typeSel, sortSel,
         h('span', { class: 'spacer' }),
         h('span', { class: 'small muted' }, 'Selected:'),
-        h('button', { class: 'small', onclick: () => bulk('approved') }, 'Approve'),
-        h('button', { class: 'small', onclick: () => bulk('rejected') }, 'Reject'),
-        h('button', { class: 'small', onclick: () => bulk('candidate') }, 'Back to candidates'),
-        h('button', { class: 'small danger', onclick: () => confirm('Delete the selected terms?') && bulk('delete') }, 'Delete')),
+        h('button', { class: 'small', onclick: safeAction(() => bulk('approved')) }, 'Approve'),
+        h('button', { class: 'small', onclick: safeAction(() => bulk('rejected')) }, 'Reject'),
+        h('button', { class: 'small', onclick: safeAction(() => bulk('candidate')) }, 'Back to candidates'),
+        h('button', { class: 'small danger', onclick: safeAction(() => (confirm('Delete the selected terms?') ? bulk('delete') : undefined)) }, 'Delete')),
       info,
       h('div', { style: { overflowX: 'auto' } },
         h('table', {},
           h('thead', {}, h('tr', {},
             h('th', {}, h('input', {
               type: 'checkbox',
-              onchange: (e) => {
+              onchange: safeAction((e) => {
                 rowsCache.forEach((r) => (e.target.checked ? selected.add(r.id) : selected.delete(r.id)));
-                load();
-              },
+                return load();
+              }),
             })),
             h('th', {}, 'Term'), h('th', {}, 'Translation'), h('th', {}, 'Type'), h('th', {}, 'Gender'),
             h('th', { class: 'num' }, 'Used'), h('th', {}, 'Status'),

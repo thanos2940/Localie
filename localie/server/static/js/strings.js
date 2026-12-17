@@ -1,8 +1,8 @@
 import {
-  api, fail, field, fill, fmt, h, head, main, pill, rich, select, state, toast,
+  api, fail, field, fill, fmt, h, head, isAbortError, main, pill, rich, safeAction, select, state, toast,
 } from './core.js';
 
-export async function strings(params = {}) {
+export async function strings(params = {}, { signal: routeSignal } = {}) {
   const i = state.info;
   const f = {
     q: params.q || '',
@@ -32,7 +32,23 @@ export async function strings(params = {}) {
   const editor = h('div', { class: 'card editor' }, h('div', { class: 'empty' }, 'Select a string to edit it.'));
   const pager = h('div', { class: 'pager' });
 
+  let loadSeq = 0;
+  let loadAbort = null;
+  let openSeq = 0;
+  let openAbort = null;
+  if (routeSignal) {
+    routeSignal.addEventListener('abort', () => {
+      loadAbort?.abort();
+      openAbort?.abort();
+    }, { once: true });
+  }
+
   async function load() {
+    const seq = ++loadSeq;
+    if (loadAbort) loadAbort.abort();
+    const controller = new AbortController();
+    loadAbort = controller;
+
     Object.assign(f, {
       q: q.value,
       field: fieldSel.value,
@@ -45,13 +61,21 @@ export async function strings(params = {}) {
       q: f.q, field: f.field, status: f.status, kind: f.kind,
       flagged: f.flagged, code: f.code, sort: f.sort, offset: f.offset, limit: f.limit,
     });
-    const r = await api(`/p/${state.slug}/units?${qs}`);
+    let r;
+    try {
+      r = await api(`/p/${state.slug}/units?${qs}`, { signal: controller.signal });
+    } catch (e) {
+      if (isAbortError(e)) return;
+      throw e;
+    }
+    if (seq !== loadSeq || controller.signal.aborted || routeSignal?.aborted) return;
+
     rows = r.rows;
     total = r.total;
     info.textContent = `${fmt(total)} strings${f.code ? ` · issue: ${f.code}` : ''}`;
     tbody.replaceChildren(...rows.map((u) => h('tr', {
       class: `clickable${selected === u.id ? ' selected' : ''}`,
-      onclick: () => open(u.id),
+      onclick: safeAction(() => open(u.id)),
     },
     h('td', {}, h('div', { class: 'cell-text' }, rich(u.source))),
     h('td', {}, u.target
@@ -70,14 +94,26 @@ export async function strings(params = {}) {
     const pages = Math.max(1, Math.ceil(total / f.limit));
     pager.replaceChildren(
       h('span', { class: 'muted small' }, `Page ${page} of ${fmt(pages)}`),
-      h('button', { disabled: f.offset === 0, onclick: () => { f.offset = Math.max(0, f.offset - f.limit); load().catch(fail); } }, '‹ Prev'),
-      h('button', { disabled: f.offset + f.limit >= total, onclick: () => { f.offset += f.limit; load().catch(fail); } }, 'Next ›'));
+      h('button', { disabled: f.offset === 0, onclick: safeAction(() => { f.offset = Math.max(0, f.offset - f.limit); return load(); }) }, '‹ Prev'),
+      h('button', { disabled: f.offset + f.limit >= total, onclick: safeAction(() => { f.offset += f.limit; return load(); }) }, 'Next ›'));
   }
 
   async function open(id) {
+    const seq = ++openSeq;
     selected = id;
     [...tbody.children].forEach((tr, idx) => tr.classList.toggle('selected', rows[idx]?.id === id));
-    const u = await api(`/p/${state.slug}/units/${id}`);
+    if (openAbort) openAbort.abort();
+    const controller = new AbortController();
+    openAbort = controller;
+
+    let u;
+    try {
+      u = await api(`/p/${state.slug}/units/${id}`, { signal: controller.signal });
+    } catch (e) {
+      if (isAbortError(e)) return;
+      throw e;
+    }
+    if (seq !== openSeq || selected !== id || controller.signal.aborted || routeSignal?.aborted) return;
     renderEditor(u);
   }
 
@@ -142,7 +178,7 @@ export async function strings(params = {}) {
       try {
         await api(`/p/${state.slug}/units/${u.id}`, { method: 'PUT', body: { action } });
         await load();
-        open(u.id);
+        await open(u.id);
       } catch (e) { fail(e); }
     }
 
@@ -224,7 +260,7 @@ export async function strings(params = {}) {
     ta.focus();
   }
 
-  const go = () => { f.offset = 0; f.code = ''; load().catch(fail); };
+  const go = safeAction(() => { f.offset = 0; f.code = ''; return load(); });
   q.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
   [fieldSel, statusSel, kindSel, flagged, byRisk].forEach((el) => el.addEventListener('change', go));
 

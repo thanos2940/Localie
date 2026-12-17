@@ -10,6 +10,7 @@ export const state = {
   timers: [],
   sseAbort: null,
   sseConnected: false,
+  sessionExpired: false,
   onStateChange: null,
 };
 
@@ -43,7 +44,9 @@ export function fill(el, ...kids) {
 
 export const API_TOKEN = document.querySelector('meta[name="localie-token"]')?.content || '';
 
-export async function api(path, { method = 'GET', body } = {}) {
+export const isAbortError = (e) => e?.name === 'AbortError';
+
+export async function api(path, { method = 'GET', body, signal } = {}) {
   const res = await fetch('/api' + path, {
     method,
     headers: {
@@ -51,10 +54,18 @@ export async function api(path, { method = 'GET', body } = {}) {
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
   let data = null;
   try { data = await res.json(); } catch { /* empty */ }
-  if (!res.ok) throw new Error((data && (data.error || data.detail)) || res.statusText);
+  if (res.status === 403) {
+    handleSessionExpired();
+  }
+  if (!res.ok) {
+    const err = new Error((data && (data.error || data.detail)) || res.statusText);
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 
@@ -64,7 +75,57 @@ export function toast(msg, kind = '') {
   setTimeout(() => t.remove(), kind === 'error' ? 9000 : 4500);
 }
 
-export const fail = (e) => toast(e?.message || String(e), 'error');
+export const fail = (e) => {
+  if (isAbortError(e)) return;
+  toast(e?.message || String(e), 'error');
+};
+
+export function safeAction(fn) {
+  return (...args) => {
+    try {
+      const res = fn(...args);
+      if (res && typeof res.then === 'function') {
+        return res.catch((e) => {
+          if (!isAbortError(e)) fail(e);
+        });
+      }
+      return res;
+    } catch (e) {
+      if (!isAbortError(e)) fail(e);
+    }
+  };
+}
+
+export function renderSessionExpiredBanner() {
+  const host = $('#session-banner');
+  if (!host) return;
+  if (!state.sessionExpired) {
+    fill(host);
+    return;
+  }
+  fill(host, h('section', {
+    class: 'session-banner',
+    role: 'status',
+    'aria-live': 'polite',
+  },
+  h('div', { class: 'session-banner-text' },
+    h('strong', {}, 'Session expired after server restart'),
+    h('span', {}, 'Live updates are paused until you reload.')),
+  h('button', {
+    type: 'button',
+    class: 'session-banner-btn',
+    onclick: () => window.location.reload(),
+  }, 'Reload page')));
+}
+
+export function handleSessionExpired() {
+  if (state.sessionExpired) return;
+  state.sessionExpired = true;
+  disconnectEvents();
+  state.timers.forEach(clearInterval);
+  state.timers = [];
+  renderSessionExpiredBanner();
+}
 
 export async function runJob(jobId, statusEl) {
   let stop = null;
@@ -219,14 +280,19 @@ export function disconnectEvents() {
  */
 export function connectEvents(slug, onEvent, onFallbackPoll) {
   disconnectEvents();
+  if (state.sessionExpired) return () => {};
   const controller = new AbortController();
   state.sseAbort = controller;
   let fallbackTimer = null;
 
   const startFallback = () => {
-    if (controller.signal.aborted || fallbackTimer || !onFallbackPoll) return;
+    if (controller.signal.aborted || state.sessionExpired || fallbackTimer || !onFallbackPoll) return;
     fallbackTimer = setInterval(() => {
-      if (!controller.signal.aborted) onFallbackPoll();
+      if (controller.signal.aborted || state.sessionExpired) {
+        stopFallback();
+        return;
+      }
+      onFallbackPoll();
     }, 4500);
     state.timers.push(fallbackTimer);
   };
@@ -240,13 +306,18 @@ export function connectEvents(slug, onEvent, onFallbackPoll) {
 
   (async () => {
     let retryMs = 2000;
-    while (!controller.signal.aborted) {
+    while (!controller.signal.aborted && !state.sessionExpired) {
       try {
         const qs = slug ? `?slug=${encodeURIComponent(slug)}` : '';
         const res = await fetch(`/api/events${qs}`, {
           headers: { 'X-Localie-Token': API_TOKEN, Accept: 'text/event-stream' },
           signal: controller.signal,
         });
+        if (res.status === 403) {
+          stopFallback();
+          handleSessionExpired();
+          return;
+        }
         if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`);
         state.sseConnected = true;
         retryMs = 2000;
@@ -279,11 +350,11 @@ export function connectEvents(slug, onEvent, onFallbackPoll) {
         }
         state.sseConnected = false;
       } catch (err) {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || state.sessionExpired) return;
         state.sseConnected = false;
         startFallback();
       }
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || state.sessionExpired) return;
       await sleep(retryMs);
       retryMs = Math.min(15000, Math.round(retryMs * 1.5));
     }

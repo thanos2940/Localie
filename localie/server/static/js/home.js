@@ -2,8 +2,9 @@ import {
   api, bar, fail, field, fill, fmt, h, head, langName, main, openDeleteProjectModal, pathInput, runJob, select, state, toast,
 } from './core.js';
 
-export async function home(params = {}) {
-  let projects = await api('/projects');
+export async function home(params = {}, { signal } = {}) {
+  let projects = await api('/projects', { signal });
+  if (signal?.aborted) return;
   state.projects = projects;
 
   main.append(head('Projects', 'Context-aware game translation with AI agents, a shared glossary and human review.'));

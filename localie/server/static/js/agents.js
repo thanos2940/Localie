@@ -1,5 +1,5 @@
 import {
-  antigravityModelSelect, api, bar, every, fail, field, fill, fmt, h, head, main, modal, pill, select, state, toast,
+  antigravityModelSelect, api, bar, every, fail, field, fill, fmt, h, head, main, modal, pill, safeAction, select, state, toast,
 } from './core.js';
 
 function formatElapsed(since) {
@@ -200,7 +200,7 @@ export async function agentsPage() {
       try {
         await api(`/p/${slug}/runner/start`, { method: 'POST', body: config() });
         toast(info.running ? 'Changes apply from the next batch.' : 'Continuous translation started.', 'ok');
-        refresh();
+        await refresh();
       } catch (e) { fail(e); }
     },
   }, 'Start');
@@ -209,7 +209,7 @@ export async function agentsPage() {
     class: 'danger',
     title: 'Take no new batches; stop when the running ones are saved',
     onclick: async () => {
-      try { await api(`/p/${slug}/runner/stop`, { method: 'POST' }); refresh(); } catch (e) { fail(e); }
+      try { await api(`/p/${slug}/runner/stop`, { method: 'POST' }); await refresh(); } catch (e) { fail(e); }
     },
   }, 'Stop');
 
@@ -218,13 +218,13 @@ export async function agentsPage() {
     title: 'Also cut off requests that are running (their finished lines are kept)',
     onclick: async () => {
       if (!confirm('Stop now? Requests that are still running are cut off and their tokens are lost.')) return;
-      try { await api(`/p/${slug}/runner/stop-now`, { method: 'POST' }); refresh(); } catch (e) { fail(e); }
+      try { await api(`/p/${slug}/runner/stop-now`, { method: 'POST' }); await refresh(); } catch (e) { fail(e); }
     },
   }, 'Stop now');
 
   const nowBtn = h('button', {
     onclick: async () => {
-      try { await api(`/p/${slug}/runner/resume-now`, { method: 'POST' }); refresh(); } catch (e) { fail(e); }
+      try { await api(`/p/${slug}/runner/resume-now`, { method: 'POST' }); await refresh(); } catch (e) { fail(e); }
     },
   }, 'Try again now');
 
@@ -293,7 +293,7 @@ export async function agentsPage() {
         h('div', { class: 'small' },
           'Task: ',
           l.task
-            ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); openTask(l.task); } }, l.task)
+            ? h('a', { href: '#', onclick: safeAction((e) => { e.preventDefault(); return openTask(l.task); }) }, l.task)
             : h('span', { class: 'muted' }, '—')));
     })));
   }
@@ -376,7 +376,7 @@ export async function agentsPage() {
         ? (p?.done !== null && p?.done !== undefined ? `${p.done}/${p.total}` : `${p?.changed ?? 0} changed`)
         : (x.report ? `${x.report.saved} saved` : '');
       return h('tr', {},
-        h('td', {}, h('a', { href: '#', onclick: (e) => { e.preventDefault(); openTask(x.id); } }, x.id)),
+        h('td', {}, h('a', { href: '#', onclick: safeAction((e) => { e.preventDefault(); return openTask(x.id); }) }, x.id)),
         h('td', {}, x.kind),
         h('td', { class: 'small' }, (x.agent || '—').replace('runner:', '')),
         h('td', {}, pill(x.status)),
@@ -395,7 +395,7 @@ export async function agentsPage() {
       if (action === 'release') toast(`Released ${id}.`, 'ok');
       else if (r.ok) toast(`Submitted ${id}: ${r.saved} saved, ${r.released} returned.`, 'ok');
       else showReport(id, r);
-      refreshTasks();
+      await refreshTasks();
     } catch (e) { fail(e); }
   }
 
@@ -448,8 +448,8 @@ export async function agentsPage() {
     try {
       const x = await api(`/p/${slug}/tasks`, { method: 'POST', body: { kind: manualKind.value } });
       toast(`Claimed ${x.id} (${x.unit_count} items).`, 'ok');
-      refreshTasks();
-      openTask(x.id);
+      await refreshTasks();
+      await openTask(x.id);
     } catch (e) { fail(e); }
   }
 
@@ -491,7 +491,7 @@ export async function agentsPage() {
           h('div', { class: 'row' },
             manualKind,
             h('button', { onclick: manualTask, title: 'Claim a batch without the runner — do it yourself or with a chat agent' }, 'Claim manually'),
-            h('button', { class: 'small', onclick: refreshTasks }, 'Refresh'))),
+            h('button', { class: 'small', onclick: safeAction(refreshTasks) }, 'Refresh'))),
         h('table', {},
           h('thead', {}, h('tr', {}, h('th', {}, 'Task'), h('th', {}, 'Type'), h('th', {}, 'Agent'), h('th', {}, 'Status'), h('th', {}, 'Progress'), h('th', {}, 'Created'), h('th', {}, ''))),
           tasksBody)),

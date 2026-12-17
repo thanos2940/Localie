@@ -340,6 +340,13 @@ def pick_file(body: dict = Body(default={})):
                 "r = t.Tk(); r.withdraw(); r.attributes('-topmost', 1)\n"
                 "sys.stdout.write(f.askdirectory(title='Choose a folder') or '')\n")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600)
+    if out.returncode != 0:
+        stderr_lines = [line.strip() for line in (out.stderr or "").splitlines() if line.strip()]
+        reason = stderr_lines[-1] if stderr_lines else f"exit code {out.returncode}"
+        raise HTTPException(
+            500,
+            f"Could not open the file picker ({reason}). Type or paste the path directly instead.",
+        )
     return {"path": str(Path(out.stdout.strip())) if out.stdout.strip() else ""}
 
 
