@@ -108,3 +108,94 @@ def test_a_rejected_api_key_pauses_that_model_only(project):
     assert r.status != "error" and not r.stop_event.is_set()
     assert API in r.pauses and "fake-1" not in r.pauses
     assert any("cannot be used" in e["text"] for e in r.log_lines)
+
+
+def test_cli_only_filters_api_primary_models_and_keeps_cli_fallbacks(project):
+    project.update_settings({"cli_only": True, "antigravity_fallbacks": "", "api_fallbacks": API})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+
+    # api: in config.model with and without CLI fallback (including whitespace)
+    r.config.update(engine="antigravity", model=f"  {API}  ", review_model="", fallback_models=["fake-2", API])
+    assert r._models("translate") == ["fake-2"]
+    r.config.update(fallback_models=[API])
+    assert r._models("translate") == []
+
+    # api: in config.review_model with and without CLI fallback
+    r.config.update(model="fake-1", review_model=API, fallback_models=["fake-2"])
+    assert r._models("translate") == ["fake-1", "fake-2"]
+    assert r._models("review") == ["fake-2"]
+    r.config.update(fallback_models=[])
+    assert r._models("review") == []
+
+    # api: in <engine>_model setting with and without CLI fallback
+    project.update_settings({"antigravity_model": API, "antigravity_fallbacks": "fake-3, " + API})
+    r._settings_cache = None
+    r.config.update(model="", review_model="", fallback_models=[])
+    assert r._models("translate") == ["fake-3"]
+    project.update_settings({"antigravity_fallbacks": ""})
+    r._settings_cache = None
+    assert r._models("translate") == []
+
+    # Empty string main model is preserved as the CLI engine default
+    project.update_settings({"antigravity_model": ""})
+    r._settings_cache = None
+    assert r._models("translate") == [""]
+
+    # When cli_only is False, api: primary model is kept
+    project.update_settings({"cli_only": False, "antigravity_model": API})
+    r._settings_cache = None
+    assert r._models("translate") == [API]
+
+
+def test_cli_only_start_errors_when_no_usable_models_remain(project, api):
+    project.update_settings({"cli_only": True, "antigravity_model": "", "antigravity_fallbacks": "", "api_fallbacks": API})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    info = r.start({"engine": "antigravity", "model": API, "fallback_models": [], "phases": ["translate"]})
+    assert info["status"] == "error"
+    assert info["enabled"] is False
+    assert info["running"] is False
+    assert "CLI only" in info["message"]
+    assert api == []
+    assert not any("Started:" in e["text"] for e in r.log_lines)
+    assert any(e["level"] == "error" and "CLI only" in e["text"] for e in r.log_lines)
+
+
+def test_cli_only_mid_run_finishes_lane_with_error_instead_of_pausing(project, api):
+    project.update_settings({"cli_only": True, "antigravity_fallbacks": "", "api_fallbacks": ""})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=API, fallback_models=[], phases=["translate"],
+                    auto_guides=False, auto_fonts=False)
+    r.status = "running"
+    r.enabled = True
+    r.stop_event.clear()
+    r.draining.clear()
+    r._lane(0)
+    assert r.status == "error"
+    assert r.enabled is False
+    assert "CLI only" in r.message
+    assert api == []
+
+
+def test_cli_only_primary_api_model_uses_cli_fallback_without_calling_api(project, api):
+    project.update_settings({"cli_only": True, "antigravity_fallbacks": "", "api_fallbacks": API})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.start({"engine": "antigravity", "model": API, "fallback_models": ["fake-1"],
+             "phases": ["translate"], "unit_kind": "rules", "max_batches": 1})
+    wait_done(r)
+    assert api == []
+    rows = project.conn.execute("SELECT status FROM units WHERE kind='rules'").fetchall()
+    assert rows and any(x["status"] == "translated" for x in rows)
+    assert project.conn.execute("SELECT count(*) FROM usage WHERE engine='api'").fetchone()[0] == 0
+
+
+def test_call_guard_blocks_api_when_cli_only_enabled(project, api):
+    project.update_settings({"cli_only": True})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    reply = r._call(0, "antigravity", FAKE, API, "prompt", project.folder)
+    assert reply.failure == "error"
+    assert "CLI only" in reply.message
+    assert api == []
+    assert r.session["calls"] == 0
+    assert project.conn.execute("SELECT count(*) FROM usage WHERE engine='api'").fetchone()[0] == 0
+    assert any(e["level"] == "warn" and API in e["text"] for e in r.log_lines)
+
