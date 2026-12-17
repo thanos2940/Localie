@@ -1,5 +1,5 @@
 import {
-  antigravityModelSelect, api, bar, every, fail, field, fill, fmt, h, head, main, modal, pill, select, state, toast,
+  antigravityModelSelect, api, bar, confirmDialog, every, fail, field, fill, fmt, h, head, main, modal, pill, select, state, toast,
 } from './core.js';
 
 function formatElapsed(since) {
@@ -217,7 +217,12 @@ export async function agentsPage() {
     class: 'danger small',
     title: 'Also cut off requests that are running (their finished lines are kept)',
     onclick: async () => {
-      if (!confirm('Stop now? Requests that are still running are cut off and their tokens are lost.')) return;
+      if (!(await confirmDialog({
+        title: 'Stop agents now?',
+        message: 'Requests that are still running will be cut off and their tokens will be lost. Finished lines are kept.',
+        confirmLabel: 'Stop now',
+        danger: true,
+      }))) return;
       try { await api(`/p/${slug}/runner/stop-now`, { method: 'POST' }); refresh(); } catch (e) { fail(e); }
     },
   }, 'Stop now');
@@ -385,7 +390,17 @@ export async function agentsPage() {
         h('td', {}, x.status === 'open' ? h('div', { class: 'row', style: { flexWrap: 'nowrap' } },
           h('button', { class: 'small', onclick: () => taskAction(x.id, 'check') }, 'Check'),
           h('button', { class: 'small', onclick: () => taskAction(x.id, 'submit') }, 'Submit'),
-          h('button', { class: 'small danger', onclick: () => confirm('Release this task? Its strings go back to the queue (edits in the work file are not saved).') && taskAction(x.id, 'release') }, 'Release')) : null));
+          h('button', {
+            class: 'small danger',
+            onclick: async () => {
+              if (await confirmDialog({
+                title: `Release task ${x.id}?`,
+                message: 'Its strings go back to the queue and unsaved edits in the work file are not saved.',
+                confirmLabel: 'Release task',
+                danger: true,
+              })) taskAction(x.id, 'release');
+            },
+          }, 'Release')) : null));
     }) : [h('tr', {}, h('td', { colspan: 7, class: 'muted' }, 'No tasks yet.'))]));
   }
 

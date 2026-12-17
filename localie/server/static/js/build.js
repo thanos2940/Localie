@@ -1,5 +1,5 @@
 import {
-  INSTALL_LABEL, api, fail, field, fill, fmt, h, head, main, mb, pathInput, runJob, select, state, toast,
+  INSTALL_LABEL, api, confirmDialog, fail, field, fill, fmt, h, head, main, mb, pathInput, runJob, select, state, toast,
 } from './core.js';
 
 export async function buildPage() {
@@ -95,12 +95,21 @@ export async function buildPage() {
         }, needOriginal ? 'Back up the original' : 'Use the backup as the source') : null,
         bak.exists ? h('button', {
           class: 'danger',
-          onclick: (e) => confirm('Put the original back into the game? (Your translation stays in Localie; export again any time.)') && runAction(e.target, async () => {
-            const r = await api(`/p/${slug}/game/restore`, { method: 'POST' });
-            toast(`Restored ${r.restored}.`, 'ok');
-            g = await api(`/p/${slug}/game`);
-            render();
-          }),
+          onclick: async (e) => {
+            const btn = e.currentTarget;
+            if (!(await confirmDialog({
+              title: 'Put the original back?',
+              message: 'Put the original back into the game? Your translation stays in Localie and you can export again any time.',
+              confirmLabel: 'Put original back',
+              danger: true,
+            }))) return;
+            runAction(btn, async () => {
+              const r = await api(`/p/${slug}/game/restore`, { method: 'POST' });
+              toast(`Restored ${r.restored}.`, 'ok');
+              g = await api(`/p/${slug}/game`);
+              render();
+            });
+          },
         }, 'Put the original back') : null),
       h('p', { class: 'small muted', style: { marginTop: '8px' } }, `Project source: ${g.project_source || '—'}. After a game patch, the next export notices the new original, refreshes the backup and re-imports the text (translations of unchanged lines are kept).`));
 
@@ -256,11 +265,20 @@ function genericGamePage(g, body) {
         }, 'Export to the game now'),
         h('button', {
           class: 'danger',
-          onclick: (e) => confirm('Put the original files back into the game? (Your translation stays in Localie.)') && runAction(e.target, async () => {
-            const r = await api(`/p/${slug}/game/restore`, { method: 'POST' });
-            toast(`Restored ${r.restored.length} file(s).${r.kept.length ? ` Kept ${r.kept.length} that Localie did not write.` : ''}`, 'ok');
-            await reload();
-          }),
+          onclick: async (e) => {
+            const btn = e.currentTarget;
+            if (!(await confirmDialog({
+              title: 'Put the originals back?',
+              message: 'Put the original files back into the game? Your translation stays in Localie.',
+              confirmLabel: 'Put originals back',
+              danger: true,
+            }))) return;
+            runAction(btn, async () => {
+              const r = await api(`/p/${slug}/game/restore`, { method: 'POST' });
+              toast(`Restored ${r.restored.length} file(s).${r.kept.length ? ` Kept ${r.kept.length} that Localie did not write.` : ''}`, 'ok');
+              await reload();
+            });
+          },
         }, 'Put the originals back'),
         exportStatus),
       last?.problems?.length ? h('div', { class: 'stack', style: { marginTop: '8px' } }, last.problems.map((p) => h('div', { class: 'issue warning' }, p))) : null,
