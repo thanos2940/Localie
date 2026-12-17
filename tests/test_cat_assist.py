@@ -38,6 +38,7 @@ def _call(method: str, path: str, query: str = "", headers: dict | None = None, 
     async def receive():
         nonlocal done
         if done:
+            await asyncio.Event().wait()
             return {"type": "http.disconnect"}
         done = True
         return {"type": "http.request", "body": body, "more_body": False}
