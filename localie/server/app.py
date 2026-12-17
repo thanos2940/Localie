@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from .. import __version__, adapters
 from ..adapters.bg3 import lslib
 from ..core import build as builder
-from ..core import context, db, gamefiles, glossary, langs, markup, qa, retention, sections, tasks
+from ..core import context, db, estimate, gamefiles, glossary, langs, markup, qa, retention, sections, tasks
 from ..core.project import (
     DEFAULT_SETTINGS,
     LEGACY_ANTIGRAVITY_MODELS,
@@ -381,7 +381,20 @@ def project_info(slug: str):
 @app.put("/api/p/{slug}/settings")
 def save_settings(slug: str, body: dict = Body(...)):
     with opened(slug) as p:
-        return p.update_settings(body)
+        try:
+            updated = p.update_settings(body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    r = runner._RUNNERS.get(slug)
+    if r is not None:
+        r.refresh_budget()
+    return updated
+
+
+@app.get("/api/p/{slug}/estimate")
+def project_estimate(slug: str, api_fallbacks: str | None = None):
+    with opened(slug) as p:
+        return estimate.estimate_project(p, models=api_fallbacks)
 
 
 @app.post("/api/p/{slug}/migrate-model")
@@ -890,7 +903,8 @@ def runner_info(slug: str, since: int = 0, quota: bool = False):
         rate = use["lines_per_hour"]
         lanes = max(1, int(r.config.get("lanes") or 1))
         left = s["unique_left"]
-        info.update(usage=use, unique_left=left, stuck=s["stuck"],
+        info.update(usage=use, budget=use["budget"], estimate=estimate.estimate_project(p),
+                    unique_left=left, stuck=s["stuck"],
                     eta_hours=round(left / (rate * lanes), 1) if rate else None,
                     default_models={e: p.settings.get(f"{e}_model", "") for e in runner.ENGINES})
     return info

@@ -5,6 +5,7 @@ import difflib
 import gc
 import hashlib
 import json
+import math
 import re
 import shutil
 import sqlite3
@@ -47,6 +48,9 @@ DEFAULT_SETTINGS = {
     "api_fallbacks": "",         # api:<provider>:<model>, comma-separated: used when the CLI models are out of
                                  # quota or their safety filter refuses lines (keys: environment or localie.json)
     "cli_only": False,           # never use an API model, even if one is listed
+    "budget_tokens_day": 0,      # max API tokens per day (0 = no limit)
+    "budget_tokens_project": 0,  # max API tokens for the whole project (0 = no limit)
+    "budget_cost_project": 0.0,  # max API USD spend for the whole project (0 = no limit)
     "claude_fallbacks": "",
     "gemini_fallbacks": "",
     "gemini_model": "",
@@ -161,7 +165,17 @@ class Project:
             if isinstance(default, bool):
                 v = v if isinstance(v, bool) else str(v).lower() in ("1", "true", "yes", "on")
             elif isinstance(default, int):
+                if isinstance(v, bool):
+                    raise ValueError(f"{k} must be a non-negative integer")
                 v = int(v)
+                if v < 0:
+                    raise ValueError(f"{k} must be non-negative")
+            elif isinstance(default, float):
+                if isinstance(v, bool):
+                    raise ValueError(f"{k} must be a non-negative number")
+                v = float(v)
+                if not math.isfinite(v) or v < 0:
+                    raise ValueError(f"{k} must be a non-negative number")
             else:
                 v = str(v)
             self.settings[k] = v

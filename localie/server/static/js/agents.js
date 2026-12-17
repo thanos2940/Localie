@@ -172,6 +172,7 @@ export async function agentsPage() {
   renderPhasePills();
 
   const statusEl = h('div', { class: 'stack' });
+  const budgetEl = h('div', { style: { marginTop: '8px' } });
   const quotaEl = h('div', { style: { marginTop: '8px' } });
   const lanesEl = h('div');
   const statsEl = h('div', { class: 'grid g4' });
@@ -233,6 +234,13 @@ export async function agentsPage() {
     h('div', { class: 'value' }, value),
     h('div', { class: 'sub' }, sub));
   const tok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(Math.round(n || 0)));
+  const usd = (n) => {
+    if (n === null || n === undefined) return 'unknown';
+    const v = Number(n);
+    if (!Number.isFinite(v)) return 'unknown';
+    if (v > 0 && v < 0.01) return `$${v.toFixed(4)}`;
+    return `$${v.toFixed(2)}`;
+  };
 
   function renderQuota() {
     if (!info.quota || !info.quota.length) {
@@ -329,24 +337,67 @@ export async function agentsPage() {
 
       const u = info.usage;
       const ses = info.session;
+      const b = u.budget || info.budget || null;
+      const apiSpend = u.api || b?.spend || { today_tokens: 0, today_cost: 0, project_tokens: 0, project_cost: 0 };
+      const lim = b?.limits || { tokens_day: 0, tokens_project: 0, cost_project: 0 };
+      const hasBudget = (lim.tokens_day > 0) || (lim.tokens_project > 0) || (lim.cost_project > 0);
+
+      if (b?.blocked) {
+        const suffix = b.scope === 'day'
+          ? 'API models are paused until local midnight; CLI models continue when available.'
+          : 'API models are paused until you raise the cap in Settings.';
+        fill(budgetEl, h('div', { class: 'issue warning' },
+          h('b', {}, `${b.reason}. `),
+          `${suffix} `,
+          h('a', { href: `#/p/${slug}/settings` }, 'Adjust budgets')));
+      } else {
+        fill(budgetEl);
+      }
+
       fill(statsEl,
         tile('This session', `${fmt(ses.saved)} saved`, `${ses.batches} batches · ${ses.calls} model calls · ${ses.quota_hits} quota stops`),
         tile('Tokens per string', u.per_line_in ? `${tok(u.per_line_in)} in` : '—', u.per_line_out ? `${tok(u.per_line_out)} out (last 7 days)` : 'no data yet'),
         tile('Speed', u.lines_per_hour ? `${fmt(Math.round(u.lines_per_hour))}/h` : '—', 'strings per hour per lane'),
         tile('Left', fmt(info.unique_left), info.eta_hours ? `≈ ${info.eta_hours} h of model time at this speed` : 'unique texts to translate'));
 
+      const capParts = [];
+      if (lim.tokens_day > 0) capParts.push(`Daily cap: ${tok(apiSpend.today_tokens)} / ${tok(lim.tokens_day)} tok`);
+      if (lim.tokens_project > 0) capParts.push(`Project cap: ${tok(apiSpend.project_tokens)} / ${tok(lim.tokens_project)} tok`);
+      if (lim.cost_project > 0) capParts.push(`Project cost cap: ${usd(apiSpend.project_cost)} / ${usd(lim.cost_project)}`);
+
+      const spendBanner = (apiSpend.project_tokens > 0 || apiSpend.project_cost > 0 || hasBudget)
+        ? h('div', { class: 'card', style: { padding: '9px 12px', marginBottom: '10px', background: 'var(--panel-2)' } },
+            h('div', { class: 'row between', style: { gap: '8px' } },
+              h('div', { class: 'small' },
+                h('b', {}, 'API spend: '),
+                `Today ${usd(apiSpend.today_cost)} (${tok(apiSpend.today_tokens)} tok) · `,
+                `Project ${usd(apiSpend.project_cost)} (${tok(apiSpend.project_tokens)} tok)`),
+              hasBudget
+                ? h('span', { class: `pill ${b?.blocked ? 'error' : 'approved'}` }, b?.blocked ? 'Budget reached' : 'Within budget')
+                : null),
+            capParts.length
+              ? h('div', { class: 'small muted', style: { marginTop: '4px' } },
+                  capParts.join(' · '),
+                  u.prices_updated ? ` · prices ${u.prices_updated}` : '')
+              : null)
+        : null;
+
       fill(usageEl,
+        spendBanner,
         u.today.length
-          ? h('table', {},
-              h('thead', {}, h('tr', {}, h('th', {}, 'Today'), h('th', { class: 'num' }, 'Calls'), h('th', { class: 'num' }, 'Tokens in'),
-                h('th', { class: 'num' }, 'Tokens out'), h('th', { class: 'num' }, 'Saved'), h('th', { class: 'num' }, 'Quota stops'))),
-              h('tbody', {}, u.today.map((r) => h('tr', {},
-                h('td', {}, `${r.engine} · ${r.model}`),
-                h('td', { class: 'num' }, fmt(r.calls)),
-                h('td', { class: 'num' }, tok(r.tokens_in)),
-                h('td', { class: 'num' }, tok(r.tokens_out)),
-                h('td', { class: 'num' }, fmt(r.saved)),
-                h('td', { class: 'num' }, fmt(r.quota_hits))))))
+          ? h('div', { style: { overflowX: 'auto' } },
+              h('table', { class: 'small' },
+                h('thead', {}, h('tr', {}, h('th', {}, 'Today'), h('th', { class: 'num' }, 'Calls'), h('th', { class: 'num' }, 'In'),
+                  h('th', { class: 'num' }, 'Out'), h('th', { class: 'num' }, 'Cost'), h('th', { class: 'num' }, 'Saved'), h('th', { class: 'num' }, 'Quota'))),
+                h('tbody', {}, u.today.map((r) => h('tr', {},
+                  h('td', { style: { wordBreak: 'break-word' } }, r.engine === 'api' ? r.model : `${r.engine} · ${r.model}`),
+                  h('td', { class: 'num' }, fmt(r.calls)),
+                  h('td', { class: 'num', title: r.cached_in > 0 ? `${fmt(r.tokens_in)} uncached + ${fmt(r.cached_in)} cached` : '' },
+                    r.cached_in > 0 ? `${tok(r.tokens_in)} (+${tok(r.cached_in)})` : tok(r.tokens_in)),
+                  h('td', { class: 'num' }, tok(r.tokens_out)),
+                  h('td', { class: 'num' }, r.engine === 'api' ? (r.cost_unknown ? 'unknown' : usd(r.cost_usd)) : '—'),
+                  h('td', { class: 'num' }, fmt(r.saved)),
+                  h('td', { class: 'num' }, fmt(r.quota_hits)))))))
           : h('div', { class: 'muted small' }, 'No model calls today.'),
         info.stuck ? h('div', { class: 'issue warning', style: { marginTop: '10px' } }, `${fmt(info.stuck)} strings failed 3 times and are left for you. `,
           h('a', { href: `#/p/${slug}/strings?status=stuck` }, 'Open them')) : null);
@@ -460,7 +511,7 @@ export async function agentsPage() {
       h('div', { class: 'row between' },
         h('h2', { style: { margin: 0 } }, 'Continuous translation'),
         h('div', { class: 'row' }, nowBtn, stopNowBtn, stopBtn, startBtn)),
-      h('div', { style: { margin: '10px 0' } }, statusEl, quotaEl),
+      h('div', { style: { margin: '10px 0' } }, statusEl, budgetEl, quotaEl),
       h('div', { class: 'grid g2' },
         field('Engine', engine),
         field('Model', modelHost, 'Empty = default from Settings.')),

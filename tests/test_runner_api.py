@@ -108,3 +108,99 @@ def test_a_rejected_api_key_pauses_that_model_only(project):
     assert r.status != "error" and not r.stop_event.is_set()
     assert API in r.pauses and "fake-1" not in r.pauses
     assert any("cannot be used" in e["text"] for e in r.log_lines)
+
+
+def test_daily_token_budget_blocks_api_in_pick_after_block_and_call_but_keeps_cli(project, monkeypatch, api):
+    from localie.core import db
+
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": API,
+        "budget_tokens_day": 500,
+    })
+    db.add_usage(project.conn, "api", API, calls=1, tokens_in=300, cached_in=100, tokens_out=150, cost_usd=0.01)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+
+    # CLI model is still picked normally
+    picked, wait = r._pick("translate")
+    assert picked == "fake-1" and wait == 0.0
+    assert API in r.pauses  # paused until local midnight
+    assert any("Daily API token budget reached" in e["text"] for e in r.log_lines)
+
+    # Even if CLI is paused, _pick will NOT return the API model
+    r._pause("fake-1", 300, "quota test")
+    picked2, wait2 = r._pick("translate")
+    assert picked2 is None and wait2 > 0
+
+    # _after_block must NOT route refused lines to API fallback when daily budget is reached
+    ch = {"items": [1, 2, 3], "model": "fake-1", "tries": 1}
+    nxt = r._after_block(ch, ["fake-1", API], 0, {1: "a", 2: "b", 3: "c"})
+    assert all(not runner_mod.api_engine.is_api(c["model"]) for c in nxt)
+
+    # _call refuses to invoke api_engine.call when budget is exceeded
+    rep = r._call(0, "antigravity", FAKE, API, "prompt", project.folder)
+    assert rep.failure == "budget"
+    assert api == []
+
+    # Raising the daily cap unpauses the API model immediately
+    project.update_settings({"budget_tokens_day": 5000})
+    r.refresh_budget()
+    assert API not in r.pauses
+    picked3, wait3 = r._pick("translate")
+    assert picked3 == API and wait3 == 0.0
+
+
+def test_project_token_budget_blocks_api_and_ignores_cli_usage(project, monkeypatch, api):
+    from localie.core import db
+
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": API,
+        "budget_tokens_project": 1000,
+    })
+    # Huge CLI usage must NOT trigger API budget caps
+    db.add_usage(project.conn, "antigravity", "fake-1", calls=10, tokens_in=500000, tokens_out=50000)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+    r._pause("fake-1", 300, "quota test")
+    assert r._pick("translate")[0] == API
+
+    # Now exceed API project token budget
+    db.add_usage(project.conn, "api", API, calls=2, tokens_in=700, tokens_out=400)
+    picked, wait = r._pick("translate")
+    assert picked is None and wait > 0  # waiting on CLI quota recovery, not calling API
+    assert any("Project API token budget reached" in e["text"] for e in r.log_lines)
+
+    # _after_block skips API fallback
+    ch = {"items": [1, 2], "model": "fake-1", "tries": 1}
+    nxt = r._after_block(ch, ["fake-1", API], 0, {1: "a", 2: "b"})
+    assert all(not runner_mod.api_engine.is_api(c["model"]) for c in nxt)
+
+
+def test_project_cost_budget_blocks_api_and_stops_cleanly_when_only_api(project, monkeypatch, api):
+    from localie.core import db
+
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": API,
+        "budget_cost_project": 0.50,
+    })
+    db.add_usage(project.conn, "api", API, calls=3, tokens_in=1000, tokens_out=500, cost_usd=0.55)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    # Only API model configured (no CLI model to recover): runner stops cleanly
+    r.start({"engine": "antigravity", "model": API, "phases": ["translate"], "unit_kind": "rules"})
+    wait_done(r)
+    assert r.status == "stopped"
+    assert "Project API cost budget reached" in r.message
+    assert api == []
+
+    # When a CLI model IS configured and available, it still runs normally even with API cost cap reached
+    r2 = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r2.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "unit_kind": "rules", "max_batches": 1})
+    wait_done(r2)
+    assert api == []
+    assert project.conn.execute("SELECT count(*) FROM units WHERE kind='rules' AND status='translated'").fetchone()[0] > 0

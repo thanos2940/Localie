@@ -45,7 +45,7 @@ version = { attr = "localie.__version__" }
 include = ["localie*"]
 
 [tool.setuptools.package-data]
-localie = ["defaults/*.md", "core/*.json", "server/static/*", "server/static/js/*"]
+localie = ["defaults/*.md", "core/*.json", "engines/*.json", "server/static/*", "server/static/js/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
