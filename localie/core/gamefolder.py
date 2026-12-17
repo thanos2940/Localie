@@ -142,27 +142,77 @@ def _unity_font_patches(font_map: dict, problems: list[str]) -> dict[str, list[d
         action = fentry.get("action") or "replace_font"
         try:
             if action == "tmp_multi_atlas":
-                by_file.setdefault(rel, []).append({
+                patch = {
                     "action": "tmp_multi_atlas",
                     "path_id": int(fentry["path_id"]),
-                })
+                }
+                if fentry.get("file_idx") is not None:
+                    patch["file_idx"] = int(fentry["file_idx"])
+                by_file.setdefault(rel, []).append(patch)
             elif action == "tmp_global_fallback":
-                by_file.setdefault(rel, []).append({
+                patch = {
                     "action": "tmp_global_fallback",
                     "settings_path_id": int(fentry["settings_path_id"]),
                     "fallback_path_id": int(fentry["fallback_path_id"]),
                     "font_path_id": int(fentry["font_path_id"]),
                     "data": fontfix.font_bytes(fentry["font_id"]),
-                })
+                }
+                for key in ("file_idx", "settings_file_idx", "fallback_file_idx", "font_file_idx"):
+                    if fentry.get(key) is not None:
+                        patch[key] = int(fentry[key])
+                by_file.setdefault(rel, []).append(patch)
             else:
-                by_file.setdefault(rel, []).append({
+                patch = {
                     "action": "replace_font",
                     "path_id": int(fentry["path_id"]),
                     "data": fontfix.font_bytes(fentry["font_id"]),
-                })
+                }
+                if fentry.get("file_idx") is not None:
+                    patch["file_idx"] = int(fentry["file_idx"])
+                by_file.setdefault(rel, []).append(patch)
         except (KeyError, TypeError, ValueError, OSError) as exc:
             problems.append(f"font {fentry.get('member') or rel}: {exc}")
     return by_file
+
+
+def _verify_unity_fonts(check, fpatches: list[dict], rel: str, tmp: Path) -> None:
+    """Confirm rebuilt Unity archive contains the expected patched Font blobs / TMP flags before os.replace."""
+    if not fpatches:
+        return
+    errors: list[str] = []
+    if hasattr(check, "verify_font_patches"):
+        errors = list(check.verify_font_patches(fpatches))
+    elif hasattr(check, "font_inventory"):
+        inv = check.font_inventory()
+        fonts = {(int(f.get("file_idx") or 0), int(f["path_id"])): f["data"] for f in inv.get("fonts") or []}
+        tmps = {(int(t.get("file_idx") or 0), int(t["path_id"])): t for t in inv.get("tmp_fonts") or []}
+        st = inv.get("tmp_settings")
+        for p in fpatches:
+            action = p.get("action")
+            if action == "replace_font":
+                key = (int(p.get("file_idx", 0)), int(p["path_id"]))
+                if fonts.get(key) != p["data"]:
+                    errors.append(f"Font {key[1]} bytes mismatch")
+            elif action == "tmp_multi_atlas":
+                key = (int(p.get("file_idx", 0)), int(p["path_id"]))
+                t = tmps.get(key)
+                if not t or not t.get("multi_atlas"):
+                    errors.append(f"TMP_FontAsset {key[1]} multi-atlas not enabled")
+            elif action == "tmp_global_fallback":
+                df = int(p.get("file_idx", 0))
+                fkey = (int(p.get("font_file_idx", df)), int(p["font_path_id"]))
+                fbkey = (int(p.get("fallback_file_idx", df)), int(p["fallback_path_id"]))
+                if fonts.get(fkey) != p["data"]:
+                    errors.append(f"Font {fkey[1]} bytes mismatch")
+                fb = tmps.get(fbkey)
+                if not fb or not fb.get("multi_atlas") or int(fb.get("pop_mode") or 0) != 1:
+                    errors.append(f"Fallback TMP_FontAsset {fbkey[1]} not dynamic multi-atlas")
+                fbs = (st or {}).get("fallbacks") or []
+                if not any(isinstance(x, dict) and x.get("m_PathID") == fbkey[1] for x in fbs):
+                    errors.append(f"TMP_Settings missing fallback {fbkey[1]}")
+    if errors:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"{rel}: the rebuilt font archive did not verify ({'; '.join(errors)}); the game was not touched")
 
 
 def _write_pak_atomic(out: Path, pak_files: dict[str, bytes], mount: str, version: int) -> None:
@@ -331,6 +381,8 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                         if check.read(r["member"]) != new[r["id"]]:
                             tmp.unlink(missing_ok=True)
                             raise RuntimeError(f"{rel}: the rebuilt archive did not verify; the game was not touched")
+                    if is_unity and fpatches:
+                        _verify_unity_fonts(check, fpatches, rel, tmp)
                 try:
                     os.replace(tmp, live)
                 except PermissionError:
@@ -411,11 +463,16 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
         fbackup = flive.with_name(flive.name + BACKUP)
         if not fbackup.is_file():
             shutil.copy2(flive, fbackup)
+        elif not _original_ok(flive, _sha1_file(fbackup), written.get(frel)):
+            problems.append(f"{frel}: changed by someone else since the last export — not overwritten")
+            continue
         ftmp = flive.with_name(flive.name + ".localie-build")
         progress(f"Patching fonts in {frel}…")
         try:
             with archives.open_archive(fbackup, "unity") as ar:
                 ar.rebuild(ftmp, {}, font_patches=fpatches)
+            with archives.open_archive(ftmp, "unity") as check:
+                _verify_unity_fonts(check, fpatches, frel, ftmp)
             try:
                 os.replace(ftmp, flive)
             except PermissionError:
@@ -443,6 +500,9 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             fbackup = flive.with_name(flive.name + BACKUP)
             if not fbackup.is_file():
                 shutil.copy2(flive, fbackup)
+            elif not _original_ok(flive, _sha1_file(fbackup), written.get(frel)):
+                problems.append(f"{frel}: changed by someone else since the last export — not overwritten")
+                continue
             _atomic_write(flive, fdata)
             written[frel] = hashlib.sha1(fdata).hexdigest()
             fonts_applied += 1

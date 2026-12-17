@@ -114,7 +114,7 @@ class UnityTextFormat(Format):
             if fields is not None and pattern(r["p"]) not in fields:
                 continue
             chosen.append(r)
-            keys.append(f"{r['o']}:{r['p']}")
+            keys.append(f"{r['f']}:{r['o']}:{r['p']}" if "f" in r else f"{r['o']}:{r['p']}")
         return list(zip(chosen, fbase.unique_keys(keys)))
 
     def read(self, data: bytes, opts: dict | None = None) -> list[Entry]:
@@ -122,20 +122,22 @@ class UnityTextFormat(Format):
         doc = self._load(data)
         out = []
         selected = self._selected(doc, opts)
-        per_object: dict[int, int] = {}
+        per_object: dict[tuple, int] = {}
         for r, _ in selected:
-            per_object[r["o"]] = per_object.get(r["o"], 0) + 1
-        counters: dict[int, int] = {}
+            oid = (r.get("f"), r["o"])
+            per_object[oid] = per_object.get(oid, 0) + 1
+        counters: dict[tuple, int] = {}
         for r, key in selected:
+            oid = (r.get("f"), r["o"])
             note = ""
             group = ""
             order = None
             if doc["type"] == "mono":
                 field = r["p"].rsplit(".", 1)[-1]
                 note = " · ".join(x for x in (r.get("n", ""), "" if r.get("l") else field) if x)
-                if per_object[r["o"]] > 1:      # an object with several lines: keep them together, in order
-                    group = str(r["o"])
-                    order = counters[r["o"]] = counters.get(r["o"], 0) + 1
+                if per_object[oid] > 1:      # an object with several lines: keep them together, in order
+                    group = f"{r['f']}:{r['o']}" if "f" in r else str(r["o"])
+                    order = counters[oid] = counters.get(oid, 0) + 1
             elif doc["type"] == "i2":
                 note = fbase.informative_key(r["p"]) or (r["p"] if "/" in r["p"] and len(r["p"]) <= 80 else "")
             out.append(Entry(key, r["v"].replace("\r\n", "\n"), note, "", group, order))
