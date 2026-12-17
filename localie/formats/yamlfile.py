@@ -551,7 +551,7 @@ class YamlFormat(Format):
     def sniff(self, name: str, head: bytes) -> float:
         if not name.lower().endswith((".yml", ".yaml")):
             return 0.0
-        text = decode(head).text
+        text = decode(head, lenient=True).text
         if re.search(r"^\s*l_[a-zA-Z_]+:\s*(?:#.*)?$", text[:4000], re.M):
             return 0.0
         if re.search(r'^\s*[^\s#:"][^:\s]*:\d+\s*"[^\r\n]*"', text[:4000], re.M):   # Paradox: KEY:0 "text"

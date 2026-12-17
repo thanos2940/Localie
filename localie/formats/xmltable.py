@@ -37,7 +37,7 @@ class XmlTableFormat(Format):
         low = name.lower()
         if not low.endswith(self.extensions):
             return 0.0
-        text = decode(head).text[:8000]
+        text = decode(head, lenient=True).text[:8000]
         if low.endswith(".resx") or "<xliff" in text:
             return 0.9
         if re.search(r"<Row\b", text) and re.search(r"<Cell\b", text):

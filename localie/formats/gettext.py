@@ -215,7 +215,13 @@ class MoFormat(Format):
 
     def write(self, data: bytes, texts: dict[str, str], opts: dict | None = None) -> bytes:
         charset, pairs = self._decoded(data)
-        if not any(_key(*self._ctx_id(o.decode(charset, "replace"))) in texts for o, _ in pairs if o):
+
+        def _has_update(o: bytes) -> bool:
+            o_text = o.decode(charset, "replace")
+            k = _key(*self._ctx_id(o_text))
+            return k in texts or ("\x00" in o_text and f"{k}#plural" in texts)
+
+        if not any(_has_update(o) for o, _ in pairs if o):
             return data
         new_pairs = []
         for o, t in pairs:                        # the new catalog is UTF-8 as a whole
@@ -223,11 +229,21 @@ class MoFormat(Format):
             if o_text:
                 ctx, msgid = self._ctx_id(o_text)
                 key = _key(ctx, msgid)
-                if key in texts:
+                has_plural = "\x00" in o_text
+                plural_key = f"{key}#plural"
+                if key in texts or (has_plural and plural_key in texts):
                     forms = t_text.split("\x00")
-                    single = texts[key]
-                    plural = texts.get(key + "#plural", single)
-                    t_text = "\x00".join([single] + [plural] * (len(forms) - 1) if "\x00" in o_text else [single])
+                    single = texts[key] if key in texts else forms[0]
+                    if has_plural:
+                        n_forms = max(2, len(forms))
+                        if plural_key in texts:
+                            t_text = "\x00".join([single] + [texts[plural_key]] * (n_forms - 1))
+                        elif len(forms) > 1 and any(forms[1:]):
+                            t_text = "\x00".join([single] + forms[1:])
+                        else:
+                            t_text = "\x00".join([single] + [single] * (n_forms - 1))
+                    else:
+                        t_text = single
             else:
                 t_text = re.sub(r"charset=[\w-]+", "charset=UTF-8", t_text)
             new_pairs.append((o_text.encode("utf-8"), t_text.encode("utf-8")))

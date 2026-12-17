@@ -31,7 +31,16 @@ def _prop_unescape(raw: str) -> str:
         if c == "\\" and i + 1 < len(raw):
             e = raw[i + 1]
             if e == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", raw[i + 2:i + 6] or ""):
-                out.append(chr(int(raw[i + 2:i + 6], 16)))
+                code = int(raw[i + 2:i + 6], 16)
+                if (0xD800 <= code <= 0xDBFF
+                        and raw[i + 6:i + 8] == "\\u"
+                        and re.fullmatch(r"[0-9a-fA-F]{4}", raw[i + 8:i + 12] or "")):
+                    low = int(raw[i + 8:i + 12], 16)
+                    if 0xDC00 <= low <= 0xDFFF:
+                        out.append(chr(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)))
+                        i += 12
+                        continue
+                out.append(chr(code))
                 i += 6
                 continue
             out.append({"n": "\n", "t": "\t", "r": "\r", "f": "\f"}.get(e, e))
@@ -43,6 +52,7 @@ def _prop_unescape(raw: str) -> str:
 
 
 def _prop_escape(text: str, ascii_only: bool) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     out = []
     for i, c in enumerate(text):
         if c == "\\":
@@ -51,17 +61,29 @@ def _prop_escape(text: str, ascii_only: bool) -> str:
             out.append("\\n")
         elif c == "\t":
             out.append("\\t")
-        elif c == "\r":
-            continue
         elif c in "=:#!" and i == 0:
             out.append("\\" + c)
         elif ascii_only and ord(c) > 126:
-            out.append(f"\\u{ord(c):04x}")
+            cp = ord(c)
+            if cp > 0xFFFF:
+                cp -= 0x10000
+                out.append(f"\\u{0xD800 + (cp >> 10):04x}\\u{0xDC00 + (cp & 0x3FF):04x}")
+            else:
+                out.append(f"\\u{cp:04x}")
         else:
             out.append(c)
     if out and out[0] == " ":
         out[0] = "\\ "
     return "".join(out)
+
+
+def _ini_unescape(raw: str) -> str:
+    return re.sub(r'\\(["\\])', r"\1", raw)
+
+
+def _ini_escape_quoted(text: str) -> str:
+    text = re.sub(r'\\(?=["\\]|$)', r"\\\\", text)
+    return text.replace('"', '\\"')
 
 
 class IniFormat(Format):
@@ -77,7 +99,7 @@ class IniFormat(Format):
         ext = low.rsplit(".", 1)[-1] if "." in low else ""
         if ext not in ("ini", "int", "lang", "cfg", "properties", "lng", "loc"):
             return 0.0
-        text = decode(head).text
+        text = decode(head, lenient=True).text
         lines = [l for l in text.splitlines()[:60] if l.strip() and not _COMMENT.match(l)]
         if not lines:
             return 0.1
@@ -138,12 +160,13 @@ class IniFormat(Format):
                 continue
             if value.startswith("(") and value.endswith(")") and _STRUCT_FIELD.search(value):
                 for f in _STRUCT_FIELD.finditer(value):
-                    if texty(f.group(2)):
-                        out.append((f"{full_key}.{f.group(1)}", vstart + f.start(2), vstart + f.end(2), f.group(2), "struct"))
+                    field_val = _ini_unescape(f.group(2))
+                    if texty(field_val):
+                        out.append((f"{full_key}.{f.group(1)}", vstart + f.start(2), vstart + f.end(2), field_val, "struct"))
                 continue
             quoted = len(value) >= 2 and value[0] == '"' and value[-1] == '"'
             if quoted:
-                vstart, vend, value = vstart + 1, vend - 1, value[1:-1]
+                vstart, vend, value = vstart + 1, vend - 1, _ini_unescape(value[1:-1])
             if not value.strip() or _SETTINGS.match(value.strip()):
                 continue
             if all_values or texty(value):
@@ -171,8 +194,8 @@ class IniFormat(Format):
             if how == "prop":
                 new = _prop_escape(new, bool(opts.get("ascii")))
             else:
-                new = new.replace("\r\n", "\n").replace("\n", "\\n")
+                new = new.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
                 if how in ("quoted", "struct"):
-                    new = new.replace('"', '\\"') if how == "struct" else new.replace('"', "'")
+                    new = _ini_escape_quoted(new)
             edits.append((start, end, new))
         return encode(doc, splice(doc.text, edits))[0]
