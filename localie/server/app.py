@@ -572,7 +572,7 @@ def unit_detail(slug: str, uid: int):
         if r is None:
             raise HTTPException(404)
         m = glossary.matcher(p.conn, p.vocab()).find(r["source"])
-        hist = p.conn.execute("SELECT target, origin, at FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
+        hist = p.conn.execute("SELECT id, target, origin, at FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
                               (uid,)).fetchall()
         twins = p.conn.execute("SELECT count(*) FROM units WHERE source_hash=?", (r["source_hash"],)).fetchone()[0]
         similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid] if r["kind"] != "name" else []
@@ -655,6 +655,19 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
         with db.Tx(p.conn):
             if r["task_id"]:
                 raise ValueError(f"this string is part of open task {r['task_id']}; edit it there or release the task")
+            prev_history_id = None
+            if r["target"] and r["target"].strip() and r["target"] != target:
+                prev_row = p.conn.execute(
+                    "SELECT id, target FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1", (uid,)
+                ).fetchone()
+                if prev_row and prev_row["target"] == r["target"]:
+                    prev_history_id = prev_row["id"]
+                else:
+                    cur = p.conn.execute(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        (uid, r["target"], r["origin"] or "human", r["updated_at"] or stamp),
+                    )
+                    prev_history_id = cur.lastrowid
             p.conn.execute("UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
                            "attempts=0, risk=0 WHERE id=?", (target, target_f, status, json.dumps(warns, ensure_ascii=False) if warns else None,
                                          body.get("note", r["note"]), stamp, uid))
@@ -666,7 +679,47 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                     "origin='propagated', updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
                     "AND (status='new' OR origin='propagated')",
                     (target, target_f, stamp, r["source_hash"], uid)).rowcount
-        return {"ok": True, "status": status, "issues": issues, "propagated": propagated}
+        return {"ok": True, "status": status, "issues": issues, "propagated": propagated, "history_id": prev_history_id}
+
+
+@app.post("/api/p/{slug}/units/{uid}/history/{hid}/restore")
+def restore_unit_history(slug: str, uid: int, hid: int):
+    with opened(slug) as p:
+        r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
+        if r is None:
+            raise HTTPException(404)
+        hist = p.conn.execute(
+            "SELECT id, target, origin, at FROM history WHERE id=? AND unit_id=?", (hid, uid)
+        ).fetchone()
+        if hist is None:
+            raise HTTPException(404, "history entry not found")
+        if r["task_id"]:
+            raise HTTPException(
+                400, f"this string is part of open task {r['task_id']}; edit it there or release the task"
+            )
+        restored = hist["target"] or ""
+        issues = _validate(p, r["source"], restored, r["kind"], uid=r["uid"]) if restored else []
+        status = "translated" if r["status"] not in TRANSLATED else r["status"]
+        stamp = db.now()
+        with db.Tx(p.conn):
+            if r["target"] and r["target"].strip() and r["target"] != restored:
+                latest = p.conn.execute(
+                    "SELECT target FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1", (uid,)
+                ).fetchone()
+                if latest is None or latest["target"] != r["target"]:
+                    p.conn.execute(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        (uid, r["target"], r["origin"] or "human", r["updated_at"] or stamp),
+                    )
+            p.conn.execute(
+                "UPDATE units SET target=?, status=?, origin='human', flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
+                (restored, status, json.dumps(issues, ensure_ascii=False) if issues else None, stamp, uid),
+            )
+            cur = p.conn.execute(
+                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                (uid, restored, "human", stamp),
+            )
+        return {"ok": True, "target": restored, "status": status, "issues": issues, "history_id": cur.lastrowid}
 
 
 # ---- glossary -----------------------------------------------------------------------------

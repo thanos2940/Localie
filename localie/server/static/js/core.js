@@ -58,10 +58,30 @@ export async function api(path, { method = 'GET', body } = {}) {
   return data;
 }
 
-export function toast(msg, kind = '') {
-  const t = h('div', { class: `toast ${kind}` }, msg);
+export function toast(msg, kind = '', opts = null) {
+  const action = opts?.action;
+  const t = h('div', { class: `toast ${kind}${action ? ' with-action' : ''}`, role: 'status' },
+    h('span', { class: 'toast-msg' }, msg));
+  const ms = opts?.duration ?? (kind === 'error' ? 9000 : (action ? 7000 : 4500));
+  const timer = setTimeout(() => t.remove(), ms);
+  if (action) {
+    const btn = h('button', {
+      type: 'button',
+      class: 'toast-action',
+      onclick: async () => {
+        clearTimeout(timer);
+        btn.disabled = true;
+        try {
+          await action.onClick();
+        } finally {
+          t.remove();
+        }
+      },
+    }, action.label);
+    t.append(btn);
+  }
   $('#toasts').append(t);
-  setTimeout(() => t.remove(), kind === 'error' ? 9000 : 4500);
+  return t;
 }
 
 export const fail = (e) => toast(e?.message || String(e), 'error');
