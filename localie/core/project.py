@@ -49,17 +49,21 @@ def _db_version(db_path: Path) -> tuple | None:
     shm_path = Path(f"{db_path}-shm")
     wal_path = Path(f"{db_path}-wal")
     try:
-        if shm_path.is_file():
-            with open(shm_path, "rb") as f:
-                hdr = f.read(48)
-            if len(hdr) >= 20:
-                mx_frame = struct.unpack_from("<I", hdr, 16)[0]
-                if mx_frame > 0:
-                    wal_sig = hdr
-        elif wal_path.is_file():
+        with open(shm_path, "rb") as f:
+            hdr = f.read(48)
+        if len(hdr) >= 20:
+            mx_frame = struct.unpack_from("<I", hdr, 16)[0]
+            if mx_frame > 0:
+                wal_sig = hdr
+    except FileNotFoundError:
+        try:
             wst = wal_path.stat()
             if wst.st_size > 0:
                 wal_sig = (wst.st_size, wst.st_mtime_ns)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
     except OSError:
         return None
     return (st.st_ino, st.st_size, st.st_mtime_ns, db_hdr, wal_sig)
