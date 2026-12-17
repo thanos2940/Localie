@@ -5,7 +5,7 @@ import {
 export async function glossaryPage(params = {}) {
   const g = { status: params.status ?? 'proposed', q: '', type: '', sort: 'freq', offset: 0, limit: 100 };
   const tabs = h('div', { class: 'tabs' });
-  const q = h('input', { placeholder: 'Search terms or translations…', style: { flex: 1, minWidth: '200px' } });
+  const q = h('input', { placeholder: 'Search terms or translations…', style: { flex: '1 1 240px', minWidth: '0' } });
   const typeSel = h('select');
   const sortSel = select([['freq', 'Most used first'], ['term', 'A → Z'], ['updated', 'Recently changed']], 'freq');
   const tbody = h('tbody');
@@ -189,14 +189,14 @@ export async function glossaryPage(params = {}) {
     status,
     h('div', { class: 'card' },
       tabs,
-      h('div', { class: 'row', style: { marginBottom: '10px' } },
-        q, typeSel, sortSel,
-        h('span', { class: 'spacer' }),
-        h('span', { class: 'small muted' }, 'Selected:'),
-        h('button', { class: 'small', onclick: () => bulk('approved') }, 'Approve'),
-        h('button', { class: 'small', onclick: () => bulk('rejected') }, 'Reject'),
-        h('button', { class: 'small', onclick: () => bulk('candidate') }, 'Back to candidates'),
-        h('button', { class: 'small danger', onclick: () => confirm('Delete the selected terms?') && bulk('delete') }, 'Delete')),
+      h('div', { class: 'row between', style: { marginBottom: '10px', gap: '8px 12px' } },
+        h('div', { class: 'row', style: { flex: '1 1 420px', minWidth: '0' } }, q, typeSel, sortSel),
+        h('div', { class: 'row' },
+          h('span', { class: 'small muted' }, 'Selected:'),
+          h('button', { class: 'small', onclick: () => bulk('approved') }, 'Approve'),
+          h('button', { class: 'small', onclick: () => bulk('rejected') }, 'Reject'),
+          h('button', { class: 'small', onclick: () => bulk('candidate') }, 'Back to candidates'),
+          h('button', { class: 'small danger', onclick: () => confirm('Delete the selected terms?') && bulk('delete') }, 'Delete'))),
       info,
       h('div', { style: { overflowX: 'auto' } },
         h('table', {},

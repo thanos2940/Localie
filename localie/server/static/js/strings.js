@@ -30,7 +30,46 @@ export async function strings(params = {}) {
   const tbody = h('tbody');
   const info = h('span', { class: 'muted small' });
   const editor = h('div', { class: 'card editor' }, h('div', { class: 'empty' }, 'Select a string to edit it.'));
+  const backdrop = h('div', { class: 'editor-backdrop', onclick: () => closeDrawer() });
   const pager = h('div', { class: 'pager' });
+
+  function openDrawer() {
+    if (window.innerWidth <= 1200) {
+      editor.classList.add('drawer-open');
+      backdrop.classList.add('drawer-open');
+    }
+  }
+
+  function closeDrawer() {
+    editor.classList.remove('drawer-open');
+    backdrop.classList.remove('drawer-open');
+  }
+
+  const onKeyDown = (e) => {
+    if (!editor.isConnected) {
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onResize);
+      return;
+    }
+    if (e.key === 'Escape' && editor.classList.contains('drawer-open') && !document.querySelector('.modal-back')) {
+      e.preventDefault();
+      closeDrawer();
+    }
+  };
+
+  const onResize = () => {
+    if (!editor.isConnected) {
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onResize);
+      return;
+    }
+    if (window.innerWidth > 1200 && editor.classList.contains('drawer-open')) {
+      closeDrawer();
+    }
+  };
+
+  document.addEventListener('keydown', onKeyDown);
+  window.addEventListener('resize', onResize);
 
   async function load() {
     Object.assign(f, {
@@ -79,6 +118,7 @@ export async function strings(params = {}) {
     [...tbody.children].forEach((tr, idx) => tr.classList.toggle('selected', rows[idx]?.id === id));
     const u = await api(`/p/${state.slug}/units/${id}`);
     renderEditor(u);
+    openDrawer();
   }
 
   function move(delta) {
@@ -160,7 +200,8 @@ export async function strings(params = {}) {
           h('span', { class: 'muted small' }, `${i.kind_labels[u.kind] || u.kind}${u.speaker ? ' · ' + u.speaker : ''} · ${u.uid}`)),
         h('div', { class: 'row' },
           h('button', { class: 'small', onclick: () => move(-1) }, '↑'),
-          h('button', { class: 'small', onclick: () => move(1) }, '↓'))),
+          h('button', { class: 'small', onclick: () => move(1) }, '↓'),
+          h('button', { type: 'button', class: 'small editor-close', 'aria-label': 'Close editor', title: 'Close (Esc)', onclick: closeDrawer }, '✕'))),
       h('h3', {}, `Source (${i.source_lang})`),
       h('div', { class: 'text-block' }, rich(u.source)),
       u.twins > 1 ? h('div', { class: 'small muted', style: { marginTop: '4px' } }, `Identical text appears ${u.twins}× in the game — saving updates the untranslated copies too.`) : null,
@@ -242,7 +283,8 @@ export async function strings(params = {}) {
           h('thead', {}, h('tr', {}, h('th', {}, i.source_lang), h('th', {}, i.target_lang), h('th', { style: { width: '96px' } }, 'Status'))),
           tbody),
         pager),
-      editor));
+      editor),
+    backdrop);
   await load();
   if (params.id) open(Number(params.id)).catch(fail);
 }
