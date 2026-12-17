@@ -157,10 +157,10 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
     if s.startswith("*") and s.endswith("*") and not (t.startswith("*") and t.endswith("*")):
         out.append(issue(WARNING, "asterisks", "source is *narration* wrapped in asterisks; keep them"))
 
-    ratio_limit = 2.2 if kind == "name" else 2.8
+    ratio_limit = lang.name_max_ratio if kind == "name" else lang.max_ratio
     if len(src_plain) >= 8 and len(tgt_plain) > ratio_limit * len(src_plain) + 15:
         out.append(issue(WARNING, "length", f"translation is {len(tgt_plain) / max(1, len(src_plain)):.1f}× longer than the source"))
-    if kind != "book" and len(src_plain) >= 20 and len(tgt_plain) < 0.35 * len(src_plain):
+    if kind != "book" and len(src_plain) >= 20 and len(tgt_plain) < lang.min_ratio * len(src_plain):
         out.append(issue(WARNING, "length", "translation is much shorter than the source — something may be missing"))
     return out
 

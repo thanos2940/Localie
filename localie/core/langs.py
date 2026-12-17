@@ -15,6 +15,22 @@ class Language:
     script: re.Pattern | None          # None = Latin-script target
     suffixes: tuple[str, ...] = ()
     punctuation_checks: list[tuple[re.Pattern, str]] = field(default_factory=list)
+    spaced: bool = True
+    min_ratio: float = 0.35
+    max_ratio: float = 2.8
+    name_max_ratio: float = 2.2
+    stopwords: frozenset[str] = frozenset()
+    min_term_len: int = 3
+
+
+_KEEP_MN = {"\u3099", "\u309a"}  # Japanese combining dakuten and handakuten
+
+
+def fold(text: str) -> str:
+    """Lowercase and strip accents (ά -> α), final sigma -> σ; preserve Japanese voicing marks."""
+    nfd = unicodedata.normalize("NFD", text.lower())
+    cleaned = "".join(c for c in nfd if unicodedata.category(c) != "Mn" or c in _KEEP_MN)
+    return unicodedata.normalize("NFC", cleaned).replace("ς", "σ")
 
 
 GREEK_SUFFIXES = tuple(sorted({  # compared with folded words, where the final ς is σ
@@ -25,29 +41,34 @@ GREEK_SUFFIXES = tuple(sorted({  # compared with folded words, where the final �
         "ας", "ης", "ις", "υς", "ει", "αν", "ια", "οι", "αι", "η", "ο", "ι", "ε", "α", "σ", "ω", "υ")
 }, key=len, reverse=True))
 
+GREEK_STOPWORDS = frozenset(fold(w) for w in (
+    "ο", "η", "το", "οι", "τα", "του", "της", "των", "τον", "την", "τους", "τις", "και", "στο", "στη", "στην",
+    "στον", "στα", "στις", "στους", "από", "για", "με", "σε", "ένα", "μια", "ενός", "μιας"))
+
 LANGUAGES: dict[str, Language] = {
     "el": Language(
         "el", "Greek", re.compile(r"[Ͱ-Ͽἀ-῿]"), GREEK_SUFFIXES,
         [
             (re.compile(r"\?"), "uses the Latin question mark '?'; Greek uses ';'"),
         ],
+        stopwords=GREEK_STOPWORDS,
     ),
     "ru": Language("ru", "Russian", re.compile(r"[Ѐ-ӿ]")),
     "uk": Language("uk", "Ukrainian", re.compile(r"[Ѐ-ӿ]")),
-    "ja": Language("ja", "Japanese", re.compile(r"[぀-ヿ一-鿿]")),
-    "zh": Language("zh", "Chinese", re.compile(r"[一-鿿]")),
+    "ja": Language(
+        "ja", "Japanese", re.compile(r"[぀-ヿ一-鿿]"),
+        spaced=False, min_ratio=0.20, max_ratio=1.8, name_max_ratio=1.6, min_term_len=1,
+    ),
+    "zh": Language(
+        "zh", "Chinese", re.compile(r"[一-鿿]"),
+        spaced=False, min_ratio=0.15, max_ratio=1.5, name_max_ratio=1.4, min_term_len=1,
+    ),
     "ko": Language("ko", "Korean", re.compile(r"[가-힯]")),
 }
 
 
 def get(code: str, name: str = "") -> Language:
     return LANGUAGES.get((code or "").lower()) or Language(code, name or code, None)
-
-
-def fold(text: str) -> str:
-    """Lowercase and strip accents (ά -> α), final sigma -> σ."""
-    nfd = unicodedata.normalize("NFD", text.lower())
-    return "".join(c for c in nfd if unicodedata.category(c) != "Mn").replace("ς", "σ")
 
 
 def stem(word: str, lang: Language) -> str:
@@ -103,7 +124,7 @@ _LATIN = "A-Za-zÀ-ÖØ-öø-ÿ"
 
 def mixed_script_words(text: str, lang: Language) -> list[str]:
     """Words that mix Latin letters with the target script ("κρεèche"): broken, never intended."""
-    if lang.script is None:
+    if lang.script is None or not lang.spaced:
         return []
     cls = lang.script.pattern.strip("[]")
     return re.findall(rf"\b\w*(?:[{_LATIN}][{cls}]|[{cls}][{_LATIN}])\w*", text or "")
