@@ -509,9 +509,8 @@ def put_doc(slug: str, name: str, body: dict = Body(...)):
 STATUS_GROUPS = {"todo": ("new", "claimed"), "done": TRANSLATED}
 
 
-@app.get("/api/p/{slug}/units")
-def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str = "both", flagged: bool = False,
-          code: str = "", offset: int = 0, limit: int = 50, sort: str = ""):
+def _units_filter_sql(status: str = "", kind: str = "", q: str = "", field: str = "both", flagged: bool = False,
+                      code: str = "", sort: str = "") -> tuple[str, list]:
     where, params = ["status != 'obsolete'"], []
     if sort == "risk":       # the review queue for people: what a model translated, most doubtful first
         where.append("status IN ('translated','checked') AND risk > 0")
@@ -531,7 +530,7 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
     if code:
         where.append("flags LIKE ?")
         params.append(f'%"code": "{code}"%')
-    q = q.strip()
+    q = (q or "").strip()
     if q:
         if field == "uid":
             where.append("uid LIKE ?")
@@ -548,14 +547,306 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
             if field in ("both", "ref"):
                 parts.append("fold(coalesce(ref, '')) LIKE ?")
                 params.append(like)
-            where.append("(" + " OR ".join(parts) + ")")
-    sql_where = " AND ".join(where)
+            if parts:
+                where.append("(" + " OR ".join(parts) + ")")
+    return " AND ".join(where), params
+
+
+@app.get("/api/p/{slug}/units")
+def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str = "both", flagged: bool = False,
+          code: str = "", offset: int = 0, limit: int = 50, sort: str = ""):
+    sql_where, params = _units_filter_sql(status=status, kind=kind, q=q, field=field, flagged=flagged, code=code, sort=sort)
     with opened(slug) as p:
         total = p.conn.execute(f"SELECT count(*) FROM units WHERE {sql_where}", params).fetchone()[0]
         rows = p.conn.execute(
             f"SELECT id, uid, kind, status, source, target, ref, flags, origin, task_id, risk FROM units WHERE {sql_where} "
             f"ORDER BY {'risk DESC, id' if sort == 'risk' else 'id'} LIMIT ? OFFSET ?", (*params, min(limit, 500), offset)).fetchall()
         return {"total": total, "rows": [_row(r) for r in rows]}
+
+
+def _iter_scoped_units(conn, columns: str, body: dict, extra_where: str = ""):
+    """Yield unit rows matching explicit `ids` or active `filter`, minus `exclude_ids`, excluding obsolete."""
+    exclude = {int(x) for x in (body.get("exclude_ids") or [])}
+    ids = body.get("ids")
+    flt = body.get("filter")
+    if ids is not None and not flt:
+        id_list = [int(x) for x in ids if int(x) not in exclude]
+        if not id_list:
+            return
+        extra = f" AND ({extra_where})" if extra_where else ""
+        for start in range(0, len(id_list), 500):
+            chunk = id_list[start:start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            cur = conn.execute(
+                f"SELECT {columns} FROM units WHERE status != 'obsolete' AND id IN ({placeholders}){extra} ORDER BY id",
+                chunk,
+            )
+            for r in cur:
+                yield r
+    elif flt is not None:
+        sql_where, params = _units_filter_sql(
+            status=flt.get("status", ""),
+            kind=flt.get("kind", ""),
+            q=flt.get("q", ""),
+            field=flt.get("field", "both"),
+            flagged=bool(flt.get("flagged", False)),
+            code=flt.get("code", ""),
+            sort=flt.get("sort", ""),
+        )
+        if extra_where:
+            sql_where = f"({sql_where}) AND ({extra_where})"
+        order = "risk DESC, id" if flt.get("sort") == "risk" else "id"
+        cur = conn.execute(f"SELECT {columns} FROM units WHERE {sql_where} ORDER BY {order}", params)
+        for r in cur:
+            if r["id"] not in exclude:
+                yield r
+
+
+@app.post("/api/p/{slug}/units/bulk")
+def units_bulk(slug: str, body: dict = Body(...)):
+    action = body.get("action")
+    if action not in ("approve", "skip", "unskip", "reset"):
+        raise HTTPException(400, f"unknown bulk action: {action}")
+    if body.get("ids") is None and body.get("filter") is None:
+        raise HTTPException(400, "provide either 'ids' or 'filter'")
+    stamp = db.now()
+    updated = 0
+    skipped_locked = 0
+    skipped_other = 0
+    with opened(slug) as p:
+        with db.Tx(p.conn):
+            candidates = list(_iter_scoped_units(p.conn, "id, status, target, task_id", body))
+            for r in candidates:
+                if r["task_id"]:
+                    skipped_locked += 1
+                    continue
+                if action == "approve":
+                    if not (r["target"] or "").strip():
+                        skipped_other += 1
+                        continue
+                    p.conn.execute(
+                        "UPDATE units SET status='reviewed', risk=0, updated_at=? WHERE id=?",
+                        (stamp, r["id"]),
+                    )
+                    updated += 1
+                elif action == "skip":
+                    p.conn.execute(
+                        "UPDATE units SET status='skip', flags=NULL, risk=0, updated_at=? WHERE id=?",
+                        (stamp, r["id"]),
+                    )
+                    updated += 1
+                elif action == "unskip":
+                    if r["status"] != "skip":
+                        skipped_other += 1
+                        continue
+                    p.conn.execute(
+                        "UPDATE units SET status='new', flags=NULL, risk=0, updated_at=? WHERE id=?",
+                        (stamp, r["id"]),
+                    )
+                    updated += 1
+                elif action == "reset":
+                    p.conn.execute(
+                        "UPDATE units SET status='new', target=NULL, target_f=NULL, flags=NULL, risk=0, updated_at=? WHERE id=?",
+                        (stamp, r["id"]),
+                    )
+                    updated += 1
+    return {
+        "ok": True,
+        "action": action,
+        "updated": updated,
+        "skipped_locked": skipped_locked,
+        "skipped_other": skipped_other,
+        "skipped": skipped_locked + skipped_other,
+    }
+
+
+def _compile_replace_pattern(find: str, case_sensitive: bool, whole_word: bool, is_regex: bool) -> re.Pattern:
+    if not find:
+        raise HTTPException(400, "find text is empty")
+    flags = 0 if case_sensitive else re.IGNORECASE
+    if is_regex:
+        expr = rf"(?<!\w)(?:{find})(?!\w)" if whole_word else find
+    else:
+        escaped = re.escape(find)
+        expr = rf"(?<!\w){escaped}(?!\w)" if whole_word else escaped
+    try:
+        return re.compile(expr, flags)
+    except re.error as e:
+        raise HTTPException(400, f"invalid regular expression: {e}") from e
+
+
+def _apply_replace(pattern: re.Pattern, replacement: str, text: str, is_regex: bool) -> tuple[str, int]:
+    if is_regex:
+        try:
+            return pattern.subn(replacement, text)
+        except re.error as e:
+            raise HTTPException(400, f"invalid replacement pattern: {e}") from e
+    return pattern.subn(lambda _m: replacement, text)
+
+
+def _validate_fast(p: Project, source: str, target: str, kind: str, uid: str | None,
+                   keep: set[str], gm, target_f: str | None = None) -> list[dict]:
+    """Validate a translation (and optional feminine variant) using pre-loaded glossary matcher & allow-list."""
+    free = getattr(p.adapter, "free_line_breaks", None)
+    issues = []
+    if target:
+        issues = markup.validate(source, target, p.adapter, p.lang, kind, allow_latin=keep, vocab=p.vocab(),
+                                 strict_breaks=not (uid and free and free(uid)))
+        stored_as = getattr(p.adapter, "stored_as", None)
+        if uid and stored_as and target.strip() and target.strip() != source.strip():
+            issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
+        issues += glossary.check_terms(target, gm.find(source), p.lang)
+    if target_f:
+        issues += [dict(i, msg="feminine: " + i["msg"]) for i in
+                   markup.validate(source, target_f, p.adapter, p.lang, kind, allow_latin=keep, vocab=p.vocab())
+                   if i["level"] == "error"]
+    return issues
+
+
+@app.post("/api/p/{slug}/units/replace")
+def units_replace(slug: str, body: dict = Body(...)):
+    find = body.get("find", "")
+    replacement = body.get("replace", "")
+    if replacement is None:
+        replacement = ""
+    case_sensitive = bool(body.get("case_sensitive", False))
+    whole_word = bool(body.get("whole_word", False))
+    is_regex = bool(body.get("regex", False))
+    target_field = body.get("target_field", "target")
+    if target_field not in ("target", "target_f"):
+        raise HTTPException(400, f"unknown target_field: {target_field}")
+    if body.get("ids") is None and body.get("filter") is None:
+        raise HTTPException(400, "provide either 'ids' or 'filter'")
+    dry_run = bool(body.get("dry_run", True))
+    force = bool(body.get("force", False))
+    offset = max(0, int(body.get("offset", 0)))
+    limit = max(1, min(200, int(body.get("limit", 200))))
+
+    pattern = _compile_replace_pattern(find, case_sensitive, whole_word, is_regex)
+    extra_where = f"{target_field} IS NOT NULL AND {target_field} != ''"
+
+    with opened(slug) as p:
+        keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+        gm = glossary.matcher(p.conn, p.vocab())
+
+        if dry_run:
+            preview_rows = []
+            total_matches = 0
+            skipped_locked = 0
+            error_rows = 0
+            warning_rows = 0
+            for r in _iter_scoped_units(p.conn, "id, uid, kind, status, source, target, target_f, task_id", body, extra_where):
+                before = r[target_field] or ""
+                if not pattern.search(before):
+                    continue
+                after_raw, count = _apply_replace(pattern, replacement, before, is_regex)
+                after = _trim_breaks(after_raw, r["source"])
+                if count == 0 or after == before:
+                    continue
+                if r["task_id"]:
+                    skipped_locked += 1
+                    continue
+                idx = total_matches
+                total_matches += 1
+                if offset <= idx < offset + limit:
+                    if target_field == "target":
+                        issues = _validate_fast(p, r["source"], after, r["kind"], r["uid"], keep, gm)
+                    else:
+                        issues = _validate_fast(p, r["source"], r["target"] or "", r["kind"], r["uid"], keep, gm, target_f=after)
+                    has_err = markup.has_errors(issues)
+                    if has_err:
+                        error_rows += 1
+                    elif issues:
+                        warning_rows += 1
+                    preview_rows.append({
+                        "id": r["id"],
+                        "uid": r["uid"],
+                        "kind": r["kind"],
+                        "status": r["status"],
+                        "source": r["source"],
+                        "before": before,
+                        "after": after,
+                        "matches": count,
+                        "issues": issues,
+                        "has_errors": has_err,
+                    })
+            return {
+                "ok": True,
+                "dry_run": True,
+                "total_matches": total_matches,
+                "skipped_locked": skipped_locked,
+                "offset": offset,
+                "limit": limit,
+                "has_more": offset + len(preview_rows) < total_matches,
+                "error_rows": error_rows,
+                "warning_rows": warning_rows,
+                "rows": preview_rows,
+            }
+
+        # Apply replacements inside a single SQLite transaction
+        stamp = db.now()
+        to_update = []
+        skipped_locked = 0
+        error_count = 0
+        for r in _iter_scoped_units(p.conn, "id, uid, kind, status, source, target, target_f, task_id", body, extra_where):
+            before = r[target_field] or ""
+            if not pattern.search(before):
+                continue
+            after_raw, count = _apply_replace(pattern, replacement, before, is_regex)
+            after = _trim_breaks(after_raw, r["source"])
+            if count == 0 or after == before:
+                continue
+            if r["task_id"]:
+                skipped_locked += 1
+                continue
+            if target_field == "target":
+                issues = _validate_fast(p, r["source"], after, r["kind"], r["uid"], keep, gm)
+            else:
+                issues = _validate_fast(p, r["source"], r["target"] or "", r["kind"], r["uid"], keep, gm, target_f=after)
+            has_err = markup.has_errors(issues)
+            if has_err:
+                error_count += 1
+            to_update.append((r, after, issues, has_err))
+
+        if error_count > 0 and not force:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "updated": 0,
+                "skipped_locked": skipped_locked,
+                "error_count": error_count,
+            }
+
+        with db.Tx(p.conn):
+            for r, after, issues, has_err in to_update:
+                stored_flags = issues if has_err else ([i for i in issues if i["level"] != "error"] or None)
+                flags_json = json.dumps(stored_flags, ensure_ascii=False) if stored_flags else None
+                new_status = "translated" if r["status"] not in TRANSLATED else r["status"]
+                if target_field == "target":
+                    p.conn.execute(
+                        "UPDATE units SET target=?, status=?, origin='human', flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
+                        (after, new_status, flags_json, stamp, r["id"]),
+                    )
+                    p.conn.execute(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        (r["id"], after, "human", stamp),
+                    )
+                else:
+                    p.conn.execute(
+                        "UPDATE units SET target_f=?, origin='human', flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
+                        (after, flags_json, stamp, r["id"]),
+                    )
+                    p.conn.execute(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        (r["id"], r["target"] or after, "human", stamp),
+                    )
+        return {
+            "ok": True,
+            "dry_run": False,
+            "updated": len(to_update),
+            "skipped_locked": skipped_locked,
+            "error_count": error_count,
+        }
 
 
 def _row(r) -> dict:
