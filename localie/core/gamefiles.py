@@ -22,6 +22,21 @@ class GameLocked(Exception):
     """The game holds the file open (it is running)."""
 
 
+def atomic_copy(src: Path, dst: Path, locked_msg: str | None = None) -> None:
+    """Copy ``src`` to ``dst`` atomically via a ``.localie-tmp`` sibling and ``os.replace``."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".localie-tmp")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except PermissionError:
+        tmp.unlink(missing_ok=True)
+        raise GameLocked(locked_msg or f"{dst.name} is in use — close the game first.") from None
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _lock(project: Project) -> threading.Lock:
     return _LOCKS.setdefault(project.slug, threading.Lock())
 
@@ -203,9 +218,6 @@ def restore_original(project: Project) -> dict:
     p = paths(project)
     if not p or not p["backup"].is_file():
         raise FileNotFoundError("no backup of the original next to the game's file")
-    try:
-        shutil.copy2(p["backup"], p["source"])
-    except PermissionError:
-        raise GameLocked(f"{p['source'].name} is in use — close the game first.") from None
+    atomic_copy(p["backup"], p["source"], f"{p['source'].name} is in use — close the game first.")
     db.set_meta(project.conn, "last_export", None)
     return {"restored": str(p["source"])}
