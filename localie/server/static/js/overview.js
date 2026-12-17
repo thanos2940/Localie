@@ -95,6 +95,8 @@ function pipelineStepper(i) {
   const pipe = i.pipeline || {
     context_ready: true,
     style_ready: true,
+    context_status: 'template',
+    style_status: 'template',
     glossary_approved: g.approved || 0,
     glossary_proposed: g.proposed || 0,
     glossary_candidates: g.candidate || 0,
@@ -104,6 +106,11 @@ function pipelineStepper(i) {
     exported: false,
   };
   const slug = state.slug;
+  const ctxStatus = pipe.context_status ?? (pipe.context_ready ? 'customized' : 'empty');
+  const styleStatus = pipe.style_status ?? (pipe.style_ready ? 'customized' : 'empty');
+  const guidesEmpty = ctxStatus === 'empty' || styleStatus === 'empty';
+  const guidesCustomized = !guidesEmpty && (ctxStatus === 'customized' || styleStatus === 'customized');
+  const guidesUsingDefaults = !guidesEmpty && !guidesCustomized;
 
   const steps = [
     {
@@ -117,8 +124,10 @@ function pipelineStepper(i) {
       num: 2,
       title: 'Context & Style',
       href: `#/p/${slug}/context`,
-      done: Boolean(pipe.context_ready && pipe.style_ready),
-      sub: pipe.context_ready && pipe.style_ready ? 'Guides ready' : 'Needs context or style',
+      done: guidesCustomized,
+      neutral: guidesUsingDefaults,
+      badge: guidesUsingDefaults ? 'Defaults' : null,
+      sub: guidesCustomized ? 'Guides customized' : guidesUsingDefaults ? 'Using defaults' : 'Needs context or style',
     },
     {
       num: 3,
@@ -154,6 +163,7 @@ function pipelineStepper(i) {
   const nodes = steps.map((st) => {
     let cls = 'pending';
     if (st.done) cls = 'done';
+    else if (st.neutral) cls = 'neutral';
     else if (!activeAssigned) {
       cls = 'active';
       activeAssigned = true;
@@ -161,6 +171,7 @@ function pipelineStepper(i) {
     return h('a', { class: `step-node ${cls}`, href: st.href },
       h('div', { class: 'step-top' },
         h('span', { class: 'step-num' }, st.done ? '✓' : String(st.num)),
+        st.badge ? h('span', { class: 'pill' }, st.badge) : null,
         st.num === 4 && i.runner?.running ? h('span', { class: 'pulse-dot', style: { color: 'var(--ok)' } }) : null),
       h('div', { class: 'step-title' }, `${st.num}. ${st.title}`),
       h('div', { class: 'step-sub' }, st.sub));

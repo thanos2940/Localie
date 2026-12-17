@@ -52,8 +52,10 @@ def create_project(name: str, target_lang: str, target_code: str, game_dir: str,
         manifest = generic.create_manifest(p.folder, game_dir, resources, title, engine, source_lang, progress)
         p.config["source_path"] = str(manifest)
         p.settings["game_dir"] = str(game_dir)
+        guide_text = generic.context_guide(title, engine, resources)
+        (p.folder / "context_guide.md").write_text(guide_text, encoding="utf-8")
+        p.config["context_status"] = "template" if guide_text.strip() else "empty"
         p.save_config()
-        (p.folder / "context_guide.md").write_text(generic.context_guide(title, engine, resources), encoding="utf-8")
         slug = p.slug
     finally:
         p.close()

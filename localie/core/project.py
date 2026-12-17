@@ -178,6 +178,40 @@ class Project:
     def write_text(self, name: str, text: str) -> None:
         self.path(name).write_text(text, encoding="utf-8")
 
+    def guide_status(self, what: str) -> str:
+        """Return 'empty', 'template', or 'customized' for 'context' or 'style'."""
+        filename = "context_guide.md" if what == "context" else "style_rules.md"
+        key = f"{what}_status"
+        text = (self.read_text(filename) or "").strip()
+        if not text:
+            return "empty"
+        stored = self.config.get(key)
+        if stored in ("template", "customized"):
+            return stored
+        # Legacy projects without stored metadata: compare against starter template markers/defaults.
+        game = self.config.get("game", "")
+        target_code = self.config.get("target_code", "")
+        if what == "context":
+            if "_Describe the game" in text:
+                return "template"
+            default = DEFAULTS_DIR / f"context_{game}.md"
+            if default.is_file() and text == default.read_text(encoding="utf-8").strip():
+                return "template"
+            return "customized"
+        if "localie:default-style" in text:
+            return "template"
+        for candidate in (f"style_{target_code}_{game}.md", f"style_{target_code}.md", "style_default.md"):
+            default = DEFAULTS_DIR / candidate
+            if default.is_file() and text == default.read_text(encoding="utf-8").strip():
+                return "template"
+        return "customized"
+
+    def set_guide_status(self, what: str, status: str) -> None:
+        if status not in ("template", "customized", "empty"):
+            raise ValueError(f"invalid guide status: {status}")
+        self.config[f"{what}_status"] = status
+        self.save_config()
+
     def summary(self) -> dict:
         c = self.config
         return {"slug": self.slug, "name": c["name"], "game": c["game"], "game_name": self.adapter.GAME_NAME,
@@ -201,18 +235,20 @@ class Project:
         config = {"name": name, "game": game, "source_lang": source_lang, "target_lang": target_lang,
                   "target_code": target_code, "source_path": source_path, "reference_path": reference_path,
                   "created_at": db.now(), "settings": dict(DEFAULT_SETTINGS)}
-        (folder / "project.json").write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
         if extra_config:
             config.update(extra_config)
-            (folder / "project.json").write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
         style = next((s for s in (f"style_{target_code}_{game}.md", f"style_{target_code}.md")
                       if (DEFAULTS_DIR / s).is_file()), "style_default.md")
-        for src, dst in ((f"context_{game}.md", "context_guide.md"), (style, "style_rules.md")):
+        for key, src, dst in (("context_status", f"context_{game}.md", "context_guide.md"),
+                              ("style_status", style, "style_rules.md")):
             default = DEFAULTS_DIR / src
             if default.is_file():
                 shutil.copyfile(default, folder / dst)
+                config[key] = "template" if default.read_text(encoding="utf-8").strip() else "empty"
             else:
                 (folder / dst).write_text("", encoding="utf-8")
+                config[key] = "empty"
+        (folder / "project.json").write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
         p = cls(folder)
         p.conn  # creates the database
         return p

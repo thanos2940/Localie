@@ -353,9 +353,13 @@ def project_info(slug: str):
         model = p.settings.get("antigravity_model", "")
         legacy_model = model if model in LEGACY_ANTIGRAVITY_MODELS else None
         gloss = s.get("glossary") or {}
+        context_status = p.guide_status("context")
+        style_status = p.guide_status("style")
         pipeline = {
-            "context_ready": bool((p.read_text("context_guide.md") or "").strip()),
-            "style_ready": bool((p.read_text("style_rules.md") or "").strip()),
+            "context_ready": context_status != "empty",
+            "style_ready": style_status != "empty",
+            "context_status": context_status,
+            "style_status": style_status,
             "glossary_approved": gloss.get("approved", 0),
             "glossary_proposed": gloss.get("proposed", 0),
             "glossary_candidates": gloss.get("candidate", 0),
@@ -501,7 +505,10 @@ def put_doc(slug: str, name: str, body: dict = Body(...)):
     if name not in ("context_guide", "style_rules"):
         raise HTTPException(404)
     with opened(slug) as p:
-        p.write_text(f"{name}.md", body.get("text", ""))
+        text = body.get("text", "")
+        p.write_text(f"{name}.md", text)
+        what = "context" if name == "context_guide" else "style"
+        p.set_guide_status(what, "customized" if text.strip() else "empty")
         return {"ok": True}
 
 
@@ -980,9 +987,12 @@ def project_fonts(slug: str):
     from ..scan import fonts as fontscan
     with opened(slug) as p:
         script = fontscan.script_for(p.config.get("target_code") or "el")
+        report = fontfix.scan_project_fonts_report(p)
         return {
             "script": script,
-            "fonts": fontfix.scan_project_fonts(p),
+            "fonts": report["fonts"],
+            "checked_count": report["checked_count"],
+            "font_check_status": report["font_check_status"],
             "library": fontfix.library(script),
             "replacements": fontfix.saved_replacements(p),
         }

@@ -12,6 +12,10 @@ export async function glossaryPage(params = {}) {
   const info = h('span', { class: 'muted small' });
   const pager = h('div', { class: 'pager' });
   const status = h('span', { class: 'progress-msgs' });
+  const emptyBox = h('div', { class: 'empty', hidden: true });
+  const filterRow = h('div', { class: 'row', style: { marginBottom: '10px' } });
+  const bulkControls = h('div', { class: 'row' });
+  const tableWrap = h('div', { style: { overflowX: 'auto' } });
   let meta = { types: [], genders: [] }, selected = new Set(), rowsCache = [];
 
   async function load() {
@@ -27,6 +31,51 @@ export async function glossaryPage(params = {}) {
       class: g.status === s ? 'active' : '',
       onclick: () => { g.status = s; g.offset = 0; selected.clear(); load().catch(fail); },
     }, `${l}${s ? ` (${fmt(r.counts[s] || 0)})` : ''}`)));
+    const projectTotal = Object.values(r.counts || {}).reduce((acc, n) => acc + (n || 0), 0);
+    const hasRows = r.rows.length > 0;
+    filterRow.hidden = projectTotal === 0;
+    bulkControls.hidden = !hasRows;
+    info.hidden = !hasRows;
+    tableWrap.hidden = !hasRows;
+    pager.hidden = !hasRows;
+    emptyBox.hidden = hasRows;
+
+    if (!hasRows) {
+      tbody.replaceChildren();
+      pager.replaceChildren();
+      if (projectTotal === 0) {
+        emptyBox.replaceChildren(
+          h('div', { style: { fontWeight: 650, fontSize: '15px', color: 'var(--text)', marginBottom: '6px' } }, 'No glossary terms yet'),
+          h('p', { class: 'small muted', style: { maxWidth: '460px', margin: '0 auto 14px' } },
+            'Scan the game\'s source text to discover recurring names, locations, and game terms, or add a term manually.'),
+          h('div', { class: 'row', style: { justifyContent: 'center' } },
+            h('button', { class: 'primary', onclick: bootstrap }, 'Find candidates in the source'),
+            h('button', { onclick: addTerm }, 'Add term')));
+      } else if (q.value.trim() || typeSel.value) {
+        emptyBox.replaceChildren(
+          h('div', { style: { fontWeight: 650, color: 'var(--text)', marginBottom: '6px' } }, 'No matching glossary terms'),
+          h('p', { class: 'small muted', style: { marginBottom: '12px' } }, 'Try adjusting or clearing your search and type filters.'),
+          h('button', {
+            onclick: () => { q.value = ''; typeSel.value = ''; g.offset = 0; load().catch(fail); },
+          }, 'Clear filters'));
+      } else if (g.status === 'proposed' && (r.counts?.candidate || 0) > 0) {
+        emptyBox.replaceChildren(
+          h('div', { style: { fontWeight: 650, color: 'var(--text)', marginBottom: '6px' } }, 'No proposed terms yet'),
+          h('p', { class: 'small muted', style: { maxWidth: '460px', margin: '0 auto 12px' } },
+            `You have ${fmt(r.counts.candidate)} candidate terms ready. Run a Glossary task on Agents & tasks to propose translations, or review the candidates now.`),
+          h('button', {
+            class: 'primary',
+            onclick: () => { g.status = 'candidate'; g.offset = 0; selected.clear(); load().catch(fail); },
+          }, `View candidates (${fmt(r.counts.candidate)})`));
+      } else {
+        const label = tabDefs.find(([s]) => s === g.status)?.[1]?.toLowerCase() || 'glossary';
+        emptyBox.replaceChildren(
+          h('div', { style: { fontWeight: 650, color: 'var(--text)', marginBottom: '4px' } }, `No ${label} terms`),
+          h('p', { class: 'small muted', style: { marginBottom: 0 } }, 'Switch tabs above or add a term to populate this list.'));
+      }
+      return;
+    }
+
     info.textContent = `${fmt(r.total)} terms`;
     tbody.replaceChildren(...r.rows.map(row));
     const page = Math.floor(g.offset / g.limit) + 1;
@@ -168,6 +217,29 @@ export async function glossaryPage(params = {}) {
   q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { g.offset = 0; load().catch(fail); } });
   [typeSel, sortSel].forEach((el) => el.addEventListener('change', () => { g.offset = 0; load().catch(fail); }));
 
+  bulkControls.append(
+    h('span', { class: 'small muted' }, 'Selected:'),
+    h('button', { class: 'small', onclick: () => bulk('approved') }, 'Approve'),
+    h('button', { class: 'small', onclick: () => bulk('rejected') }, 'Reject'),
+    h('button', { class: 'small', onclick: () => bulk('candidate') }, 'Back to candidates'),
+    h('button', { class: 'small danger', onclick: () => confirm('Delete the selected terms?') && bulk('delete') }, 'Delete'));
+  filterRow.append(q, typeSel, sortSel, h('span', { class: 'spacer' }), bulkControls);
+  tableWrap.append(
+    h('table', {},
+      h('thead', {}, h('tr', {},
+        h('th', {}, h('input', {
+          type: 'checkbox',
+          onchange: (e) => {
+            rowsCache.forEach((r) => (e.target.checked ? selected.add(r.id) : selected.delete(r.id)));
+            load();
+          },
+        })),
+        h('th', {}, 'Term'), h('th', {}, 'Translation'), h('th', {}, 'Type'), h('th', {}, 'Gender'),
+        h('th', { class: 'num' }, 'Used'), h('th', {}, 'Status'),
+        h('th', { title: 'Only for words that also mean something else: the sense in which this is the game term' }, 'Used as'),
+        h('th', {}, 'Note'), h('th', {}, ''))),
+      tbody));
+
   main.append(
     head('Glossary', 'Every agent batch is told how to render the terms it contains. Approve what is right; edit what is not.',
       h('button', { onclick: bootstrap }, 'Find candidates in the source'),
@@ -189,30 +261,10 @@ export async function glossaryPage(params = {}) {
     status,
     h('div', { class: 'card' },
       tabs,
-      h('div', { class: 'row', style: { marginBottom: '10px' } },
-        q, typeSel, sortSel,
-        h('span', { class: 'spacer' }),
-        h('span', { class: 'small muted' }, 'Selected:'),
-        h('button', { class: 'small', onclick: () => bulk('approved') }, 'Approve'),
-        h('button', { class: 'small', onclick: () => bulk('rejected') }, 'Reject'),
-        h('button', { class: 'small', onclick: () => bulk('candidate') }, 'Back to candidates'),
-        h('button', { class: 'small danger', onclick: () => confirm('Delete the selected terms?') && bulk('delete') }, 'Delete')),
+      filterRow,
       info,
-      h('div', { style: { overflowX: 'auto' } },
-        h('table', {},
-          h('thead', {}, h('tr', {},
-            h('th', {}, h('input', {
-              type: 'checkbox',
-              onchange: (e) => {
-                rowsCache.forEach((r) => (e.target.checked ? selected.add(r.id) : selected.delete(r.id)));
-                load();
-              },
-            })),
-            h('th', {}, 'Term'), h('th', {}, 'Translation'), h('th', {}, 'Type'), h('th', {}, 'Gender'),
-            h('th', { class: 'num' }, 'Used'), h('th', {}, 'Status'),
-            h('th', { title: 'Only for words that also mean something else: the sense in which this is the game term' }, 'Used as'),
-            h('th', {}, 'Note'), h('th', {}, ''))),
-          tbody)),
+      tableWrap,
+      emptyBox,
       pager));
   await load();
 }

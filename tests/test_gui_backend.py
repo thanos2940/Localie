@@ -211,3 +211,97 @@ def test_sse_events_stream(tmp_path: Path, monkeypatch):
         assert "active_runners" in payload
     finally:
         runner.drop(slug)
+
+
+def test_guide_statuses_new_saved_and_legacy(tmp_path: Path, monkeypatch):
+    slug, folder, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Guide State Game")
+    try:
+        # Newly created project starts with starter templates, backward-compatible *_ready=True
+        status, body = _call("GET", f"/api/p/{slug}", headers=AUTH)
+        assert status == 200
+        pipe = json.loads(body)["pipeline"]
+        assert pipe["context_status"] == "template"
+        assert pipe["style_status"] == "template"
+        assert pipe["context_ready"] is True
+        assert pipe["style_ready"] is True
+
+        # Saving an edit to context_guide marks it customized
+        status, _ = _call(
+            "PUT",
+            f"/api/p/{slug}/docs/context_guide",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"text": "# Custom Context\n\nDark fantasy RPG."}).encode("utf-8"),
+        )
+        assert status == 200
+        status, body = _call("GET", f"/api/p/{slug}", headers=AUTH)
+        pipe = json.loads(body)["pipeline"]
+        assert pipe["context_status"] == "customized"
+        assert pipe["style_status"] == "template"
+        assert pipe["context_ready"] is True
+
+        # Saving blank text marks it empty and *_ready=False
+        status, _ = _call(
+            "PUT",
+            f"/api/p/{slug}/docs/style_rules",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"text": "   "}).encode("utf-8"),
+        )
+        assert status == 200
+        status, body = _call("GET", f"/api/p/{slug}", headers=AUTH)
+        pipe = json.loads(body)["pipeline"]
+        assert pipe["style_status"] == "empty"
+        assert pipe["style_ready"] is False
+
+        # Legacy project without stored metadata falls back gracefully
+        cfg_path = folder / "project.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg.pop("context_status", None)
+        cfg.pop("style_status", None)
+        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        (folder / "style_rules.md").write_text("<!-- localie:default-style -->\n- Rule 1", encoding="utf-8")
+
+        status, body = _call("GET", f"/api/p/{slug}", headers=AUTH)
+        pipe = json.loads(body)["pipeline"]
+        assert pipe["context_status"] == "customized"
+        assert pipe["style_status"] == "template"
+    finally:
+        runner.drop(slug)
+
+
+def test_fonts_endpoint_reports_unverified_verified_and_incompatible(tmp_path: Path, monkeypatch):
+    from localie.core import fontfix
+    from localie.scan import fonts as fontscan
+
+    slug, _, game_dir, _ = _make_generic_project(tmp_path, monkeypatch, name="Font Status Game")
+    try:
+        # No font files in game_dir -> unverified
+        status, body = _call("GET", f"/api/p/{slug}/fonts", headers=AUTH)
+        assert status == 200
+        data = json.loads(body)
+        assert data["font_check_status"] == "unverified"
+        assert data["checked_count"] == 0
+        assert data["fonts"] == []
+
+        # Drop a Greek-capable font from Localie's library -> verified
+        fonts_dir = game_dir / "fonts"
+        fonts_dir.mkdir(parents=True, exist_ok=True)
+        (fonts_dir / "NotoSans.ttf").write_bytes(fontfix.font_bytes("noto-sans-regular"))
+
+        status, body = _call("GET", f"/api/p/{slug}/fonts", headers=AUTH)
+        assert status == 200
+        data = json.loads(body)
+        assert data["font_check_status"] == "verified"
+        assert data["checked_count"] == 1
+        assert data["fonts"] == []
+
+        # Simulate incompatible font coverage -> incompatible
+        monkeypatch.setattr(fontscan, "coverage", lambda data, script: 0.1)
+        status, body = _call("GET", f"/api/p/{slug}/fonts", headers=AUTH)
+        assert status == 200
+        data = json.loads(body)
+        assert data["font_check_status"] == "incompatible"
+        assert data["checked_count"] == 1
+        assert len(data["fonts"]) == 1
+    finally:
+        runner.drop(slug)
+

@@ -2,6 +2,24 @@ import {
   INSTALL_LABEL, api, fail, field, fill, fmt, h, head, main, mb, pathInput, runJob, select, state, toast,
 } from './core.js';
 
+function exportTimingRow(mode, gap, interval) {
+  const gapField = field('At most every (minutes, after batches)', gap);
+  const intervalField = field('Every (minutes, timed)', interval);
+  const timingRow = h('div', { class: 'row', style: { marginTop: '8px' } }, gapField, intervalField);
+  const sync = () => {
+    const m = mode.value;
+    gapField.hidden = m !== 'batch';
+    gapField.style.display = m === 'batch' ? '' : 'none';
+    intervalField.hidden = m !== 'interval';
+    intervalField.style.display = m === 'interval' ? '' : 'none';
+    timingRow.hidden = m === 'manual';
+    timingRow.style.display = m === 'manual' ? 'none' : '';
+  };
+  mode.addEventListener('change', sync);
+  sync();
+  return timingRow;
+}
+
 export async function buildPage() {
   const i = state.info;
   const slug = state.slug;
@@ -113,7 +131,7 @@ export async function buildPage() {
     const exportCard = h('div', { class: 'card' },
       h('h2', {}, 'Export into the game'),
       h('div', { class: 'grid g2' }, field('Export automatically', mode), field('Untranslated strings use', fallback)),
-      h('div', { class: 'row', style: { marginTop: '8px' } }, field('At most every (minutes, after batches)', gap), field('Every (minutes, timed)', interval)),
+      exportTimingRow(mode, gap, interval),
       h('div', { class: 'row', style: { marginTop: '10px' } },
         h('button', {
           onclick: (e) => runAction(e.target, async () => {
@@ -229,7 +247,7 @@ function genericGamePage(g, body) {
     const exportCard = h('div', { class: 'card' },
       h('h2', {}, 'Export into the game'),
       h('div', { class: 'grid g2' }, field('Export automatically', mode), field('Untranslated strings use', fallback)),
-      h('div', { class: 'row', style: { marginTop: '8px' } }, field('At most every (minutes, after batches)', gap), field('Every (minutes, timed)', interval)),
+      exportTimingRow(mode, gap, interval),
       h('div', { class: 'row', style: { marginTop: '10px' } },
         h('button', {
           onclick: (e) => runAction(e.target, async () => {
@@ -278,9 +296,24 @@ function genericGamePage(g, body) {
         const reps = { ...(fd.replacements || {}) };
         const fontStatus = h('span', { class: 'progress-msgs' });
         if (!missing.length) {
-          fill(fontsCard,
-            h('h2', {}, 'Fonts & glyph compatibility'),
-            h('div', { class: 'issue ok' }, `All checked game fonts support ${fd.script} letters (or no replaceable .ufont/.ttf/.otf fonts were found).`));
+          const checkedCount = Number(fd.checked_count || 0);
+          const checkStatus = fd.font_check_status || (checkedCount > 0 ? 'verified' : 'unverified');
+          const scriptLabel = fd.script ? fd.script[0].toUpperCase() + fd.script.slice(1) : 'target';
+          if (checkStatus === 'verified') {
+            fill(fontsCard,
+              h('div', { class: 'row', style: { marginBottom: '10px' } },
+                h('h2', { style: { margin: 0 } }, 'Fonts & glyph compatibility'),
+                h('span', { class: 'pill ok' }, 'Verified')),
+              h('div', { class: 'issue ok' },
+                `Verified ${fmt(checkedCount)} game font${checkedCount === 1 ? '' : 's'}: all checked fonts support ${scriptLabel} letters.`));
+          } else {
+            fill(fontsCard,
+              h('div', { class: 'row', style: { marginBottom: '10px' } },
+                h('h2', { style: { margin: 0 } }, 'Fonts & glyph compatibility'),
+                h('span', { class: 'pill warn' }, 'Unverified')),
+              h('div', { class: 'issue warning' },
+                `Could not verify fonts: ${fmt(checkedCount)} loose font files were checked because fonts may live inside game packages. Make sure the game can display ${scriptLabel} letters before publishing.`));
+          }
           return;
         }
         const selects = new Map();

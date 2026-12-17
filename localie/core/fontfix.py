@@ -95,14 +95,15 @@ def font_bytes(font_id: str) -> bytes:
     raise KeyError(f"unknown font id: {font_id}")
 
 
-def scan_project_fonts(p: Project, progress: Callable[[str], None] = lambda m: None) -> list[dict]:
-    """Find fonts in the project's game folder that lack glyphs for the target language."""
+def scan_project_fonts_report(p: Project, progress: Callable[[str], None] = lambda m: None) -> dict:
+    """Inspect fonts in the project's game folder and report incompatible fonts, checked count, and status."""
     game_dir = Path(p.settings.get("game_dir") or getattr(p.adapter, "manifest", {}).get("game_dir") or "")
     if not game_dir.is_dir():
-        return []
+        return {"fonts": [], "checked_count": 0, "font_check_status": "unverified"}
     script = fontscan.script_for(p.config.get("target_code") or "el")
     found: list[dict] = []
     seen: set[str] = set()
+    checked_count = 0
 
     # 1. Unreal .pak archives referenced by the project manifest
     man = getattr(p.adapter, "manifest", None) or {}
@@ -135,7 +136,10 @@ def scan_project_fonts(p: Project, progress: Callable[[str], None] = lambda m: N
                     except Exception:
                         continue
                     cov = fontscan.coverage(data, script)
-                    if cov is None or cov >= COVERAGE_OK:
+                    if cov is None:
+                        continue
+                    checked_count += 1
+                    if cov >= COVERAGE_OK:
                         continue
                     key = f"{rel}::{m.name}"
                     if key in seen:
@@ -188,7 +192,10 @@ def scan_project_fonts(p: Project, progress: Callable[[str], None] = lambda m: N
                     bak = Path(e.path).with_name(e.name + ".localie-original")
                     data = bak.read_bytes() if bak.is_file() else Path(e.path).read_bytes()
                     cov = fontscan.coverage(data, script)
-                    if cov is None or cov >= COVERAGE_OK:
+                    if cov is None:
+                        continue
+                    checked_count += 1
+                    if cov >= COVERAGE_OK:
                         continue
                     seen.add(rel)
                     found.append({
@@ -208,10 +215,21 @@ def scan_project_fonts(p: Project, progress: Callable[[str], None] = lambda m: N
 
     # 3. Unity assets (Fonts lacking target-script glyphs, full dynamic TMP atlases, static TMP global fallback)
     if _should_scan_unity(p, game_dir, man):
-        _scan_unity_fonts(game_dir, man, script, found, seen, progress)
+        checked_count += _scan_unity_fonts(game_dir, man, script, found, seen, progress)
 
     found.sort(key=lambda x: (bool(x.get("engine_fallback")), x["coverage"], x["name"].lower()))
-    return found
+    if found:
+        status = "incompatible"
+    elif checked_count > 0:
+        status = "verified"
+    else:
+        status = "unverified"
+    return {"fonts": found, "checked_count": checked_count, "font_check_status": status}
+
+
+def scan_project_fonts(p: Project, progress: Callable[[str], None] = lambda m: None) -> list[dict]:
+    """Find fonts in the project's game folder that lack glyphs for the target language."""
+    return scan_project_fonts_report(p, progress=progress)["fonts"]
 
 
 def _should_scan_unity(p: Project, game_dir: Path, man: dict) -> bool:
@@ -275,15 +293,16 @@ def _unity_font_candidates(game_dir: Path, man: dict) -> list[str]:
 
 
 def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict], seen: set[str],
-                      progress: Callable[[str], None]) -> None:
+                      progress: Callable[[str], None]) -> int:
     from ..archives import unity
     if not unity.have_unitypy():
-        return
+        return 0
     sample = fontscan.SAMPLES[script]
     candidates = _unity_font_candidates(game_dir, man)
     if not candidates:
-        return
+        return 0
 
+    checked_count = 0
     per_file: list[tuple[str, dict]] = []
     all_fonts_by_file: dict[str, dict[int, float]] = {}
     static_missing_names: list[str] = []
@@ -314,6 +333,7 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
             cov = fontscan.coverage(f["data"], script)
             if cov is None:
                 continue
+            checked_count += 1
             cov_map[f["path_id"]] = cov
             if cov < COVERAGE_OK:
                 key = f"{rel}::font:{f['path_id']}"
@@ -347,6 +367,7 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
             for t in inv["tmp_fonts"]
         )
         for t in inv["tmp_fonts"]:
+            checked_count += 1
             tname = t["name"] or f"TMP_{t['path_id']}"
             tmp_cov = sum(1 for cp in sample if cp in t["chars"]) / len(sample)
             src = t["src_font"] or {}
@@ -433,6 +454,7 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
                 "engine_fallback": True,
             })
             break
+    return checked_count
 
 
 def saved_replacements(p: Project) -> dict[str, dict]:

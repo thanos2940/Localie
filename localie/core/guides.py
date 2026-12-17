@@ -113,4 +113,5 @@ def save(project: Project, what: str, text: str) -> bool:
     if len(body) < MIN_CHARS or what not in missing(project):
         return False
     (project.folder / FILES[what]).write_text(body + "\n", encoding="utf-8")
+    project.set_guide_status(what, "customized")
     return True
