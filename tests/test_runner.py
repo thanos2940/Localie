@@ -246,13 +246,18 @@ def test_quota_group_pause_and_fallback_to_another_group(project, monkeypatch, t
     assert info["quota"][0]["name"] == "Gemini Models"
 
 
-def test_default_fallback_model(project):
+def test_default_fallback_model(project, monkeypatch):
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
     r = Runner(project.folder, exe_override={"antigravity": FAKE})
     r.config.update(engine="antigravity", model="gemini-3.8-flash-low", fallback_models=[])
-    assert r._models("translate") == ["gemini-3.8-flash-low", "claude-sonnet-5-5-low"]  # the project default
+    assert r._models("translate") == ["gemini-3.8-flash-low"]  # default antigravity_fallbacks is empty
+    project.update_settings({"antigravity_fallbacks": "fallback-from-settings"})
+    r._settings_cache = None
+    assert r._models("translate") == ["gemini-3.8-flash-low", "fallback-from-settings"]  # the project setting
     r.config["fallback_models"] = ["gemini-3.6-flash-low"]
     assert r._models("translate") == ["gemini-3.8-flash-low", "gemini-3.6-flash-low"]  # the panel wins
     project.update_settings({"antigravity_fallbacks": ""})
+    r._settings_cache = None
     r.config["fallback_models"] = []
     assert r._models("translate") == ["gemini-3.8-flash-low"]
 
@@ -310,3 +315,69 @@ def test_parse_reply_and_apply(tmp_path):
     tasks.apply_lines(tmp_path, "translate", updates)
     assert (tmp_path / tasks.WORK).read_text(encoding="utf-8") == \
         "# head\n1| Πρώτο\n\n# note\n2| Δεύτερο\\nμε αλλαγή\n2.f| Δεύτερη\n3| Three\n"
+
+
+def test_runner_models_live_validation_and_retired_fallback(project, monkeypatch):
+    live = [
+        {"id": "live-flash-1", "name": "Live Flash 1"},
+        {"id": "live-sonnet-2", "name": "Live Sonnet 2"},
+    ]
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: list(live))
+
+    # 1. Default (blank) project settings resolve to first live model and log a warning once
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="", review_model="", fallback_models=[])
+    assert r._models("translate") == ["live-flash-1"]
+    assert r._models("translate") == ["live-flash-1"]  # repeated call does not spam warnings
+    warns = [e["text"] for e in r.log_lines if e["level"] == "warn"]
+    assert len(warns) == 1
+    assert "live-flash-1" in warns[0]
+
+    # 2. Retired primary + retired CLI fallback + valid live fallback + API fallback
+    project.update_settings({
+        "antigravity_model": "retired-main-model",
+        "antigravity_fallbacks": "retired-fb-model, live-sonnet-2",
+        "api_fallbacks": "api:gemini:gemini-2.5-flash",
+        "cli_only": False,
+    })
+    r._settings_cache = None
+    r.log_lines.clear()
+    r._model_warnings.clear()
+    models = r._models("translate")
+    assert models == ["live-flash-1", "live-sonnet-2", "api:gemini:gemini-2.5-flash"]
+    # Repeated call does not duplicate warnings
+    assert r._models("translate") == models
+    warns = [e["text"] for e in r.log_lines if e["level"] == "warn"]
+    assert any("retired-main-model" in w and "live-flash-1" in w for w in warns)
+    assert any("retired-fb-model" in w for w in warns)
+    assert len(warns) == 2
+
+    # 3. cli_only still filters out API fallbacks while keeping live CLI models
+    project.update_settings({"cli_only": True})
+    r._settings_cache = None
+    assert r._models("translate") == ["live-flash-1", "live-sonnet-2"]
+
+    # 4. Explicit valid live model is preserved without warning
+    r.log_lines.clear()
+    r._model_warnings.clear()
+    r.config.update(model="live-sonnet-2", review_model="retired-review-model", fallback_models=[])
+    project.update_settings({"antigravity_fallbacks": "", "api_fallbacks": ""})
+    r._settings_cache = None
+    assert r._models("translate") == ["live-sonnet-2"]
+    assert [e for e in r.log_lines if e["level"] == "warn"] == []
+
+    # 5. Retired review model falls back to first live model and logs warning
+    assert r._models("review") == ["live-flash-1"]
+    review_warns = [e["text"] for e in r.log_lines if e["level"] == "warn"]
+    assert len(review_warns) == 1
+    assert "retired-review-model" in review_warns[0] and "live-flash-1" in review_warns[0]
+
+    # 6. Non-Antigravity engines are unaffected by antigravity_models()
+    r.config.update(engine="claude", model="sonnet", review_model="", fallback_models=["opus"])
+    assert r._models("translate") == ["sonnet", "opus"]
+
+    # 7. Empty discovery falls back to configured model string without crashing
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+    r.config.update(engine="antigravity", model="custom-offline-model", fallback_models=["custom-fb"])
+    assert r._models("translate") == ["custom-offline-model", "custom-fb"]
+
