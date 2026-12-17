@@ -73,18 +73,22 @@ def delete_project(folder: Path) -> None:
     """
     folder = Path(folder)
     clear_caches(folder)
+    db_path = folder / "localie.db"
     if not folder.exists():
+        db.close_pool(db_path)
         return
     try:
         (folder / "project.json").unlink(missing_ok=True)
     except OSError:
         pass
+    db.close_pool(db_path)
     for attempt in range(25):
         gc.collect()
         try:
             shutil.rmtree(folder)
             return
         except PermissionError:
+            db.close_pool(db_path)
             if attempt == 24:
                 raise
             time.sleep(0.1)
@@ -137,14 +141,13 @@ class Project:
     @property
     def conn(self) -> sqlite3.Connection:
         if self._conn is None:
-            self._conn = db.connect(self.folder / "localie.db")
-            db.init(self._conn)
+            self._conn = db.acquire(self.folder / "localie.db")
         return self._conn
 
     def close(self) -> None:
         if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+            conn, self._conn = self._conn, None
+            db.release(conn)
 
     @staticmethod
     def delete(folder: Path) -> None:
@@ -316,7 +319,7 @@ class Project:
             if extras:
                 conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=? WHERE uid=?", extras)
         if bulk:
-            db.init(conn)  # restores the insert trigger
+            db.init(conn, force_ddl=True)  # restores the insert trigger
         added, changed = len(inserts), len(changes)
         self.config["source_path"] = str(path)
         self.config["imported_at"] = db.now()
