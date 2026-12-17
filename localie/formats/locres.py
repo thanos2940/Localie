@@ -11,20 +11,21 @@ from __future__ import annotations
 
 import struct
 
-from .base import PH_TAGS, Entry, Format, FormatError
+from .base import PH_TAGS, BinaryReader, Entry, Format, FormatError
 
 MAGIC = bytes.fromhex("0E147475674A03FC4A15909DC3377F1B")
 
 
-def _read_fstring(data: bytes, pos: int) -> tuple[str, int]:
-    (n,) = struct.unpack_from("<i", data, pos)
-    pos += 4
+def _read_fstring(r: BinaryReader, what: str = "FString") -> str:
+    n = r.unpack_one("<i", f"{what} length")
     if n == 0:
-        return "", pos
+        return ""
     if n < 0:
         size = -n * 2
-        return data[pos:pos + size - 2].decode("utf-16-le", "replace"), pos + size
-    return data[pos:pos + n - 1].decode("latin-1"), pos + n
+        raw = r.read_bytes(size, f"UTF-16 {what}")
+        return raw[:-2].decode("utf-16-le", "replace")
+    raw = r.read_bytes(n, what)
+    return raw[:-1].decode("latin-1")
 
 
 def _fstring(text: str) -> bytes:
@@ -42,59 +43,56 @@ class _Locres:
     def __init__(self, data: bytes):
         self.data = data
         self.version = 0
-        pos = 0
         self.array_offset = None
+        r = BinaryReader(data, "locres")
         if data[:16] == MAGIC:
-            self.version = data[16]
-            pos = 17
+            r.skip(16, "magic")
+            self.version = r.read_u8("version")
             if self.version > 3:
                 raise FormatError(f"locres version {self.version} is not supported")
-            (self.array_offset,) = struct.unpack_from("<q", data, pos)
-            pos += 8
+            self.array_offset = r.unpack_one("<q", "string table offset")
             self.strings, self.refs = self._read_array(self.array_offset)
         else:
             self.strings, self.refs = [], []
         if self.version >= 2:
-            pos += 4                                    # entries count
-        (ns_count,) = struct.unpack_from("<I", data, pos)
-        pos += 4
+            r.skip(4, "entries count")
+        ns_count = r.unpack_one("<I", "namespace count")
         self.entries = []   # (namespace, key, text, index position or None, index)
         for _ in range(ns_count):
             if self.version >= 2:
-                pos += 4
-            ns, pos = _read_fstring(data, pos)
-            (key_count,) = struct.unpack_from("<I", data, pos)
-            pos += 4
+                r.skip(4, "namespace hash")
+            ns = _read_fstring(r, "namespace")
+            key_count = r.unpack_one("<I", "key count")
             for _ in range(key_count):
                 if self.version >= 2:
-                    pos += 4
-                key, pos = _read_fstring(data, pos)
-                pos += 4                                # source string hash
+                    r.skip(4, "key hash")
+                key = _read_fstring(r, "key")
+                r.skip(4, "source string hash")
                 if self.version >= 1:
-                    (idx,) = struct.unpack_from("<i", data, pos)
-                    text = self.strings[idx] if 0 <= idx < len(self.strings) else ""
-                    self.entries.append((ns, key, text, pos, idx))
-                    pos += 4
+                    idx_pos = r.pos
+                    idx = r.unpack_one("<i", "string table index")
+                    if not (0 <= idx < len(self.strings)):
+                        r.fail(f"string table index {idx} out of range (table has {len(self.strings)} entries)",
+                               offset=idx_pos)
+                    self.entries.append((ns, key, self.strings[idx], idx_pos, idx))
                 else:
-                    text, pos = _read_fstring(data, pos)
+                    text = _read_fstring(r, "text")
                     self.entries.append((ns, key, text, None, None))
-        self.end = pos
+        self.end = r.pos
 
     def _read_array(self, offset: int):
-        data = self.data
-        if not (0 < offset < len(data)):
-            raise FormatError("damaged locres (bad string table offset)")
-        (n,) = struct.unpack_from("<i", data, offset)
-        pos = offset + 4
+        if not (0 < offset < len(self.data)):
+            raise FormatError(f"locres at offset {offset}: damaged locres (bad string table offset)")
+        r = BinaryReader(self.data, "locres", pos=offset)
+        n = r.unpack_one("<i", "string table count")
+        if n < 0:
+            r.fail(f"negative string table count ({n})", offset=offset)
         strings, refs = [], []
         for _ in range(n):
-            s, pos = _read_fstring(data, pos)
-            strings.append(s)
+            strings.append(_read_fstring(r, "string table entry"))
             if self.version >= 2:
-                (r,) = struct.unpack_from("<i", data, pos)
-                refs.append(r)
-                pos += 4
-        self.array_end = pos
+                refs.append(r.unpack_one("<i", "string ref count"))
+        self.array_end = r.pos
         return strings, refs
 
 
@@ -162,26 +160,22 @@ class LocresFormat(Format):
 
     @staticmethod
     def _write_legacy(loc: _Locres, texts: dict[str, str]) -> bytes:
-        groups: dict[str, list] = {}
-        for ns, key, text, _, _ in loc.entries:
-            groups.setdefault(ns, []).append((key, texts.get(entry_key(ns, key), text)))
-        # the source hashes are needed: re-read them in order
-        data, pos = loc.data, 0
-        (ns_count,) = struct.unpack_from("<I", data, 0)
-        pos = 4
+        data = loc.data
+        r = BinaryReader(data, "locres")
+        ns_count = r.unpack_one("<I", "namespace count")
         out = bytearray(struct.pack("<I", ns_count))
         for _ in range(ns_count):
-            ns, p2 = _read_fstring(data, pos)
-            out += data[pos:p2]
-            pos = p2
-            (kc,) = struct.unpack_from("<I", data, pos)
-            out += data[pos:pos + 4]
-            pos += 4
+            p1 = r.pos
+            ns = _read_fstring(r, "namespace")
+            out += data[p1:r.pos]
+            p_kc = r.pos
+            kc = r.unpack_one("<I", "key count")
+            out += data[p_kc:r.pos]
             for _ in range(kc):
-                key, p2 = _read_fstring(data, pos)
-                out += data[pos:p2 + 4]                 # key + source hash, unchanged
-                pos = p2 + 4
-                text, p3 = _read_fstring(data, pos)
+                p_k = r.pos
+                key = _read_fstring(r, "key")
+                r.skip(4, "source string hash")
+                out += data[p_k:r.pos]                  # key + source hash, unchanged
+                text = _read_fstring(r, "text")
                 out += _fstring(texts.get(entry_key(ns, key), text))
-                pos = p3
-        return bytes(out + data[pos:])
+        return bytes(out + data[r.pos:])

@@ -209,11 +209,16 @@ def _read_entries(fmt, data: bytes, name: str, source_lang: str):
 
 def _evaluate(res: Resource, data: bytes, name: str, source_lang: str, known_lang: str | None) -> None:
     """Fill in format, options, counts and language from the bytes; mark as detected if unreadable."""
+    first_error = ""
     for score, fmt in formats.candidates(name, data[:65536]):
         if score < 0.3:
             break
         try:
             opts, entries = _read_entries(fmt, data, name, source_lang)
+        except formats.FormatError as exc:
+            if not first_error:
+                first_error = str(exc)
+            continue
         except Exception:
             continue
         texts = [e.text for e in entries if re.search(r"[^\W\d_]", e.text)]
@@ -235,7 +240,7 @@ def _evaluate(res: Resource, data: bytes, name: str, source_lang: str, known_lan
         res.language = declared or seen
         return
     res.support = "detected"
-    res.why = res.why or "no string table found in this file"
+    res.why = res.why or first_error or "no string table found in this file"
 
 
 # ---- the scan ---------------------------------------------------------------------------------------
