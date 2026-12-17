@@ -185,7 +185,7 @@ function folderProjectForm(prefill = {}) {
     result);
 }
 
-function scanResult(rep, lang) {
+function scanResult(rep, lang, opts = {}) {
   const e = rep.engine || {};
   const head1 = h('div', {},
     h('h2', { style: { marginBottom: '2px' } }, rep.title),
@@ -229,15 +229,17 @@ function scanResult(rep, lang) {
         h('tbody', {}, rows))
     : h('div', { class: 'empty' }, 'No text Localie can read was found.');
   const otherLangs = [...new Set(others.map((r) => r.language))].filter(Boolean);
+  const refAsEditable = h('input', { type: 'checkbox', checked: Boolean(opts.asEditable) });
   const refBlock = refs.length
     ? h('div', { class: 'stack' },
         h('h3', {}, `Already in ${langName(target)}`),
-        h('p', { class: 'small muted' }, 'These files are in the target language already (an official or fan translation). Use them as the reference: agents can be shown them as a hint and builds can fall back to them.'),
+        h('p', { class: 'small muted' }, 'These files are in the target language already (an official or fan translation). Use them as a reference hint, or import them directly as editable project translations.'),
         refs.map((r) => {
           const b = h('input', { type: 'checkbox', checked: true });
           refChecks.set(r.id, b);
           return h('label', { class: 'check small' }, b, label(r), ` (${fmt(r.strings)})`);
-        }))
+        }),
+        h('label', { class: 'check small' }, refAsEditable, 'Import as editable translations (populates project progress directly)'))
     : null;
   const groups = {};
   for (const r of detected) {
@@ -279,6 +281,8 @@ function scanResult(rep, lang) {
           engine: rep.engine,
           source_lang: rep.source_lang,
           reference: refs.filter((x) => refChecks.get(x.id)?.checked),
+          reference_path: opts.referencePath || '',
+          import_reference_as_editable: Boolean(refAsEditable.checked || opts.asEditable),
           start,
         },
       });
@@ -367,6 +371,7 @@ function fileProjectForm() {
     const o = lang.value === 'other';
     otherCode.style.display = otherName.style.display = o ? '' : 'none';
   });
+  const asEditable = h('input', { type: 'checkbox' });
   const status = h('div', { class: 'progress-msgs' });
   const result = h('div', { class: 'stack' });
   const btn = h('button', {
@@ -382,16 +387,28 @@ function fileProjectForm() {
           const rep = await runJob(r.job, status);
           status.textContent = '';
           if (name.value) rep.suggested = { ...(rep.suggested || {}), name: name.value };
-          fill(result, scanResult(rep, { code: () => code, name: () => lname }));
+          fill(result, scanResult(rep, { code: () => code, name: () => lname }, {
+            referencePath: ref.input.value.trim(),
+            asEditable: asEditable.checked,
+          }));
           return;
         }
         status.textContent = 'Checking the source file…';
         const r = await api('/projects', {
           method: 'POST',
-          body: { name: name.value, game: game.value, source_path: src.input.value, reference_path: ref.input.value, target_code: code, target_lang: lname },
+          body: {
+            name: name.value,
+            game: game.value,
+            source_path: src.input.value,
+            reference_path: ref.input.value,
+            import_reference_as_editable: asEditable.checked,
+            target_code: code,
+            target_lang: lname,
+          },
         });
         const res = await runJob(r.job, status);
-        toast(`Imported ${fmt(res.total)} strings.`, 'ok');
+        const ed = res.reference?.editable_imported;
+        toast(`Imported ${fmt(res.total)} strings${ed ? ` (${fmt(ed)} editable translations loaded)` : ''}.`, 'ok');
         location.hash = `#/p/${r.slug}/overview`;
       } catch (e) {
         fail(e);
@@ -401,11 +418,12 @@ function fileProjectForm() {
       }
     },
   }, 'Create project & import');
-  const refField = field('Reference translation (optional)', ref.el, 'An older translation of the same file. Agents can be shown it as a hint, and builds can fall back to it for untranslated lines.');
+  const refField = h('div', { class: 'stack', style: { gap: '6px' } },
+    field('Existing translation / reference file (optional)', ref.el, 'An existing translation of the same file. By default it is stored as a read-only reference hint; check below to import it as editable project translations.'),
+    h('label', { class: 'check small' }, asEditable, 'Import as editable translations'));
   game.addEventListener('change', () => {
     const generic = game.value === 'generic';
     btn.textContent = generic ? 'Read the file' : 'Create project & import';
-    refField.style.display = generic ? 'none' : '';
     src.input.placeholder = generic ? 'e.g. ...\\Localization\\en.json, strings.csv, english.po, Game.locres' : m.games[0].source_hint;
   });
   return h('div', { class: 'stack' },

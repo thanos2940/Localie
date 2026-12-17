@@ -324,22 +324,86 @@ class Project:
         return {"total": len(entries), "added": added, "changed": changed, "obsolete": len(gone),
                 "reclassified": len(reclass)}
 
-    def import_reference(self, path: str | None = None, progress: Callable[[str], None] = lambda m: None) -> dict:
+    def _extract_reference_texts(self, path: str) -> dict[str, str]:
+        """Extract uid -> text from a reference translation file for both BG3 and generic projects."""
+        p = Path(path)
+        if self.config.get("game") != "generic" or p.name == "manifest.json":
+            return {e.uid: e.text for e in self.adapter.extract(path)}
+        from .. import formats
+        data = p.read_bytes()
+        man = getattr(self.adapter, "manifest", None) or {}
+        resources = man.get("resources") or []
+        fmt = formats.best(p.name, data)
+        if fmt is None and resources:
+            fmt = formats.get(resources[0]["format"])
+        if fmt is None:
+            raise ValueError(f"cannot read reference file format: {p.name}")
+        opts = dict(fmt.detect(data, p.name, source_lang=self.config.get("target_code") or "el") or {})
+        opts["view"] = "written"
+        entries = list(fmt.read(data, opts))
+        if not entries:
+            opts.pop("view", None)
+            entries = list(fmt.read(data, opts))
+        out: dict[str, str] = {}
+        for e in entries:
+            out[e.key] = e.text
+            for r in resources:
+                out.setdefault(f"{r['id']}:{e.key}", e.text)
+        return out
+
+    def import_reference(self, path: str | None = None, progress: Callable[[str], None] = lambda m: None,
+                         as_editable: bool = False) -> dict:
         path = path or self.config.get("reference_path")
         if not path:
-            return {"matched": 0}
+            return {"matched": 0, "editable_imported": 0}
         if not Path(path).is_file():  # already imported earlier; the file itself is not needed any more
-            return {"matched": 0, "missing": str(path)}
+            return {"matched": 0, "editable_imported": 0, "missing": str(path)}
         progress(f"Reading reference {Path(path).name}…")
-        ref = {e.uid: e.text for e in self.adapter.extract(path)}
+        ref = self._extract_reference_texts(path)
         conn = self.conn
-        ids = {r["uid"]: r["id"] for r in conn.execute("SELECT id, uid FROM units")}
+        rows = {
+            r["uid"]: r
+            for r in conn.execute("SELECT id, uid, source, status, kind, target FROM units WHERE status != 'obsolete'")
+        }
+        matched_pairs = [(text, rows[uid]["id"]) for uid, text in ref.items() if uid in rows]
+        editable_updates = []
+        stamp = db.now()
+        if as_editable:
+            from . import markup
+            for uid, text in ref.items():
+                row = rows.get(uid)
+                if row is None or row["status"] == "skip":
+                    continue
+                val = (text or "").replace("\r\n", "\n")
+                if not val.strip():
+                    continue
+                if row["status"] == "reviewed":
+                    continue
+                issues = markup.validate(row["source"], val, self.adapter, self.lang, row["kind"])
+                if markup.has_errors(issues):
+                    continue
+                editable_updates.append((val, stamp, row["id"]))
         with db.Tx(conn):
-            conn.executemany("UPDATE units SET ref=? WHERE id=?",
-                             [(text, ids[uid]) for uid, text in ref.items() if uid in ids])
+            conn.executemany("UPDATE units SET ref=? WHERE id=?", matched_pairs)
+            if editable_updates:
+                conn.executemany(
+                    "UPDATE units SET target=?, status='translated', origin='import:reference', "
+                    "updated_at=?, attempts=0, risk=0 WHERE id=?",
+                    editable_updates,
+                )
+                conn.executemany(
+                    "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,'import:reference',?)",
+                    [(uid_id, val, st) for val, st, uid_id in editable_updates],
+                )
+        if editable_updates:
+            clear_caches(self.folder)
         self.config["reference_path"] = str(path)
         self.save_config()
-        return {"matched": sum(1 for uid in ref if uid in ids), "reference_total": len(ref)}
+        return {
+            "matched": len(matched_pairs),
+            "reference_total": len(ref),
+            "editable_imported": len(editable_updates),
+        }
 
     def vocab(self) -> set[str]:
         """Frequent lowercase words of the source text (cached per project and process)."""
