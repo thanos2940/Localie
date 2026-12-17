@@ -16,17 +16,25 @@ def call(method: str, path: str, headers: dict | None = None, body: bytes = b"")
     sent: list[dict] = []
     done = False
 
-    async def receive():
-        nonlocal done
-        if done:
-            return {"type": "http.disconnect"}
-        done = True
-        return {"type": "http.request", "body": body, "more_body": False}
+    async def _run():
+        response_done = asyncio.Event()
 
-    async def send(message):
-        sent.append(message)
+        async def receive():
+            nonlocal done
+            if done:
+                await response_done.wait()
+                return {"type": "http.disconnect"}
+            done = True
+            return {"type": "http.request", "body": body, "more_body": False}
 
-    asyncio.run(server.app(scope, receive, send))
+        async def send(message):
+            sent.append(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                response_done.set()
+
+        await server.app(scope, receive, send)
+
+    asyncio.run(_run())
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
     return status, b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
 
