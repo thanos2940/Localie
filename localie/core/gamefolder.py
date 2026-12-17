@@ -253,16 +253,24 @@ def _write_resource(p: Project, r: dict, base: Path, texts: dict[str, str]) -> t
 
 def _flag_not_stored(p: Project, not_stored: dict[str, str | None]) -> None:
     """Record a ``format`` QA issue on every unit whose translation could not be stored on export."""
+    if not not_stored:
+        return
+    uids = list(not_stored)
     with db.Tx(p.conn):
-        for uid, stored in not_stored.items():
-            row = p.conn.execute("SELECT flags FROM units WHERE uid=?", (uid,)).fetchone()
-            if row is None:
-                continue
-            flags = json.loads(row["flags"]) if row["flags"] else []
-            if any(f.get("code") == "format" for f in flags):
-                continue
-            flags.append(markup.format_issue(stored))
-            p.conn.execute("UPDATE units SET flags=? WHERE uid=?", (json.dumps(flags, ensure_ascii=False), uid))
+        updates: list[tuple[str, int]] = []
+        for i in range(0, len(uids), 500):
+            chunk = uids[i:i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            for row in p.conn.execute(
+                f"SELECT id, uid, flags FROM units WHERE uid IN ({placeholders})", chunk
+            ):
+                flags = json.loads(row["flags"]) if row["flags"] else []
+                if any(f.get("code") == "format" for f in flags):
+                    continue
+                flags.append(markup.format_issue(not_stored[row["uid"]]))
+                updates.append((json.dumps(flags, ensure_ascii=False), row["id"]))
+        if updates:
+            p.conn.executemany("UPDATE units SET flags=? WHERE id=?", updates)
 
 
 def export(p: Project, fallback: str | None = None, reason: str = "manual",

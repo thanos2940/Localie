@@ -277,3 +277,69 @@ def test_task_pipeline_on_a_renpy_project(projects):
         assert r["ok"], r
     finally:
         p.close()
+
+
+def test_flag_not_stored_chunks_and_skips_existing_format_flags(projects):
+    root = renpy_like(projects / "vn_flags")
+    rep = scanner.scan(root, "en", "el")
+    from localie.core import gamefolder
+    res = gamefolder.create_project("VN Flags", "Greek", "el", str(root),
+                                    [r.__dict__ | {"id": r.id} for r in rep.resources if r.selected], rep.title, rep.engine)
+    p = Project(projects / "projects" / res["slug"])
+    try:
+        # Empty input is a no-op.
+        before = p.conn.total_changes
+        gamefolder._flag_not_stored(p, {})
+        assert p.conn.total_changes == before
+
+        # Insert 520 units to span multiple 500-item IN (...) chunks.
+        extra_rows = [(f"bulk:{i}", f"Line {i}", f"h{i}", "dialogue", "translated", None) for i in range(520)]
+        extra_rows[0] = ("bulk:0", "Line 0", "h0", "dialogue", "translated",
+                         json.dumps([{"code": "format", "detail": "already"}]))
+        extra_rows[1] = ("bulk:1", "Line 1", "h1", "dialogue", "translated",
+                         json.dumps([{"code": "length", "detail": "long"}]))
+        with db.Tx(p.conn):
+            p.conn.executemany(
+                "INSERT INTO units(uid, source, source_hash, kind, status, flags) VALUES (?,?,?,?,?,?)",
+                extra_rows,
+            )
+
+        not_stored = {f"bulk:{i}": f"stored:{i}" for i in range(520)}
+        not_stored["missing:uid"] = "ignored"
+        gamefolder._flag_not_stored(p, not_stored)
+
+        rows = {r["uid"]: json.loads(r["flags"]) for r in p.conn.execute("SELECT uid, flags FROM units WHERE uid LIKE 'bulk:%'")}
+        assert len(rows) == 520
+        assert rows["bulk:0"] == [{"code": "format", "detail": "already"}]
+        assert [f["code"] for f in rows["bulk:1"]] == ["length", "format"]
+        assert [f["code"] for f in rows["bulk:519"]] == ["format"]
+    finally:
+        p.close()
+
+
+def test_generic_import_source_writes_metadata_once_and_updates_only_changes(projects):
+    root = renpy_like(projects / "vn_import")
+    rep = scanner.scan(root, "en", "el")
+    from localie.core import gamefolder
+    res = gamefolder.create_project("VN Import", "Greek", "el", str(root),
+                                    [r.__dict__ | {"id": r.id} for r in rep.resources if r.selected], rep.title, rep.engine)
+    p = Project(projects / "projects" / res["slug"])
+    try:
+        rows = {r["source"]: dict(r) for r in p.conn.execute("SELECT * FROM units")}
+        eileen = rows["Are you coming, [player]? {i}Now{/i}!"]
+        assert eileen["speaker"] == "Eileen" and eileen["grp"] and eileen["ord"] is not None
+
+        # Re-importing unchanged generic source performs zero row writes.
+        before = p.conn.total_changes
+        rep2 = p.import_source()
+        assert rep2["added"] == 0 and rep2["changed"] == 0
+        assert p.conn.total_changes - before == 0
+
+        # Mutate metadata on one existing row; re-importing updates only that single row.
+        p.conn.execute("UPDATE units SET speaker='OldSpeaker' WHERE id=?", (eileen["id"],))
+        before = p.conn.total_changes
+        p.import_source()
+        assert p.conn.total_changes - before == 1
+        assert p.conn.execute("SELECT speaker FROM units WHERE id=?", (eileen["id"],)).fetchone()["speaker"] == "Eileen"
+    finally:
+        p.close()
