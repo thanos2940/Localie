@@ -29,19 +29,27 @@ def _call(method: str, path: str, query: str = "", headers: dict | None = None, 
         "root_path": "",
     }
     sent: list[dict] = []
-    done = False
 
-    async def receive():
-        nonlocal done
-        if done:
-            return {"type": "http.disconnect"}
-        done = True
-        return {"type": "http.request", "body": body, "more_body": False}
+    async def run():
+        done = False
+        disconnected = asyncio.Event()
 
-    async def send(message):
-        sent.append(message)
+        async def receive():
+            nonlocal done
+            if done:
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
+            done = True
+            return {"type": "http.request", "body": body, "more_body": False}
 
-    asyncio.run(server.app(scope, receive, send))
+        async def send(message):
+            sent.append(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                disconnected.set()
+
+        await server.app(scope, receive, send)
+
+    asyncio.run(run())
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
     return status, b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
 
