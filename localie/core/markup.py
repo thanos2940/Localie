@@ -143,8 +143,42 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
                 out.append(issue(WARNING, "latin", "kept in Latin letters (check this is intended): " + ", ".join(soft[:6])))
             if other:
                 out.append(issue(WARNING, "latin", "Latin-script words in the translation: " + ", ".join(other[:6])))
-    elif src_has_letters and t == source.strip() and not kept_as_is and len(src_plain.split()) > 2:
-        out.append(issue(ERROR, "untranslated", "translation is identical to the source"))
+    elif src_has_letters and lang.script is None and not kept_as_is and lang.code != "en":
+        tgt_words = langs.words(tgt_plain)
+        if len(tgt_words) > 2:
+            allowed = {w.lower() for a in (allow_latin or ()) for w in langs.words(a)}
+            italic = {w.lower() for seg in re.findall(r"<i>(.*?)</i>", source, re.S | re.I)
+                      for w in langs.words(seg)}
+            src_lang = langs.get("en")
+            src_stop = src_lang.stopwords
+            tgt_stop = lang.stopwords
+            src_only = src_stop - tgt_stop
+            tgt_only = tgt_stop - src_stop
+            check_words = [w for w in tgt_words if w.lower() not in allowed and w.lower() not in italic]
+            if check_words and not all(w[:1].isupper() and w.lower() not in src_stop for w in check_words):
+                if t == source.strip():
+                    out.append(issue(ERROR, "untranslated", "translation is identical to the source"))
+                else:
+                    src_hits = sum(1 for w in check_words if w.lower() in src_only)
+                    tgt_hits = sum(1 for w in check_words if w.lower() in tgt_only)
+                    if src_hits >= 2 and tgt_hits == 0 and (src_hits >= 3 or src_hits / len(check_words) >= 0.2):
+                        out.append(issue(ERROR, "untranslated", f"appears to be in the source language, not {lang.name}"))
+                    else:
+                        src_words = {w.lower() for w in langs.words(src_plain)}
+                        run: list[str] = []
+                        flagged_run: list[str] = []
+                        for w in tgt_words:
+                            wl = w.lower()
+                            is_name = w[:1].isupper() and wl not in src_stop
+                            if wl in src_words and wl not in allowed and wl not in italic and wl not in tgt_only and not is_name:
+                                run.append(w)
+                                if len(run) >= 3 and any(x.lower() in src_only for x in run):
+                                    flagged_run = list(run)
+                            else:
+                                run = []
+                        if flagged_run:
+                            out.append(issue(ERROR, "untranslated",
+                                             "source words left untranslated: " + " ".join(flagged_run[:6])))
 
     mixed = langs.mixed_script_words(tgt_plain, lang)
     if mixed:
@@ -157,10 +191,11 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
     if s.startswith("*") and s.endswith("*") and not (t.startswith("*") and t.endswith("*")):
         out.append(issue(WARNING, "asterisks", "source is *narration* wrapped in asterisks; keep them"))
 
-    ratio_limit = 2.2 if kind == "name" else 2.8
+    exp = max(0.25, lang.expansion or 1.0)
+    ratio_limit = (2.2 if kind == "name" else 2.8) * exp
     if len(src_plain) >= 8 and len(tgt_plain) > ratio_limit * len(src_plain) + 15:
         out.append(issue(WARNING, "length", f"translation is {len(tgt_plain) / max(1, len(src_plain)):.1f}× longer than the source"))
-    if kind != "book" and len(src_plain) >= 20 and len(tgt_plain) < 0.35 * len(src_plain):
+    if kind != "book" and len(src_plain) >= 20 and len(tgt_plain) < 0.35 * exp * len(src_plain):
         out.append(issue(WARNING, "length", "translation is much shorter than the source — something may be missing"))
     return out
 

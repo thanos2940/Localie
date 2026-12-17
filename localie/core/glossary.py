@@ -28,9 +28,6 @@ Perhaps Maybe Indeed Only Even After Before Over Under With Without For From Int
 By At To In On As No So Up Out Off Not Nor Yet Once Also Too Than Like More Most Much Many Such Same Other
 Sir Madam Mister Lord Lady Master Mistress""".split()) - {"Lord", "Lady", "Master", "Mistress", "Sir", "Madam", "Mister"}
 _CONNECTORS = {"of", "the", "de", "du", "la", "le", "von", "van"}
-_GREEK_STOP = {langs.fold(w) for w in (
-    "ο", "η", "το", "οι", "τα", "του", "της", "των", "τον", "την", "τους", "τις", "και", "στο", "στη", "στην",
-    "στον", "στα", "στις", "στους", "από", "για", "με", "σε", "ένα", "μια", "ενός", "μιας")}
 
 
 def _plain(text: str) -> str:
@@ -165,6 +162,7 @@ def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[
     tgt_words = langs.words(target or "")
     tgt_stems = {langs.stem(w, lang) for w in tgt_words}
     tgt_fold = langs.fold(target or "")
+    stop = {langs.fold(w) for w in lang.stopwords}
     for m in matches:
         if m.get("ambiguous") and not m.get("in_tag"):
             continue
@@ -175,7 +173,7 @@ def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[
         tr = (m.get("translation") or "").strip()
         if not tr:
             continue
-        sig = [w for w in langs.words(tr) if len(langs.fold(w)) >= 3 and langs.fold(w) not in _GREEK_STOP]
+        sig = [w for w in langs.words(tr) if len(langs.fold(w)) >= 3 and langs.fold(w) not in stop]
         if not sig:
             continue
         hits = 0
