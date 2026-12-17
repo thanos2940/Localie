@@ -421,42 +421,64 @@ def delete_one_project(slug: str, restore: bool = False, body: dict | None = Bod
 @app.get("/api/events")
 async def events(request: Request, slug: str = "", since: int = 0, limit: int = 0):
     """Server-Sent Events stream for live runner, lane, and project stats updates."""
-    def _snapshot() -> str:
+    log_cursor = since
+    last_state_key: tuple | None = None
+    last_stats: dict | None = None
+
+    def _snapshot() -> str | None:
+        nonlocal log_cursor, last_state_key, last_stats
         active_runners = [
             {
                 "slug": s,
                 "status": r.status,
-                "lanes_active": sum(1 for l in r.lanes.values() if l.get("state") == "working"),
+                "lanes_active": sum(1 for l in list(r.lanes.values()) if l.get("state") == "working"),
             }
             for s, r in list(runner._RUNNERS.items())
             if r.running()
         ]
-        payload: dict = {"active_runners": active_runners}
+        has_project = False
+        info: dict | None = None
+        stats: dict | None = None
+        new_logs: list[dict] = []
+        runner_state: dict | None = None
+
         if slug and (PROJECTS_DIR / slug / "project.json").is_file():
             try:
                 r = runner.get(PROJECTS_DIR / slug)
-                info = r.info()
-                if since > 0 and "log" in info:
-                    info = {**info, "log": info["log"]}
+                info = r.info(log_since=log_cursor)
                 with opened(slug) as p:
                     stats = p.stats(max_age=2)
-                payload["slug"] = slug
-                payload["runner"] = info
-                payload["stats"] = stats
+                has_project = True
+                new_logs = info.get("log") or []
+                runner_state = {k: v for k, v in info.items() if k != "log"}
             except (HTTPException, FileNotFoundError, OSError):
                 pass
+
+        state_key = (active_runners, has_project, runner_state)
+        stats_changed = stats is not last_stats and stats != last_stats
+        if last_state_key is not None and state_key == last_state_key and not new_logs and not stats_changed:
+            return None
+
+        last_state_key = state_key
+        last_stats = stats
+        if new_logs:
+            log_cursor = max(log_cursor, new_logs[-1]["seq"])
+
+        payload: dict = {"active_runners": active_runners}
+        if has_project:
+            payload["slug"] = slug
+            payload["runner"] = info
+            payload["stats"] = stats
         return json.dumps(payload, ensure_ascii=False, default=str)
 
+    first_data = await asyncio.to_thread(_snapshot)
+
     async def stream():
-        last_sent = ""
         sent_count = 0
         last_keepalive = time.monotonic()
+        data: str | None = first_data
         while True:
-            if await request.is_disconnected():
-                break
-            data = _snapshot()
-            if data != last_sent:
-                last_sent = data
+            if data is not None:
                 sent_count += 1
                 last_keepalive = time.monotonic()
                 yield f"event: state\ndata: {data}\n\n"
@@ -466,6 +488,9 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
                 last_keepalive = time.monotonic()
                 yield ": keepalive\n\n"
             await asyncio.sleep(1.0)
+            if await request.is_disconnected():
+                break
+            data = await asyncio.to_thread(_snapshot)
 
     return StreamingResponse(
         stream(),
