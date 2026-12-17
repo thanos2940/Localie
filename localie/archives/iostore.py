@@ -281,6 +281,7 @@ def write_patch_iostore(
     chunks: dict[str, tuple[str, bytes]],
     mount: str = "../../../",
     toc_version: str = "PerfectHashWithOverflow",
+    game_dir: str | Path | None = None,
 ) -> dict:
     """Build a UE5 IoStore patch container (``.utoc`` + ``.ucas``) using ``retoc.exe``.
 
@@ -334,6 +335,10 @@ def write_patch_iostore(
         # Pass 2: pack container with ContainerHeader and verify integrity.
         _run_retoc(retoc, ["pack-raw", str(staging), str(tmp_utoc)])
         _run_retoc(retoc, ["verify", str(tmp_utoc)])
+        with IoStoreArchive(tmp_utoc, game_dir=game_dir) as check:
+            for _, (member, expected_data) in chunks.items():
+                if check.read(member) != expected_data:
+                    raise ArchiveError("the IoStore patch container did not verify")
 
         out_utoc.parent.mkdir(parents=True, exist_ok=True)
         stage_utoc = out_utoc.with_name(out_utoc.name + ".localie-tmp")
