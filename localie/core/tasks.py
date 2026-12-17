@@ -728,12 +728,19 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
     items = {int(k): v for k, v in manifest["items"].items()}
     stamp = db.now()
     terms_result = {}
+    affected_terms: list[str] = []
     with db.Tx(conn):
         if task["kind"] == "glossary":
             for n, gid in items.items():
                 parsed = report["lines"].get(n)
                 if parsed is None:
                     continue
+                term_text = manifest["sources"].get(str(n), "")
+                if not term_text:
+                    grow = conn.execute("SELECT term FROM glossary WHERE id=?", (gid,)).fetchone()
+                    term_text = grow[0] if grow else ""
+                if term_text:
+                    affected_terms.append(term_text)
                 if parsed.get("reject"):
                     conn.execute("UPDATE glossary SET status='rejected', origin=?, updated_at=? WHERE id=?", (origin, stamp, gid))
                 elif parsed.get("keep"):
@@ -792,11 +799,15 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
             try:
                 items_json = json.loads(terms_file.read_text(encoding="utf-8") or "[]")
                 if isinstance(items_json, list):
-                    terms_result = glossary.ingest_new_terms(conn, items_json, origin, project.vocab())
+                    terms_result = glossary.ingest_new_terms(
+                        conn, items_json, origin, project.vocab(), _changed_terms=affected_terms
+                    )
             except json.JSONDecodeError as exc:
                 report["problems"].append(f"{TERMS} is not valid JSON and was ignored: {exc}")
         conn.execute("UPDATE tasks SET status='submitted', finished_at=?, report=? WHERE id=?",
                      (stamp, json.dumps({"saved": saved, "released": released, "terms": terms_result}), task["id"]))
+    if affected_terms:
+        glossary.propagate(conn, project.lang, ordinary=project.vocab(), terms=affected_terms)
     retention.trim_task(project.path("work", task["id"]))   # the brief and the context are not read again
     report.update(ok=True, saved=saved, released=released, terms=terms_result)
     return report
