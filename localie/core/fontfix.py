@@ -4,6 +4,7 @@ and persist replacement mappings applied automatically during game export."""
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import os
 import re
@@ -40,6 +41,14 @@ def _diag(diagnostics: list[dict] | None, code: str, message: str, **extra) -> N
 
 def fonts_dir() -> Path:
     return paths.ROOT / "tools" / "fonts"
+
+
+def _sha1_file(path: Path) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def library(script: str | None = None) -> list[dict]:
@@ -233,6 +242,7 @@ def scan_project_fonts(
                         "name": fontscan.font_name(data) or Path(rel).stem,
                         "coverage": round(cov, 2),
                         "size": len(data),
+                        "sha1": hashlib.sha1(data).hexdigest(),
                         "engine_fallback": False,
                     })
             except OSError as exc:
@@ -338,8 +348,17 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
 
     per_file: list[tuple[str, dict]] = []
     all_fonts_by_file: dict[str, dict[int, float]] = {}
+    file_sha1: dict[str, str] = {}
     static_missing_names: list[str] = []
     settings_candidates: list[tuple[str, dict]] = []
+
+    def _source_sha1(rel: str) -> str:
+        if rel not in file_sha1:
+            live = game_dir / rel
+            bak = live.with_name(live.name + ".localie-original")
+            src = bak if bak.is_file() else live
+            file_sha1[rel] = _sha1_file(src) if src.is_file() else ""
+        return file_sha1[rel]
 
     for i, rel in enumerate(candidates):
         live = game_dir / rel
@@ -392,6 +411,7 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
                         "name": disp,
                         "coverage": round(cov, 2),
                         "size": f["size"],
+                        "sha1": _source_sha1(rel),
                         "engine_fallback": False,
                     })
         all_fonts_by_file[rel] = cov_map
@@ -433,6 +453,7 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
                             "coverage": round(tmp_cov, 2),
                             "source_coverage": round(src_cov, 2),
                             "size": 0,
+                            "sha1": _source_sha1(rel),
                             "engine_fallback": False,
                         })
             elif t["pop_mode"] == 0 and tmp_cov < COVERAGE_OK and not t["fallbacks"]:
@@ -491,6 +512,7 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
                 "static_fonts": static_missing_names[:12],
                 "coverage": 0.0,
                 "size": 0,
+                "sha1": _source_sha1(s_rel),
                 "engine_fallback": True,
             })
             break
@@ -527,9 +549,20 @@ def save_replacements(p: Project, mapping: dict[str, dict]) -> dict[str, dict]:
             "install": str(val.get("install") or ("patch-pak" if val.get("member") else "replace")),
             "name": str(val.get("name") or ""),
         }
-        for extra in ("action", "path_id", "settings_path_id", "fallback_path_id", "font_path_id"):
+        for extra in ("action", "path_id", "settings_path_id", "fallback_path_id", "font_path_id", "sha1"):
             if val.get(extra) not in (None, ""):
                 entry[extra] = val[extra]
+        if "sha1" not in entry and entry["install"] in ("replace", "unity-font") and entry["path"]:
+            game_dir_str = p.settings.get("game_dir") or getattr(p.adapter, "manifest", {}).get("game_dir") or ""
+            if game_dir_str:
+                live = Path(game_dir_str) / entry["path"]
+                bak = live.with_name(live.name + ".localie-original")
+                src = bak if bak.is_file() else live
+                if src.is_file():
+                    try:
+                        entry["sha1"] = _sha1_file(src)
+                    except OSError:
+                        pass
         clean[str(key)] = entry
     db.set_meta(p.conn, META_KEY, clean)
     return clean
@@ -558,7 +591,7 @@ def _entry_from_match(f: dict, fid: str, reason: str) -> dict:
         "install": f["install"],
         "name": f["name"],
     }
-    for extra in ("action", "path_id", "settings_path_id", "fallback_path_id", "font_path_id"):
+    for extra in ("action", "path_id", "settings_path_id", "fallback_path_id", "font_path_id", "sha1"):
         if f.get(extra) not in (None, ""):
             entry[extra] = f[extra]
     return entry

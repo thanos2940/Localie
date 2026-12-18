@@ -397,3 +397,7 @@ class Format:
     def write(self, data: bytes, texts: dict[str, str], opts: dict | None = None) -> bytes:
         """``data`` with the text of every key in ``texts`` replaced; everything else unchanged."""
         raise NotImplementedError
+
+    def validate(self, data: bytes, opts: dict | None = None) -> None:
+        """Raise an exception (e.g. ``FormatError``) if ``data`` fails strict syntax validation."""
+        return None
