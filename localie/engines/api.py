@@ -267,10 +267,7 @@ def test_connection(provider: str, timeout: float = 8.0) -> dict:
         except OSError:
             body = ""
         detail = _scrub(_extract_error_detail(body), key)[:220]
-        low = body.lower()
-        is_auth = exc.code in (401, 403) or (
-            exc.code == 400 and any(term in low for term in _AUTH_ERROR_TERMS)
-        )
+        is_auth = _is_auth_error(exc.code, body)
         status = "auth_error" if is_auth else "unreachable"
         prefix = f"Authentication failed (HTTP {exc.code})" if is_auth else f"HTTP {exc.code}"
         msg = _scrub(f"{prefix}: {detail}" if detail else prefix, key)[:260]
@@ -388,12 +385,27 @@ def _scrub(text: str, key: str) -> str:
     return text.replace(key, "***") if key else text
 
 
-def _classify(status: int, body: str) -> str:
-    low = (body or "").lower()
-    if status == 400 and any(term in low for term in _BLOCK_TERMS):
-        return "blocked"
+def _is_auth_error(status: int, body: str) -> bool:
     if status in (401, 403):
+        return True
+    if status == 400:
+        low = (body or "").lower()
+        return any(term in low for term in _AUTH_ERROR_TERMS)
+    return False
+
+
+def _classify(status: int, body: str) -> str:
+    if _is_auth_error(status, body):
         return "auth"
+    if status == 402:
+        return "quota"
+    low = (body or "").lower()
+    if status == 400:
+        if any(term in low for term in _QUOTA_TERMS):
+            return "quota"
+        if any(term in low for term in _BLOCK_TERMS):
+            return "blocked"
+        return "error"
     if status == 429:
         return "quota" if any(term in low for term in _QUOTA_TERMS) else "rate"
     if status in _RATE_STATUSES:
