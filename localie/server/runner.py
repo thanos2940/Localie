@@ -48,7 +48,7 @@ def _family(model: str) -> str:
 QUOTA_MARGIN = 30  # seconds added to a reported reset time
 FIX_MIN = 12       # fewer failed lines than this (or 5% of a batch) go back to the queue instead of a fix round
 BATCH_MIN = 40     # a model's batch size is not cut below this many lines
-BATCH_CLEAN = 3    # full batches without a slip before a cut size grows again
+BATCH_CLEAN = 2    # full batches without a slip before a cut size grows again
 CLAUDE_SYSTEM = "You are an expert video-game localizer. Follow the user's instructions exactly. Answer in plain text."
 
 DEFAULT_CONFIG = {
@@ -750,27 +750,40 @@ class Runner:
 
     def _adapt_batch_size(self, model: str | None, sent: int, back: int, slipped: bool) -> None:
         """After a translation batch's first answer: ``sent`` lines asked, ``back`` answered, ``slipped`` when
-        the answers had to be moved back to their lines. Halve the size after trouble (not below
-        ``BATCH_MIN``); after ``BATCH_CLEAN`` full batches without any, grow a quarter towards the setting."""
+        the answers had to be moved back to their lines. Halve the size immediately after a slip or severe
+        shortfall (< 80%); for minor shortfalls (80%–95%) shrink by 0.75x after two consecutive misses (not
+        below ``BATCH_MIN``); after ``BATCH_CLEAN`` full batches without any, grow a quarter towards the setting."""
         key = model or "default"
         ceiling = self._batch_ceiling()
         with self.lock:
             rec = self.batch_sizes.get(key) or {"size": ceiling, "clean": 0}
             size = max(1, min(ceiling, int(rec["size"])))
-            new, clean = size, int(rec.get("clean", 0))
-            if slipped or (sent >= 20 and back < 0.95 * sent):
-                new, clean = max(min(BATCH_MIN, size), size // 2), 0
+            prev_strikes = int(rec.get("strikes", 0))
+            new, clean, strikes = size, int(rec.get("clean", 0)), prev_strikes
+            if slipped or (sent >= 20 and back < 0.80 * sent):
+                new, clean, strikes = max(min(BATCH_MIN, size), size // 2), 0, 0
+            elif sent >= 20 and back < 0.95 * sent:
+                clean = 0
+                strikes += 1
+                if strikes >= 2:
+                    new, strikes = max(min(BATCH_MIN, size), size * 3 // 4), 0
             elif sent >= 0.8 * size:      # a short last batch says nothing about the size
+                strikes = 0
                 clean += 1
                 if clean >= BATCH_CLEAN and size < ceiling:
                     new, clean = min(ceiling, -(-size * 5 // 4)), 0
-            if new == ceiling and clean == 0 and key not in self.batch_sizes:
+            if new == ceiling and clean == 0 and strikes == 0 and key not in self.batch_sizes:
                 return                    # nothing learned yet: keep the record empty
-            self.batch_sizes[key] = {"size": new, "clean": clean}
+            entry = {"size": new, "clean": clean}
+            if strikes:
+                entry["strikes"] = strikes
+            self.batch_sizes[key] = entry
         if new != size:
             why = ("a reply lost its place" if slipped else f"a reply answered {back} of {sent} lines") if new < size \
                 else f"{BATCH_CLEAN} clean batches in a row"
             self.log(f"Batch size for {key}: {size} → {new} lines ({why}).", "warn" if new < size else "info")
+            self._save()
+        elif strikes != prev_strikes:
             self._save()
 
     def _review_floor(self, project: Project) -> int:

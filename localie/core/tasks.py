@@ -349,7 +349,7 @@ def claim(project: Project, kind: str = "translate", unit_kind: str | None = Non
     conn = project.conn
     s = project.settings
     max_units = max_units or (s["review_units"] if kind == "review" else s["batch_units"])
-    max_chars = max_chars or s["batch_chars"]
+    max_chars = max_chars or (s["review_chars"] if kind == "review" else s["batch_chars"])
     want_status = "translated" if kind == "review" else "new"
     kind_rank = "CASE kind " + " ".join(f"WHEN '{k}' THEN {i}" for i, k in enumerate(KIND_ORDER)) + " ELSE 99 END"
     # standalone names first (they feed the glossary), then whole conversations in story order,
@@ -376,20 +376,43 @@ def claim(project: Project, kind: str = "translate", unit_kind: str | None = Non
             params.append(unit_kind)
         rows = conn.execute(f"SELECT * FROM units WHERE {where} ORDER BY {order} LIMIT ?",
                             (*params, max_units * 25)).fetchall()
-        picked, hashes, chars = [], set(), 0
+        lane_rows, seen_hashes = [], set()
         first_kind = None
+        lookahead = int(max_units * 1.5) + 2
         for r in rows:
-            if r["source_hash"] in busy or r["source_hash"] in hashes:
+            if r["source_hash"] in busy or r["source_hash"] in seen_hashes:
                 continue
             lane = "dialog" if r["grp"] else r["kind"]
             if first_kind is None:
                 first_kind = lane
             if lane != first_kind:
                 break  # conversations together; other text one kind at a time
+            lane_rows.append(r)
+            seen_hashes.add(r["source_hash"])
+            if len(lane_rows) >= lookahead:
+                break
+        total = len(lane_rows)
+        # If remaining eligible lines in this lane would leave a tail smaller than 20% of
+        # max_units, split them evenly across the final two batches.
+        limit = (total + 1) // 2 if max_units < total < max_units * 1.2 else max_units
+        picked, hashes, chars = [], set(), 0
+        for idx, r in enumerate(lane_rows):
             size = len(r["source"]) + (len(r["target"] or "") if kind == "review" else 0)
-            if picked and (len(picked) >= max_units or chars + size > max_chars):
-                if not r["grp"] or r["grp"] != picked[-1]["grp"] or len(picked) >= max_units * 1.5:
-                    break
+            if picked and (len(picked) >= limit or chars + size > max_chars):
+                same_grp = bool(r["grp"] and r["grp"] == picked[-1]["grp"])
+                over_review_chars = kind == "review" and chars + size > max_chars
+                if over_review_chars or not same_grp or len(picked) >= max_units * 1.5:
+                    # If finishing a conversation group pushed us past limit and only a tiny tail
+                    # (<= 10% over max_units, < 20% of max_units remaining) is left, absorb it if
+                    # it stays within max_chars.
+                    rem = total - idx
+                    if (not over_review_chars and not same_grp and total <= max_units * 1.1
+                            and rem < max_units * 0.2
+                            and chars + sum(len(x["source"]) + (len(x["target"] or "") if kind == "review" else 0)
+                                            for x in lane_rows[idx:]) <= max_chars):
+                        pass
+                    else:
+                        break
             picked.append(r)
             hashes.add(r["source_hash"])
             chars += size
