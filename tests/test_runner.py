@@ -835,3 +835,138 @@ def test_resume_now_wakes_sleeping_lane(project):
     assert info["pauses"] == {}
     assert any("Pauses cleared by you" in e["text"] for e in r.log_lines)
 
+
+def test_runner_exe_override_used_and_isolated_in_model_discovery(project, monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(runner_mod, "_MODELS_CACHE", None)
+    monkeypatch.setattr(runner_mod, "engine_command", lambda eng: ["default-agy"] if eng == "antigravity" else None)
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == "custom-agy":
+            return SimpleNamespace(returncode=0, stdout="override-m\tOverride M\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="default-m\tDefault M\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    r = Runner(project.folder, exe_override={"antigravity": ["custom-agy"]})
+    r.config.update(engine="antigravity", model="", review_model="", fallback_models=[])
+
+    assert r._models("translate") == ["override-m"]
+    assert runner_mod.antigravity_models() == [{"id": "default-m", "name": "Default M"}]
+    assert r._models("translate") == ["override-m"]
+    assert calls == [["custom-agy", "models"], ["default-agy", "models"]]
+
+
+def test_runner_info_pick_start_do_not_hold_lock_during_model_probe(project, monkeypatch):
+    import subprocess
+    import threading
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(runner_mod, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+
+    for op in ("info", "pick", "start"):
+        monkeypatch.setattr(runner_mod, "_MODELS_CACHE", None)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def fake_run(cmd, **kwargs):
+            if len(cmd) >= 2 and cmd[1] == "models":
+                entered.set()
+                release.wait(timeout=2.0)
+                return SimpleNamespace(returncode=0, stdout="live-m\tLive M\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        r = Runner(project.folder, exe_override={"antigravity": ["agy"]})
+        r.config.update(engine="antigravity", model="live-m", fallback_models=[])
+        monkeypatch.setattr(r, "quota_status", lambda force=False: None)
+        if op == "start":
+            monkeypatch.setattr(r, "_lane", lambda lane: r.stop_event.wait(0.5))
+
+        errors: list[BaseException] = []
+
+        def _invoke():
+            try:
+                if op == "info":
+                    r.info()
+                elif op == "pick":
+                    r._pick("translate", lane=0)
+                else:
+                    r.start({"engine": "antigravity", "model": "live-m", "lanes": 1, "phases": ["translate"]})
+            except BaseException as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=_invoke, daemon=True)
+        t.start()
+        assert entered.wait(timeout=2.0), f"{op} did not trigger agy models probe"
+
+        # Another thread must be able to acquire Runner.lock immediately while subprocess.run is blocked
+        acquired = r.lock.acquire(blocking=False)
+        try:
+            assert acquired, f"Runner.{op} held Runner.lock during agy models subprocess"
+        finally:
+            if acquired:
+                r.lock.release()
+
+        release.set()
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+        assert not errors, f"Runner.{op} raised {errors!r}"
+        if op == "start":
+            r.stop(now=True)
+            for lt in r.threads:
+                lt.join(timeout=2.0)
+
+
+def test_runner_pick_and_lane_tick_resolve_models_at_most_once(project, monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(runner_mod, "_MODELS_CACHE", None)
+    monkeypatch.setattr(runner_mod, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+
+    # Even with zero negative-cache TTL, per-tick snapshot passing must trigger at most 1 probe
+    monkeypatch.setattr(runner_mod, "_MODELS_FAIL_TTL", 0.0)
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=1, stdout="", stderr="down")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    r = Runner(project.folder, exe_override={"antigravity": ["agy"]})
+    r.config.update(engine="antigravity", model="m1", fallback_models=[], phases=["glossary", "translate", "review"])
+    monkeypatch.setattr(r, "quota_status", lambda force=False: None)
+
+    # 1. Single _pick call probes at most once (instead of 8)
+    model, _ = r._pick("translate", lane=0)
+    assert model == "m1"
+    assert len(calls) == 1
+
+    # 2. Single _lane tick across all 3 phases probes at most once
+    calls.clear()
+    monkeypatch.setattr(r, "_prepare", lambda proj: r.ready.set())
+    monkeypatch.setattr(r, "maybe_export", lambda **kw: None)
+
+    orig_next = r._next
+
+    def one_tick_next(proj, lane, settings=None, live_models=None):
+        res = orig_next(proj, lane, settings=settings, live_models=live_models)
+        r.stop_event.set()
+        return res
+
+    monkeypatch.setattr(r, "_next", one_tick_next)
+    r.stop_event.clear()
+    r.draining.clear()
+    r._lane(0)
+    assert len(calls) == 1
+
+

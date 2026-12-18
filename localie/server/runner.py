@@ -13,6 +13,7 @@ when Localie starts, an enabled runner resumes where it stopped.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -281,23 +282,25 @@ def cli_status() -> list[dict]:
     return out
 
 
+class _ModelsFlight:
+    __slots__ = ("event", "result")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: list[dict] = []
+
+
 _MODELS_LOCK = threading.Lock()
-_MODELS_CACHE: tuple[float, list[dict]] | None = None
+_MODELS_CACHE: dict[tuple[str, ...], dict] | None = {}
+_MODELS_INFLIGHT: dict[tuple[str, ...], _ModelsFlight] = {}
 _MODELS_TTL = 300.0
+_MODELS_FAIL_TTL = 20.0
 
 
-def antigravity_models(force: bool = False) -> list[dict]:
-    """Available Antigravity models from `agy models`, cached for 5 minutes."""
-    global _MODELS_CACHE
-    with _MODELS_LOCK:
-        if not force and _MODELS_CACHE is not None and (time.monotonic() - _MODELS_CACHE[0]) < _MODELS_TTL:
-            return list(_MODELS_CACHE[1])
-    exe = engine_command("antigravity")
-    if not exe:
-        return []
+def _probe_antigravity_models(cmd: list[str]) -> list[dict]:
     try:
         proc = subprocess.run(
-            [*exe, "models"],
+            [*cmd, "models"],
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
@@ -317,10 +320,61 @@ def antigravity_models(force: bool = False) -> list[dict]:
         mid, label = mid.strip(), label.strip()
         if mid:
             out.append({"id": mid, "name": label or mid})
-    if out:
+    return out
+
+
+def antigravity_models(force: bool = False, exe: list[str] | tuple[str, ...] | None = None) -> list[dict]:
+    """Available Antigravity models from `agy models`, cached per executable with single-flight coalescing,
+    short negative caching on failures/empty output, and stale fallback to the last known good list."""
+    global _MODELS_CACHE
+    cmd = list(exe) if exe is not None else engine_command("antigravity")
+    if not cmd:
+        return []
+    key = tuple(cmd)
+    flight: _ModelsFlight | None = None
+    leader = False
+    with _MODELS_LOCK:
+        if _MODELS_CACHE is None:
+            _MODELS_CACHE = {}
+        now = time.monotonic()
+        entry = _MODELS_CACHE.get(key)
+        if not force and entry is not None and now < entry["expires"]:
+            return [dict(m) for m in entry["models"]]
+        flight = _MODELS_INFLIGHT.get(key)
+        if flight is None:
+            flight = _ModelsFlight()
+            _MODELS_INFLIGHT[key] = flight
+            leader = True
+
+    if not leader:
+        flight.event.wait()
+        return [dict(m) for m in flight.result]
+
+    try:
+        out = _probe_antigravity_models(cmd)
+        now = time.monotonic()
         with _MODELS_LOCK:
-            _MODELS_CACHE = (time.monotonic(), out)
-    return list(out)
+            if _MODELS_CACHE is None:
+                _MODELS_CACHE = {}
+            prev = _MODELS_CACHE.get(key)
+            if out:
+                _MODELS_CACHE[key] = {"models": out, "expires": now + _MODELS_TTL, "ok": True}
+                result = out
+            else:
+                stale = list(prev["models"]) if prev and prev.get("models") else []
+                _MODELS_CACHE[key] = {"models": stale, "expires": now + _MODELS_FAIL_TTL, "ok": False}
+                result = stale
+            flight.result = result
+            _MODELS_INFLIGHT.pop(key, None)
+            flight.event.set()
+        return [dict(m) for m in result]
+    except BaseException:
+        with _MODELS_LOCK:
+            prev = _MODELS_CACHE.get(key) if _MODELS_CACHE else None
+            flight.result = list(prev["models"]) if prev and prev.get("models") else []
+            _MODELS_INFLIGHT.pop(key, None)
+            flight.event.set()
+        raise
 
 
 # ---- reading quota / rate-limit errors ---------------------------------------------------------
@@ -923,60 +977,75 @@ class Runner:
                     self.config.update({k: v for k, v in config.items() if k in DEFAULT_CONFIG})
                     self._model_warnings.clear()
                     updated = True
-                if not updated:
-                    return self.info()
+                already_running = not updated
+                target_engine = None
             else:
                 updated = None
+                already_running = False
+                if config:
+                    target_engine = config.get("engine") if "engine" in config else DEFAULT_CONFIG["engine"]
+                else:
+                    target_engine = self.config.get("engine")
+        if already_running:
+            return self.info()
         if updated:
             self._save()
             return self.info()
+        live_models = self._live_antigravity_models(engine=target_engine)
+        no_models = False
         with self.lock:
             if self.running():
-                return self.info()
-            if config:
-                self.config = {**DEFAULT_CONFIG, **{k: v for k, v in config.items() if k in DEFAULT_CONFIG}}
-            self._model_warnings.clear()
-            cfg = self.config
-            if cfg["engine"] not in ENGINES:
-                raise ValueError(f"unknown engine {cfg['engine']}")
-            if not (self.exe_override.get(cfg["engine"]) or engine_command(cfg["engine"])):
-                raise FileNotFoundError(f"{ENGINES[cfg['engine']]} is not installed")
-            cfg["phases"] = [p for p in cfg["phases"] if p in PHASES] or ["translate"]
-            cfg["lanes"] = max(1, min(6, int(cfg["lanes"] or 1)))
-            self._settings_cache = None         # settings saved just before Start apply at once
-            phase_models = {p: self._models(p) for p in cfg["phases"]}
-            if not any(phase_models.values()):
-                self.threads = []
-                self.lanes = {}
-                self._finish("error", self._no_models_message(), "error")
-                return self.info()
-            self.enabled = True
-            self.status = "running"
-            self.message = ""
-            self.stop_event = threading.Event()
-            self.draining = threading.Event()
-            self.ready = threading.Event()      # set by lane 0 once the project's guides are in place
-            self.wake_event = threading.Event()
-            self._wake_cond = threading.Condition()
-            self._wake_seq = 0
-            self._settings_cache = None         # settings saved just before Start apply at once
-            self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "tokens_out": 0,
-                            "cached_in": 0, "cost_usd": 0.0, "calls": 0, "quota_hits": 0}
-            self._budget_logged = None
-            self.started = 0
-            self.consecutive_errors = 0
-            self.held = set()
-            self.lanes = {}
-            self.threads = [threading.Thread(target=self._lane, args=(i,), name=f"runner-{self.slug}-{i}", daemon=True)
-                            for i in range(cfg["lanes"])]
-            shown = self._models("translate") or next((ms for ms in phase_models.values() if ms), [])
-            models = ", ".join(m or "default" for m in shown)
-            limit = int(cfg.get("max_batches") or 0)
-            self.log(f"{'Resumed after restart' if resumed else 'Started'}: {ENGINES[cfg['engine']]} ({models}), "
-                     f"{cfg['lanes']} lane(s), work: {', '.join(cfg['phases'])}"
-                     f"{f', stop after {limit} batch(es)' if limit else ''}.", "ok")
-            for t in self.threads:  # started under the lock: a second click cannot start a second set of lanes
-                t.start()
+                already_running = True
+            else:
+                if config:
+                    self.config = {**DEFAULT_CONFIG, **{k: v for k, v in config.items() if k in DEFAULT_CONFIG}}
+                self._model_warnings.clear()
+                cfg = self.config
+                if cfg["engine"] not in ENGINES:
+                    raise ValueError(f"unknown engine {cfg['engine']}")
+                if not (self.exe_override.get(cfg["engine"]) or engine_command(cfg["engine"])):
+                    raise FileNotFoundError(f"{ENGINES[cfg['engine']]} is not installed")
+                cfg["phases"] = [p for p in cfg["phases"] if p in PHASES] or ["translate"]
+                cfg["lanes"] = max(1, min(6, int(cfg["lanes"] or 1)))
+                self._settings_cache = None         # settings saved just before Start apply at once
+                phase_models = {p: self._models(p, live_models=live_models) for p in cfg["phases"]}
+                if not any(phase_models.values()):
+                    self.threads = []
+                    self.lanes = {}
+                    no_models = True
+                else:
+                    self.enabled = True
+                    self.status = "running"
+                    self.message = ""
+                    self.stop_event = threading.Event()
+                    self.draining = threading.Event()
+                    self.ready = threading.Event()      # set by lane 0 once the project's guides are in place
+                    self.wake_event = threading.Event()
+                    self._wake_cond = threading.Condition()
+                    self._wake_seq = 0
+                    self._settings_cache = None         # settings saved just before Start apply at once
+                    self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "tokens_out": 0,
+                                    "cached_in": 0, "cost_usd": 0.0, "calls": 0, "quota_hits": 0}
+                    self._budget_logged = None
+                    self.started = 0
+                    self.consecutive_errors = 0
+                    self.held = set()
+                    self.lanes = {}
+                    self.threads = [threading.Thread(target=self._lane, args=(i,), name=f"runner-{self.slug}-{i}", daemon=True)
+                                    for i in range(cfg["lanes"])]
+                    shown = self._models("translate", live_models=live_models) or next((ms for ms in phase_models.values() if ms), [])
+                    models = ", ".join(m or "default" for m in shown)
+                    limit = int(cfg.get("max_batches") or 0)
+                    self.log(f"{'Resumed after restart' if resumed else 'Started'}: {ENGINES[cfg['engine']]} ({models}), "
+                             f"{cfg['lanes']} lane(s), work: {', '.join(cfg['phases'])}"
+                             f"{f', stop after {limit} batch(es)' if limit else ''}.", "ok")
+                    for t in self.threads:  # started under the lock: a second click cannot start a second set of lanes
+                        t.start()
+        if already_running:
+            return self.info()
+        if no_models:
+            self._finish("error", self._no_models_message(), "error")
+            return self.info()
         self._save()
         return self.info()
 
@@ -1130,7 +1199,26 @@ class Runner:
             self._model_warnings.add(key)
         self.log(message, "warn")
 
-    def _models(self, phase: str, settings: dict | None = None) -> list[str]:
+    def _live_antigravity_models(self, engine: str | None = None) -> list[str]:
+        """Resolve live Antigravity model IDs outside ``self.lock``, honoring ``self.exe_override``."""
+        eng = self.config.get("engine") if engine is None else engine
+        if eng != "antigravity":
+            return []
+        exe = self.exe_override.get("antigravity")
+        if exe:
+            try:
+                params = inspect.signature(antigravity_models).parameters
+                accepts_exe = "exe" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_exe = False
+            raw = antigravity_models(exe=exe) if accepts_exe else antigravity_models()
+        else:
+            raw = antigravity_models()
+        return [m["id"] for m in raw if isinstance(m, dict) and m.get("id")]
+
+    def _models(self, phase: str, settings: dict | None = None, live_models: list[str] | None = None) -> list[str]:
         """Models for ``phase`` in the order they are tried: the main model, its CLI fallbacks, then the
         API fallbacks. With "CLI only", API models are left out even when the user typed one."""
         s = self._settings() if settings is None else settings
@@ -1140,9 +1228,12 @@ class Runner:
             or (self.config.get("model") or "").strip()
             or self._default_model(s).strip()
         )
-        live_ids: list[str] = []
-        if self.config.get("engine") == "antigravity":
-            live_ids = [m["id"] for m in antigravity_models() if m.get("id")]
+        if live_models is not None:
+            live_ids = list(live_models)
+        elif self.config.get("engine") == "antigravity":
+            live_ids = self._live_antigravity_models()
+        else:
+            live_ids = []
         live_set = set(live_ids)
         if live_set:
             first_live = live_ids[0]
@@ -1173,20 +1264,22 @@ class Runner:
             out.append(m)
         return out
 
-    def _all_api_models(self, settings: dict | None = None) -> list[str]:
+    def _all_api_models(self, settings: dict | None = None, live_models: list[str] | None = None) -> list[str]:
+        if live_models is None:
+            live_models = self._live_antigravity_models()
         seen: list[str] = []
         for p in PHASES:
-            for m in self._models(p, settings):
+            for m in self._models(p, settings, live_models=live_models):
                 if api_engine.is_api(m) and m not in seen:
                     seen.append(m)
         return seen
 
-    def _check_budget(self, settings: dict | None = None) -> dict:
+    def _check_budget(self, settings: dict | None = None, live_models: list[str] | None = None) -> dict:
         """Check API-only budget caps and pause/unpause configured ``api:`` models accordingly."""
         s = self._settings() if settings is None else settings
         with self._conn() as conn:
             status = budget_status(conn, s)
-        api_models = self._all_api_models(s)
+        api_models = self._all_api_models(s, live_models=live_models)
         save_needed = False
         log_msg = ""
         with self.lock:
@@ -1228,16 +1321,19 @@ class Runner:
         self._settings_cache = None
         return self._check_budget()
 
-    def _pick(self, phase: str, lane: int | None = None, settings: dict | None = None) -> tuple[str | None, float]:
+    def _pick(self, phase: str, lane: int | None = None, settings: dict | None = None,
+              live_models: list[str] | None = None) -> tuple[str | None, float]:
         """The first usable model for ``phase``. With ``lane`` (about to start a batch): after a pause,
         only one lane may test a model until that test succeeds, and the provider's quota is checked first."""
         s = self._settings() if settings is None else settings
+        if live_models is None:
+            live_models = self._live_antigravity_models()
         if lane is not None:
-            self._check_quota(phase, settings=s)
-        budget = self._check_budget(s)
+            self._check_quota(phase, settings=s, live_models=live_models)
+        budget = self._check_budget(s, live_models=live_models)
+        models = self._models(phase, s, live_models=live_models)
         now = time.time()
         with self.lock:
-            models = self._models(phase, s)
             if not models:
                 return None, 0.0
             waits = []
@@ -1298,12 +1394,14 @@ class Runner:
                 self.quota = {"groups": groups or [], "fetched": time.time()}  # failures are cached too
             return self.quota if self.quota and self.quota["groups"] else None
 
-    def _configured_models(self, settings: dict | None = None) -> set[str]:
+    def _configured_models(self, settings: dict | None = None, live_models: list[str] | None = None) -> set[str]:
         s = self._settings() if settings is None else settings
-        return {m for p in PHASES for m in self._models(p, s)}
+        if live_models is None:
+            live_models = self._live_antigravity_models()
+        return {m for p in PHASES for m in self._models(p, s, live_models=live_models)}
 
     def _quota_group(self, model: str, configured: set[str] | None = None,
-                     settings: dict | None = None) -> tuple[dict | None, list[str]]:
+                     settings: dict | None = None, live_models: list[str] | None = None) -> tuple[dict | None, list[str]]:
         """The provider's quota group for ``model`` and the configured models that share it."""
         if api_engine.is_api(model):
             return None, [model]
@@ -1314,22 +1412,24 @@ class Runner:
         if not group:
             return None, [model]
         if configured is None:
-            configured = self._configured_models(settings)
+            configured = self._configured_models(settings, live_models=live_models)
         configured = {m for m in configured if not api_engine.is_api(m)}
         return group, sorted(m for m in configured if group_of(m, q["groups"]) is group) or [model]
 
-    def _check_quota(self, phase: str, settings: dict | None = None) -> None:
+    def _check_quota(self, phase: str, settings: dict | None = None, live_models: list[str] | None = None) -> None:
         """Pause models whose quota group the provider reports as used up (no request is spent)."""
         s = self._settings() if settings is None else settings
+        if live_models is None:
+            live_models = self._live_antigravity_models()
         configured: set[str] | None = None
-        for m in self._models(phase, s):
+        for m in self._models(phase, s, live_models=live_models):
             if api_engine.is_api(m):
                 continue
             if self.pauses.get(m or "default", 0) > time.time():
                 continue
             if configured is None:
-                configured = self._configured_models(s)
-            group, members = self._quota_group(m, configured=configured, settings=s)
+                configured = self._configured_models(s, live_models=live_models)
+            group, members = self._quota_group(m, configured=configured, settings=s, live_models=live_models)
             until = exhausted_until(group) if group else None
             if until and until > time.time():
                 self._pause(m, until - time.time() + QUOTA_MARGIN, f"{group['name']}: quota used up (reported by Antigravity)",
@@ -1404,7 +1504,8 @@ class Runner:
         return floor
 
     # ---- work selection ---------------------------------------------------------------------------
-    def _next(self, project: Project, lane: int, settings: dict | None = None) -> tuple:
+    def _next(self, project: Project, lane: int, settings: dict | None = None,
+              live_models: list[str] | None = None) -> tuple:
         """(task_row, phase, wait, model) — unfinished batches of this runner first, then new work by phase.
         ``wait`` > 0 means there may be work but its models are paused."""
         wait = 0.0
@@ -1412,6 +1513,8 @@ class Runner:
             if self._no_new_work():
                 return None, None, 0.0, None
         s = self._settings() if settings is None else settings
+        if live_models is None:
+            live_models = self._live_antigravity_models()
         pending_workspace: tuple[str, str, list, set[str], str | None] | None = None
         with self.claim_lock:
             with self.lock:
@@ -1421,7 +1524,7 @@ class Runner:
                 with self.lock:
                     if t["id"] in self.held:
                         continue
-                model, w = self._pick(t["kind"], lane, settings=s)
+                model, w = self._pick(t["kind"], lane, settings=s, live_models=live_models)
                 if model is None:
                     wait = max(wait, w)
                     continue
@@ -1433,7 +1536,7 @@ class Runner:
                     self.started += 1
                 return t, t["kind"], 0.0, model
             for phase in self.config["phases"]:
-                model, w = self._pick(phase, lane, settings=s)
+                model, w = self._pick(phase, lane, settings=s, live_models=live_models)
                 if model is None:
                     wait = max(wait, w)
                     continue
@@ -1503,14 +1606,15 @@ class Runner:
                     self.maybe_export(settings=settings)  # 'interval' mode exports on a timer
                 if self._no_new_work():
                     break  # stopping gracefully or batch limit reached; running batches finish in other lanes
-                if not any(self._models(p, settings) for p in self.config["phases"]):
+                live_models = self._live_antigravity_models()
+                if not any(self._models(p, settings, live_models=live_models) for p in self.config["phases"]):
                     self._finish("error", self._no_models_message(settings), "error")
                     break
-                phase_models = [self._pick(p, settings=settings) for p in self.config["phases"]]
+                phase_models = [self._pick(p, settings=settings, live_models=live_models) for p in self.config["phases"]]
                 if all(m is None for m, _ in phase_models):
                     wait = min(w for _, w in phase_models)
                     if wait <= 0:
-                        budget = self._check_budget(settings)
+                        budget = self._check_budget(settings, live_models=live_models)
                         msg = budget["reason"] or "API budget reached and no usable models remain."
                         self._finish("stopped", msg, "warn")
                         break
@@ -1520,7 +1624,7 @@ class Runner:
                     self.lanes[lane].update(state="waiting", task=None)
                     self._sleep(min(wait + 1, 60))
                     continue
-                task, phase, wait, model = self._next(project, lane, settings=settings)
+                task, phase, wait, model = self._next(project, lane, settings=settings, live_models=live_models)
                 if task is None:
                     if self._no_new_work():
                         break
@@ -1540,7 +1644,7 @@ class Runner:
                     if self.status != "running":
                         self.status, self.message = "running", ""
                 try:
-                    self._batch(project, lane, task, phase, model)
+                    self._batch(project, lane, task, phase, model, live_models=live_models)
                 finally:
                     with self.lock:
                         self.held.discard(task["id"])
@@ -1610,11 +1714,12 @@ class Runner:
 
             def _call_ai(prompt: str) -> tuple[str, str]:
                 now = time.time()
+                live_models = self._live_antigravity_models()
                 candidates: list[str] = []
-                first, _ = self._pick("translate")
+                first, _ = self._pick("translate", live_models=live_models)
                 if first is not None:
                     candidates.append(first)
-                for m in self._models("translate"):
+                for m in self._models("translate", live_models=live_models):
                     if m not in candidates and self.pauses.get(m or "default", 0) <= now:
                         candidates.append(m)
                 for model in candidates:
@@ -1712,11 +1817,12 @@ class Runner:
                      f"still read from its reply.", "warn")
         return reply
 
-    def _batch(self, project: Project, lane: int, task, phase: str, model: str) -> None:
+    def _batch(self, project: Project, lane: int, task, phase: str, model: str,
+               live_models: list[str] | None = None) -> None:
         cfg = self.config
         engine = cfg["engine"]
         exe = self.exe_override.get(engine) or engine_command(engine)
-        models = self._models(phase)
+        models = self._models(phase, live_models=live_models)
         task_id = task["id"]
         folder = Path(task["path"])
         manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
@@ -2036,12 +2142,14 @@ class Runner:
 
     # ---- reporting -----------------------------------------------------------------------------
     def info(self, log_since: int = 0) -> dict:
+        live_models = self._live_antigravity_models()
+        models = self._models("translate", live_models=live_models)
         now = time.time()
         with self.lock:
             pauses = {m: datetime.fromtimestamp(t).isoformat(timespec="seconds") for m, t in self.pauses.items() if t > now}
             out = {"enabled": self.enabled, "running": self.running(), "status": self.status, "message": self.message,
                    "config": dict(self.config), "lanes": [{"lane": i + 1, **v} for i, v in sorted(self.lanes.items())],
-                   "pauses": pauses, "session": dict(self.session), "models": self._models("translate"),
+                   "pauses": pauses, "session": dict(self.session), "models": models,
                    "unexported": self.unexported,
                    "quota": [{"name": g.get("name"), "buckets": [
                        {"window": b.get("window"), "name": b.get("name"), "remaining": b.get("remaining_fraction"),

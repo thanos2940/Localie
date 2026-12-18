@@ -149,6 +149,9 @@ def test_antigravity_models_does_not_cache_empty_output(monkeypatch):
     monkeypatch.setattr(runner, "_MODELS_CACHE", None)
     monkeypatch.setattr(runner, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
 
+    clock = [1000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
     outputs = [
         SimpleNamespace(returncode=0, stdout="", stderr=""),
         SimpleNamespace(returncode=0, stdout="no tab separator here\n", stderr=""),
@@ -162,25 +165,166 @@ def test_antigravity_models_does_not_cache_empty_output(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    # Empty stdout on exit code 0 must NOT populate _MODELS_CACHE
+    # Empty stdout caches only for the short failure TTL (not the 300s success TTL)
+    assert runner._MODELS_FAIL_TTL < runner._MODELS_TTL
     assert runner.antigravity_models() == []
-    assert runner._MODELS_CACHE is None
+    assert len(calls) == 1
+    entry = runner._MODELS_CACHE[("agy",)]
+    assert entry["ok"] is False
+    assert entry["expires"] == clock[0] + runner._MODELS_FAIL_TTL
+
+    # Within _MODELS_FAIL_TTL, immediate repeat does not respawn
+    assert runner.antigravity_models() == []
     assert len(calls) == 1
 
-    # Non-tab-separated output also must NOT populate _MODELS_CACHE
+    # Advancing past _MODELS_FAIL_TTL (still far below _MODELS_TTL) allows retry
+    clock[0] += runner._MODELS_FAIL_TTL + 1.0
     assert runner.antigravity_models() == []
-    assert runner._MODELS_CACHE is None
     assert len(calls) == 2
+    assert runner._MODELS_CACHE[("agy",)]["ok"] is False
 
-    # Next call retries immediately and caches once a valid model is parsed
-    models = runner.antigravity_models()
+    # force=True bypasses the short failure TTL and caches valid output for full _MODELS_TTL
+    models = runner.antigravity_models(force=True)
     assert models == [{"id": "live-flash-1", "name": "Live Flash 1"}]
-    assert runner._MODELS_CACHE is not None
     assert len(calls) == 3
+    assert runner._MODELS_CACHE[("agy",)]["ok"] is True
+    assert runner._MODELS_CACHE[("agy",)]["expires"] == clock[0] + runner._MODELS_TTL
 
-    # Subsequent call uses the cache
+    # Still cached after _MODELS_FAIL_TTL has elapsed (uses 300s success TTL)
+    clock[0] += runner._MODELS_FAIL_TTL + 5.0
     assert runner.antigravity_models() == models
     assert len(calls) == 3
+
+
+def test_antigravity_models_negative_cache_five_consecutive_failures(monkeypatch):
+    monkeypatch.setattr(runner, "_MODELS_CACHE", None)
+    monkeypatch.setattr(runner, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+
+    clock = [2000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if len(calls) == 1:
+            return SimpleNamespace(returncode=1, stdout="", stderr="cli error")
+        raise subprocess.TimeoutExpired(cmd, 20)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    for _ in range(5):
+        assert runner.antigravity_models() == []
+    assert len(calls) == 1
+
+    # After failure TTL expires, timeout is also negatively cached
+    clock[0] += runner._MODELS_FAIL_TTL + 1.0
+    for _ in range(5):
+        assert runner.antigravity_models() == []
+    assert len(calls) == 2
+
+
+def test_antigravity_models_single_flight_concurrent_callers(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(runner, "_MODELS_CACHE", None)
+    monkeypatch.setattr(runner, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        entered.set()
+        release.wait(timeout=2.0)
+        return SimpleNamespace(returncode=0, stdout="live-flash-1\tLive Flash 1\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    results = [None] * 4
+    start_barrier = threading.Barrier(4)
+
+    def worker(idx: int):
+        start_barrier.wait()
+        results[idx] = runner.antigravity_models()
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    assert entered.wait(timeout=2.0)
+    # Give follower threads a moment to join the in-flight probe
+    import time
+    time.sleep(0.05)
+    release.set()
+    for t in threads:
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+
+    assert len(calls) == 1
+    expected = [{"id": "live-flash-1", "name": "Live Flash 1"}]
+    assert results == [expected] * 4
+
+
+def test_antigravity_models_stale_fallback_and_force_refresh(monkeypatch):
+    monkeypatch.setattr(runner, "_MODELS_CACHE", None)
+    monkeypatch.setattr(runner, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+
+    clock = [3000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+    responses = [
+        SimpleNamespace(returncode=0, stdout="m1\tModel 1\nm2\tModel 2\n", stderr=""),
+        SimpleNamespace(returncode=1, stdout="", stderr="temporary outage"),
+        SimpleNamespace(returncode=0, stdout="m3\tModel 3\n", stderr=""),
+    ]
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return responses[len(calls) - 1]
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    initial = runner.antigravity_models()
+    assert initial == [{"id": "m1", "name": "Model 1"}, {"id": "m2", "name": "Model 2"}]
+    assert len(calls) == 1
+
+    # Expire the 300s success cache; refresh fails -> returns stale fallback
+    clock[0] += runner._MODELS_TTL + 1.0
+    assert runner.antigravity_models() == initial
+    assert len(calls) == 2
+
+    # Subsequent calls within failure TTL return stale fallback without respawning
+    assert runner.antigravity_models() == initial
+    assert len(calls) == 2
+
+    # Explicit force=True bypasses failure TTL and updates to fresh model list
+    refreshed = runner.antigravity_models(force=True)
+    assert refreshed == [{"id": "m3", "name": "Model 3"}]
+    assert len(calls) == 3
+
+
+def test_antigravity_models_cache_isolated_by_exe(monkeypatch):
+    monkeypatch.setattr(runner, "_MODELS_CACHE", None)
+    monkeypatch.setattr(runner, "engine_command", lambda eng: ["default-agy"] if eng == "antigravity" else None)
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == "default-agy":
+            return SimpleNamespace(returncode=0, stdout="default-m\tDefault M\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="custom-m\tCustom M\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert runner.antigravity_models() == [{"id": "default-m", "name": "Default M"}]
+    assert runner.antigravity_models(exe=["custom-agy"]) == [{"id": "custom-m", "name": "Custom M"}]
+    # Both cached independently
+    assert runner.antigravity_models() == [{"id": "default-m", "name": "Default M"}]
+    assert runner.antigravity_models(exe=["custom-agy"]) == [{"id": "custom-m", "name": "Custom M"}]
+    assert calls == [["default-agy", "models"], ["custom-agy", "models"]]
 
 
 def test_api_meta_and_models_resolve_live_default(monkeypatch):
