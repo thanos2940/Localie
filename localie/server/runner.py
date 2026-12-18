@@ -1056,6 +1056,7 @@ class Runner:
         self.log(f"Lane {lane + 1}: {task_id} — {len(items_all)} {phase} items with {model or 'default model'}.")
         tokens = [0, 0]
         blocked: set[int] = set()
+        producers: dict[int, tuple[str, str]] = {}
         interrupted = False
         first = {"sent": 0, "back": 0, "plain": True}   # the first answer of a translation batch, for the batch size
         for round_no in range(1 + int(cfg.get("fix_rounds", 2))):
@@ -1110,11 +1111,16 @@ class Runner:
                     first["back"] += len(updates)
                 if phase != "glossary":
                     tasks.mark_kept(updates, sources, project.adapter, project.vocab())
+                chunk_engine = "api" if api_engine.is_api(ch["model"]) else engine
                 if phase == "review" and round_no == 0:
                     manifest["reviewed_round"] = True
                     (folder / tasks.MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+                    for n in ch["items"]:
+                        producers[n] = (chunk_engine, ch["model"])
                 if updates:
                     tasks.apply_lines(folder, phase, updates)
+                    for n in updates:
+                        producers[n] = (chunk_engine, ch["model"])
                 added = tasks.append_terms(folder, terms)
                 what = (f"{len(updates)} of {len(ch['items'])} lines corrected" if phase == "review" and round_no == 0
                         else f"{len(updates)}/{len(ch['items'])} lines back")
@@ -1127,7 +1133,14 @@ class Runner:
         stopped = interrupted or self.stop_event.is_set()
         res = tasks.submit(project, task_id, partial=True, agent=f"{engine}/{model or 'default'}",
                            count_untranslated=not stopped)
-        self._usage(engine, model, saved=res["saved"])
+        saved_lines = [n for n in items_all if n in res["lines"] and (phase == "glossary" or n not in res["errors"])]
+        default_producer = ("api" if api_engine.is_api(model) else engine, model)
+        saved_by: dict[tuple[str, str], int] = {}
+        for n in saved_lines:
+            key = producers.get(n, default_producer)
+            saved_by[key] = saved_by.get(key, 0) + 1
+        for (eng, mod), count in saved_by.items():
+            self._usage(eng, mod, saved=count)
         with self.lock:
             self.unexported += res["saved"] if phase != "glossary" else 0
         if blocked:
@@ -1201,21 +1214,13 @@ class Runner:
         1. big request: retry once (passes about a third of the time — answers vary);
         2. pull the lines that usually trigger it (children + harm) into their own small request,
            so the rest goes through in one call;
-        3. a small refused chunk goes to a fallback model of another family (no such filter there);
-        4. otherwise split it in half; a single refused line is left for a person."""
+        3. a small refused chunk goes to a CLI fallback of another family (no such filter there),
+           or to an available API fallback if no CLI fallback can take it;
+        4. otherwise split it in half on the CLI model; a single refused line is left for a person."""
         items = ch["items"]
         if ch["tries"] == 0 and len(items) > SMALL_BLOCK:
             self.log(f"Lane {lane + 1}: the safety filter refused {len(items)} lines; retrying once.", "warn")
             return [{**ch, "tries": 1}]
-        if not api_engine.is_api(ch["model"]):
-            # an API fallback takes the refused lines as they are (its request asks for no safety blocking),
-            # before anything is split: one call instead of a search for the offending line
-            for alt in models:
-                if (api_engine.is_api(alt) and api_engine.available(alt) and self._available(alt)
-                        and alt not in ch.get("tried", ())):
-                    self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
-                    return [{"items": items, "model": alt, "tries": 1, "isolated": True,
-                             "tried": (*ch.get("tried", ()), ch["model"], alt)}]
         if len(items) > 1 and not ch.get("isolated"):
             plain = {n: re.sub(r"<[^>]+>", " ", sources.get(n, "")) for n in items}
             risky = [n for n in items if SENSITIVE.search(plain[n])]
@@ -1228,10 +1233,17 @@ class Runner:
         if len(items) <= SMALL_BLOCK:
             family = _family(ch["model"])
             for alt in models:
-                if alt != ch["model"] and _family(alt) != family and self._available(alt) and alt not in ch.get("tried", ()):
+                if (not api_engine.is_api(alt) and alt != ch["model"] and _family(alt) != family
+                        and self._available(alt) and alt not in ch.get("tried", ())):
                     self.log(f"Lane {lane + 1}: trying {alt} for {len(items)} refused line(s).", "warn")
                     return [{"items": items, "model": alt, "tries": 1, "isolated": True,
                              "tried": (*ch.get("tried", ()), ch["model"])}]
+            for alt in models:
+                if (api_engine.is_api(alt) and alt != ch["model"] and api_engine.available(alt)
+                        and self._available(alt) and alt not in ch.get("tried", ())):
+                    self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
+                    return [{"items": items, "model": alt, "tries": 1, "isolated": True,
+                             "tried": (*ch.get("tried", ()), ch["model"], alt)}]
         if len(items) > 1:
             mid = len(items) // 2
             self.log(f"Lane {lane + 1}: splitting {len(items)} refused lines to find the one the filter objects to.", "warn")
