@@ -1,6 +1,7 @@
 import {
   INSTALL_LABEL, api, apiDownload, apiUpload, confirmDialog, fail, field, fill, fmt, h, head, langName, main, mb, modal, pathInput, runJob, select, state, toast,
 } from './core.js';
+import { runPatchFlow } from './patch.js';
 
 function formatBuildDate(iso) {
   if (!iso) return '—';
@@ -414,14 +415,17 @@ function genericGamePage(g, body) {
       h('div', { class: 'row', style: { marginTop: '10px' } },
         h('button', {
           onclick: (e) => runAction(e.target, async () => {
-            const j = await api(`/p/${slug}/game/rescan`, { method: 'POST' });
-            const r = await runJob(j.job, status);
-            toast(r.changed.length
-              ? `${r.changed.length} file(s) changed in the game; re-imported (${fmt(r.import?.changed || 0)} strings changed).`
-              : 'The game\'s text has not changed.', 'ok');
-            status.textContent = '';
-            state.info = await api(`/p/${slug}`);
-            await reload();
+            await runPatchFlow({
+              slug,
+              isGeneric: true,
+              sourceLang: state.info?.source_lang,
+              targetLang: state.info?.target_lang,
+              statusEl: status,
+              onApplied: async () => {
+                state.info = await api(`/p/${slug}`);
+                await reload();
+              },
+            });
           }),
         }, 'Re-read the game (after a patch)'),
         status));

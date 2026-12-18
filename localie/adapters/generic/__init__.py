@@ -176,10 +176,15 @@ class GenericAdapter:
         return json.loads(Path(path).read_text(encoding="utf-8"))
 
     # ---- reading --------------------------------------------------------------------------------
-    def _resource_data(self, base: Path, r: dict) -> bytes:
+    def _resource_data(self, base: Path, r: dict, overrides: dict[str, bytes] | None = None) -> bytes:
+        if overrides:
+            if r["id"] in overrides:
+                return overrides[r["id"]]
+            if r["original"] in overrides:
+                return overrides[r["original"]]
         return (base / r["original"]).read_bytes()
 
-    def extract(self, path, written: bool | None = None) -> list[Unit]:
+    def extract(self, path, written: bool | None = None, overrides: dict[str, bytes] | None = None) -> list[Unit]:
         man_path = Path(path)
         man = self._load(man_path)
         base = man_path.parent
@@ -188,7 +193,7 @@ class GenericAdapter:
         renpy_fmt = formats.get("renpy")
         for r in man["resources"]:
             if r["format"] == "renpy":
-                speakers.update(renpy_fmt.speakers(self._resource_data(base, r)))
+                speakers.update(renpy_fmt.speakers(self._resource_data(base, r, overrides)))
         out: list[Unit] = []
         for r in man["resources"]:
             fmt = formats.get(r["format"])
@@ -198,7 +203,7 @@ class GenericAdapter:
             if r["format"] == "renpy":
                 opts["speakers"] = speakers
             try:
-                entries = list(fmt.read(self._resource_data(base, r), opts))
+                entries = list(fmt.read(self._resource_data(base, r, overrides), opts))
             except fbase.FormatError:
                 raise
             except (ValueError, KeyError, IndexError, LookupError, TypeError, UnicodeError, struct.error) as exc:

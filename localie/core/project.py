@@ -449,29 +449,49 @@ class Project:
                 f"This file looks like a translation, not the {self.config.get('source_lang', 'English')} source. "
                 f"Use it as the reference file instead.")
 
-    def import_source(self, path: str | None = None, progress: Callable[[str], None] = lambda m: None) -> dict:
+    def import_source(
+        self,
+        path: str | None = None,
+        progress: Callable[[str], None] = lambda m: None,
+        *,
+        dry_run: bool = False,
+        keep_uids: list[str] | set[str] | tuple[str, ...] | None = None,
+        keep_all: bool = False,
+        exclude_uids: list[str] | set[str] | tuple[str, ...] | None = None,
+        keep_approvals: bool = False,
+        entries_override: list | None = None,
+        diff_offset: int = 0,
+        diff_limit: int = 200,
+    ) -> dict:
         path = path or self.config.get("source_path")
-        if not path:
+        if not path and entries_override is None:
             raise ValueError("no source file set for this project")
-        progress(f"Reading {Path(path).name}…")
-        entries = self.adapter.extract(path)
+        if entries_override is not None:
+            entries = list(entries_override)
+        else:
+            progress(f"Reading {Path(path).name}…")
+            entries = self.adapter.extract(path)
         self.check_source_language(entries)
         latest: dict = {}
         for e in entries:  # a handle can appear twice; keep the highest version
             if e.uid not in latest or e.version >= latest[e.uid].version:
                 latest[e.uid] = e
         entries = list(latest.values())
-        progress(f"Syncing {len(entries):,} strings…")
+        progress(f"{'Previewing' if dry_run else 'Syncing'} {len(entries):,} strings…")
         conn = self.conn
         existing = {
             r["uid"]: r
             for r in conn.execute(
-                "SELECT id, uid, version, source_hash, status, kind, context, grp, ord, speaker FROM units"
+                "SELECT id, uid, version, source, source_hash, target, target_f, status, kind, context, grp, ord, speaker FROM units"
             )
         }
         seen = set()
         stamp = db.now()
+        keep_set = set(keep_uids or ())
+        exclude_set = set(exclude_uids or ())
         inserts, changes, versions, reclass, extras = [], [], [], [], []
+        changed_diffs: list[dict] = []
+        kept = 0
         for e in entries:
             seen.add(e.uid)
             h = text_hash(e.text)
@@ -490,7 +510,32 @@ class Project:
                 if has_extra and (row["context"], row["grp"], row["ord"], row["speaker"]) != (ctx, grp, ord_val, speaker):
                     extras.append((ctx, grp, ord_val, speaker, row["id"]))
                 if row["source_hash"] != h:
-                    changes.append((e.version, e.text, h, kind, status, stamp[:10], stamp, row["id"]))
+                    changed_diffs.append({
+                        "id": row["id"],
+                        "uid": e.uid,
+                        "old_source": row["source"],
+                        "new_source": e.text,
+                        "target": row["target"] or "",
+                        "status": row["status"],
+                        "kind": kind,
+                    })
+                    should_keep = (kind not in SKIP_KINDS) and (
+                        (keep_all and e.uid not in exclude_set) or (e.uid in keep_set)
+                    )
+                    if should_keep:
+                        if row["status"] == "reviewed" and keep_approvals and row["target"]:
+                            new_status = "reviewed"
+                        elif row["target"]:
+                            new_status = "translated"
+                        else:
+                            new_status = "new"
+                        kept += 1
+                    else:
+                        new_status = status
+                    changes.append((
+                        e.version, e.text, h, kind, new_status,
+                        row["source"], stamp, stamp[:10], stamp, row["id"],
+                    ))
                 else:
                     if row["version"] != e.version:
                         versions.append((e.version, row["id"]))
@@ -500,6 +545,25 @@ class Project:
                     if row["kind"] != kind and row["status"] in ("new", "skip") and (not row["grp"] or kind in SKIP_KINDS):
                         reclass.append((kind, status, row["id"]))
         gone = [r["id"] for uid, r in existing.items() if uid not in seen and r["status"] != "obsolete"]
+        if dry_run:
+            offset = max(0, int(diff_offset or 0))
+            limit = max(1, min(int(diff_limit or 200), 500))
+            total_diffs = len(changed_diffs)
+            changed_files = [Path(path).name] if (path and (inserts or changed_diffs or gone)) else []
+            return {
+                "dry_run": True,
+                "total": len(entries),
+                "added": len(inserts),
+                "changed": total_diffs,
+                "obsolete": len(gone),
+                "reclassified": len(reclass),
+                "changed_files": changed_files,
+                "diffs": changed_diffs[offset:offset + limit],
+                "diff_offset": offset,
+                "diff_limit": limit,
+                "diff_total": total_diffs,
+                "has_more_diffs": (offset + limit) < total_diffs,
+            }
         bulk = len(inserts) > 5000
         with db.Tx(conn):
             if bulk:  # indexing row by row is slow; rebuild the search index once instead
@@ -513,6 +577,7 @@ class Project:
                 db.rebuild_units_fts(conn)
             conn.executemany(
                 "UPDATE units SET version=?, source=?, source_hash=?, kind=?, status=?, task_id=NULL, "
+                "previous_source=?, source_changed_at=?, "
                 "note=trim(coalesce(note,'') || ' [source changed ' || ? || ']'), updated_at=? WHERE id=?", changes)
             conn.executemany("UPDATE units SET version=? WHERE id=?", versions)
             conn.executemany("UPDATE units SET kind=?, status=? WHERE id=? AND task_id IS NULL", reclass)
@@ -522,10 +587,11 @@ class Project:
         if bulk:
             db.create_units_fts_triggers(conn)  # restores the insert trigger
         added, changed = len(inserts), len(changes)
-        self.config["source_path"] = str(path)
+        if path:
+            self.config["source_path"] = str(path)
         self.config["imported_at"] = db.now()
         self.save_config()
-        return {"total": len(entries), "added": added, "changed": changed, "obsolete": len(gone),
+        return {"total": len(entries), "added": added, "changed": changed, "kept": kept, "obsolete": len(gone),
                 "reclassified": len(reclass)}
 
     def _extract_reference_texts(self, path: str) -> dict[str, str]:

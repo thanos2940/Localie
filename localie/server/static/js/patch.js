@@ -1,0 +1,270 @@
+// Dry-run patch diff preview modal with selective keep and approval preservation.
+import {
+  api, fail, fill, fmt, h, modal, pill, renderDiff, runJob, toast,
+} from './core.js';
+
+const PAGE_LIMIT = 200;
+
+function plural(n, singular, pluralWord) {
+  return `${fmt(n)} ${n === 1 ? singular : (pluralWord || `${singular}s`)}`;
+}
+
+function summaryToast(isGeneric, res) {
+  if (isGeneric) {
+    const files = res.changed?.length || 0;
+    if (!files) return 'The game\'s text has not changed.';
+    const imp = res.import || {};
+    const keptPart = imp.kept ? `, ${fmt(imp.kept)} kept` : '';
+    return `${files} file(s) changed: ${fmt(imp.added)} new, ${fmt(imp.changed)} changed${keptPart}, ${fmt(imp.obsolete)} removed.`;
+  }
+  const keptPart = res.kept ? `, ${fmt(res.kept)} kept` : '';
+  return `Re-imported: ${fmt(res.added)} new, ${fmt(res.changed)} changed${keptPart}, ${fmt(res.obsolete)} removed.`;
+}
+
+export async function runPatchFlow({
+  slug,
+  isGeneric,
+  sourceLang = 'Source',
+  targetLang = 'Translation',
+  statusEl,
+  onApplied,
+}) {
+  const endpoint = isGeneric ? `/p/${slug}/game/rescan` : `/p/${slug}/import`;
+
+  const fetchPreviewPage = async (offset) => {
+    const jobResp = await api(endpoint, {
+      method: 'POST',
+      body: { dry_run: true, diff_offset: offset, diff_limit: PAGE_LIMIT },
+    });
+    return runJob(jobResp.job, statusEl);
+  };
+
+  const preview = await fetchPreviewPage(0);
+  if (statusEl) statusEl.textContent = '';
+
+  const imp = isGeneric ? (preview.import || {}) : preview;
+  const changedCount = imp.changed || 0;
+  const addedCount = imp.added || 0;
+  const obsoleteCount = imp.obsolete || 0;
+
+  if (isGeneric && !(preview.changed && preview.changed.length)) {
+    toast('The game\'s text has not changed.', 'ok');
+    return;
+  }
+
+  // Zero modified strings: skip modal, apply immediately if needed, and show summary toast directly.
+  if (changedCount === 0) {
+    if (addedCount > 0 || obsoleteCount > 0 || (isGeneric && preview.changed?.length)) {
+      const applyJob = await api(endpoint, { method: 'POST', body: { dry_run: false } });
+      const applied = await runJob(applyJob.job, statusEl);
+      if (statusEl) statusEl.textContent = '';
+      toast(summaryToast(isGeneric, applied), 'ok');
+      if (onApplied) await onApplied(applied);
+    } else {
+      toast(summaryToast(isGeneric, preview), 'ok');
+    }
+    return;
+  }
+
+  // Open Patch Diff Preview modal.
+  const totalDiffs = imp.diff_total ?? changedCount;
+  let currentOffset = imp.diff_offset || 0;
+  let currentDiffs = imp.diffs || [];
+  let loadingPage = false;
+
+  // Selection state supports large (>200) paginated patches seamlessly:
+  // when bulkKeepAll is false, keepSet holds explicitly checked UIDs;
+  // when bulkKeepAll is true, excludeSet holds explicitly unchecked UIDs.
+  let bulkKeepAll = false;
+  const keepSet = new Set();
+  const excludeSet = new Set();
+
+  const isSelected = (uid) => (bulkKeepAll ? !excludeSet.has(uid) : keepSet.has(uid));
+  const selectedCount = () => (bulkKeepAll ? Math.max(0, totalDiffs - excludeSet.size) : keepSet.size);
+
+  const keepApprovalsCb = h('input', { type: 'checkbox', checked: true });
+  const tbody = h('tbody');
+  const pagerEl = h('div', { class: 'patch-pager' });
+  let closeModal = () => {};
+
+  const applyBtn = h('button', {
+    type: 'button',
+    class: 'primary',
+    id: 'btn-apply-patch',
+  });
+
+  const cancelBtn = h('button', {
+    type: 'button',
+    onclick: () => closeModal(),
+  }, 'Cancel');
+
+  function updateApplyLabel() {
+    applyBtn.textContent = `Apply patch update (keep ${fmt(selectedCount())})`;
+  }
+
+  function renderRows() {
+    fill(tbody, currentDiffs.map((d) => {
+      const cb = h('input', {
+        type: 'checkbox',
+        class: 'row-keep-checkbox',
+        checked: isSelected(d.uid),
+        'aria-label': `Keep ${d.uid}`,
+        onchange: (e) => {
+          if (bulkKeepAll) {
+            if (e.target.checked) excludeSet.delete(d.uid);
+            else excludeSet.add(d.uid);
+          } else if (e.target.checked) {
+            keepSet.add(d.uid);
+          } else {
+            keepSet.delete(d.uid);
+          }
+          updateApplyLabel();
+        },
+      });
+      return h('tr', {},
+        h('td', { class: 'patch-col-keep' }, cb),
+        h('td', { class: 'mono small patch-col-handle' }, d.uid),
+        h('td', { class: 'patch-col-diff' }, renderDiff(d.old_source, d.new_source)),
+        h('td', { class: 'patch-col-target' }, d.target || h('span', { class: 'muted' }, '—')),
+        h('td', { class: 'patch-col-status' }, pill(d.status)));
+    }));
+    updateApplyLabel();
+
+    if (totalDiffs > PAGE_LIMIT) {
+      const from = currentOffset + 1;
+      const to = Math.min(currentOffset + currentDiffs.length, totalDiffs);
+      const prevBtn = h('button', {
+        type: 'button',
+        class: 'small',
+        disabled: loadingPage || currentOffset <= 0,
+        onclick: () => loadPage(Math.max(0, currentOffset - PAGE_LIMIT)),
+      }, 'Previous');
+      const nextBtn = h('button', {
+        type: 'button',
+        class: 'small',
+        disabled: loadingPage || currentOffset + PAGE_LIMIT >= totalDiffs,
+        onclick: () => loadPage(currentOffset + PAGE_LIMIT),
+      }, 'Next');
+      fill(pagerEl,
+        h('span', { class: 'small muted' }, `Showing ${fmt(from)}–${fmt(to)} of ${fmt(totalDiffs)} changed strings`),
+        h('div', { class: 'row' }, prevBtn, nextBtn));
+      pagerEl.style.display = 'flex';
+    } else {
+      pagerEl.style.display = 'none';
+    }
+  }
+
+  async function loadPage(offset) {
+    loadingPage = true;
+    renderRows();
+    try {
+      const next = await fetchPreviewPage(offset);
+      const nextImp = isGeneric ? (next.import || {}) : next;
+      currentOffset = nextImp.diff_offset || offset;
+      currentDiffs = nextImp.diffs || [];
+    } catch (e) {
+      fail(e);
+    } finally {
+      loadingPage = false;
+      if (statusEl) statusEl.textContent = '';
+      renderRows();
+    }
+  }
+
+  const keepAllBtn = h('button', {
+    type: 'button',
+    class: 'small',
+    id: 'btn-keep-all',
+    onclick: () => {
+      bulkKeepAll = true;
+      keepSet.clear();
+      excludeSet.clear();
+      renderRows();
+    },
+  }, 'Keep all');
+
+  const resetAllBtn = h('button', {
+    type: 'button',
+    class: 'small',
+    id: 'btn-reset-all',
+    onclick: () => {
+      bulkKeepAll = false;
+      keepSet.clear();
+      excludeSet.clear();
+      renderRows();
+    },
+  }, 'Reset all');
+
+  applyBtn.addEventListener('click', async () => {
+    applyBtn.disabled = true;
+    cancelBtn.disabled = true;
+    keepAllBtn.disabled = true;
+    resetAllBtn.disabled = true;
+    try {
+      const payload = {
+        dry_run: false,
+        keep_approvals: keepApprovalsCb.checked,
+      };
+      if (bulkKeepAll) {
+        payload.keep_all = true;
+        payload.exclude_uids = [...excludeSet];
+      } else {
+        payload.keep_uids = [...keepSet];
+      }
+      const applyJob = await api(endpoint, { method: 'POST', body: payload });
+      const applied = await runJob(applyJob.job, statusEl);
+      if (statusEl) statusEl.textContent = '';
+      closeModal();
+      toast(summaryToast(isGeneric, applied), 'ok');
+      if (onApplied) await onApplied(applied);
+    } catch (e) {
+      fail(e);
+      applyBtn.disabled = false;
+      cancelBtn.disabled = false;
+      keepAllBtn.disabled = false;
+      resetAllBtn.disabled = false;
+    }
+  });
+
+  renderRows();
+
+  const summaryPills = h('div', { class: 'patch-summary-pills', 'data-purpose': 'patch-summary-pills' },
+    h('span', { class: 'pill approved' }, plural(addedCount, 'new string')),
+    h('span', { class: 'pill translated' }, plural(changedCount, 'changed string')),
+    h('span', { class: 'pill error' }, plural(obsoleteCount, 'removed string')));
+
+  const toolbar = h('div', { class: 'patch-toolbar' },
+    h('label', { class: 'check small patch-keep-approvals' },
+      keepApprovalsCb,
+      h('span', {}, 'Keep approvals for kept strings')),
+    h('div', { class: 'row' }, keepAllBtn, resetAllBtn));
+
+  const tableWrap = h('div', { class: 'patch-table-wrap' },
+    h('table', { class: 'fixed patch-diff-table' },
+      h('colgroup', {},
+        h('col', { style: { width: '58px' } }),
+        h('col', { style: { width: '140px' } }),
+        h('col', { style: { width: '36%' } }),
+        h('col', { style: { width: '32%' } }),
+        h('col', { style: { width: '98px' } })),
+      h('thead', {}, h('tr', {},
+        h('th', { class: 'patch-col-keep' }, 'Keep'),
+        h('th', {}, 'Handle'),
+        h('th', {}, `Source diff (${sourceLang})`),
+        h('th', {}, `Current translation (${targetLang})`),
+        h('th', {}, 'Status'))),
+      tbody));
+
+  const footer = [
+    h('p', { class: 'modal-hint patch-footer-hint' },
+      'Unchecked rows reset to new; old source text stays visible in Strings.'),
+    h('div', { class: 'row' }, cancelBtn, applyBtn),
+  ];
+
+  closeModal = modal(
+    'Patch diff preview',
+    h('div', { class: 'stack' }, summaryPills, toolbar, tableWrap, pagerEl),
+    [],
+    { footer, closeLabel: '×' },
+  );
+}

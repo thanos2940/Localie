@@ -924,10 +924,24 @@ def restore(p: Project) -> dict:
     return {"restored": done, "kept": kept}
 
 
-def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dict:
+def refresh(
+    p: Project,
+    progress: Callable[[str], None] = lambda m: None,
+    *,
+    dry_run: bool = False,
+    keep_uids: list[str] | set[str] | tuple[str, ...] | None = None,
+    keep_all: bool = False,
+    exclude_uids: list[str] | set[str] | tuple[str, ...] | None = None,
+    keep_approvals: bool = False,
+    diff_offset: int = 0,
+    diff_limit: int = 200,
+) -> dict:
     """After a game patch: read every resource's original again from the game and re-import.
     Our own exports are recognised (the original is then taken from the backup); a file the game
-    replaced becomes the new original (and the new backup)."""
+    replaced becomes the new original (and the new backup).
+
+    When ``dry_run`` is True, reads updated files in memory without overwriting backups, cached
+    originals, ``manifest.json``, or database rows."""
     game_dir = Path(p.settings.get("game_dir") or "")
     if not game_dir.is_dir():
         raise ValueError("set the game folder first")
@@ -937,7 +951,8 @@ def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dic
     last_files = last_meta.get("files") or {}
     last_pending = last_meta.get("pending") or {}
     in_progress = bool(last_meta.get("in_progress"))
-    changed = []
+    changed: list[str] = []
+    overrides: dict[str, bytes] = {}
     for r in man["resources"]:
         live = game_dir / r["path"]
         source = live
@@ -951,11 +966,13 @@ def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dic
                     source = backup                      # the game still has our export
                 elif in_progress:
                     if live_sha1 == orig_sha1:
-                        atomic_copy(live, backup)        # live matches recorded original; non-destructive
+                        if not dry_run:
+                            atomic_copy(live, backup)    # live matches recorded original; non-destructive
                     else:
                         source = backup                  # incomplete export: block destructive backup overwrite
                 else:
-                    atomic_copy(live, backup)            # the game put a new original in place
+                    if not dry_run:
+                        atomic_copy(live, backup)        # the game put a new original in place
         progress(f"Reading {r.get('member') or r['path']}…")
         if r.get("member"):
             with archives.open_archive(source, r.get("container") or None,
@@ -965,15 +982,64 @@ def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dic
             data = source.read_bytes()
         digest = hashlib.sha1(data).hexdigest()
         if digest != r["sha1"]:
-            (base / r["original"]).write_bytes(data)
-            r["sha1"] = digest
-            if r.get("member"):
-                r["archive"] = generic._archive_facts(game_dir, {**r, "path": r["path"]})
+            if dry_run:
+                overrides[r["id"]] = data
+            else:
+                (base / r["original"]).write_bytes(data)
+                r["sha1"] = digest
+                if r.get("member"):
+                    r["archive"] = generic._archive_facts(game_dir, {**r, "path": r["path"]})
             changed.append(r.get("member") or r["path"])
+    if dry_run:
+        if changed:
+            entries = p.adapter.extract(p.adapter.manifest_path, overrides=overrides)
+            imp = p.import_source(
+                progress=progress,
+                dry_run=True,
+                entries_override=entries,
+                diff_offset=diff_offset,
+                diff_limit=diff_limit,
+            )
+            imp["changed_files"] = list(changed)
+        else:
+            limit = max(1, min(int(diff_limit or 200), 500))
+            imp = {
+                "dry_run": True,
+                "total": 0,
+                "added": 0,
+                "changed": 0,
+                "obsolete": 0,
+                "reclassified": 0,
+                "changed_files": [],
+                "diffs": [],
+                "diff_offset": max(0, int(diff_offset or 0)),
+                "diff_limit": limit,
+                "diff_total": 0,
+                "has_more_diffs": False,
+            }
+        return {
+            "dry_run": True,
+            "changed": changed,
+            "changed_files": changed,
+            "import": imp,
+            "added": imp["added"],
+            "obsolete": imp["obsolete"],
+            "diffs": imp["diffs"],
+            "diff_offset": imp["diff_offset"],
+            "diff_limit": imp["diff_limit"],
+            "diff_total": imp["diff_total"],
+            "has_more_diffs": imp["has_more_diffs"],
+        }
     p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
-    result = {"changed": changed}
+    result = {"changed": changed, "changed_files": changed}
     if changed:
-        result["import"] = p.import_source(progress=progress)
+        result["import"] = p.import_source(
+            progress=progress,
+            keep_uids=keep_uids,
+            keep_all=keep_all,
+            exclude_uids=exclude_uids,
+            keep_approvals=keep_approvals,
+        )
     return result
 
 
