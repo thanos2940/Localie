@@ -445,3 +445,119 @@ def test_unpacked_containment_defense_in_depth(tmp_path: Path):
     assert "escapes" in by_name["../secret.txt"].why
     with pytest.raises(ArchiveError, match="escapes"):
         archive._resolve_unpacked("../secret.txt")
+
+
+def test_rebuild_in_place_reloads_same_handle(tmp_path: Path):
+    path = tmp_path / "inplace_reload.asar"
+    write_asar(path, {"a.txt": b"AAAA", "b.txt": b"BBBBBBBB"})
+
+    archive = AsarArchive(path)
+    new_a = b"A" * 20
+    archive.rebuild(path, {"a.txt": new_a})
+
+    assert archive.read("a.txt") == new_a
+    assert archive.read("b.txt") == b"BBBBBBBB"
+    by_name = {m.name: m for m in archive.members()}
+    assert by_name["a.txt"].size == len(new_a)
+    assert by_name["b.txt"].size == 8
+
+
+def test_rebuild_in_place_consecutive_on_same_handle(tmp_path: Path):
+    path = tmp_path / "inplace_twice.asar"
+    write_asar(path, {"a.txt": b"AAAA", "b.txt": b"BBBBBBBB"})
+
+    archive = AsarArchive(path)
+    new_a = b"A" * 20
+    new_b = b"C" * 12
+
+    archive.rebuild(path, {"a.txt": new_a})
+    archive.rebuild(path, {"b.txt": new_b})
+
+    assert archive.read("a.txt") == new_a
+    assert archive.read("b.txt") == new_b
+
+    reopened = AsarArchive(path)
+    assert reopened.read("a.txt") == new_a
+    assert reopened.read("b.txt") == new_b
+
+
+def test_rebuild_non_inplace_cleans_up_temp_file_on_failure(tmp_path: Path):
+    src_path = tmp_path / "src.asar"
+    write_asar(src_path, {"a.txt": b"hello", "b.txt": b"world_payload"})
+
+    out_path = tmp_path / "out.asar"
+    out_path.write_bytes(b"existing output")
+
+    archive = AsarArchive(src_path)
+    # Truncate source mid-payload so streaming unchanged b.txt fails mid-write
+    src_path.write_bytes(src_path.read_bytes()[:-4])
+
+    with pytest.raises(ArchiveError, match="truncated while reading b.txt"):
+        archive.rebuild(out_path, {"a.txt": b"updated"})
+
+    assert out_path.read_bytes() == b"existing output"
+    assert [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_rebuild_non_inplace_new_target_cleans_up_temp_file_on_failure(tmp_path: Path):
+    src_path = tmp_path / "src.asar"
+    write_asar(src_path, {"a.txt": b"hello", "b.txt": b"world_payload"})
+    out_path = tmp_path / "new_out.asar"
+
+    archive = AsarArchive(src_path)
+    src_path.write_bytes(src_path.read_bytes()[:-4])
+
+    with pytest.raises(ArchiveError, match="truncated while reading b.txt"):
+        archive.rebuild(out_path, {"a.txt": b"updated"})
+
+    assert not out_path.exists()
+    assert [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+
+@pytest.mark.parametrize("bad_size", ["not-an-int", "12", True, False, 1.5, -1, [1], {"v": 1}])
+def test_unpacked_invalid_size_rejected_on_load(tmp_path: Path, bad_size):
+    asar_path = tmp_path / "bad_unpacked_size.asar"
+    tree = {
+        "files": {
+            "native.node": {"unpacked": True, "size": bad_size},
+        }
+    }
+    asar_path.write_bytes(_make_manual_asar(tree, b""))
+
+    with pytest.raises(ArchiveError, match="invalid size"):
+        AsarArchive(asar_path)
+
+
+@pytest.mark.parametrize("bad_size", ["not-an-int", "12", True, False, 1.5, -5, [1]])
+def test_unpacked_invalid_size_rejected_in_members(tmp_path: Path, bad_size):
+    asar_path = tmp_path / "members_bad_size.asar"
+    write_asar(asar_path, {"ok.txt": b"ok"})
+
+    archive = AsarArchive(asar_path)
+    archive._files["native.node"] = {"unpacked": True, "size": bad_size}
+
+    with pytest.raises(ArchiveError, match="invalid size"):
+        archive.members()
+
+
+@pytest.mark.parametrize("entry_fields", [{"unpacked": True}, {"unpacked": True, "size": None}])
+def test_unpacked_omitted_or_none_size_fallback(tmp_path: Path, entry_fields):
+    asar_path = tmp_path / "unpacked_optional_size.asar"
+    tree = {"files": {"native.node": entry_fields}}
+    asar_path.write_bytes(_make_manual_asar(tree, b""))
+
+    archive = AsarArchive(asar_path)
+    members_missing = archive.members()
+    assert len(members_missing) == 1
+    assert members_missing[0].size == 0
+    assert members_missing[0].readable is False
+
+    unpacked_dir = tmp_path / "unpacked_optional_size.asar.unpacked"
+    unpacked_dir.mkdir()
+    (unpacked_dir / "native.node").write_bytes(b"123456789")
+
+    members_present = archive.members()
+    assert len(members_present) == 1
+    assert members_present[0].size == 9
+    assert members_present[0].readable is True
+
