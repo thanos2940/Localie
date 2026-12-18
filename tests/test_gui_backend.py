@@ -527,8 +527,25 @@ def test_budget_settings_validation_and_runner_estimate(tmp_path: Path, monkeypa
             "tokens_project": 250000,
             "cost_project": 2.5,
         }
+        assert info["budget"]["unpriced_blocked"] is True
+        assert info["budget"]["unpriced_models"] == ["api:openai:custom-unlisted"]
+        assert "prices.json" in info["budget"]["unpriced_reason"]
         assert info["usage"]["api"]["project_cost"] == 0.0
+        assert info["usage"]["api"]["has_unknown_cost"] is False
+        assert info["usage"]["api"]["unknown_cost_tokens"] == 0
         assert info["estimate"]["unique_left"] == 1
+
+        # Recording usage from an unlisted API model sets has_unknown_cost and unknown_cost_tokens
+        from localie.core import db
+        with db.pooled(folder / "localie.db") as conn:
+            db.add_usage(conn, "api", "api:openai:custom-unlisted", calls=1, tokens_in=400, tokens_out=100, cost_usd=0.0)
+        status, body = _call("GET", f"/api/p/{slug}/runner", headers=AUTH)
+        assert status == 200
+        info_unknown = json.loads(body)
+        assert info_unknown["budget"]["has_unknown_cost"] is True
+        assert info_unknown["budget"]["unknown_cost_tokens"] == 500
+        assert info_unknown["usage"]["api"]["has_unknown_cost"] is True
+        assert info_unknown["usage"]["api"]["unknown_cost_tokens"] == 500
 
         # Updating settings refreshes active runner budget cache immediately
         r = runner.get(folder)

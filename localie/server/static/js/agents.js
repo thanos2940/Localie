@@ -383,6 +383,12 @@ export async function agentsPage() {
       const lim = b?.limits || { tokens_day: 0, tokens_project: 0, cost_project: 0 };
       const hasBudget = (lim.tokens_day > 0) || (lim.tokens_project > 0) || (lim.cost_project > 0);
 
+      const hasUnknownCost = Boolean(b?.has_unknown_cost || apiSpend.has_unknown_cost);
+      const todayUnknownCost = Boolean(apiSpend.today_has_unknown_cost);
+      const unknownTokens = Number(apiSpend.unknown_cost_tokens || b?.unknown_cost_tokens || 0);
+      const unpricedBlocked = Boolean(b?.unpriced_blocked);
+      const unpricedModels = Array.isArray(b?.unpriced_models) ? b.unpriced_models : [];
+
       if (b?.blocked) {
         const suffix = b.scope === 'day'
           ? 'API models are paused until local midnight; CLI models continue when available.'
@@ -390,6 +396,10 @@ export async function agentsPage() {
         fill(budgetEl, h('div', { class: 'issue warning' },
           h('b', {}, `${b.reason}. `),
           `${suffix} `,
+          h('a', { href: `#/p/${slug}/settings` }, 'Adjust budgets')));
+      } else if (unpricedBlocked) {
+        fill(budgetEl, h('div', { class: 'issue warning' },
+          h('b', {}, `${b.unpriced_reason || 'Unpriced API model paused under USD budget.'} `),
           h('a', { href: `#/p/${slug}/settings` }, 'Adjust budgets')));
       } else {
         fill(budgetEl);
@@ -401,26 +411,51 @@ export async function agentsPage() {
         tile('Speed', u.lines_per_hour ? `${fmt(Math.round(u.lines_per_hour))}/h` : '—', 'strings per hour per lane'),
         tile('Left', fmt(info.unique_left), info.eta_hours ? `≈ ${info.eta_hours} h of model time at this speed` : 'unique texts to translate'));
 
+      const formatCost = (amount, isUnknown) => {
+        if (!isUnknown) return usd(amount);
+        return Number(amount) > 0 ? `${usd(amount)}+ (partial)` : 'unknown';
+      };
+      const todayCostLabel = formatCost(apiSpend.today_cost, todayUnknownCost);
+      const projectCostLabel = formatCost(apiSpend.project_cost, hasUnknownCost);
+
       const capParts = [];
       if (lim.tokens_day > 0) capParts.push(`Daily cap: ${tok(apiSpend.today_tokens)} / ${tok(lim.tokens_day)} tok`);
       if (lim.tokens_project > 0) capParts.push(`Project cap: ${tok(apiSpend.project_tokens)} / ${tok(lim.tokens_project)} tok`);
-      if (lim.cost_project > 0) capParts.push(`Project cost cap: ${usd(apiSpend.project_cost)} / ${usd(lim.cost_project)}`);
+      if (lim.cost_project > 0) capParts.push(`Project cost cap: ${projectCostLabel} / ${usd(lim.cost_project)}`);
 
-      const spendBanner = (apiSpend.project_tokens > 0 || apiSpend.project_cost > 0 || hasBudget)
+      let budgetPill = null;
+      if (b?.blocked) {
+        budgetPill = h('span', { class: 'pill error' }, 'Budget reached');
+      } else if (unpricedBlocked) {
+        budgetPill = h('span', { class: 'pill warning' }, 'Unpriced model paused');
+      } else if (hasUnknownCost) {
+        budgetPill = h('span', { class: 'pill warning' }, 'Cost unknown');
+      } else if (hasBudget) {
+        budgetPill = h('span', { class: 'pill approved' }, 'Within budget');
+      }
+
+      const unpricedNote = unpricedBlocked
+        ? h('div', { class: 'issue warning', style: { marginTop: '6px' } },
+            `USD budget paused unpriced model(s) (${unpricedModels.join(', ')}) because they are absent from prices.json. Pick a priced model or switch to a token cap.`)
+        : (hasUnknownCost
+            ? h('div', { class: 'issue warning', style: { marginTop: '6px' } },
+                `USD totals exclude ${tok(unknownTokens)} tokens from unpriced API model(s) not listed in prices.json.`)
+            : null);
+
+      const spendBanner = (apiSpend.project_tokens > 0 || apiSpend.project_cost > 0 || hasBudget || hasUnknownCost || unpricedBlocked)
         ? h('div', { class: 'card', style: { padding: '9px 12px', marginBottom: '10px', background: 'var(--panel-2)' } },
             h('div', { class: 'row between', style: { gap: '8px' } },
               h('div', { class: 'small' },
                 h('b', {}, 'API spend: '),
-                `Today ${usd(apiSpend.today_cost)} (${tok(apiSpend.today_tokens)} tok) · `,
-                `Project ${usd(apiSpend.project_cost)} (${tok(apiSpend.project_tokens)} tok)`),
-              hasBudget
-                ? h('span', { class: `pill ${b?.blocked ? 'error' : 'approved'}` }, b?.blocked ? 'Budget reached' : 'Within budget')
-                : null),
+                `Today ${todayCostLabel} (${tok(apiSpend.today_tokens)} tok) · `,
+                `Project ${projectCostLabel} (${tok(apiSpend.project_tokens)} tok)`),
+              budgetPill),
             capParts.length
               ? h('div', { class: 'small muted', style: { marginTop: '4px' } },
                   capParts.join(' · '),
                   u.prices_updated ? ` · prices ${u.prices_updated}` : '')
-              : null)
+              : null,
+            unpricedNote)
         : null;
 
       fill(usageEl,

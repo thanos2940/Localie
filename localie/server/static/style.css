@@ -364,7 +364,7 @@ tr.selected td { background: var(--accent-2); }
 .pill { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 11.5px; font-weight: 600; background: var(--panel-2); color: var(--muted); white-space: nowrap; }
 .pill.new, .pill.candidate { background: var(--panel-2); color: var(--muted); }
 .pill.claimed, .pill.open, .pill.stopping, .pill.waiting, .pill.running, .pill.working, .pill.translating, .pill.fixing, .pill.claiming, .pill.submitting, .pill.starting { background: var(--info-bg); color: var(--info); }
-.pill.translated, .pill.proposed { background: var(--warn-bg); color: var(--warn); }
+.pill.translated, .pill.proposed, .pill.warning { background: var(--warn-bg); color: var(--warn); }
 .pill.checked { background: var(--accent-2); color: var(--accent); }
 .pill.reviewed, .pill.approved, .pill.submitted, .pill.finished, .pill.done { background: var(--ok-bg); color: var(--ok); }
 .pill.skip, .pill.rejected, .pill.released, .pill.stopped, .pill.idle { background: var(--panel-2); color: var(--muted); }

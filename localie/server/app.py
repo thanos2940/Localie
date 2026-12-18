@@ -1678,7 +1678,7 @@ def runner_info(slug: str, since: int = 0, quota: bool = False):
         r.quota_status()  # cached for two minutes; asks Antigravity without spending quota
     info = r.info(log_since=since)
     with opened(slug) as p:
-        use = runner.usage_summary(p)
+        use = runner.usage_summary(p, api_models=r._all_api_models(p.settings))
         s = p.stats(max_age=15)     # polled every few seconds by the Agents page
         rate = use["lines_per_hour"]
         lanes = max(1, int(r.config.get("lanes") or 1))

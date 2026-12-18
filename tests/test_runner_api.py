@@ -483,3 +483,293 @@ def test_project_cost_budget_blocks_api_and_stops_cleanly_when_only_api(project,
     wait_done(r2)
     assert api == []
     assert project.conn.execute("SELECT count(*) FROM units WHERE kind='rules' AND status='translated'").fetchone()[0] > 0
+
+
+def test_unpriced_api_model_fails_closed_under_usd_budget(project, monkeypatch, api):
+    unlisted = "api:openai:custom-unlisted-model-v9"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": unlisted,
+        "budget_cost_project": 1.00,
+    })
+
+    # Runner with only the unlisted API model makes zero paid calls and stops cleanly with a clear reason
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.start({"engine": "antigravity", "model": unlisted, "phases": ["translate"], "unit_kind": "rules"})
+    wait_done(r)
+    assert api == []
+    assert r.status == "stopped"
+    assert unlisted in r.message
+    assert "prices.json" in r.message
+    assert any(unlisted in e["text"] and "prices.json" in e["text"] for e in r.log_lines)
+
+    # Direct _call() also fails closed with failure='budget'
+    rep = r._call(0, "antigravity", FAKE, unlisted, "1| Hello world", project.folder)
+    assert rep.failure == "budget"
+    assert "prices.json" in rep.message
+    assert api == []
+
+    # _after_block() skips the unlisted model when USD budget is active
+    ch = {"items": [1, 2], "model": "fake-1", "tries": 1}
+    nxt = r._after_block(ch, ["fake-1", unlisted], 0, {1: "a", 2: "b"})
+    assert all(c["model"] != unlisted for c in nxt)
+
+    # Priced API model AND CLI models still run normally alongside the unlisted model
+    priced = "api:gemini:gemini-2.5-flash"
+    project.update_settings({"api_fallbacks": f"{unlisted}, {priced}"})
+    r2 = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r2.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+    r2._pause("fake-1", 300, "quota test")
+    picked, wait = r2._pick("translate")
+    assert picked == priced and wait == 0.0
+
+
+def test_unpriced_api_model_allowed_with_token_cap_only_and_tracks_unknown_cost(project, monkeypatch):
+    import threading
+    from localie.engines.api import ApiReply
+
+    unlisted = "api:openai:custom-unlisted-model-v9"
+    calls: list[str] = []
+
+    def fake_call(model, prompt, stop_event):
+        calls.append(model)
+        return ApiReply(text="1| Γεια", tokens_in=120, tokens_out=80, cost_usd=None, cost_unknown=True, seconds=0.05)
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", fake_call)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": unlisted,
+        "budget_cost_project": 0.0,
+        "budget_tokens_day": 500,
+    })
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=unlisted, fallback_models=[])
+
+    picked, wait = r._pick("translate")
+    assert picked == unlisted and wait == 0.0
+
+    rep = r._call(0, "antigravity", FAKE, unlisted, "1| Hello", project.folder)
+    assert not rep.failure
+    assert len(calls) == 1
+
+    spend = runner_mod.api_spend(project.conn)
+    assert spend["project_tokens"] == 200
+    assert spend["project_cost"] == 0.0
+    assert spend["has_unknown_cost"] is True
+    assert spend["unknown_cost_tokens"] == 200
+    assert spend["today_has_unknown_cost"] is True
+
+    status = runner_mod.budget_status(project.conn, project.settings)
+    assert status["blocked"] is False
+    assert status["has_unknown_cost"] is True
+    assert status["unknown_cost_tokens"] == 200
+    assert status["unpriced_blocked"] is False
+    assert status["unpriced_models"] == [unlisted]
+
+    # Once USD budget is enabled, unpriced_blocked flips True
+    project.update_settings({"budget_cost_project": 2.0})
+    status2 = runner_mod.budget_status(project.conn, project.settings)
+    assert status2["unpriced_blocked"] is True
+    assert status2["unpriced_models"] == [unlisted]
+    assert "prices.json" in status2["unpriced_reason"]
+
+
+def test_six_lanes_in_flight_reservations_prevent_token_cap_overshoot(project, monkeypatch):
+    import threading
+    from localie.engines.api import ApiReply
+
+    # Prompt of ~1000 chars -> est_in = 250, est_out = 286, est_tokens = 536 per call.
+    # Daily cap = 1200 tokens -> fits at most 2 concurrent calls (2 * 536 = 1072 <= 1200; 3 * 536 = 1608 > 1200).
+    prompt = "x" * 1000
+    barrier_entered = threading.Event()
+    release_calls = threading.Event()
+    in_flight_lock = threading.Lock()
+    active_count = 0
+    max_concurrent = 0
+    total_calls = 0
+
+    def slow_api_call(model, p, stop_event):
+        nonlocal active_count, max_concurrent, total_calls
+        with in_flight_lock:
+            active_count += 1
+            total_calls += 1
+            max_concurrent = max(max_concurrent, active_count)
+            if active_count >= 2:
+                barrier_entered.set()
+        release_calls.wait(timeout=3.0)
+        with in_flight_lock:
+            active_count -= 1
+        return ApiReply(text="1| ok", tokens_in=300, tokens_out=300, cost_usd=0.0005, seconds=0.05)
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", slow_api_call)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": API,
+        "budget_tokens_day": 1200,
+    })
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=API, fallback_models=[])
+
+    start_barrier = threading.Barrier(6)
+    results: list[runner_mod.Reply] = [None] * 6
+
+    def worker(lane: int):
+        start_barrier.wait()
+        results[lane] = r._call(lane, "antigravity", FAKE, API, prompt, project.folder)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+
+    assert barrier_entered.wait(timeout=2.0)
+    # Give the other 4 lanes time to hit _reserve_api_budget while 2 calls are in flight
+    time.sleep(0.15)
+    release_calls.set()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert max_concurrent == 2
+    assert total_calls == 2
+    budget_blocked = [rep for rep in results if rep.failure == "budget"]
+    succeeded = [rep for rep in results if not rep.failure]
+    assert len(succeeded) == 2
+    assert len(budget_blocked) == 4
+    # Reservations must be fully drained
+    assert r._in_flight_reservations == {}
+    spend = runner_mod.api_spend(project.conn)
+    assert spend["today_tokens"] == 1200
+
+
+def test_six_lanes_in_flight_reservations_prevent_usd_cap_overshoot(project, monkeypatch):
+    import threading
+    from localie.engines.api import ApiReply
+
+    # claude-opus-4-6: $15/1M in, $75/1M out.
+    # Prompt of 4000 chars -> est_in = 1000 ($0.015), est_out = 1143 ($0.085725), est_cost ~= $0.100725.
+    # Cap = $0.25 -> fits at most 2 concurrent calls ($0.20145 <= $0.25; 3 calls = $0.302 > $0.25).
+    opus = "api:anthropic:claude-opus-4-6"
+    prompt = "a" * 4000
+    two_in = threading.Event()
+    release_calls = threading.Event()
+    lock = threading.Lock()
+    active = 0
+    total_calls = 0
+
+    def slow_api_call(model, p, stop_event):
+        nonlocal active, total_calls
+        with lock:
+            active += 1
+            total_calls += 1
+            if active >= 2:
+                two_in.set()
+        release_calls.wait(timeout=3.0)
+        with lock:
+            active -= 1
+        return ApiReply(text="1| ok", tokens_in=1000, tokens_out=1100, cost_usd=0.0975, seconds=0.05)
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", slow_api_call)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": opus,
+        "budget_cost_project": 0.25,
+    })
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=opus, fallback_models=[])
+
+    start_barrier = threading.Barrier(6)
+    results: list[runner_mod.Reply] = [None] * 6
+
+    def worker(lane: int):
+        start_barrier.wait()
+        results[lane] = r._call(lane, "antigravity", FAKE, opus, prompt, project.folder)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+
+    assert two_in.wait(timeout=2.0)
+    time.sleep(0.15)
+    release_calls.set()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert total_calls == 2
+    assert sum(1 for rep in results if rep.failure == "budget") == 4
+    assert r._in_flight_reservations == {}
+    spend = runner_mod.api_spend(project.conn)
+    assert spend["project_cost"] <= 0.25
+
+
+def test_probe_call_allows_single_lane_below_headroom_and_releases_on_exception(project, monkeypatch):
+    import threading
+    from localie.core import db
+    from localie.engines.api import ApiReply
+
+    # Committed = 900 tokens, cap = 1000 tokens -> headroom = 100 tokens.
+    # Prompt of 1000 chars estimates ~536 tokens (> 100 headroom).
+    # With 0 calls in flight, exactly ONE probe lane should proceed; the other 5 must be blocked.
+    prompt = "x" * 1000
+    one_in = threading.Event()
+    release_call = threading.Event()
+    calls = 0
+    lock = threading.Lock()
+
+    def probe_call(model, p, stop_event):
+        nonlocal calls
+        with lock:
+            calls += 1
+            one_in.set()
+        release_call.wait(timeout=3.0)
+        return ApiReply(text="1| ok", tokens_in=50, tokens_out=40, cost_usd=0.0001, seconds=0.05)
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", probe_call)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": API,
+        "budget_tokens_day": 1000,
+    })
+    db.add_usage(project.conn, "api", API, calls=1, tokens_in=600, tokens_out=300, cost_usd=0.001)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=API, fallback_models=[])
+
+    start_barrier = threading.Barrier(6)
+    results: list[runner_mod.Reply] = [None] * 6
+
+    def worker(lane: int):
+        start_barrier.wait()
+        results[lane] = r._call(lane, "antigravity", FAKE, API, prompt, project.folder)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+
+    assert one_in.wait(timeout=2.0)
+    time.sleep(0.15)
+    release_call.set()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert calls == 1
+    assert sum(1 for rep in results if not rep.failure) == 1
+    assert sum(1 for rep in results if rep.failure == "budget") == 5
+    assert r._in_flight_reservations == {}
+
+    # Now verify reservation is always released when api_engine.call raises an exception
+    def boom(model, p, stop_event):
+        raise RuntimeError("simulated network timeout")
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", boom)
+    with pytest.raises(RuntimeError, match="simulated network timeout"):
+        r._call(0, "antigravity", FAKE, API, prompt, project.folder)
+    assert r._in_flight_reservations == {}
+
