@@ -788,12 +788,8 @@ def _decode_cursor(cursor: str, expected_len: int) -> list | None:
     raise HTTPException(400, "invalid cursor")
 
 
-@app.get("/api/p/{slug}/units")
-def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str = "both", flagged: bool = False,
-          code: str = "", offset: int = 0, limit: int = 50, sort: str = "",
-          cursor: str = "", direction: str = "next", include_total: bool = True):
-    if direction not in ("next", "prev"):
-        raise HTTPException(400, "invalid direction")
+def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "both",
+                 flagged: bool = False, code: str = "", sort: str = "") -> tuple[str, list[str], list]:
     where, params = ["u.status != 'obsolete'"], []
     from_sql = "units u"
     if sort == "risk":       # the review queue for people: what a model translated, most doubtful first
@@ -814,7 +810,7 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
         params.append(code)
     elif flagged:
         where.append("u.id IN (SELECT unit_id FROM unit_flags)")
-    q = q.strip()
+    q = (q or "").strip()
     if q:
         if field == "uid":
             where.append("u.uid LIKE ?")
@@ -839,7 +835,18 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
                     parts.append("fold(coalesce(u.ref, '')) LIKE ?")
                     params.append(like)
                 where.append("(" + " OR ".join(parts) + ")")
+    return from_sql, where, params
 
+
+@app.get("/api/p/{slug}/units")
+def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str = "both", flagged: bool = False,
+          code: str = "", offset: int = 0, limit: int = 50, sort: str = "",
+          cursor: str = "", direction: str = "next", include_total: bool = True):
+    if direction not in ("next", "prev"):
+        raise HTTPException(400, "invalid direction")
+    from_sql, where, params = _units_query(
+        status=status, kind=kind, q=q, field=field, flagged=flagged, code=code, sort=sort
+    )
     page_limit = max(1, min(limit, 500))
     base_where = " AND ".join(where)
     page_where = list(where)
@@ -953,10 +960,12 @@ def _trim_breaks(text: str, source: str) -> str:
     return text
 
 
-def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid: str | None = None) -> list[dict]:
+def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid: str | None = None,
+              *, keep: set[str] | None = None, matcher=None) -> list[dict]:
     """Issues for one translation; with ``uid`` also what depends on the string's file: whether its line
     breaks are free (subtitles) and whether the file format can hold the text as written."""
-    keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+    if keep is None:
+        keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
     free = getattr(p.adapter, "free_line_breaks", None)
     issues = markup.validate(source, target, p.adapter, p.lang, kind, allow_latin=keep, vocab=p.vocab(),
                              strict_breaks=not (uid and free and free(uid)))
@@ -964,7 +973,8 @@ def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid
     if uid and stored_as and target.strip() and target.strip() != source.strip():
         issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
     if matches is None:
-        matches = glossary.matcher(p.conn, p.vocab()).find(source)
+        m = matcher if matcher is not None else glossary.matcher(p.conn, p.vocab())
+        matches = m.find(source)
     return issues + glossary.check_terms(target, matches, p.lang)
 
 
@@ -1074,6 +1084,216 @@ def restore_unit_history(slug: str, uid: int, hid: int):
                 (uid, restored, "human", stamp),
             )
         return {"ok": True, "target": restored, "status": status, "issues": issues, "history_id": cur.lastrowid}
+
+
+def _select_bulk_units(p: Project, body: dict) -> list[sqlite3.Row]:
+    """Resolve units targeted by explicit ``ids`` or a ``filter`` object matching GET /units."""
+    ids = body.get("ids")
+    flt = body.get("filter")
+    if ids is not None:
+        clean_ids = [int(i) for i in ids]
+        if not clean_ids:
+            return []
+        rows: list[sqlite3.Row] = []
+        for i in range(0, len(clean_ids), 500):
+            chunk = clean_ids[i:i + 500]
+            rows += p.conn.execute(
+                f"SELECT id, uid, kind, status, source, target, target_f, origin, task_id FROM units "
+                f"WHERE status != 'obsolete' AND id IN ({','.join('?' * len(chunk))}) ORDER BY id",
+                chunk,
+            ).fetchall()
+        return rows
+    if isinstance(flt, dict):
+        raw_flagged = flt.get("flagged", False)
+        flagged = (
+            raw_flagged.lower() in ("1", "true", "yes")
+            if isinstance(raw_flagged, str)
+            else bool(raw_flagged)
+        )
+        sort = flt.get("sort") or ""
+        from_sql, where, params = _units_query(
+            status=flt.get("status") or "",
+            kind=flt.get("kind") or "",
+            q=flt.get("q") or "",
+            field=flt.get("field") or "both",
+            flagged=flagged,
+            code=flt.get("code") or "",
+            sort=sort,
+        )
+        sql_where = " AND ".join(where)
+        order = "u.risk DESC, u.id" if sort == "risk" else "u.id"
+        return p.conn.execute(
+            f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.target_f, u.origin, u.task_id FROM {from_sql} "
+            f"WHERE {sql_where} ORDER BY {order}",
+            params,
+        ).fetchall()
+    raise HTTPException(400, "either ids or filter is required")
+
+
+def _make_replacer(find: str, replace: str, *, case_sensitive: bool = True, regex: bool = False):
+    if not find:
+        raise HTTPException(400, "find text is empty")
+    if regex:
+        flags = 0 if case_sensitive else re.IGNORECASE
+        try:
+            pat = re.compile(find, flags)
+        except re.error as e:
+            raise HTTPException(400, f"invalid regular expression: {e}") from e
+        return lambda text: pat.sub(replace, text)
+    if case_sensitive:
+        return lambda text: text.replace(find, replace)
+    pat = re.compile(re.escape(find), re.IGNORECASE)
+    return lambda text: pat.sub(lambda _: replace, text)
+
+
+@app.post("/api/p/{slug}/units/bulk")
+def units_bulk(slug: str, body: dict = Body(...)):
+    action = body.get("action")
+    if action not in ("approve", "reset", "skip", "unskip", "replace"):
+        raise HTTPException(400, f"unknown action {action}")
+
+    with opened(slug) as p:
+        rows = _select_bulk_units(p, body)
+        locked = [r for r in rows if r["task_id"] is not None]
+        unlocked = [r for r in rows if r["task_id"] is None]
+        stamp = db.now()
+
+        if action == "replace":
+            replacer = _make_replacer(
+                str(body.get("find") or ""),
+                str(body.get("replace") or ""),
+                case_sensitive=bool(body.get("case_sensitive", True)),
+                regex=bool(body.get("regex", False)),
+            )
+            dry_run = bool(body.get("dry_run", False))
+            force = bool(body.get("force", False))
+            skip_errors = bool(body.get("skip_errors", False))
+            exclude_ids = {int(i) for i in (body.get("exclude_ids") or [])}
+
+            keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+            matcher = glossary.matcher(p.conn, p.vocab())
+
+            candidates = []
+            for r in unlocked:
+                if r["id"] in exclude_ids:
+                    continue
+                old_target = r["target"]
+                if not old_target:
+                    continue
+                try:
+                    replaced = replacer(old_target)
+                except re.error as e:
+                    raise HTTPException(400, f"invalid replacement template: {e}") from e
+                new_target = _trim_breaks(replaced, r["source"])
+                if new_target == old_target:
+                    continue
+                issues = _validate(p, r["source"], new_target, r["kind"], uid=r["uid"], keep=keep, matcher=matcher)
+                has_err = markup.has_errors(issues)
+                candidates.append((r, old_target, new_target, issues, has_err))
+
+            error_rows = [c for c in candidates if c[4]]
+            warning_rows = [c for c in candidates if not c[4] and c[3]]
+
+            if dry_run:
+                preview_limit = 200
+                preview = [
+                    {
+                        "id": r["id"],
+                        "uid": r["uid"],
+                        "source": r["source"],
+                        "before": old_t,
+                        "after": new_t,
+                        "issues": issues,
+                        "has_error": has_err,
+                    }
+                    for r, old_t, new_t, issues, has_err in candidates[:preview_limit]
+                ]
+                return {
+                    "ok": True,
+                    "action": "replace",
+                    "dry_run": True,
+                    "matched": len(candidates),
+                    "skipped_locked": len(locked),
+                    "error_count": len(error_rows),
+                    "warning_count": len(warning_rows),
+                    "preview_truncated": len(candidates) > preview_limit,
+                    "rows": preview,
+                }
+
+            if error_rows and not force and not skip_errors:
+                return {
+                    "ok": False,
+                    "action": "replace",
+                    "updated": 0,
+                    "skipped_locked": len(locked),
+                    "error_count": len(error_rows),
+                    "errors": [
+                        {"id": r["id"], "uid": r["uid"], "issues": issues}
+                        for r, _o, _n, issues, _e in error_rows[:50]
+                    ],
+                }
+
+            to_commit = [c for c in candidates if not c[4]] if (skip_errors and not force) else candidates
+            skipped_errors = len(candidates) - len(to_commit)
+
+            with db.Tx(p.conn):
+                for r, _old_t, new_t, issues, _has_err in to_commit:
+                    flags_json = json.dumps(issues, ensure_ascii=False) if issues else None
+                    p.conn.execute(
+                        "UPDATE units SET target=?, origin='human', flags=?, risk=0, updated_at=? "
+                        "WHERE id=? AND task_id IS NULL",
+                        (new_t, flags_json, stamp, r["id"]),
+                    )
+                    p.conn.execute(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        (r["id"], new_t, "human", stamp),
+                    )
+            return {
+                "ok": True,
+                "action": "replace",
+                "updated": len(to_commit),
+                "skipped_locked": len(locked),
+                "skipped_errors": skipped_errors,
+                "error_count": len(error_rows),
+            }
+
+        # Status actions: approve, reset, skip, unskip
+        skipped_untranslated = 0
+        updated = 0
+        with db.Tx(p.conn):
+            if action == "approve":
+                eligible = [r for r in unlocked if r["target"] and r["target"].strip()]
+                skipped_untranslated = len(unlocked) - len(eligible)
+                p.conn.executemany(
+                    "UPDATE units SET status='reviewed', risk=0, updated_at=? WHERE id=? AND task_id IS NULL",
+                    [(stamp, r["id"]) for r in eligible],
+                )
+                updated = len(eligible)
+            elif action == "reset":
+                hist_rows = [(r["id"], r["target"], r["origin"], stamp) for r in unlocked if r["target"]]
+                if hist_rows:
+                    p.conn.executemany(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        hist_rows,
+                    )
+                p.conn.executemany(
+                    "UPDATE units SET status='new', target=NULL, target_f=NULL, origin=NULL, flags=NULL, "
+                    "attempts=0, risk=0, updated_at=? WHERE id=? AND task_id IS NULL",
+                    [(stamp, r["id"]) for r in unlocked],
+                )
+                updated = len(unlocked)
+            elif action in ("skip", "unskip"):
+                new_status = "skip" if action == "skip" else "new"
+                p.conn.executemany(
+                    "UPDATE units SET status=?, flags=NULL, risk=0, updated_at=? WHERE id=? AND task_id IS NULL",
+                    [(new_status, stamp, r["id"]) for r in unlocked],
+                )
+                updated = len(unlocked)
+
+        res = {"ok": True, "action": action, "updated": updated, "skipped_locked": len(locked)}
+        if action == "approve":
+            res["skipped_untranslated"] = skipped_untranslated
+        return res
 
 
 # ---- glossary -----------------------------------------------------------------------------
