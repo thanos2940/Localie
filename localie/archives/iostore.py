@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import struct
@@ -357,6 +358,88 @@ def _run_retoc(retoc: str, args: list[str]) -> str:
     return proc.stdout
 
 
+def replace_iostore_pair(stage_ucas: Path, stage_utoc: Path, out_ucas: Path, out_utoc: Path) -> None:
+    """Replace an IoStore ``.ucas``/``.utoc`` pair transactionally with rollback on ``.utoc`` failure.
+
+    Snapshots any existing ``out_ucas`` to a sibling ``.localie-prev`` file (hard link with copy
+    fallback) before replacing ``out_ucas`` and then ``out_utoc``. If replacing ``out_utoc`` raises
+    ``PermissionError`` or another ``OSError``, restores ``out_ucas`` from ``.localie-prev`` (or
+    unlinks ``out_ucas`` if no prior file existed), removes temporary files, and raises ``GameLocked``.
+    """
+    from ..core.gamefiles import GameLocked
+
+    stage_ucas = Path(stage_ucas)
+    stage_utoc = Path(stage_utoc)
+    out_ucas = Path(out_ucas)
+    out_utoc = Path(out_utoc)
+    out_ucas.parent.mkdir(parents=True, exist_ok=True)
+    out_utoc.parent.mkdir(parents=True, exist_ok=True)
+    prev_ucas = out_ucas.with_name(out_ucas.name + ".localie-prev")
+
+    def _cleanup_temps() -> None:
+        prev_ucas.unlink(missing_ok=True)
+        stage_ucas.unlink(missing_ok=True)
+        stage_utoc.unlink(missing_ok=True)
+
+    prev_ucas.unlink(missing_ok=True)
+    had_prev = False
+    if out_ucas.is_file():
+        try:
+            try:
+                os.link(out_ucas, prev_ucas)
+            except OSError:
+                shutil.copy2(out_ucas, prev_ucas)
+            had_prev = True
+        except PermissionError:
+            _cleanup_temps()
+            raise GameLocked(f"{out_ucas.name} is in use — is the game running?") from None
+        except BaseException:
+            _cleanup_temps()
+            raise
+
+    try:
+        os.replace(stage_ucas, out_ucas)
+    except PermissionError:
+        _cleanup_temps()
+        raise GameLocked(f"{out_ucas.name} is in use — is the game running?") from None
+    except BaseException:
+        _cleanup_temps()
+        raise
+
+    def _rollback_ucas() -> Exception | None:
+        try:
+            if had_prev and prev_ucas.is_file():
+                try:
+                    os.replace(prev_ucas, out_ucas)
+                except OSError:
+                    shutil.copy2(prev_ucas, out_ucas)
+                    prev_ucas.unlink(missing_ok=True)
+            else:
+                out_ucas.unlink(missing_ok=True)
+            return None
+        except OSError as rb_exc:
+            return rb_exc
+        finally:
+            _cleanup_temps()
+
+    try:
+        os.replace(stage_utoc, out_utoc)
+    except OSError as exc:
+        rb_err = _rollback_ucas()
+        if isinstance(exc, PermissionError):
+            msg = f"{out_utoc.name} is in use — is the game running?"
+        else:
+            msg = f"{out_utoc.name} could not be replaced ({exc}) — is the game running?"
+        if rb_err is not None:
+            msg = f"{msg} (rollback of {out_ucas.name} also failed: {rb_err})"
+        raise GameLocked(msg) from None
+    except BaseException:
+        _rollback_ucas()
+        raise
+
+    prev_ucas.unlink(missing_ok=True)
+
+
 def write_patch_iostore(
     out_utoc: str | Path,
     chunks: dict[str, tuple[str, bytes]],
@@ -424,13 +507,12 @@ def write_patch_iostore(
         out_utoc.parent.mkdir(parents=True, exist_ok=True)
         stage_utoc = out_utoc.with_name(out_utoc.name + ".localie-tmp")
         stage_ucas = out_ucas.with_name(out_ucas.name + ".localie-tmp")
-        shutil.copy2(tmp_utoc, stage_utoc)
-        shutil.copy2(tmp_ucas, stage_ucas)
         try:
-            stage_ucas.replace(out_ucas)
-            stage_utoc.replace(out_utoc)
-        except PermissionError:
+            shutil.copy2(tmp_utoc, stage_utoc)
+            shutil.copy2(tmp_ucas, stage_ucas)
+        except BaseException:
             stage_ucas.unlink(missing_ok=True)
             stage_utoc.unlink(missing_ok=True)
             raise
+        replace_iostore_pair(stage_ucas, stage_utoc, out_ucas, out_utoc)
     return {"path": str(out_utoc), "chunks": len(chunks), "mount": manifest["mount_point"]}

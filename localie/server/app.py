@@ -78,7 +78,18 @@ def _host_name(value: str) -> str:
     return s
 
 TARGET_LANGUAGES = langs.target_languages()
-USER_ERRORS = (ValueError, LookupError, FileNotFoundError, FileExistsError, tasks.TaskError, KeyError, db.SchemaError, FormatError)
+USER_ERRORS = (
+    ValueError,
+    LookupError,
+    FileNotFoundError,
+    FileExistsError,
+    tasks.TaskError,
+    KeyError,
+    db.SchemaError,
+    FormatError,
+    gamefiles.GameBusy,
+    gamefiles.GameLocked,
+)
 
 
 @app.exception_handler(Exception)
@@ -649,11 +660,12 @@ def delete_one_project(slug: str, restore: bool = False, body: dict | None = Bod
     if folder.parent != projects_root or not folder.is_dir():
         raise HTTPException(404, f"no project '{slug}'")
     do_restore = bool(restore or (body or {}).get("restore"))
+    runner.drop(slug)
     restored = None
     if do_restore and (folder / "project.json").is_file():
         try:
             with opened(slug) as p:
-                restored = gamefiles.restore_original(p)
+                restored = gamefiles.restore_original(p, wait=True)
         except Exception:
             restored = None
     # Remove project.json first so /api/events and /api/projects stop re-opening localie.db.
@@ -661,7 +673,6 @@ def delete_one_project(slug: str, restore: bool = False, body: dict | None = Bod
         (folder / "project.json").unlink(missing_ok=True)
     except OSError:
         pass
-    runner.drop(slug)
     delete_project(folder)
     return {"ok": True, "deleted": slug, "restored": restored}
 
