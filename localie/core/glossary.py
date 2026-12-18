@@ -160,6 +160,8 @@ def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[
     Greek nouns decline, so words are compared by stem (accent-folded). An ambiguous term (an everyday
     word, or one with a written-down sense) is only checked where a game tag marks it as the term:
     elsewhere the translator decides from the sentence whether the word is meant that way."""
+    if not matches:
+        return []
     out = []
     tgt_words = langs.words(target or "")
     tgt_stems = {langs.stem(w, lang) for w in tgt_words}
