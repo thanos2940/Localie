@@ -212,14 +212,103 @@ export function every(ms, fn) {
   return id;
 }
 
+let modalSeq = 0;
+
 export function modal(title, body, actions = [], opts = {}) {
-  const back = h('div', { class: 'modal-back', onclick: (e) => { if (e.target === back) back.remove(); } });
-  const close = () => back.remove();
-  back.append(h('div', { class: `modal${opts.narrow ? ' narrow' : ''}` },
-    h('header', {}, h('h2', { style: { margin: 0 } }, title), h('div', { class: 'spacer' }), actions, h('button', { onclick: close }, 'Close')),
-    h('div', { class: 'body' }, body)));
-  document.body.append(back);
+  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const titleId = `localie-modal-title-${++modalSeq}`;
+  let backdropDown = false;
+  let closed = false;
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    if (dlg.open) dlg.close();
+    else {
+      dlg.remove();
+      if (prevFocus && prevFocus.isConnected) prevFocus.focus();
+      opts.onClose?.();
+    }
+  };
+
+  const dlg = h('dialog', {
+    class: `modal${opts.narrow ? ' narrow' : ''}`,
+    'aria-labelledby': titleId,
+    onpointerdown: (e) => { backdropDown = e.target === dlg; },
+    onclick: (e) => {
+      if (e.target !== dlg) return;
+      const r = dlg.getBoundingClientRect();
+      const outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      if (backdropDown || outside) close();
+    },
+  },
+  h('header', {},
+    h('h2', { id: titleId, style: { margin: 0 } }, title),
+    h('div', { class: 'spacer' }),
+    actions,
+    h('button', { type: 'button', class: 'ghost small', onclick: close }, 'Close')),
+  h('div', { class: 'body' }, body),
+  opts.footer ? h('footer', {}, opts.footer) : null);
+
+  dlg.addEventListener('close', () => {
+    closed = true;
+    dlg.remove();
+    if (prevFocus && prevFocus.isConnected) prevFocus.focus();
+    opts.onClose?.();
+  });
+
+  document.body.append(dlg);
+  dlg.showModal();
+  if (opts.initialFocus && typeof opts.initialFocus.focus === 'function') {
+    opts.initialFocus.focus();
+  }
   return close;
+}
+
+export function confirmDialog({
+  title = 'Confirm',
+  message = '',
+  confirmLabel = 'Confirm',
+  cancelLabel = 'Cancel',
+  danger = false,
+} = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let closeFn = () => {};
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    const cancelBtn = h('button', {
+      type: 'button',
+      onclick: () => {
+        finish(false);
+        closeFn();
+      },
+    }, cancelLabel);
+
+    const confirmBtn = h('button', {
+      type: 'button',
+      class: danger ? 'danger' : 'primary',
+      onclick: () => {
+        finish(true);
+        closeFn();
+      },
+    }, confirmLabel);
+
+    const body = h('div', { class: 'stack' },
+      typeof message === 'string' ? h('p', { style: { margin: 0 } }, message) : message,
+      h('p', { class: 'modal-hint' }, 'Press Esc to cancel'));
+
+    closeFn = modal(title, body, [], {
+      narrow: true,
+      footer: [cancelBtn, confirmBtn],
+      initialFocus: danger ? cancelBtn : confirmBtn,
+      onClose: () => finish(false),
+    });
+  });
 }
 
 export async function pickFile(input, opts = {}) {
@@ -480,12 +569,33 @@ export function openDeleteProjectModal(project, onDeleted) {
   const hasGameDir = !broken && Boolean(project.game_dir || project.settings?.game_dir);
 
   const restoreBox = h('input', { type: 'checkbox', checked: hasGameDir });
+  const confirmId = `confirm-delete-${++modalSeq}`;
+  const confirmInput = h('input', {
+    id: confirmId,
+    type: 'text',
+    placeholder: slug,
+    autocomplete: 'off',
+    spellcheck: 'false',
+  });
   const statusEl = h('span', { class: 'progress-msgs' });
   let closeFn = () => {};
 
+  const matches = () => {
+    const val = confirmInput.value.trim();
+    return val === slug || val === name;
+  };
+
+  const cancelBtn = h('button', {
+    type: 'button',
+    onclick: () => closeFn(),
+  }, 'Cancel');
+
   const delBtn = h('button', {
+    type: 'button',
     class: 'danger',
+    disabled: true,
     onclick: async () => {
+      if (!matches()) return;
       delBtn.disabled = true;
       statusEl.textContent = 'Deleting project…';
       try {
@@ -501,12 +611,16 @@ export function openDeleteProjectModal(project, onDeleted) {
       } catch (e) {
         fail(e);
         statusEl.textContent = '';
-        delBtn.disabled = false;
+        delBtn.disabled = !matches();
       }
     },
   }, 'Delete project permanently');
 
-  const body = h('div', { class: 'stack' },
+  confirmInput.addEventListener('input', () => {
+    delBtn.disabled = !matches();
+  });
+
+  const body = h('div', { class: 'stack', style: { gap: '12px' } },
     h('div', { class: 'danger-box' },
       h('b', {}, broken ? 'This permanently deletes the broken project folder ' : 'This permanently deletes the project folder '),
       h('code', {}, slug),
@@ -514,9 +628,17 @@ export function openDeleteProjectModal(project, onDeleted) {
         ? ` including its database (${fmt(totalStrings)} strings), translations, glossary, batch logs, and builds.`
         : ' and all of its local data.'),
     broken ? null : h('label', { class: 'check' }, restoreBox, 'Put original game files back into the game first (if exported/backed up)'),
-    h('div', { class: 'row', style: { marginTop: '6px' } }, delBtn, statusEl));
+    h('div', { class: 'stack', style: { gap: '5px' } },
+      h('label', { for: confirmId, class: 'small' }, 'Type ', h('code', {}, slug), ' to confirm'),
+      confirmInput,
+      h('p', { class: 'modal-hint' }, 'Press Esc to cancel')),
+    statusEl);
 
-  closeFn = modal(`Delete "${name}"?`, body, [], { narrow: true });
+  closeFn = modal(`Delete "${name}"?`, body, [], {
+    narrow: true,
+    footer: [cancelBtn, delBtn],
+    initialFocus: cancelBtn,
+  });
 }
 
 export async function openRescanModal(info) {

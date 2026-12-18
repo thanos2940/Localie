@@ -1,5 +1,5 @@
 import {
-  api, apiDownload, apiUpload, fail, field, fmt, h, head, main, modal, pill, rich, runJob, select, sleep, state, toast,
+  api, apiDownload, apiUpload, confirmDialog, fail, field, fmt, h, head, main, modal, pill, rich, runJob, select, sleep, state, toast,
 } from './core.js';
 
 export async function glossaryPage(params = {}) {
@@ -171,27 +171,34 @@ export async function glossaryPage(params = {}) {
     const ok = r.counts.used;
     const missCount = r.counts.missing;
     const ctx = r.counts.context;
+    let closeUsage = () => {};
     const requeue = missCount
       ? h('button', {
           class: 'small',
           title: 'Clears those translations and puts the strings back in the translation queue (the old text stays in their history). Your own edits and approved strings are not touched.',
           onclick: async (e) => {
-            if (!confirm(`Translate again the ${missCount} strings whose translation does not use “${t.translation}”?`)) return;
-            e.target.disabled = true;
+            const btn = e.currentTarget;
+            if (!(await confirmDialog({
+              title: 'Translate strings again?',
+              message: `Translate again the ${missCount} strings whose translation does not use “${t.translation}”?`,
+              confirmLabel: `Translate ${missCount} again`,
+              danger: true,
+            }))) return;
+            btn.disabled = true;
             try {
               const res = await api(`/p/${state.slug}/glossary/${t.id}/requeue`, { method: 'POST' });
               toast(`${fmt(res.count)} strings are back in the translation queue.`, 'ok');
-              document.querySelector('.modal-back')?.remove();
+              closeUsage();
               load().catch(fail);
             } catch (err) {
               fail(err);
-              e.target.disabled = false;
+              btn.disabled = false;
             }
           },
         }, `Translate those ${missCount} again`)
       : null;
 
-    modal(`“${t.term}” → ${t.translation || '—'}`, h('div', {},
+    closeUsage = modal(`“${t.term}” → ${t.translation || '—'}`, h('div', {},
       h('p', { class: 'muted' },
         `${fmt(r.total)} strings contain this term · ${ok} translations use it · ${missCount} don't`
         + (ctx ? ` · ${ctx} by context (the word may mean something else there)` : '')
@@ -209,7 +216,7 @@ export async function glossaryPage(params = {}) {
         h('td', {}, h('div', {}, rich(x.source)), x.target ? h('div', { class: 'muted' }, rich(x.target)) : null),
         h('td', {}, h('a', {
           href: `#/p/${state.slug}/strings?field=uid&q=${x.uid}&id=${x.id}`,
-          onclick: () => document.querySelector('.modal-back')?.remove(),
+          onclick: () => closeUsage(),
         }, 'Edit'))))))));
   }
 
@@ -337,7 +344,11 @@ export async function glossaryPage(params = {}) {
       h('button', { onclick: exportGlossaryModal }, 'Export glossary'),
       h('button', {
         onclick: async () => {
-          if (!confirm('Approve every proposed term?')) return;
+          if (!(await confirmDialog({
+            title: 'Approve all proposed terms?',
+            message: 'Approve every proposed glossary term so it is used in future agent batches?',
+            confirmLabel: 'Approve all',
+          }))) return;
           const r = await api(`/p/${state.slug}/glossary/bulk`, { method: 'POST', body: { action: 'approve_all_proposed' } });
           if (r?.propagation_job) watchPropagation(r.propagation_job);
           toast(`${r.count} approved.`, 'ok');
@@ -360,7 +371,18 @@ export async function glossaryPage(params = {}) {
         h('button', { class: 'small', onclick: () => bulk('approved') }, 'Approve'),
         h('button', { class: 'small', onclick: () => bulk('rejected') }, 'Reject'),
         h('button', { class: 'small', onclick: () => bulk('candidate') }, 'Back to candidates'),
-        h('button', { class: 'small danger', onclick: () => confirm('Delete the selected terms?') && bulk('delete') }, 'Delete')),
+        h('button', {
+          class: 'small danger',
+          onclick: async () => {
+            if (!selected.size) return toast('Select terms first.');
+            if (await confirmDialog({
+              title: 'Delete selected terms?',
+              message: `Permanently delete the ${fmt(selected.size)} selected glossary term${selected.size === 1 ? '' : 's'}?`,
+              confirmLabel: 'Delete',
+              danger: true,
+            })) bulk('delete');
+          },
+        }, 'Delete')),
       info,
       h('div', { style: { overflowX: 'auto' } },
         h('table', {},

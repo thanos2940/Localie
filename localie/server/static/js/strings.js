@@ -1,5 +1,5 @@
 import {
-  api, fail, field, fill, fmt, h, head, main, modal, pill, rich, select, state, toast,
+  api, confirmDialog, fail, field, fill, fmt, h, head, main, modal, pill, rich, select, state, toast,
 } from './core.js';
 
 const DIFF_TOKEN = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]|\{[^{}\s]+\}|%(?:\d+\$)?[sdif]|[\p{L}\p{N}_'-]+|\s+|./gu;
@@ -682,7 +682,12 @@ export async function strings(params = {}) {
         });
         if (!r.ok) {
           showIssues(r.issues);
-          if (confirm('This translation has errors (see the list). Save it anyway?')) return save(approve, true);
+          if (await confirmDialog({
+            title: 'Save translation with errors?',
+            message: 'This translation has errors (see the list). Save it anyway?',
+            confirmLabel: 'Save anyway',
+            danger: true,
+          })) return save(approve, true);
           return;
         }
         const savedId = u.id;
@@ -820,7 +825,17 @@ export async function strings(params = {}) {
           ? h('button', { onclick: () => act('unskip') }, 'Un-skip')
           : h('button', { onclick: () => act('skip') }, 'Skip'),
         u.target
-          ? h('button', { class: 'danger', onclick: () => confirm('Clear this translation and send it back to the queue?') && act('reset') }, 'Reset')
+          ? h('button', {
+              class: 'danger',
+              onclick: async () => {
+                if (await confirmDialog({
+                  title: 'Reset translation?',
+                  message: 'Clear this translation and send it back to the queue?',
+                  confirmLabel: 'Reset',
+                  danger: true,
+                })) act('reset');
+              },
+            }, 'Reset')
           : null),
       h('div', { class: 'small muted', style: { marginTop: '6px' } },
         h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'Enter'), ' save + mark approved, next · ',

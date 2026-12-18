@@ -1,5 +1,5 @@
 import {
-  api, bar, fail, fill, fmt, h, head, main, openDeleteProjectModal, openRescanModal, pct, runJob, state, toast,
+  api, bar, fail, fill, fmt, h, head, main, pct, runJob, state, toast,
 } from './core.js';
 
 function svgEl(tag, attrs = {}) {
@@ -186,11 +186,8 @@ export async function overview() {
     i.name,
     `${i.game_name} · ${i.source_lang} → ${i.target_lang}`,
     runnerBadge,
-    h('button', { onclick: () => openRescanModal(i) }, 'Re-scan & start anew'),
-    h('button', {
-      class: 'danger',
-      onclick: () => openDeleteProjectModal(i, () => { location.hash = '#/'; }),
-    }, 'Delete project'),
+    h('a', { class: 'btn primary', href: `#/p/${state.slug}/strings?status=todo` }, 'Continue translating'),
+    h('a', { class: 'btn', href: `#/p/${state.slug}/agents` }, 'Run agents'),
   ));
 
   main.append(completionVisual(i));
