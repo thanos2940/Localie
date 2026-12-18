@@ -597,3 +597,87 @@ def test_base_decode_strict_and_utf16_detection():
     assert with_newlines("a\rb\r\nc", "\r\n") == "a\r\nb\r\nc"
     assert with_newlines("a\rb\r\nc", "\n") == "a\nb\nc"
 
+
+def test_xml_self_closing_cells_and_xliff_targets_and_bare_lt():
+    fmt = formats.get("xml_table")
+
+    # 1. Self-closing <Cell/> and <Data ss:Type="String"/> expansion in XML rows
+    kcd_empty = (
+        '<Table xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">\r\n'
+        '<Row><Cell>k1</Cell><Cell>Hello</Cell><Cell/></Row>\r\n'
+        '<Row><Cell>k2</Cell><Cell>World</Cell><Cell ss:StyleID="s1" /></Row>\r\n'
+        '<Row><Cell>k3</Cell><Cell>Keep</Cell><Cell>Untouched</Cell></Row>\r\n'
+        '</Table>\r\n'
+    ).encode("utf-8")
+    opts = {**fmt.detect(kcd_empty, "text_ui.xml"), "text_cell": 1, "write_cell": 2}
+    out = fmt.write(kcd_empty, {"k1": "Bonjour", "k2": "Monde"}, opts)
+    fmt.validate(out, opts)
+    out_str = out.decode("utf-8")
+    assert "<Cell>Bonjour</Cell>" in out_str
+    assert '<Cell ss:StyleID="s1">Monde</Cell>' in out_str
+    assert "<Cell>Untouched</Cell>" in out_str
+    assert out_str.count("\r\n") == out_str.count("\n")
+    back = {e.key: e.text for e in fmt.read(out, {**opts, "view": "written"})}
+    assert back == {"k1": "Bonjour", "k2": "Monde", "k3": "Untouched"}
+
+    # Excel-2003 XML <Cell><Data ss:Type="String"/></Cell>
+    excel_empty = (
+        '<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet><Table>'
+        '<Row><Cell><Data ss:Type="String">k1</Data></Cell>'
+        '<Cell><Data ss:Type="String">Hello</Data></Cell>'
+        '<Cell><Data ss:Type="String"/></Cell></Row>'
+        '</Table></Worksheet></Workbook>'
+    ).encode("utf-8")
+    opts_ex = {**fmt.detect(excel_empty, "sheet.xml"), "text_cell": 1, "write_cell": 2}
+    out_ex = fmt.write(excel_empty, {"k1": "Bonjour"}, opts_ex)
+    fmt.validate(out_ex, opts_ex)
+    assert b'<Data ss:Type="String">Bonjour</Data>' in out_ex
+    back_ex = {e.key: e.text for e in fmt.read(out_ex, {**opts_ex, "view": "written"})}
+    assert back_ex == {"k1": "Bonjour"}
+
+    # 2. Self-closing XLIFF targets keep attributes and namespace prefixes
+    xliff_self = (
+        '<x:xliff xmlns:x="urn:oasis:names:tc:xliff:document:1.2" version="1.2">'
+        '<x:file source-language="en"><x:body>'
+        '<x:trans-unit id="u1"><x:source>Hello</x:source>'
+        '<target state="needs-translation"/></x:trans-unit>'
+        '<x:trans-unit id="u2"><x:source>World</x:source>'
+        '<x:target xml:lang="fr" state="new" /></x:trans-unit>'
+        '</x:body></x:file></x:xliff>'
+    ).encode("utf-8")
+    opts_xl = fmt.detect(xliff_self, "game.xlf")
+    out_xl = fmt.write(xliff_self, {"u1": "Bonjour", "u2": "Monde"}, opts_xl)
+    fmt.validate(out_xl, opts_xl)
+    out_xl_str = out_xl.decode("utf-8")
+    assert '<target state="needs-translation">Bonjour</target>' in out_xl_str
+    assert '<x:target xml:lang="fr" state="new">Monde</x:target>' in out_xl_str
+    back_xl = {e.key: e.text for e in fmt.read(out_xl, {**opts_xl, "view": "written"})}
+    assert back_xl == {"u1": "Bonjour", "u2": "Monde"}
+
+    # 3. Bare '<' in raw inline-tag XML (Android and XLIFF)
+    android_raw = (
+        b'<resources>\n'
+        b'  <string name="score"><b>Score</b>: 10</string>\n'
+        b'  <string name="keep">Untouched</string>\n'
+        b'</resources>\n'
+    )
+    opts_a = fmt.detect(android_raw, "strings.xml")
+    out_a = fmt.write(android_raw, {"score": "<b>Score</b> < 10 & <![CDATA[x < y]]>"}, opts_a)
+    fmt.validate(out_a, opts_a)
+    out_a_str = out_a.decode("utf-8")
+    assert "<b>Score</b> &lt; 10 &amp; <![CDATA[x < y]]>" in out_a_str
+    assert '<string name="keep">Untouched</string>' in out_a_str
+    root_a = ET.fromstring(out_a)
+    assert "".join(root_a.find("string").itertext()) == "Score < 10 & x < y"
+
+    xliff_raw = (
+        b'<xliff version="1.2"><file source-language="en"><body>'
+        b'<trans-unit id="r1"><source><b>HP</b></source><target state="needs-translation"/></trans-unit>'
+        b'</body></file></xliff>'
+    )
+    opts_xr = fmt.detect(xliff_raw, "raw.xlf")
+    out_xr = fmt.write(xliff_raw, {"r1": "<b>HP</b> < 50"}, opts_xr)
+    fmt.validate(out_xr, opts_xr)
+    assert b'<target state="needs-translation"><b>HP</b> &lt; 50</target>' in out_xr
+
+
