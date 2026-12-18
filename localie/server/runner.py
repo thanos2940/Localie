@@ -1528,7 +1528,8 @@ class Runner:
                         self.lanes[lane].update(state="waiting", task=None)
                         self._sleep(min(wait + 1, 60))
                         continue
-                    busy = any(l.get("task") for i, l in self.lanes.items() if i != lane)
+                    with self.lock:
+                        busy = bool(self.held) or any(l.get("task") for i, l in self.lanes.items() if i != lane)
                     if not busy:
                         self._finish("done", "Nothing left to do for the selected work. Runner stopped.")
                         break

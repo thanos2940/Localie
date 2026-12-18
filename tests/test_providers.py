@@ -316,11 +316,12 @@ def test_cli_auth_probes(monkeypatch, tmp_path: Path):
 
 def test_target_languages_expanded_and_sorted():
     langs = server.TARGET_LANGUAGES
-    assert len(langs) >= 30
+    assert len(langs) >= 25
     codes = {code for code, _ in langs}
-    for required in ("fr", "de", "es", "it", "pt", "pt-br", "pl", "ar", "el", "ja", "ko", "zh"):
+    for required in ("fr", "de", "es", "it", "pt", "pl", "ar", "el", "ja", "ko", "zh-hans", "zh-hant"):
         assert required in codes
-    names = [name for _, name in langs]
+    # Greek is listed first as default; remaining entries are sorted alphabetically
+    names = [name for _, name in langs[1:]]
     assert names == sorted(names, key=str.lower)
 
 

@@ -70,9 +70,9 @@ def build(project: Project, fallback: str | None = None, verify_lslib: bool = Tr
     progress(f"Writing {out.name} ({counts['translated']:,} translated strings)…")
     report = project.adapter.build(source, out, kept_texts)
     progress("Verifying the new file…")
-    if project.config.get("game") == "generic":
+    try:
         orig_entries = project.adapter.extract(source, written=True)
-    else:
+    except TypeError:
         orig_entries = project.adapter.extract(source)
     back_entries = project.adapter.extract(out)
     mismatches = verify_entries(orig_entries, back_entries, kept_texts)

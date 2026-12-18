@@ -145,15 +145,15 @@ def test_xml_validate_and_baseline_gating(projects):
         })
         assert lost_ctrl == {"r01:k2": None}
 
-        lost_amp = p.adapter.stored_as({
+        # PR #13 escapes bare '&' inside inline XML markup cleanly so it round-trips as valid XML.
+        assert p.adapter.stored_as({
             "r01:k1": "Γεια <b>Tom & Jerry</b>",
             "r01:k2": "Κανονικό κείμενο",
-        })
-        assert lost_amp == {"r01:k1": None}
+        }) == {}
 
-        # Export preserves valid translation and flags only the offending key
+        # Export preserves valid translation and flags only the offending control-char key
         with db.Tx(p.conn):
-            p.conn.execute("UPDATE units SET target=?, status='translated' WHERE uid=?", ("Γεια <b>Tom & Jerry</b>", "r01:k1"))
+            p.conn.execute("UPDATE units SET target=?, status='translated' WHERE uid=?", ("Κακό\x0bκείμενο", "r01:k1"))
             p.conn.execute("UPDATE units SET target=?, status='translated' WHERE uid=?", ("Κανονικό κείμενο", "r01:k2"))
         exp = gamefolder.export(p)
         assert exp["not_stored"] == ["r01:k1"]
@@ -198,17 +198,16 @@ def test_yaml_validate_and_baseline_gating(projects, monkeypatch):
 
     p, _ = _make_single_file_project(projects, "yaml_strict", "loc/en.yml", valid_yaml, "yaml")
     try:
-        lost_colon = p.adapter.stored_as({
+        # PR #13 quotes YAML scalars containing ':' so they serialize and round-trip cleanly.
+        assert p.adapter.stored_as({
             "r01:en.greeting": "Γεια σου:",
             "r01:en.farewell": "Αντίο",
-        })
-        assert lost_colon == {"r01:en.greeting": None}
+        }) == {}
 
-        lost_tab = p.adapter.stored_as({
+        assert p.adapter.stored_as({
             "r01:en.greeting": "Γεια\tσου",
             "r01:en.farewell": "Αντίο",
-        })
-        assert lost_tab == {"r01:en.greeting": None}
+        }) == {}
     finally:
         p.close()
 
