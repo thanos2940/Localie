@@ -169,21 +169,22 @@ def test_qa_commits_changes_in_bounded_chunks(project):
     assert summary["risk"] == risk.summary(conn)["bands"]
     assert risk.rescore(conn)["changed"] == 0
 
-    # Group UPDATE units statements by transaction and verify each chunk is <= WRITE_CHUNK.
+    # Group distinct UPDATE units statements by transaction (SQLite's trace callback
+    # emits duplicate outer SQL strings when AFTER UPDATE triggers fire per row).
     tx_update_counts: list[int] = []
     in_tx = False
-    cur_updates = 0
+    cur_updates: set[str] = set()
     for s in stmts:
         up = s.strip().upper()
         if up == "BEGIN IMMEDIATE":
             in_tx = True
-            cur_updates = 0
+            cur_updates = set()
         elif up == "COMMIT":
             if in_tx:
-                tx_update_counts.append(cur_updates)
+                tx_update_counts.append(len(cur_updates))
             in_tx = False
         elif in_tx and up.startswith("UPDATE UNITS"):
-            cur_updates += 1
+            cur_updates.add(s)
 
     # 1250 / 500 => 3 write chunks (500, 500, 250) + 1 final meta tx (0 unit updates)
     expected_chunks = (n_rows + qa.WRITE_CHUNK - 1) // qa.WRITE_CHUNK

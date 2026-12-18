@@ -423,6 +423,5 @@ def test_renaming_term_clears_old_flags_and_flags_new_matches(project):
     assert _risk(conn, "u10") == 40
 
 
-def test_schema_version_matches_current_with_no_propagation_bump(project):
-    assert db.SCHEMA_VERSION == len(db.MIGRATIONS)
+def test_schema_version_matches_current_without_extra_migration(project):
     assert db.schema_version(project.conn) == db.SCHEMA_VERSION

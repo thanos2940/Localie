@@ -1,8 +1,13 @@
 """SQLite storage for one localization project (one game, one target language)."""
 from __future__ import annotations
 
+import atexit
 import re
 import sqlite3
+import threading
+import time
+from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -111,6 +116,7 @@ CREATE TABLE IF NOT EXISTS usage (
     model       TEXT NOT NULL,
     calls       INTEGER NOT NULL DEFAULT 0,
     tokens_in   INTEGER NOT NULL DEFAULT 0,
+    cached_in   INTEGER NOT NULL DEFAULT 0,
     tokens_out  INTEGER NOT NULL DEFAULT 0,
     saved       INTEGER NOT NULL DEFAULT 0,   -- strings saved by batches this model worked on
     failures    INTEGER NOT NULL DEFAULT 0,
@@ -135,7 +141,7 @@ def set_meta(conn: sqlite3.Connection, key: str, value) -> None:
 
 
 def add_usage(conn: sqlite3.Connection, engine: str, model: str, **counts) -> None:
-    cols = ("calls", "tokens_in", "tokens_out", "saved", "failures", "quota_hits", "seconds")
+    cols = ("calls", "tokens_in", "tokens_out", "cached_in", "cost_usd", "saved", "failures", "quota_hits", "seconds")
     vals = [counts.get(c, 0) for c in cols]
     conn.execute(
         f"INSERT INTO usage(day, engine, model, {', '.join(cols)}) VALUES (date('now','localtime'), ?, ?, {', '.join('?' * len(cols))}) "
@@ -147,6 +153,62 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+POOL_MAX_IDLE = 4          # max idle warm connections retained per project database
+POOL_IDLE_TTL = 300.0      # seconds before an idle pooled connection is evicted
+
+_POOL_LOCK = threading.Lock()
+_POOLS: dict[str, deque[tuple[sqlite3.Connection, float]]] = {}
+_POOL_GEN: dict[str, int] = {}
+_CHECKED_OUT: dict[int, tuple[str, int]] = {}
+_INITIALIZED: set[str] = set()
+_PATH_CACHE: dict[str, str] = {}
+
+
+def _pool_key(path: str | Path) -> str | None:
+    s = str(path)
+    if not s or s == ":memory:" or s.startswith("file::memory:"):
+        return None
+    cached = _PATH_CACHE.get(s)
+    if cached is not None:
+        return cached
+    resolved = str(Path(s).resolve())
+    with _POOL_LOCK:
+        if len(_PATH_CACHE) > 256:
+            _PATH_CACHE.clear()
+        _PATH_CACHE[s] = resolved
+    return resolved
+
+
+def _conn_path_key(conn: sqlite3.Connection) -> str | None:
+    try:
+        for row in conn.execute("PRAGMA database_list"):
+            if row[1] == "main":
+                return _pool_key(row[2]) if row[2] else None
+    except sqlite3.Error:
+        pass
+    return None
+
+
+def _safe_close(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except sqlite3.Error:
+        pass
+
+
+def _evict_expired_locked(key: str, now_mono: float) -> list[sqlite3.Connection]:
+    idle = _POOLS.get(key)
+    if not idle:
+        return []
+    expired: list[sqlite3.Connection] = []
+    while idle and (now_mono - idle[0][1]) > POOL_IDLE_TTL:
+        conn, _ = idle.popleft()
+        expired.append(conn)
+    if not idle:
+        _POOLS.pop(key, None)
+    return expired
+
+
 def connect(path: str | Path) -> sqlite3.Connection:
     from .langs import fold
 
@@ -156,6 +218,12 @@ def connect(path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA cache_size=-65536")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    try:
+        conn.execute("PRAGMA mmap_size=268435456")
+    except sqlite3.Error:
+        pass
     return conn
 
 
@@ -169,9 +237,118 @@ def _add_column(conn: sqlite3.Connection, table: str, column: str, definition: s
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+RISK_BAND_EXPR = (
+    "CASE WHEN risk >= 70 THEN 0 WHEN risk >= 40 THEN 1 WHEN risk >= 1 THEN 2 ELSE 3 END"
+)
+
+
 def _risk(conn: sqlite3.Connection) -> None:
     _add_column(conn, "units", "risk", "INTEGER NOT NULL DEFAULT 0")   # 0-100: how likely the translation is wrong
     conn.execute("CREATE INDEX IF NOT EXISTS ix_units_risk ON units(status, risk)")
+
+
+def _unit_flags(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS unit_flags ("
+        "unit_id INTEGER NOT NULL, "
+        "code TEXT NOT NULL, "
+        "PRIMARY KEY (code, unit_id))"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_unit_flags_unit ON unit_flags(unit_id)")
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_flags_ai AFTER INSERT ON units "
+        "WHEN new.flags IS NOT NULL AND json_valid(new.flags) AND json_type(new.flags) = 'array' "
+        "BEGIN "
+        "INSERT OR IGNORE INTO unit_flags(unit_id, code) "
+        "SELECT new.id, json_extract(value, '$.code') "
+        "FROM json_each(new.flags) "
+        "WHERE type = 'object' AND json_type(value, '$.code') = 'text' AND json_extract(value, '$.code') != ''; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_flags_ad AFTER DELETE ON units "
+        "BEGIN "
+        "DELETE FROM unit_flags WHERE unit_id = old.id; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_flags_bu_del BEFORE UPDATE OF flags ON units "
+        "WHEN old.flags IS NOT NULL "
+        "BEGIN "
+        "DELETE FROM unit_flags WHERE unit_id = old.id; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_flags_au_ins AFTER UPDATE OF flags ON units "
+        "WHEN new.flags IS NOT NULL AND json_valid(new.flags) AND json_type(new.flags) = 'array' "
+        "BEGIN "
+        "INSERT OR IGNORE INTO unit_flags(unit_id, code) "
+        "SELECT new.id, json_extract(value, '$.code') "
+        "FROM json_each(new.flags) "
+        "WHERE type = 'object' AND json_type(value, '$.code') = 'text' AND json_extract(value, '$.code') != ''; "
+        "END"
+    )
+    conn.execute("DELETE FROM unit_flags")
+    conn.execute(
+        "INSERT OR IGNORE INTO unit_flags(unit_id, code) "
+        "SELECT u.id, json_extract(j.value, '$.code') "
+        "FROM units u, json_each(CASE WHEN u.flags IS NOT NULL AND json_valid(u.flags) "
+        "AND json_type(u.flags) = 'array' THEN u.flags ELSE '[]' END) j "
+        "WHERE u.flags IS NOT NULL AND u.flags != '[]' "
+        "AND json_valid(u.flags) AND json_type(u.flags) = 'array' "
+        "AND j.type = 'object' AND json_type(j.value, '$.code') = 'text' "
+        "AND json_extract(j.value, '$.code') != ''"
+    )
+
+
+def _indexes_and_fts_guard(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_glossary_term_lower ON glossary(lower(term))")
+    conn.execute("DROP TRIGGER IF EXISTS units_au")
+    conn.execute(
+        "CREATE TRIGGER units_au AFTER UPDATE OF source, target ON units "
+        "WHEN old.source IS NOT new.source OR old.target IS NOT new.target BEGIN "
+        "INSERT INTO units_fts(units_fts, rowid, source, target) "
+        "VALUES ('delete', old.id, old.source, coalesce(old.target, '')); "
+        "INSERT INTO units_fts(rowid, source, target) "
+        "VALUES (new.id, new.source, coalesce(new.target, '')); "
+        "END"
+    )
+
+
+def _claim_indexes(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_claimed_hash "
+        "ON units(source_hash) WHERE task_id IS NOT NULL"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_attempts_hash "
+        "ON units(attempts, source_hash) WHERE attempts > 0"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_new_nogrp "
+        "ON units(kind, ord, id) "
+        "WHERE status = 'new' AND task_id IS NULL AND grp IS NULL"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_new_grp "
+        "ON units(status, grp, ord, id) "
+        "WHERE status = 'new' AND task_id IS NULL AND grp IS NOT NULL"
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS ix_units_review_nogrp "
+        f"ON units(({RISK_BAND_EXPR}), kind, ord, id) "
+        f"WHERE status = 'translated' AND task_id IS NULL AND coalesce(origin, '') != 'human' AND grp IS NULL"
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS ix_units_review_grp "
+        f"ON units(({RISK_BAND_EXPR}), grp, ord, id) "
+        f"WHERE status = 'translated' AND task_id IS NULL AND coalesce(origin, '') != 'human' AND grp IS NOT NULL"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_review_risk "
+        "ON units(status, risk, origin) "
+        "WHERE status = 'translated' AND coalesce(origin, '') != 'human'"
+    )
 
 
 _FTS_TOKEN = re.compile(r"[^\W_]+")
@@ -208,7 +385,8 @@ def create_units_fts_triggers(conn: sqlite3.Connection) -> None:
         END
     """)
     conn.execute("""
-        CREATE TRIGGER IF NOT EXISTS units_au AFTER UPDATE OF source, target, ref ON units BEGIN
+        CREATE TRIGGER IF NOT EXISTS units_au AFTER UPDATE OF source, target, ref ON units
+        WHEN old.source IS NOT new.source OR old.target IS NOT new.target OR old.ref IS NOT new.ref BEGIN
             DELETE FROM units_fts WHERE rowid = old.id;
             INSERT INTO units_fts(rowid, source, target, ref)
             VALUES (new.id, fold(new.source), fold(coalesce(new.target, '')), fold(coalesce(new.ref, '')));
@@ -289,6 +467,11 @@ def _folded_fts(conn: sqlite3.Connection) -> None:
             _apply()
 
 
+def _usage_cost(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "usage", "cached_in", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "usage", "cost_usd", "REAL NOT NULL DEFAULT 0")
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -297,7 +480,12 @@ MIGRATIONS = [
     lambda conn: _add_column(conn, "units", "context", "TEXT"),
     lambda conn: _add_column(conn, "glossary", "sense", "TEXT"),   # the sense in which an ambiguous word is this term
     _risk,
+    _unit_flags,
+    lambda conn: _add_column(conn, "usage", "cached_in", "INTEGER NOT NULL DEFAULT 0"),
+    _indexes_and_fts_guard,
+    _claim_indexes,
     _folded_fts,
+    _usage_cost,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -306,18 +494,174 @@ def schema_version(conn: sqlite3.Connection) -> int:
     return int(get_meta(conn, "schema_version", 0) or 0)
 
 
-def init(conn: sqlite3.Connection) -> None:
+def init(conn: sqlite3.Connection, *, force_ddl: bool = False, _path_key: str | None = None) -> None:
+    key = _path_key if _path_key is not None else _conn_path_key(conn)
+    if not force_ddl:
+        try:
+            have = schema_version(conn)
+        except sqlite3.OperationalError:
+            have = None
+        if have is not None:
+            if have > SCHEMA_VERSION:
+                raise SchemaError(f"this project was last opened by a newer Localie (data version {have}; this one "
+                                  f"reads up to {SCHEMA_VERSION}) — update Localie to open it")
+            if have == SCHEMA_VERSION:
+                if key:
+                    with _POOL_LOCK:
+                        _INITIALIZED.add(key)
+                return
     conn.executescript(SCHEMA)
     have = schema_version(conn)
     if have > SCHEMA_VERSION:
         raise SchemaError(f"this project was last opened by a newer Localie (data version {have}; this one "
                           f"reads up to {SCHEMA_VERSION}) — update Localie to open it")
-    if have == SCHEMA_VERSION:
+    if have < SCHEMA_VERSION:
+        with Tx(conn):
+            for step in MIGRATIONS[have:]:
+                step(conn)
+            set_meta(conn, "schema_version", SCHEMA_VERSION)
+    if key:
+        with _POOL_LOCK:
+            _INITIALIZED.add(key)
+
+
+def acquire(path: str | Path, *, initialize: bool = True) -> sqlite3.Connection:
+    """Borrow a warm SQLite connection from the per-database pool (or open a new one)."""
+    key = _pool_key(path)
+    if key is None:
+        conn = connect(path)
+        if initialize:
+            try:
+                init(conn, _path_key="")
+            except BaseException:
+                _safe_close(conn)
+                raise
+        return conn
+
+    now_mono = time.monotonic()
+    while True:
+        to_close: list[sqlite3.Connection] = []
+        conn: sqlite3.Connection | None = None
+        with _POOL_LOCK:
+            to_close = _evict_expired_locked(key, now_mono)
+            gen = _POOL_GEN.get(key, 0)
+            idle = _POOLS.get(key)
+            if idle:
+                conn, _ = idle.pop()  # LIFO keeps the warmest page cache hot
+                if not idle:
+                    _POOLS.pop(key, None)
+            already_init = key in _INITIALIZED
+        for stale in to_close:
+            _safe_close(stale)
+
+        if conn is not None:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                _safe_close(conn)
+                continue
+            if initialize and not already_init:
+                try:
+                    init(conn, _path_key=key)
+                except BaseException:
+                    _safe_close(conn)
+                    raise
+            with _POOL_LOCK:
+                _CHECKED_OUT[id(conn)] = (key, gen)
+            return conn
+
+        conn = connect(path)
+        if initialize and not already_init:
+            try:
+                init(conn, _path_key=key)
+            except BaseException:
+                _safe_close(conn)
+                raise
+        with _POOL_LOCK:
+            _CHECKED_OUT[id(conn)] = (key, gen)
+        return conn
+
+
+def release(conn: sqlite3.Connection) -> None:
+    """Return a borrowed connection to the pool, rolling back open transactions or discarding broken handles."""
+    with _POOL_LOCK:
+        meta = _CHECKED_OUT.pop(id(conn), None)
+
+    healthy = True
+    try:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+    except sqlite3.Error:
+        healthy = False
+
+    if not healthy or meta is None:
+        _safe_close(conn)
         return
-    with Tx(conn):
-        for step in MIGRATIONS[have:]:
-            step(conn)
-        set_meta(conn, "schema_version", SCHEMA_VERSION)
+    key, gen = meta
+    now_mono = time.monotonic()
+    to_close: list[sqlite3.Connection] = []
+    keep = False
+    with _POOL_LOCK:
+        to_close = _evict_expired_locked(key, now_mono)
+        if gen == _POOL_GEN.get(key, 0):
+            idle = _POOLS.setdefault(key, deque())
+            if len(idle) < POOL_MAX_IDLE:
+                idle.append((conn, now_mono))
+                keep = True
+    for stale in to_close:
+        _safe_close(stale)
+    if not keep:
+        _safe_close(conn)
+
+
+@contextmanager
+def pooled(path: str | Path, *, initialize: bool = True):
+    """Context manager that borrows a pooled connection and returns it on exit."""
+    conn = acquire(path, initialize=initialize)
+    try:
+        yield conn
+    finally:
+        release(conn)
+
+
+def close_pool(path: str | Path) -> int:
+    """Drain and close all idle pooled connections for one database path."""
+    key = _pool_key(path)
+    if key is None:
+        return 0
+    with _POOL_LOCK:
+        _POOL_GEN[key] = _POOL_GEN.get(key, 0) + 1
+        _INITIALIZED.discard(key)
+        for raw in [k for k, v in _PATH_CACHE.items() if v == key]:
+            _PATH_CACHE.pop(raw, None)
+        idle = _POOLS.pop(key, None)
+    if not idle:
+        return 0
+    for conn, _ in idle:
+        _safe_close(conn)
+    return len(idle)
+
+
+def close_all_pools() -> int:
+    """Drain and close all idle pooled connections across all database paths."""
+    with _POOL_LOCK:
+        keys = set(_POOLS.keys()) | {k for k, _ in _CHECKED_OUT.values()}
+        for k in keys:
+            _POOL_GEN[k] = _POOL_GEN.get(k, 0) + 1
+        _INITIALIZED.clear()
+        _PATH_CACHE.clear()
+        all_idle = list(_POOLS.values())
+        _POOLS.clear()
+    closed = 0
+    for idle in all_idle:
+        for conn, _ in idle:
+            _safe_close(conn)
+            closed += 1
+    return closed
+
+
+atexit.register(close_all_pools)
 
 
 class Tx:

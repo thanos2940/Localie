@@ -13,8 +13,6 @@ export async function glossaryPage(params = {}) {
   const pager = h('div', { class: 'pager' });
   const status = h('span', { class: 'progress-msgs' });
   let meta = { types: [], genders: [] }, selected = new Set(), rowsCache = [];
-  let total = null, nav = { cursor: '', direction: 'next', page: 1 };
-  let nextCursor = null, prevCursor = null;
   let activePropJob = null;
 
   async function watchPropagation(jobId) {
@@ -59,6 +57,8 @@ export async function glossaryPage(params = {}) {
       if (btn) btn.disabled = false;
     }
   }
+  let total = null, nav = { cursor: '', direction: 'next', page: 1 };
+  let nextCursor = null, prevCursor = null;
 
   const resetNav = () => { nav = { cursor: '', direction: 'next', page: 1 }; total = null; };
 
@@ -79,11 +79,11 @@ export async function glossaryPage(params = {}) {
     }
     meta = r;
     rowsCache = r.rows;
+    if (r.propagation_job) watchPropagation(r.propagation_job);
     if (r.total !== null && r.total !== undefined) total = r.total;
     nextCursor = r.next_cursor || null;
     prevCursor = r.prev_cursor || null;
     if (!prevCursor) nav.page = 1;
-    if (r.propagation_job) watchPropagation(r.propagation_job);
     if (!typeSel.options.length) {
       typeSel.replaceChildren(...[['', 'Any type'], ...r.types.map((t) => [t, t])].map(([v, l]) => h('option', { value: v }, l)));
     }
