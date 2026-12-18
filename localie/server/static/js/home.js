@@ -1,6 +1,15 @@
 import {
-  api, bar, fail, field, fill, fmt, h, head, langName, main, openDeleteProjectModal, pathInput, runJob, select, state, toast,
+  api, bar, fail, field, fill, fmt, h, head, isBrokenProject, langName, main, openDeleteProjectModal, pathInput, runJob, select, state, toast,
 } from './core.js';
+
+const ERROR_LABELS = {
+  schema_version: 'Update required',
+  database_locked: 'Database locked',
+  database_corrupt: 'Damaged database',
+  config_invalid: 'Invalid config',
+  adapter_error: 'Load error',
+  unknown: 'Unavailable',
+};
 
 export async function home(params = {}) {
   let projects = await api('/projects');
@@ -10,70 +19,130 @@ export async function home(params = {}) {
   const cardsHost = h('div');
   main.append(cardsHost);
 
+  const refreshProjects = async () => {
+    projects = await api('/projects');
+    state.projects = projects;
+    renderCards(projects);
+    if (state.onSidebarRefresh) state.onSidebarRefresh();
+  };
+
   const renderCards = (list) => {
-    if (!list.length) {
+    const healthy = list.filter((p) => !isBrokenProject(p));
+    const broken = list.filter(isBrokenProject);
+    if (!healthy.length && !broken.length) {
       fill(cardsHost);
       return;
     }
-    const grid = h('div', { class: 'grid g3' });
-    for (const p of list) {
-      const bs = p.by_status || {};
-      const reviewed = bs.reviewed || 0;
-      const translated = (bs.translated || 0) + (bs.checked || 0);
-      const remaining = Math.max(0, (p.active || 0) - (p.done || 0));
-      const isRunning = Boolean(p.runner?.running);
-      const modelId = p.antigravity_model || state.meta?.models?.default_antigravity || '';
 
-      const liveBadge = isRunning
-        ? h('a', {
-            class: 'live-badge compact',
-            href: `#/p/${p.slug}/agents`,
-            title: `Runner status: ${p.runner?.status || 'running'}`,
+    const sections = [];
+
+    if (healthy.length) {
+      const grid = h('div', { class: 'grid g3' });
+      for (const p of healthy) {
+        const bs = p.by_status || {};
+        const reviewed = bs.reviewed || 0;
+        const translated = (bs.translated || 0) + (bs.checked || 0);
+        const remaining = Math.max(0, (p.active || 0) - (p.done || 0));
+        const isRunning = Boolean(p.runner?.running);
+        const modelId = p.antigravity_model || state.meta?.models?.default_antigravity || '';
+
+        const liveBadge = isRunning
+          ? h('a', {
+              class: 'live-badge compact',
+              href: `#/p/${p.slug}/agents`,
+              title: `Runner status: ${p.runner?.status || 'running'}`,
+            },
+            h('span', { class: 'pulse-dot' }),
+            p.runner?.lanes_active ? `Running (${p.runner.lanes_active}/${p.runner.lanes_total || p.runner.lanes_active})` : 'Running')
+          : null;
+
+        const miniSummary = p.by_status
+          ? h('div', { class: 'project-stats-mini' },
+              h('span', { title: 'Approved by you' }, h('span', { class: 'swatch-dot', style: { background: 'var(--ok)' } }), `${fmt(reviewed)} reviewed`),
+              h('span', { title: 'Translated or checked by agents' }, h('span', { class: 'swatch-dot', style: { background: 'var(--warn)' } }), `${fmt(translated)} translated`),
+              h('span', { title: 'Strings still waiting' }, h('span', { class: 'swatch-dot', style: { background: 'var(--muted)' } }), `${fmt(remaining)} remaining`))
+          : h('div', { class: 'small muted' }, `${fmt(p.done)} / ${fmt(p.active)} strings · ${p.percent}%`);
+
+        const delBtn = h('button', {
+          class: 'small danger ghost',
+          type: 'button',
+          title: 'Delete project',
+          onclick: (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            openDeleteProjectModal(p, refreshProjects);
           },
-          h('span', { class: 'pulse-dot' }),
-          p.runner?.lanes_active ? `Running (${p.runner.lanes_active}/${p.runner.lanes_total || p.runner.lanes_active})` : 'Running')
-        : null;
+        }, 'Delete');
 
-      const miniSummary = p.by_status
-        ? h('div', { class: 'project-stats-mini' },
-            h('span', { title: 'Approved by you' }, h('span', { class: 'swatch-dot', style: { background: 'var(--ok)' } }), `${fmt(reviewed)} reviewed`),
-            h('span', { title: 'Translated or checked by agents' }, h('span', { class: 'swatch-dot', style: { background: 'var(--warn)' } }), `${fmt(translated)} translated`),
-            h('span', { title: 'Strings still waiting' }, h('span', { class: 'swatch-dot', style: { background: 'var(--muted)' } }), `${fmt(remaining)} remaining`))
-        : h('div', { class: 'small muted' }, `${fmt(p.done)} / ${fmt(p.active)} strings · ${p.percent}%`);
-
-      const delBtn = h('button', {
-        class: 'small danger ghost',
-        type: 'button',
-        title: 'Delete project',
-        onclick: (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          openDeleteProjectModal(p, async () => {
-            projects = await api('/projects');
-            state.projects = projects;
-            renderCards(projects);
-            if (state.onSidebarRefresh) state.onSidebarRefresh();
-          });
-        },
-      }, 'Delete');
-
-      grid.append(h('div', { class: 'card project-card' },
-        h('div', { class: 'stack', style: { gap: '8px' } },
-          h('div', { class: 'project-card-head' },
-            h('div', {},
-              h('a', { class: 'project-card-title', href: `#/p/${p.slug}/overview` }, p.name),
-              h('div', { class: 'muted small' }, `${p.game_name} · ${p.source_lang} → ${p.target_lang}`)),
-            liveBadge),
-          h('div', { class: 'row', style: { gap: '6px' } },
-            modelId ? h('span', { class: 'pill', title: 'Configured Antigravity model' }, modelId) : null,
-            h('span', { class: 'small muted' }, `${p.percent}% · ${fmt(p.done)}/${fmt(p.active)}`)),
-          bar(p.percent, false, p.percent >= 100 ? 'ok' : ''),
-          miniSummary),
-        h('div', { class: 'row between', style: { paddingTop: '6px', borderTop: '1px solid var(--border)' } },
-          h('a', { class: 'btn small primary', href: `#/p/${p.slug}/overview` }, 'Open'),
-          delBtn)));
+        grid.append(h('div', { class: 'card project-card' },
+          h('div', { class: 'stack', style: { gap: '8px' } },
+            h('div', { class: 'project-card-head' },
+              h('div', {},
+                h('a', { class: 'project-card-title', href: `#/p/${p.slug}/overview` }, p.name),
+                h('div', { class: 'muted small' }, `${p.game_name} · ${p.source_lang} → ${p.target_lang}`)),
+              liveBadge),
+            h('div', { class: 'row', style: { gap: '6px' } },
+              modelId ? h('span', { class: 'pill', title: 'Configured Antigravity model' }, modelId) : null,
+              h('span', { class: 'small muted' }, `${p.percent}% · ${fmt(p.done)}/${fmt(p.active)}`)),
+            bar(p.percent, false, p.percent >= 100 ? 'ok' : ''),
+            miniSummary),
+          h('div', { class: 'row between', style: { paddingTop: '6px', borderTop: '1px solid var(--border)' } },
+            h('a', { class: 'btn small primary', href: `#/p/${p.slug}/overview` }, 'Open'),
+            delBtn)));
+      }
+      sections.push(grid);
     }
-    fill(cardsHost, grid);
+
+    if (broken.length) {
+      const brokenGrid = h('div', { class: 'grid g3' });
+      for (const p of broken) {
+        const badgeLabel = ERROR_LABELS[p.error_type] || 'Unavailable';
+        const retryBtn = h('button', {
+          class: 'small',
+          type: 'button',
+          onclick: async () => {
+            retryBtn.disabled = true;
+            try {
+              await refreshProjects();
+            } catch (e) {
+              fail(e);
+              retryBtn.disabled = false;
+            }
+          },
+        }, 'Retry');
+
+        const delBtn = h('button', {
+          class: 'small danger ghost',
+          type: 'button',
+          title: 'Delete broken project folder',
+          onclick: (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            openDeleteProjectModal(p, refreshProjects);
+          },
+        }, 'Delete');
+
+        brokenGrid.append(h('div', { class: 'card project-card project-card-error', 'data-broken-slug': p.slug },
+          h('div', { class: 'stack', style: { gap: '8px' } },
+            h('div', { class: 'project-card-head' },
+              h('div', {},
+                h('div', { class: 'project-card-title' }, p.name || p.slug),
+                h('div', { class: 'muted small mono' }, p.slug)),
+              h('span', { class: 'pill error' }, badgeLabel)),
+            h('div', { class: 'issue error' }, p.error || 'This project could not be opened.'),
+            p.error_hint ? h('div', { class: 'small muted' }, p.error_hint) : null),
+          h('div', { class: 'row between', style: { paddingTop: '6px', borderTop: '1px solid var(--border)' } },
+            retryBtn,
+            delBtn)));
+      }
+      sections.push(
+        h('div', { class: 'broken-projects-section' },
+          h('h2', { class: 'broken-projects-head' }, `Unavailable projects (${broken.length})`),
+          brokenGrid),
+      );
+    }
+
+    fill(cardsHost, ...sections);
   };
 
   renderCards(projects);
@@ -87,6 +156,7 @@ export async function home(params = {}) {
       const bySlug = new Map(ev.active_runners.map((r) => [r.slug, r]));
       let changed = false;
       projects = projects.map((p) => {
+        if (isBrokenProject(p)) return p;
         const active = bySlug.get(p.slug);
         const wasRunning = Boolean(p.runner?.running);
         const nowRunning = Boolean(active);

@@ -31,6 +31,8 @@ from ..core.project import (
     STUCK_AFTER,
     TRANSLATED,
     Project,
+    ProjectLoadError,
+    classify_project_error,
     delete_project,
     slugify,
 )
@@ -170,7 +172,11 @@ def list_models(refresh: bool = False):
 @app.get("/api/projects")
 def list_projects():
     out = []
-    for p in Project.all():
+    for item in Project.all_safe():
+        if isinstance(item, ProjectLoadError):
+            out.append(item.to_dict())
+            continue
+        p = item
         try:
             s = p.stats(max_age=30)
             r = runner.get(p.folder)
@@ -190,6 +196,8 @@ def list_projects():
                     "lanes_total": len(r.lanes),
                 },
             })
+        except Exception as exc:
+            out.append(classify_project_error(p.folder, exc, p.config).to_dict())
         finally:
             p.close()
     return out
@@ -397,17 +405,20 @@ def migrate_model(slug: str, body: dict = Body(default={})):
 
 @app.delete("/api/p/{slug}")
 def delete_one_project(slug: str, restore: bool = False, body: dict | None = Body(default=None)):
-    folder = PROJECTS_DIR / slug
-    if not (folder / "project.json").is_file():
+    if not slug or "/" in slug or "\\" in slug or slug in (".", ".."):
+        raise HTTPException(400, f"invalid project name '{slug}'")
+    projects_root = PROJECTS_DIR.resolve()
+    folder = (PROJECTS_DIR / slug).resolve()
+    if folder.parent != projects_root or not folder.is_dir():
         raise HTTPException(404, f"no project '{slug}'")
     do_restore = bool(restore or (body or {}).get("restore"))
     restored = None
-    if do_restore:
-        with opened(slug) as p:
-            try:
+    if do_restore and (folder / "project.json").is_file():
+        try:
+            with opened(slug) as p:
                 restored = gamefiles.restore_original(p)
-            except (FileNotFoundError, ValueError):
-                restored = None
+        except Exception:
+            restored = None
     # Remove project.json first so /api/events and /api/projects stop re-opening localie.db.
     try:
         (folder / "project.json").unlink(missing_ok=True)
@@ -443,7 +454,7 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
                 payload["slug"] = slug
                 payload["runner"] = info
                 payload["stats"] = stats
-            except (HTTPException, FileNotFoundError, OSError):
+            except Exception:
                 pass
         return json.dumps(payload, ensure_ascii=False, default=str)
 
