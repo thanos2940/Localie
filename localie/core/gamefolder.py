@@ -226,33 +226,8 @@ def _verify_unity_fonts(check, fpatches: list[dict], rel: str = "", tmp: Path | 
     if hasattr(check, "verify_font_patches"):
         errors = list(check.verify_font_patches(fpatches))
     elif hasattr(check, "font_inventory"):
-        inv = check.font_inventory()
-        fonts = {(int(f.get("file_idx") or 0), int(f["path_id"])): f["data"] for f in inv.get("fonts") or []}
-        tmps = {(int(t.get("file_idx") or 0), int(t["path_id"])): t for t in inv.get("tmp_fonts") or []}
-        st = inv.get("tmp_settings")
-        for p in fpatches:
-            action = p.get("action")
-            if action == "replace_font":
-                key = (int(p.get("file_idx", 0)), int(p["path_id"]))
-                if fonts.get(key) != p["data"]:
-                    errors.append(f"Font {key[1]} bytes mismatch")
-            elif action == "tmp_multi_atlas":
-                key = (int(p.get("file_idx", 0)), int(p["path_id"]))
-                t = tmps.get(key)
-                if not t or not t.get("multi_atlas"):
-                    errors.append(f"TMP_FontAsset {key[1]} multi-atlas not enabled")
-            elif action == "tmp_global_fallback":
-                df = int(p.get("file_idx", 0))
-                fkey = (int(p.get("font_file_idx", df)), int(p["font_path_id"]))
-                fbkey = (int(p.get("fallback_file_idx", df)), int(p["fallback_path_id"]))
-                if fonts.get(fkey) != p["data"]:
-                    errors.append(f"Font {fkey[1]} bytes mismatch")
-                fb = tmps.get(fbkey)
-                if not fb or not fb.get("multi_atlas") or int(fb.get("pop_mode") or 0) != 1:
-                    errors.append(f"Fallback TMP_FontAsset {fbkey[1]} not dynamic multi-atlas")
-                fbs = (st or {}).get("fallbacks") or []
-                if not any(isinstance(x, dict) and x.get("m_PathID") == fbkey[1] for x in fbs):
-                    errors.append(f"TMP_Settings missing fallback {fbkey[1]}")
+        from ..archives.unity import verify_font_inventory
+        errors = list(verify_font_inventory(check.font_inventory(), fpatches))
     if errors:
         if tmp is not None:
             tmp.unlink(missing_ok=True)

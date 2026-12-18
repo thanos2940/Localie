@@ -727,3 +727,137 @@ def test_scan_unity_fonts_resolves_cross_file_source_font(tmp_path: Path, monkey
     assert fb_entries[0]["fallback_file_idx"] == 0
     assert fb_entries[0]["settings_file_idx"] == 0
 
+
+def test_scan_unity_fonts_filters_unreachable_cross_file_fallbacks_and_prefers_same_file(tmp_path: Path, monkeypatch):
+    from localie.archives import unity
+
+    game_dir = tmp_path / "game"
+    data_dir = game_dir / "Game_Data"
+    data_dir.mkdir(parents=True)
+    for name in ("unreach.bundle", "cross_ok.bundle", "prefer_same.bundle"):
+        (data_dir / name).write_bytes(b"\x00" * 300)
+
+    greek_ttf = fontfix.font_bytes("noto-sans-regular")
+
+    def _static_tmp(pid: int) -> dict:
+        return {
+            "path_id": pid, "file_idx": 0, "file_name": "cab-settings", "name": "StaticHUD SDF",
+            "chars": {65, 66}, "pop_mode": 0, "multi_atlas": False,
+            "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 0,
+            "src_font": {}, "src_font_file": "", "fallbacks": [],
+        }
+
+    inventories = {
+        # Case 1: Only dynamic TMP is in file_idx=1, NOT in TMP_Settings.externals -> no fallback emitted
+        "unreach.bundle": {
+            "fonts": [{"path_id": 10, "file_idx": 1, "file_name": "cab-dyn",
+                       "name": "DynFont", "ttf_name": "DynFont", "data": greek_ttf, "size": len(greek_ttf)}],
+            "tmp_fonts": [
+                _static_tmp(100),
+                {
+                    "path_id": 101, "file_idx": 1, "file_name": "cab-dyn", "name": "FallbackDyn SDF",
+                    "chars": set(), "pop_mode": 1, "multi_atlas": False,
+                    "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 50,
+                    "src_font": {"m_FileID": 0, "m_PathID": 10}, "src_font_file": "", "fallbacks": [],
+                },
+            ],
+            "tmp_settings": {
+                "path_id": 300, "file_idx": 0, "file_name": "cab-settings",
+                "externals": [], "default_font": {}, "fallbacks": [],
+            },
+            "multi_file": True,
+            "file_names": {0: "cab-settings", 1: "cab-dyn"},
+        },
+        # Case 2: Dynamic TMP in file_idx=1 IS referenced by TMP_Settings.externals -> emitted
+        "cross_ok.bundle": {
+            "fonts": [{"path_id": 10, "file_idx": 1, "file_name": "cab-dyn",
+                       "name": "DynFont", "ttf_name": "DynFont", "data": greek_ttf, "size": len(greek_ttf)}],
+            "tmp_fonts": [
+                _static_tmp(100),
+                {
+                    "path_id": 102, "file_idx": 1, "file_name": "cab-dyn", "name": "FallbackDyn SDF",
+                    "chars": set(), "pop_mode": 1, "multi_atlas": False,
+                    "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 50,
+                    "src_font": {"m_FileID": 0, "m_PathID": 10}, "src_font_file": "", "fallbacks": [],
+                },
+            ],
+            "tmp_settings": {
+                "path_id": 301, "file_idx": 0, "file_name": "cab-settings",
+                "externals": ["cab-dyn"], "default_font": {}, "fallbacks": [],
+            },
+            "multi_file": True,
+            "file_names": {0: "cab-settings", 1: "cab-dyn"},
+        },
+        # Case 3: Both same-file and cross-file reachable dynamic TMPs exist -> same-file wins even without "fallback" in name
+        "prefer_same.bundle": {
+            "fonts": [
+                {"path_id": 10, "file_idx": 0, "file_name": "cab-settings",
+                 "name": "SameFont", "ttf_name": "SameFont", "data": greek_ttf, "size": len(greek_ttf)},
+                {"path_id": 11, "file_idx": 1, "file_name": "cab-dyn",
+                 "name": "CrossFont", "ttf_name": "CrossFont", "data": greek_ttf, "size": len(greek_ttf)},
+            ],
+            "tmp_fonts": [
+                _static_tmp(100),
+                {
+                    "path_id": 103, "file_idx": 1, "file_name": "cab-dyn", "name": "GlobalFallback SDF",
+                    "chars": set(), "pop_mode": 1, "multi_atlas": False,
+                    "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 50,
+                    "src_font": {"m_FileID": 0, "m_PathID": 11}, "src_font_file": "", "fallbacks": [],
+                },
+                {
+                    "path_id": 104, "file_idx": 0, "file_name": "cab-settings", "name": "BodyUI SDF",
+                    "chars": {65, 66}, "pop_mode": 1, "multi_atlas": False,
+                    "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 50,
+                    "src_font": {"m_FileID": 0, "m_PathID": 10}, "src_font_file": "", "fallbacks": [],
+                },
+            ],
+            "tmp_settings": {
+                "path_id": 302, "file_idx": 0, "file_name": "cab-settings",
+                "externals": ["cab-dyn"], "default_font": {}, "fallbacks": [],
+            },
+            "multi_file": True,
+            "file_names": {0: "cab-settings", 1: "cab-dyn"},
+        },
+    }
+
+    class FakeUnity:
+        collect_on_close = True
+
+        def __init__(self, path: Path):
+            self.path = Path(path)
+
+        def font_inventory(self):
+            return inventories[self.path.name]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(unity, "have_unitypy", lambda: True)
+    monkeypatch.setattr(unity, "UnityAssets", FakeUnity)
+
+    # 1. Unreachable cross-file bundle emits no tmp_global_fallback
+    monkeypatch.setattr(fontfix, "_unity_font_candidates", lambda *a, **kw: ["Game_Data/unreach.bundle"])
+    found: list[dict] = []
+    fontfix._scan_unity_fonts(game_dir, {}, "greek", found, set(), lambda m: None)
+    assert [f for f in found if f.get("action") == "tmp_global_fallback"] == []
+
+    # 2. Reachable cross-file bundle emits tmp_global_fallback pointing to file_idx=1
+    monkeypatch.setattr(fontfix, "_unity_font_candidates", lambda *a, **kw: ["Game_Data/cross_ok.bundle"])
+    found = []
+    fontfix._scan_unity_fonts(game_dir, {}, "greek", found, set(), lambda m: None)
+    fb = [f for f in found if f.get("action") == "tmp_global_fallback"]
+    assert len(fb) == 1
+    assert fb[0]["fallback_path_id"] == 102
+    assert fb[0]["fallback_file_idx"] == 1
+    assert fb[0]["settings_file_idx"] == 0
+
+    # 3. Same-file candidate is sorted ahead of cross-file candidate
+    monkeypatch.setattr(fontfix, "_unity_font_candidates", lambda *a, **kw: ["Game_Data/prefer_same.bundle"])
+    found = []
+    fontfix._scan_unity_fonts(game_dir, {}, "greek", found, set(), lambda m: None)
+    fb = [f for f in found if f.get("action") == "tmp_global_fallback"]
+    assert len(fb) == 1
+    assert fb[0]["fallback_path_id"] == 104
+    assert fb[0]["fallback_file_idx"] == 0
+
+

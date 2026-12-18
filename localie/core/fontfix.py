@@ -514,26 +514,36 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
             if not st:
                 continue
             s_multi = bool(s_inv.get("multi_file"))
+            st_fidx = int(st.get("file_idx") or 0)
+            st_externals = st.get("externals") or []
+            s_file_names = s_inv.get("file_names") or {}
             # Pick a dynamic TMP_FontAsset in the same archive backed by a Font object in this archive
-            dyn: list[tuple[dict, tuple[int, int]]] = []
+            # and reachable from TMP_Settings (m_FileID == 0 or matching externals entry).
+            dyn: list[tuple[dict, tuple[int, int], int]] = []
             for t in s_inv["tmp_fonts"]:
                 if t["pop_mode"] == 1:
                     fkey = _resolve_same_archive_font(t, s_rel)
                     if fkey is not None:
-                        dyn.append((t, fkey))
+                        t_fidx = int(t.get("file_idx") or 0)
+                        t_fname = t.get("file_name") or s_file_names.get(t_fidx, "")
+                        ext_fid = unity.resolve_inventory_file_id(st_externals, st_fidx, t_fidx, t_fname)
+                        if ext_fid is not None:
+                            dyn.append((t, fkey, ext_fid))
             if not dyn:
                 continue
-            dyn.sort(key=lambda pair: (
-                "fallback" not in (pair[0]["name"] or "").lower(),
-                len(pair[0]["chars"]) > 0,
-                pair[0]["path_id"],
+            dyn.sort(key=lambda item: (
+                item[2] != 0,
+                "fallback" not in (item[0]["name"] or "").lower(),
+                len(item[0]["chars"]) > 0,
+                item[0]["path_id"],
             ))
-            fb, (font_fidx, font_pid) = dyn[0]
+            fb, (font_fidx, font_pid), fb_ext_fid = dyn[0]
             fb_pid = fb["path_id"]
             fb_fidx = int(fb.get("file_idx") or 0)
-            st_fidx = int(st.get("file_idx") or 0)
             already_wired = any(
-                isinstance(x, dict) and x.get("m_FileID", 0) == 0 and x.get("m_PathID") == fb_pid
+                isinstance(x, dict)
+                and int(x.get("m_FileID") or 0) == fb_ext_fid
+                and int(x.get("m_PathID") or 0) == fb_pid
                 for x in (st.get("fallbacks") or [])
             )
             fb_font_cov = all_fonts_by_file.get(s_rel, {}).get((font_fidx, font_pid), 0.0)
