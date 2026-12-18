@@ -1,0 +1,385 @@
+"""Regression tests for BG3 binary readers/writers (.loca, .pak) and LSLib checks."""
+from __future__ import annotations
+
+import struct
+import subprocess
+import zlib
+from pathlib import Path
+
+import lz4.block
+import pytest
+
+from localie.adapters import bg3
+from localie.adapters.bg3 import game as bg3_game
+from localie.adapters.bg3.loca import HEAD as LOCA_HEAD, MAGIC as LOCA_MAGIC, RECORD as LOCA_RECORD
+from localie.adapters.bg3.loca import LocaEntry, LocaError, read_loca, write_loca
+from localie.adapters.bg3.pak import (
+    ENTRY as PAK_ENTRY,
+    HEADER as PAK_HEADER,
+    LEVEL_DEFAULT,
+    MAGIC as PAK_MAGIC,
+    METHOD_LZ4,
+    METHOD_NONE,
+    METHOD_ZLIB,
+    METHOD_ZSTD,
+    VERSION as PAK_VERSION,
+    PakError,
+    PakReader,
+    write_pak,
+)
+
+
+def _pack_custom_pak(
+    path: Path,
+    entries: list[tuple[str, bytes, int, int | None, int | None]],
+    *,
+    flags: int = 0,
+    priority: int = 0,
+    list_offset_override: int | None = None,
+    raw_table_override: bytes | None = None,
+    count_override: int | None = None,
+    compressed_size_override: int | None = None,
+) -> Path:
+    """Build a raw LSPK v18 pak with controllable entry metadata and header fields.
+
+    Each entry is ``(name, payload_bytes, method_flags, disk_size_override, uncompressed_size_override)``.
+    """
+    packed_entries: list[bytes] = []
+    body = bytearray()
+    for name, payload, eflags, disk_override, size_override in entries:
+        offset = PAK_HEADER.size + len(body)
+        body.extend(payload)
+        disk_size = len(payload) if disk_override is None else disk_override
+        uncomp_size = len(payload) if size_override is None else size_override
+        packed_entries.append(
+            PAK_ENTRY.pack(
+                name.encode("utf-8").ljust(256, b"\0"),
+                offset & 0xFFFFFFFF,
+                offset >> 32,
+                0,
+                eflags,
+                disk_size,
+                uncomp_size,
+            )
+        )
+    list_offset = PAK_HEADER.size + len(body) if list_offset_override is None else list_offset_override
+    if raw_table_override is None:
+        table = lz4.block.compress(b"".join(packed_entries), store_size=False)
+    else:
+        table = raw_table_override
+    count = len(packed_entries) if count_override is None else count_override
+    comp_size = len(table) if compressed_size_override is None else compressed_size_override
+    list_bytes = struct.pack("<II", count, comp_size) + table
+    header = PAK_HEADER.pack(
+        PAK_MAGIC, PAK_VERSION, list_offset, len(list_bytes), flags, priority, b"\0" * 16, 1
+    )
+    path.write_bytes(header + bytes(body) + list_bytes)
+    return path
+
+
+# ---- .loca tests ---------------------------------------------------------------------------------
+
+def test_loca_round_trip_and_empty_tables():
+    assert read_loca(write_loca([])) == []
+
+    entries = [
+        LocaEntry("h0000", 0, ""),
+        LocaEntry("hffff", 0xFFFF, "Hello, Faerûn!"),
+    ]
+    assert read_loca(write_loca(entries)) == entries
+
+
+def test_loca_allows_zero_length_entry_without_nul():
+    raw = (
+        LOCA_HEAD.pack(LOCA_MAGIC, 1, LOCA_HEAD.size + LOCA_RECORD.size)
+        + LOCA_RECORD.pack(b"hzero".ljust(64, b"\0"), 1, 0)
+    )
+    assert read_loca(raw) == [LocaEntry("hzero", 1, "")]
+
+
+def test_read_loca_rejects_truncated_files_and_bad_offsets():
+    # Truncated header
+    with pytest.raises(LocaError, match="header"):
+        read_loca(b"LOCA\x00\x00")
+
+    # Truncated record table (claims 2 records, provides none)
+    with pytest.raises(LocaError, match="record table"):
+        read_loca(LOCA_HEAD.pack(LOCA_MAGIC, 2, LOCA_HEAD.size + 2 * LOCA_RECORD.size))
+
+    # texts_offset overlaps record table
+    valid = write_loca([LocaEntry("h1", 1, "abc")])
+    bad_overlap = LOCA_HEAD.pack(LOCA_MAGIC, 1, LOCA_HEAD.size) + valid[LOCA_HEAD.size:]
+    with pytest.raises(LocaError, match="texts offset"):
+        read_loca(bad_overlap)
+
+    # texts_offset past EOF
+    bad_past_eof = LOCA_HEAD.pack(LOCA_MAGIC, 1, len(valid) + 10) + valid[LOCA_HEAD.size:]
+    with pytest.raises(LocaError, match="texts offset"):
+        read_loca(bad_past_eof)
+
+    # Truncated text payload
+    with pytest.raises(LocaError, match="truncated text"):
+        read_loca(valid[:-1])
+
+
+def test_read_loca_rejects_missing_or_embedded_nul_and_bad_encoding():
+    # Missing trailing NUL terminator
+    no_nul = (
+        LOCA_HEAD.pack(LOCA_MAGIC, 1, LOCA_HEAD.size + LOCA_RECORD.size)
+        + LOCA_RECORD.pack(b"h1".ljust(64, b"\0"), 1, 3)
+        + b"abc"
+    )
+    with pytest.raises(LocaError, match="NUL terminator"):
+        read_loca(no_nul)
+
+    # Embedded NUL byte inside text
+    embedded_nul = (
+        LOCA_HEAD.pack(LOCA_MAGIC, 1, LOCA_HEAD.size + LOCA_RECORD.size)
+        + LOCA_RECORD.pack(b"h1".ljust(64, b"\0"), 1, 5)
+        + b"a\x00bc\x00"
+    )
+    with pytest.raises(LocaError, match="embedded NUL"):
+        read_loca(embedded_nul)
+
+    # Invalid UTF-8 text
+    bad_utf8 = (
+        LOCA_HEAD.pack(LOCA_MAGIC, 1, LOCA_HEAD.size + LOCA_RECORD.size)
+        + LOCA_RECORD.pack(b"h1".ljust(64, b"\0"), 1, 3)
+        + b"\xff\xfe\x00"
+    )
+    with pytest.raises(LocaError, match="UTF-8"):
+        read_loca(bad_utf8)
+
+    # Non-ASCII handle
+    bad_handle = (
+        LOCA_HEAD.pack(LOCA_MAGIC, 1, LOCA_HEAD.size + LOCA_RECORD.size)
+        + LOCA_RECORD.pack(b"\xffbad".ljust(64, b"\0"), 1, 2)
+        + b"a\x00"
+    )
+    with pytest.raises(LocaError, match="ASCII"):
+        read_loca(bad_handle)
+
+
+def test_write_loca_rejects_embedded_nul_and_invalid_versions():
+    with pytest.raises(LocaError, match="NUL"):
+        write_loca([LocaEntry("h1", 1, "hello\x00world")])
+
+    with pytest.raises(LocaError, match="NUL"):
+        write_loca([LocaEntry("h\x001", 1, "hello")])
+
+    with pytest.raises(LocaError, match="version"):
+        write_loca([LocaEntry("h1", -1, "hello")])
+
+    with pytest.raises(LocaError, match="version"):
+        write_loca([LocaEntry("h1", 0x10000, "hello")])
+
+
+# ---- .pak tests ----------------------------------------------------------------------------------
+
+def test_pak_empty_archive_round_trip(tmp_path: Path):
+    pak = tmp_path / "empty.pak"
+    write_pak(pak, [])
+    reader = PakReader(pak)
+    assert reader.names() == []
+
+
+def test_pak_reader_rejects_invalid_offsets_and_corrupt_table(tmp_path: Path):
+    # list_offset before end of header
+    bad_low = _pack_custom_pak(tmp_path / "low.pak", [], list_offset_override=8)
+    with pytest.raises(PakError, match="file list offset"):
+        PakReader(bad_low)
+
+    # list_offset past EOF
+    bad_high = _pack_custom_pak(tmp_path / "high.pak", [], list_offset_override=99999)
+    with pytest.raises(PakError, match="file list offset"):
+        PakReader(bad_high)
+
+    # Truncated file list (compressed size exceeds file)
+    truncated_list = _pack_custom_pak(
+        tmp_path / "trunc_list.pak",
+        [("a.txt", b"hello", METHOD_NONE, None, None)],
+        compressed_size_override=9999,
+    )
+    with pytest.raises(PakError, match="truncated file list"):
+        PakReader(truncated_list)
+
+    # Corrupt LZ4 file list
+    corrupt_list = _pack_custom_pak(
+        tmp_path / "corrupt_list.pak",
+        [("a.txt", b"hello", METHOD_NONE, None, None)],
+        raw_table_override=b"\xff\xff\xff\xff",
+    )
+    with pytest.raises(PakError, match="corrupt file list"):
+        PakReader(corrupt_list)
+
+    # Decompressed table shorter than count * ENTRY.size
+    valid_one_entry_table = lz4.block.compress(b"\x00" * PAK_ENTRY.size, store_size=False)
+    short_table = _pack_custom_pak(
+        tmp_path / "short_table.pak",
+        [],
+        raw_table_override=valid_one_entry_table,
+        count_override=2,
+    )
+    with pytest.raises(PakError, match="file list size mismatch"):
+        PakReader(short_table)
+
+
+def test_pak_read_validates_payload_sizes_and_decompression(tmp_path: Path):
+    # METHOD_NONE valid
+    valid_none = _pack_custom_pak(
+        tmp_path / "none_ok.pak",
+        [("plain.txt", b"hello world", METHOD_NONE, 11, 11)],
+    )
+    assert PakReader(valid_none).read("plain.txt") == b"hello world"
+
+    # METHOD_NONE short read (disk size larger than remaining file)
+    short_read = _pack_custom_pak(
+        tmp_path / "short_read.pak",
+        [("plain.txt", b"hello", METHOD_NONE, 5000, 5000)],
+    )
+    with pytest.raises(PakError, match="short read"):
+        PakReader(short_read).read("plain.txt")
+
+    # METHOD_NONE size_on_disk != size
+    mismatch_none = _pack_custom_pak(
+        tmp_path / "none_mismatch.pak",
+        [("plain.txt", b"hello", METHOD_NONE, 5, 10)],
+    )
+    with pytest.raises(PakError, match="uncompressed size mismatch"):
+        PakReader(mismatch_none).read("plain.txt")
+
+    # METHOD_LZ4 corrupt payload
+    corrupt_lz4 = _pack_custom_pak(
+        tmp_path / "bad_lz4.pak",
+        [("bad.bin", b"\xff\xff\xff\xff", METHOD_LZ4 | LEVEL_DEFAULT, 4, 32)],
+    )
+    with pytest.raises(PakError, match="LZ4 decompression failed"):
+        PakReader(corrupt_lz4).read("bad.bin")
+
+    # METHOD_LZ4 decompressed size mismatch
+    lz4_payload = lz4.block.compress(b"hello", store_size=False)
+    mismatch_lz4 = _pack_custom_pak(
+        tmp_path / "mismatch_lz4.pak",
+        [("bad.bin", lz4_payload, METHOD_LZ4 | LEVEL_DEFAULT, len(lz4_payload), 100)],
+    )
+    with pytest.raises(PakError, match="decompressed size mismatch"):
+        PakReader(mismatch_lz4).read("bad.bin")
+
+    # METHOD_ZLIB valid, corrupt, and size mismatch
+    zdata = zlib.compress(b"hello zlib")
+    valid_zlib = _pack_custom_pak(
+        tmp_path / "zlib_ok.pak",
+        [("z.txt", zdata, METHOD_ZLIB, len(zdata), 10)],
+    )
+    assert PakReader(valid_zlib).read("z.txt") == b"hello zlib"
+
+    corrupt_zlib = _pack_custom_pak(
+        tmp_path / "zlib_bad.pak",
+        [("z.txt", b"not-zlib", METHOD_ZLIB, 8, 10)],
+    )
+    with pytest.raises(PakError, match="zlib decompression failed"):
+        PakReader(corrupt_zlib).read("z.txt")
+
+    mismatch_zlib = _pack_custom_pak(
+        tmp_path / "zlib_mismatch.pak",
+        [("z.txt", zdata, METHOD_ZLIB, len(zdata), 99)],
+    )
+    with pytest.raises(PakError, match="decompressed size mismatch"):
+        PakReader(mismatch_zlib).read("z.txt")
+
+
+def test_pak_read_unsupported_method_labels_only_zstd(tmp_path: Path):
+    zstd_pak = _pack_custom_pak(
+        tmp_path / "zstd.pak",
+        [("a.bin", b"data", METHOD_ZSTD, 4, 4)],
+    )
+    with pytest.raises(PakError, match=r"\(zstd\)"):
+        PakReader(zstd_pak).read("a.bin")
+
+    unknown_pak = _pack_custom_pak(
+        tmp_path / "unknown.pak",
+        [("a.bin", b"data", 7, 4, 4)],
+    )
+    with pytest.raises(PakError, match="unsupported compression method 7") as exc_info:
+        PakReader(unknown_pak).read("a.bin")
+    assert "(zstd)" not in str(exc_info.value)
+
+
+def test_write_pak_and_bg3_build_preserve_flags_and_clean_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    src = tmp_path / "English.pak"
+    loca_bytes = write_loca([LocaEntry("h1", 1, "Hello")])
+    write_pak(src, [("Localization/English/english.loca", loca_bytes)], priority=5, flags=0x03)
+
+    reader = PakReader(src)
+    assert reader.flags == 0x03
+    assert reader.priority == 5
+
+    out = tmp_path / "Built.pak"
+    bg3.build(src, out, {"h1": "Γεια"})
+    built_reader = PakReader(out)
+    assert built_reader.flags == 0x03
+    assert built_reader.priority == 5
+
+    # .tmp cleanup on write error (entry name too long)
+    bad_target = tmp_path / "fail_write.pak"
+    with pytest.raises(PakError, match="path too long"):
+        write_pak(bad_target, [("x" * 260, b"data")])
+    assert not bad_target.with_suffix(".pak.tmp").exists()
+    assert not bad_target.exists()
+
+    # .tmp cleanup on replace failure
+    replace_target = tmp_path / "fail_replace.pak"
+    orig_replace = Path.replace
+
+    def failing_replace(self: Path, target: Path):
+        if self == replace_target.with_suffix(".pak.tmp"):
+            raise PermissionError("locked")
+        return orig_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", failing_replace)
+    with pytest.raises(PermissionError):
+        write_pak(replace_target, [("a.txt", b"ok")])
+    assert not replace_target.with_suffix(".pak.tmp").exists()
+
+
+# ---- LSLib / character_names tests ---------------------------------------------------------------
+
+def test_character_names_raises_on_divine_failure_and_cleans_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pak = tmp_path / "Gustav.pak"
+    write_pak(pak, [("Mods/Gustav/Levels/Test/Characters/_merged.lsf", b"LSF!")])
+    fake_divine = tmp_path / "Divine.exe"
+    fake_divine.write_bytes(b"stub")
+    work_dir = tmp_path / "work"
+
+    monkeypatch.setattr(bg3_game, "LSLIB_DIVINE", fake_divine)
+
+    def fake_run(cmd, **kwargs):
+        assert kwargs.get("text") is True
+        assert kwargs.get("encoding") == "utf-8"
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Fatal: corrupt LSF resource\n")
+
+    monkeypatch.setattr(bg3_game.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError, match=r"exit code 1.*corrupt LSF resource"):
+        bg3_game.character_names([pak], work_dir, lambda _: None)
+
+    assert not (work_dir / "characters").exists()
+
+
+def test_character_names_returns_empty_without_lslib_or_files_and_cleans_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    work_dir = tmp_path / "work"
+    empty_pak = tmp_path / "Empty.pak"
+    write_pak(empty_pak, [("Mods/Gustav/other.txt", b"hi")])
+
+    # No character files -> {} and scratch directory cleaned up
+    assert bg3_game.character_names([empty_pak], work_dir, lambda _: None) == {}
+    assert not (work_dir / "characters").exists()
+
+    # Character file present but LSLIB_DIVINE missing -> {} and scratch directory cleaned up
+    char_pak = tmp_path / "Chars.pak"
+    write_pak(char_pak, [("Mods/Gustav/Levels/Test/Characters/_merged.lsf", b"LSF!")])
+    monkeypatch.setattr(bg3_game, "LSLIB_DIVINE", tmp_path / "missing-divine.exe")
+    assert bg3_game.character_names([char_pak], work_dir, lambda _: None) == {}
+    assert not (work_dir / "characters").exists()

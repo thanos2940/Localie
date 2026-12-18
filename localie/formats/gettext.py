@@ -10,7 +10,8 @@ import hashlib
 import re
 import struct
 
-from .base import PH_BRACES, PH_PRINTF, PH_TAGS, Entry, Format, FormatError, decode, encode, splice
+from .base import (PH_BRACES, PH_PRINTF, PH_TAGS, BinaryReader, Entry, Format, FormatError, decode, encode,
+                   require_codec, splice)
 
 _KW = re.compile(r'^(msgctxt|msgid_plural|msgid|msgstr(?:\[\d+\])?)\s+(".*")\s*$')
 _CONT = re.compile(r'^\s*(".*")\s*$')
@@ -165,18 +166,24 @@ class MoFormat(Format):
 
     @staticmethod
     def _table(data: bytes):
-        if len(data) < 28:
-            raise FormatError("too short for a .mo file")
-        magic = data[:4]
+        r = BinaryReader(data, "mo")
+        if r.size < 28:
+            r.fail("too short for a .mo file", offset=0)
+        magic = r.read_bytes(4, "magic")
         endian = "<" if magic == b"\xde\x12\x04\x95" else ">" if magic == b"\x95\x04\x12\xde" else None
         if not endian:
             raise FormatError("not a .mo file")
-        _, n, orig_off, trans_off = struct.unpack_from(endian + "4I", data, 4)
+        _, n, orig_off, trans_off = r.unpack(endian + "4I", "header")
+        r.check_range(orig_off, 8 * n, "original string table")
+        r.check_range(trans_off, 8 * n, "translation string table")
         pairs = []
         for i in range(n):
-            ol, oo = struct.unpack_from(endian + "2I", data, orig_off + 8 * i)
-            tl, to = struct.unpack_from(endian + "2I", data, trans_off + 8 * i)
-            pairs.append((data[oo:oo + ol], data[to:to + tl]))
+            ol, oo = r.unpack_at(endian + "2I", orig_off + 8 * i, "original string descriptor")
+            tl, to = r.unpack_at(endian + "2I", trans_off + 8 * i, "translation string descriptor")
+            pairs.append((
+                r.slice_at(oo, ol, "original string"),
+                r.slice_at(to, tl, "translation string"),
+            ))
         return endian, pairs
 
     @staticmethod
@@ -192,7 +199,8 @@ class MoFormat(Format):
             if o == b"":
                 m = re.search(rb"charset=([\w-]+)", t)
                 if m:
-                    charset = m.group(1).decode()
+                    charset = m.group(1).decode("ascii")
+        charset = require_codec(charset, "mo")
         return charset, pairs
 
     def read(self, data: bytes, opts: dict | None = None) -> list[Entry]:
@@ -215,7 +223,13 @@ class MoFormat(Format):
 
     def write(self, data: bytes, texts: dict[str, str], opts: dict | None = None) -> bytes:
         charset, pairs = self._decoded(data)
-        if not any(_key(*self._ctx_id(o.decode(charset, "replace"))) in texts for o, _ in pairs if o):
+
+        def _has_update(o: bytes) -> bool:
+            o_text = o.decode(charset, "replace")
+            k = _key(*self._ctx_id(o_text))
+            return k in texts or ("\x00" in o_text and f"{k}#plural" in texts)
+
+        if not any(_has_update(o) for o, _ in pairs if o):
             return data
         new_pairs = []
         for o, t in pairs:                        # the new catalog is UTF-8 as a whole
@@ -223,11 +237,21 @@ class MoFormat(Format):
             if o_text:
                 ctx, msgid = self._ctx_id(o_text)
                 key = _key(ctx, msgid)
-                if key in texts:
+                has_plural = "\x00" in o_text
+                plural_key = f"{key}#plural"
+                if key in texts or (has_plural and plural_key in texts):
                     forms = t_text.split("\x00")
-                    single = texts[key]
-                    plural = texts.get(key + "#plural", single)
-                    t_text = "\x00".join([single] + [plural] * (len(forms) - 1) if "\x00" in o_text else [single])
+                    single = texts[key] if key in texts else forms[0]
+                    if has_plural:
+                        n_forms = max(2, len(forms))
+                        if plural_key in texts:
+                            t_text = "\x00".join([single] + [texts[plural_key]] * (n_forms - 1))
+                        elif len(forms) > 1 and any(forms[1:]):
+                            t_text = "\x00".join([single] + forms[1:])
+                        else:
+                            t_text = "\x00".join([single] + [single] * (n_forms - 1))
+                    else:
+                        t_text = single
             else:
                 t_text = re.sub(r"charset=[\w-]+", "charset=UTF-8", t_text)
             new_pairs.append((o_text.encode("utf-8"), t_text.encode("utf-8")))

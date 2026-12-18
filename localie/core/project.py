@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import time
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -25,6 +26,7 @@ DEFAULT_SETTINGS = {
     "batch_units": 300,          # max strings per translation batch (bigger = less fixed overhead per string)
     "batch_chars": 20000,        # max source characters per batch
     "review_units": 300,
+    "review_chars": 50000,       # max source+target characters per review batch
     "review_share": 20,          # the review phase takes this percent of the translations, riskiest first (100 = all)
     "keep_work_days": 30,        # finished batch folders older than this are packed into a monthly zip
     "keep_history": 3,           # earlier model translations kept per string (your own edits are always kept)
@@ -33,6 +35,7 @@ DEFAULT_SETTINGS = {
     "include_reference": False,  # show the old machine translation to agents as a hint
     "stage_notes": True,         # include the game's stage directions for dialogue lines (more tokens, better tone)
     "tm_examples": 18,           # similar already-translated lines shown in each brief
+    "tm_example_chars": 4000,    # max total source+target characters across those examples
     "short_twin_words": 4,       # strings up to this many words only deduplicate within the same kind/slot (0 = off)
     "build_fallback": "reference",  # untranslated strings in a build: reference | source
     "game_dir": "",              # the game's install folder; its files are read and written in place
@@ -115,6 +118,110 @@ def context_key(source: str, kind: str, uid: str = "", context: str | None = Non
     return db.compute_context_key(source, kind, uid, context, max_words=max_words)
 
 
+@dataclass
+class ProjectLoadError:
+    """Structured error descriptor for a project folder that could not be opened."""
+
+    folder: Path
+    slug: str
+    name: str
+    error_type: str
+    error: str
+    hint: str
+
+    def to_dict(self) -> dict:
+        return {
+            "slug": self.slug,
+            "name": self.name,
+            "status": "error",
+            "error_type": self.error_type,
+            "error": self.error,
+            "error_hint": self.hint,
+            "folder": str(self.folder),
+        }
+
+
+def _best_effort_name(folder: Path, config: dict | None = None) -> str:
+    if isinstance(config, dict) and isinstance(config.get("name"), str) and config["name"].strip():
+        return config["name"].strip()
+    cfg = folder / "project.json"
+    if cfg.is_file():
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("name"), str) and data["name"].strip():
+                return data["name"].strip()
+        except Exception:
+            pass
+    return folder.name
+
+
+def classify_project_error(folder: Path, exc: Exception, config: dict | None = None) -> ProjectLoadError:
+    """Translate a project load/open exception into a plain-language, actionable descriptor."""
+    folder = Path(folder)
+    slug = folder.name
+    name = _best_effort_name(folder, config)
+    detail = str(exc).strip() or exc.__class__.__name__
+
+    if isinstance(exc, db.SchemaError):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="schema_version",
+            error=f"Project folder '{slug}' uses a newer database version: {detail}",
+            hint="Update Localie to a newer version to open this project.",
+        )
+
+    if isinstance(exc, sqlite3.OperationalError) and ("locked" in detail.lower() or "busy" in detail.lower()):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="database_locked",
+            error=f"Project folder '{slug}' could not open localie.db because the database is locked ({detail}).",
+            hint="Close any other Localie window or tool accessing localie.db, then retry.",
+        )
+
+    if isinstance(exc, sqlite3.DatabaseError):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="database_corrupt",
+            error=f"Project folder '{slug}' has a damaged or unreadable localie.db ({detail}).",
+            hint="Restore localie.db from a backup, or delete this broken project folder if you no longer need it.",
+        )
+
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError, AttributeError)):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="config_invalid",
+            error=f"Project folder '{slug}' has an invalid or incomplete project.json ({detail}).",
+            hint="Check or restore project.json in this folder, or delete the broken project.",
+        )
+
+    if isinstance(exc, (FileNotFoundError, ValueError, LookupError)):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="adapter_error",
+            error=f"Project folder '{slug}' could not be loaded ({detail}).",
+            hint="Check the project folder's configuration and source manifest, or delete the broken project.",
+        )
+
+    return ProjectLoadError(
+        folder=folder,
+        slug=slug,
+        name=name,
+        error_type="unknown",
+        error=f"Project folder '{slug}' could not be opened ({detail}).",
+        hint="Inspect the project folder on disk and retry, or delete the broken project.",
+    )
+
+
 class Project:
     def __init__(self, folder: Path):
         self.folder = Path(folder)
@@ -143,8 +250,13 @@ class Project:
     @property
     def conn(self) -> sqlite3.Connection:
         if self._conn is None:
-            self._conn = db.connect(self.folder / "localie.db")
-            db.init(self._conn)
+            conn = db.connect(self.folder / "localie.db")
+            try:
+                db.init(conn)
+            except Exception:
+                conn.close()
+                raise
+            self._conn = conn
         return self._conn
 
     def close(self) -> None:
@@ -247,6 +359,21 @@ class Project:
         if not PROJECTS_DIR.is_dir():
             return []
         return [Project(d) for d in sorted(PROJECTS_DIR.iterdir()) if (d / "project.json").is_file()]
+
+    @staticmethod
+    def all_safe() -> list["Project | ProjectLoadError"]:
+        """Enumerate project folders without letting one invalid project abort the scan."""
+        if not PROJECTS_DIR.is_dir():
+            return []
+        items: list[Project | ProjectLoadError] = []
+        for d in sorted(PROJECTS_DIR.iterdir()):
+            if not d.is_dir() or not (d / "project.json").is_file():
+                continue
+            try:
+                items.append(Project(d))
+            except Exception as exc:
+                items.append(classify_project_error(d, exc))
+        return items
 
     @staticmethod
     def find(query: str | None) -> "Project":
@@ -429,7 +556,7 @@ class Project:
             "FROM units WHERE status IN ('new','claimed'))").fetchone()[0]
         gloss = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
         tasks = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
-        flagged = conn.execute("SELECT count(*) FROM units WHERE flags IS NOT NULL AND flags != '[]'").fetchone()[0]
+        flagged = conn.execute("SELECT count(DISTINCT unit_id) FROM unit_flags").fetchone()[0]
         stuck = conn.execute(f"SELECT count(*) FROM units WHERE status='new' AND attempts >= {STUCK_AFTER}").fetchone()[0]
         return {"total": total, "active": active, "done": done, "by_status": by_status, "by_kind": by_kind,
                 "words": words, "unique_left": unique_left, "glossary": gloss, "tasks": tasks, "flagged": flagged,

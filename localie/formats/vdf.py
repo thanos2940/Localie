@@ -74,6 +74,16 @@ def _vdf_escape(text: str) -> str:
     return "".join(out)
 
 
+def _needs_vdf_quotes(text: str) -> bool:
+    if not text:
+        return True
+    if any(c.isspace() or c in '"{}\\' for c in text):
+        return True
+    if "//" in text or "/*" in text:
+        return True
+    return bool(_COND_RE.search(text))
+
+
 @dataclass
 class _Token:
     kind: str  # "str", "{", "}", "cond"
@@ -236,7 +246,7 @@ class VdfFormat(Format):
         if not head:
             return 0.0
         try:
-            text = decode(head).text
+            text = decode(head, lenient=True).text
         except Exception:
             return 0.0
 
@@ -309,7 +319,10 @@ class VdfFormat(Format):
         edits: list[tuple[int, int, str]] = []
         for key, item in zip(keys, valid_items):
             if key in texts and texts[key] != item.text:
-                new_escaped = _vdf_escape(texts[key])
+                new_text = texts[key]
+                new_escaped = _vdf_escape(new_text)
+                if not item.quoted and (not new_escaped or _needs_vdf_quotes(new_text)):
+                    new_escaped = f'"{new_escaped}"'
                 edits.append((item.vstart, item.vend, new_escaped))
 
         if not edits:

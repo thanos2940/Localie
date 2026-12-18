@@ -310,3 +310,134 @@ def test_parse_reply_and_apply(tmp_path):
     tasks.apply_lines(tmp_path, "translate", updates)
     assert (tmp_path / tasks.WORK).read_text(encoding="utf-8") == \
         "# head\n1| Πρώτο\n\n# note\n2| Δεύτερο\\nμε αλλαγή\n2.f| Δεύτερη\n3| Three\n"
+
+
+def _make_generic_project(tmp_path: Path, monkeypatch) -> Project:
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    src = tmp_path / "project_source"
+    (src / "originals").mkdir(parents=True)
+    (src / "originals" / "en.json").write_text(json.dumps({"line_1": "Hello"}), encoding="utf-8")
+    manifest = {"title": "Idle Test", "resources": [{"id": "r1", "path": "text/en.json", "format": "json",
+                                                     "original": "originals/en.json", "options": {}}]}
+    (src / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    p = Project.create("Idle Test", "generic", "Greek", "el", source_path=str(src / "manifest.json"))
+    return p
+
+
+@pytest.mark.parametrize("active_quota", [False, True])
+def test_idle_lane0_tick_avoids_manifest_reads_and_redundant_stats(tmp_path, monkeypatch, active_quota):
+    p = _make_generic_project(tmp_path, monkeypatch)
+    try:
+        p.update_settings({"antigravity_fallbacks": "gemini-3.6-flash-low, claude-sonnet-4-6"})
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.config.update(engine="antigravity", model="gemini-3.7-flash-low",
+                        phases=["glossary", "translate", "review"], lanes=2)
+        if active_quota:
+            from datetime import timezone
+            later = datetime.fromtimestamp(time.time() + 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+            r.quota = {
+                "fetched": time.time(),
+                "groups": [
+                    {"name": "Gemini Models", "description": "Models within this group: Gemini Flash, Gemini Pro",
+                     "buckets": [{"window": "5h", "remaining_fraction": 0.5, "reset_time": later}]},
+                    {"name": "Claude and GPT models",
+                     "description": "Models within this group: Claude Opus, Claude Sonnet, GPT-OSS",
+                     "buckets": [{"window": "5h", "remaining_fraction": 1.0, "reset_time": later}]},
+                ],
+            }
+        else:
+            r.quota = {"fetched": time.time(), "groups": []}
+
+        # Keep another lane marked busy so lane 0 stays idle after checking work for all phases.
+        r.lanes[1] = {"state": "working", "task": "t-other"}
+        monkeypatch.setattr(r, "_prepare", lambda proj: r.ready.set())
+
+        orig_stat = Path.stat
+        orig_read_text = Path.read_text
+        recording = False
+        stats: list[Path] = []
+        reads: list[Path] = []
+
+        def counted_stat(self, *args, **kwargs):
+            if recording:
+                stats.append(self)
+            return orig_stat(self, *args, **kwargs)
+
+        def counted_read_text(self, *args, **kwargs):
+            if recording:
+                reads.append(self)
+            return orig_read_text(self, *args, **kwargs)
+
+        ticks = 0
+
+        def fake_sleep(_seconds: float) -> None:
+            nonlocal ticks, recording
+            ticks += 1
+            if ticks == 1:
+                # Tick 1 warmed up _settings_cache; measure tick 2 as a steady-state idle lane-0 tick.
+                recording = True
+            else:
+                recording = False
+                r.stop_event.set()
+
+        monkeypatch.setattr(Path, "stat", counted_stat)
+        monkeypatch.setattr(Path, "read_text", counted_read_text)
+        monkeypatch.setattr(r, "_sleep", fake_sleep)
+
+        r._lane(0)
+
+        assert ticks == 2
+        manifest_reads = [path for path in reads if path.name == "manifest.json"]
+        project_stats = [path for path in stats if path.name == "project.json"]
+        project_reads = [path for path in reads if path.name == "project.json"]
+        assert manifest_reads == []
+        assert len(project_stats) <= 1
+        assert project_reads == []
+    finally:
+        p.close()
+
+
+def test_maybe_export_triggers_with_cached_settings_and_reloads_on_change(tmp_path, monkeypatch):
+    p = _make_generic_project(tmp_path, monkeypatch)
+    try:
+        # Remove export_mode/export_min_gap/export_interval from raw project.json to verify fallback defaults.
+        cfg_path = p.folder / "project.json"
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        for k in ("export_mode", "export_min_gap", "export_interval"):
+            raw["settings"].pop(k, None)
+        cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        exported: list[tuple[int, bool]] = []
+        monkeypatch.setattr(r, "_export", lambda pending, final: exported.append((pending, final)))
+
+        # Default mode is "manual": never exports even with unexported lines.
+        r.unexported = 5
+        r.last_export = 0.0
+        r.maybe_export()
+        assert exported == []
+
+        # Live reload on disk: switch to automatic batch export with a game_dir.
+        game_dir = tmp_path / "game"
+        game_dir.mkdir()
+        p.update_settings({"export_mode": "batch", "game_dir": str(game_dir)})
+        # Bump mtime explicitly in case filesystem timestamp granularity matches the prior write.
+        st = cfg_path.stat()
+        import os
+        os.utime(cfg_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+        # Recent export within default 3-minute gap: skipped unless final=True.
+        r.last_export = time.time()
+        r.maybe_export()
+        assert exported == []
+
+        # Elapsed past default 3-minute gap with positive unexported count: triggers export thread.
+        r.last_export = time.time() - 4 * 60
+        r.maybe_export()
+        assert r.export_thread is not None
+        r.export_thread.join(timeout=5)
+        assert exported == [(5, False)]
+    finally:
+        p.close()
+
