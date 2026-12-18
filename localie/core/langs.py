@@ -3,48 +3,15 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass, field
 from functools import lru_cache
+
+from ..lang import ALIASES, PROFILES as LANGUAGES, Language, all_profiles, get, target_languages  # noqa: F401
 
 LATIN_WORD = re.compile(r"\b[A-Za-z][A-Za-z'’]{2,}\b")
 _WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
 _ASCII_WORD = re.compile(r"[A-Za-z']+")
 
-
-@dataclass
-class Language:
-    code: str
-    name: str
-    script: re.Pattern | None          # None = Latin-script target
-    suffixes: tuple[str, ...] = ()
-    punctuation_checks: list[tuple[re.Pattern, str]] = field(default_factory=list)
-
-
-GREEK_SUFFIXES = tuple(sorted({  # compared with folded words, where the final ς is σ
-    s.replace("ς", "σ") for s in (
-        "ουμε", "ετε", "ουν", "ουσα", "ουσαν", "ησα", "ησε", "ησαν", "ηκε", "ηκαν", "ομαι", "εσαι", "εται",
-        "ομαστε", "οντουσαν", "ονται", "ωντας", "οντας", "μενος", "μενη", "μενο", "μενοι", "μενες", "μενα",
-        "ματος", "ματα", "ματων", "ιου", "ιων", "ιες", "εις", "εως", "ους", "ων", "ος", "ου", "ον", "ες",
-        "ας", "ης", "ις", "υς", "ει", "αν", "ια", "οι", "αι", "η", "ο", "ι", "ε", "α", "σ", "ω", "υ")
-}, key=len, reverse=True))
-
-LANGUAGES: dict[str, Language] = {
-    "el": Language(
-        "el", "Greek", re.compile(r"[Ͱ-Ͽἀ-῿]"), GREEK_SUFFIXES,
-        [
-            (re.compile(r"\?"), "uses the Latin question mark '?'; Greek uses ';'"),
-        ],
-    ),
-    "ru": Language("ru", "Russian", re.compile(r"[Ѐ-ӿ]")),
-    "uk": Language("uk", "Ukrainian", re.compile(r"[Ѐ-ӿ]")),
-    "ja": Language("ja", "Japanese", re.compile(r"[぀-ヿ一-鿿]")),
-    "zh": Language("zh", "Chinese", re.compile(r"[一-鿿]")),
-    "ko": Language("ko", "Korean", re.compile(r"[가-힯]")),
-}
-
-
-def get(code: str, name: str = "") -> Language:
-    return LANGUAGES.get((code or "").lower()) or Language(code, name or code, None)
+GREEK_SUFFIXES = get("el").suffixes
 
 
 def fold(text: str) -> str:

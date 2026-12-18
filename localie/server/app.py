@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hmac
+import io
 import json
 import os
 import re
@@ -14,18 +15,20 @@ import sys
 import threading
 import time
 import webbrowser
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__, adapters
 from ..adapters.bg3 import lslib
 from ..core import build as builder
-from ..core import context, db, estimate, gamefiles, glossary, langs, markup, qa, retention, sections, tasks
+from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, qa, retention, sections, tasks
+from ..formats.base import FormatError
 from ..core.project import (
     DEFAULT_SETTINGS,
     LEGACY_ANTIGRAVITY_MODELS,
@@ -74,13 +77,8 @@ def _host_name(value: str) -> str:
         return host
     return s
 
-TARGET_LANGUAGES = [
-    ("el", "Greek"), ("bg", "Bulgarian"), ("cs", "Czech"), ("da", "Danish"), ("nl", "Dutch"), ("fi", "Finnish"),
-    ("hu", "Hungarian"), ("no", "Norwegian"), ("ro", "Romanian"), ("ru", "Russian"), ("sr", "Serbian"),
-    ("sv", "Swedish"), ("tr", "Turkish"), ("uk", "Ukrainian"), ("ja", "Japanese"), ("ko", "Korean"),
-    ("zh", "Chinese"),
-]
-USER_ERRORS = (ValueError, LookupError, FileNotFoundError, FileExistsError, tasks.TaskError, KeyError, db.SchemaError)
+TARGET_LANGUAGES = langs.target_languages()
+USER_ERRORS = (ValueError, LookupError, FileNotFoundError, FileExistsError, tasks.TaskError, KeyError, db.SchemaError, FormatError)
 
 
 @app.exception_handler(Exception)
@@ -308,11 +306,13 @@ def create_project(body: dict = Body(...)):
     slug = p.slug
     p.close()
 
+    as_editable = bool(body.get("import_reference_as_editable"))
+
     def work(progress):
         with opened(slug) as pp:
             res = pp.import_source(progress=progress)
             if reference:
-                res["reference"] = pp.import_reference(progress=progress)
+                res["reference"] = pp.import_reference(progress=progress, as_editable=as_editable)
             return res
     return {"slug": slug, "job": jobs.start("import", work)}
 
@@ -355,10 +355,18 @@ def create_from_scan(body: dict = Body(...)):
     if (PROJECTS_DIR / slugify(name)).exists():
         raise FileExistsError(f"a project named '{name}' already exists")
 
+    reference_path = (body.get("reference_path") or "").strip().strip('"') or None
+    if reference_path and not Path(reference_path).is_file():
+        raise FileNotFoundError(f"reference file not found: {reference_path}")
+    as_editable = bool(body.get("import_reference_as_editable"))
+
     def work(progress):
         res = gamefolder.create_project(name, lang, code, game_dir, resources, body.get("title") or name,
                                         body.get("engine") or {}, body.get("source_lang") or "en",
-                                        reference=body.get("reference") or None, progress=progress)
+                                        reference=body.get("reference") or None,
+                                        reference_path=reference_path,
+                                        import_reference_as_editable=as_editable,
+                                        progress=progress)
         with opened(res["slug"]) as p:      # labels no player sees are switched off before any quota is spent
             res["switched_off"] = sections.skip_suggested(p)
         if body.get("start"):
@@ -589,12 +597,13 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
 def reimport(slug: str, body: dict = Body(default={})):
     source = (body.get("source_path") or "").strip().strip('"') or None
     reference = (body.get("reference_path") or "").strip().strip('"') or None
+    as_editable = bool(body.get("import_reference_as_editable"))
 
     def work(progress):
         with opened(slug) as p:
             res = p.import_source(source, progress=progress)
             if reference or p.config.get("reference_path"):
-                res["reference"] = p.import_reference(reference, progress=progress)
+                res["reference"] = p.import_reference(reference, progress=progress, as_editable=as_editable)
             return res
     return {"job": jobs.start("import", work)}
 
@@ -1165,6 +1174,35 @@ def glossary_bootstrap(slug: str, body: dict = Body(default={})):
     return {"job": jobs.start("glossary", work)}
 
 
+@app.get("/api/p/{slug}/glossary/export")
+def glossary_export(slug: str, format: str = "csv", status: str = ""):
+    with opened(slug) as p:
+        data, filename, media_type, _ = interchange.export_glossary(p, fmt=format, status=status)
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/p/{slug}/glossary/import")
+async def glossary_import(
+    slug: str,
+    file: UploadFile = File(...),
+    target_status: str = Form("proposed"),
+    format: str = Form(""),
+):
+    data = await file.read()
+    with opened(slug) as p:
+        return interchange.import_glossary(
+            p,
+            data,
+            filename=file.filename or "",
+            fmt=format or None,
+            target_status=target_status,
+        )
+
+
 @app.post("/api/p/{slug}/glossary/{gid}/requeue")
 def glossary_requeue(slug: str, gid: int):
     """Lines whose translation does not use the term's rendering go back to the translation queue."""
@@ -1428,10 +1466,70 @@ def qa_send_back(slug: str, body: dict = Body(...)):
         return qa.send_back(p, body.get("codes") or [])
 
 
+@app.get("/api/p/{slug}/interchange/export")
+def interchange_export(slug: str, format: str = "csv", scope: str = "active"):
+    with opened(slug) as p:
+        data, filename, media_type, _ = interchange.export_strings(p, fmt=format, scope=scope)
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/p/{slug}/interchange/import")
+async def interchange_import(
+    slug: str,
+    file: UploadFile = File(...),
+    conflict_mode: str = Form("overwrite_unapproved"),
+    dry_run: bool = Form(True),
+    format: str = Form(""),
+):
+    data = await file.read()
+    with opened(slug) as p:
+        return interchange.import_strings(
+            p,
+            data,
+            filename=file.filename or "",
+            fmt=format or None,
+            conflict_mode=conflict_mode,
+            dry_run=dry_run,
+        )
+
+
 @app.get("/api/p/{slug}/builds")
 def builds(slug: str):
     with opened(slug) as p:
         return builder.list_builds(p)
+
+
+@app.get("/api/p/{slug}/builds/{build_name}/download")
+def build_download(slug: str, build_name: str):
+    with opened(slug) as p:
+        try:
+            artifact, filename, is_manifest = builder.resolve_build_artifact(p, build_name)
+        except FileNotFoundError:
+            raise HTTPException(404, f"build '{build_name}' not found")
+        if is_manifest:
+            buf = io.BytesIO()
+            build_dir = artifact.parent
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.write(artifact, arcname="manifest.json")
+                files_dir = build_dir / "files"
+                if files_dir.is_dir():
+                    for f in sorted(files_dir.rglob("*")):
+                        if f.is_file():
+                            zf.write(f, arcname=f.relative_to(build_dir).as_posix())
+            return Response(
+                content=buf.getvalue(),
+                media_type="application/zip",
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
+        return FileResponse(
+            path=str(artifact),
+            filename=filename,
+            media_type="application/octet-stream",
+        )
 
 
 @app.post("/api/p/{slug}/build")

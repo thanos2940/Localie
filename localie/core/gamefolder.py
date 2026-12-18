@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
+import tempfile
 from pathlib import Path
 from typing import Callable
 
@@ -23,7 +23,7 @@ from .. import archives, formats
 from ..adapters import generic
 from . import db, fontfix, markup
 from .build import collect_texts
-from .gamefiles import GameLocked  # noqa: F401  (the runner waits and retries on it)
+from .gamefiles import GameLocked, atomic_copy  # noqa: F401  (the runner waits and retries on it)
 from .project import Project
 
 BACKUP = ".localie-original"
@@ -41,6 +41,7 @@ def _sha1_file(path: Path) -> str:
 # ---- creation ------------------------------------------------------------------------------------
 def create_project(name: str, target_lang: str, target_code: str, game_dir: str, resources: list[dict],
                    title: str, engine: dict, source_lang: str = "en", reference: list[dict] | None = None,
+                   reference_path: str | None = None, import_reference_as_editable: bool = False,
                    progress: Callable[[str], None] = lambda m: None) -> dict:
     """A generic project from scanned resources: copies their originals, writes the manifest, imports."""
     from ..formats import language
@@ -65,18 +66,30 @@ def create_project(name: str, target_lang: str, target_code: str, game_dir: str,
             report_progress(progress, "Importing the strings…", stage="importing")
             res = p.import_source(progress=progress)
             if reference:
-                res["reference"] = import_reference_resources(p, game_dir, reference, progress)
+                res["reference"] = import_reference_resources(
+                    p, game_dir, reference, progress, as_editable=import_reference_as_editable
+                )
+            if reference_path:
+                res["reference_file"] = p.import_reference(
+                    reference_path, progress=progress, as_editable=import_reference_as_editable
+                )
             return {"slug": slug, **res}
         finally:
             p.close()
     except Cancelled:
-        shutil.rmtree(folder, ignore_errors=True)
+        from .project import delete_project
+        try:
+            delete_project(folder)
+        except OSError:
+            shutil.rmtree(folder, ignore_errors=True)
         raise
 
 
-def import_reference_resources(p: Project, game_dir: str, refs: list[dict], progress=lambda m: None) -> dict:
+def import_reference_resources(p: Project, game_dir: str, refs: list[dict], progress=lambda m: None,
+                               as_editable: bool = False) -> dict:
     """An existing translation found in the game (e.g. a fan translation mod): matched by resource set and key."""
     from ..server.jobs import Cancelled, report as report_progress
+    from .project import clear_caches
     man = p.adapter.manifest
     by_set = {}
     for r in man["resources"]:
@@ -91,16 +104,50 @@ def import_reference_resources(p: Project, game_dir: str, refs: list[dict], prog
             continue
         try:
             data = generic.read_resource_bytes(Path(game_dir), ref)
-            for e in formats.get(ref["format"]).read(data, ref.get("options") or {}):
+            opts = {**(ref.get("options") or {}), "view": "written"}
+            entries = list(formats.get(ref["format"]).read(data, opts))
+            if not entries:
+                entries = list(formats.get(ref["format"]).read(data, ref.get("options") or {}))
+            for e in entries:
                 texts[f"{target['id']}:{e.key}"] = e.text
         except Cancelled:
             raise
         except Exception as exc:
             progress(f"Reference {ref.get('member') or ref['path']} skipped: {exc}")
-    ids = {r["uid"]: r["id"] for r in p.conn.execute("SELECT id, uid FROM units")}
+    rows = {
+        r["uid"]: r
+        for r in p.conn.execute("SELECT id, uid, source, status, kind FROM units WHERE status != 'obsolete'")
+    }
+    matched_pairs = [(t, rows[u]["id"]) for u, t in texts.items() if u in rows]
+    editable_updates = []
+    stamp = db.now()
+    if as_editable:
+        for u, t in texts.items():
+            row = rows.get(u)
+            if row is None or row["status"] in ("skip", "reviewed"):
+                continue
+            val = (t or "").replace("\r\n", "\n")
+            if not val.strip():
+                continue
+            issues = markup.validate(row["source"], val, p.adapter, p.lang, row["kind"])
+            if markup.has_errors(issues):
+                continue
+            editable_updates.append((val, stamp, row["id"]))
     with db.Tx(p.conn):
-        p.conn.executemany("UPDATE units SET ref=? WHERE id=?", [(t, ids[u]) for u, t in texts.items() if u in ids])
-    return {"matched": sum(1 for u in texts if u in ids)}
+        p.conn.executemany("UPDATE units SET ref=? WHERE id=?", matched_pairs)
+        if editable_updates:
+            p.conn.executemany(
+                "UPDATE units SET target=?, status='translated', origin='import:reference', "
+                "updated_at=?, attempts=0, risk=0 WHERE id=?",
+                editable_updates,
+            )
+            p.conn.executemany(
+                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,'import:reference',?)",
+                [(uid_id, val, st) for val, st, uid_id in editable_updates],
+            )
+    if editable_updates:
+        clear_caches(p.folder)
+    return {"matched": len(matched_pairs), "editable_imported": len(editable_updates)}
 
 
 def _tag(r: dict) -> str:
@@ -154,30 +201,83 @@ def _unity_font_patches(font_map: dict, problems: list[str]) -> dict[str, list[d
         action = fentry.get("action") or "replace_font"
         try:
             if action == "tmp_multi_atlas":
-                by_file.setdefault(rel, []).append({
+                patch = {
                     "action": "tmp_multi_atlas",
                     "path_id": int(fentry["path_id"]),
-                })
+                }
+                if fentry.get("file_idx") is not None:
+                    patch["file_idx"] = int(fentry["file_idx"])
+                by_file.setdefault(rel, []).append(patch)
             elif action == "tmp_global_fallback":
-                by_file.setdefault(rel, []).append({
+                patch = {
                     "action": "tmp_global_fallback",
                     "settings_path_id": int(fentry["settings_path_id"]),
                     "fallback_path_id": int(fentry["fallback_path_id"]),
                     "font_path_id": int(fentry["font_path_id"]),
                     "data": fontfix.font_bytes(fentry["font_id"]),
-                })
+                }
+                for key in ("file_idx", "settings_file_idx", "fallback_file_idx", "font_file_idx"):
+                    if fentry.get(key) is not None:
+                        patch[key] = int(fentry[key])
+                by_file.setdefault(rel, []).append(patch)
             else:
-                by_file.setdefault(rel, []).append({
+                patch = {
                     "action": "replace_font",
                     "path_id": int(fentry["path_id"]),
                     "data": fontfix.font_bytes(fentry["font_id"]),
-                })
+                }
+                if fentry.get("file_idx") is not None:
+                    patch["file_idx"] = int(fentry["file_idx"])
+                by_file.setdefault(rel, []).append(patch)
         except (KeyError, TypeError, ValueError, OSError) as exc:
             problems.append(f"font {fentry.get('member') or rel}: {exc}")
     return by_file
 
 
-def _write_pak_atomic(out: Path, pak_files: dict[str, bytes], mount: str, version: int) -> None:
+def _verify_unity_fonts(check, fpatches: list[dict], rel: str = "", tmp: Path | None = None) -> None:
+    """Confirm rebuilt Unity archive contains the expected patched Font blobs / TMP flags before os.replace."""
+    if not fpatches:
+        return
+    errors: list[str] = []
+    if hasattr(check, "verify_font_patches"):
+        errors = list(check.verify_font_patches(fpatches))
+    elif hasattr(check, "font_inventory"):
+        inv = check.font_inventory()
+        fonts = {(int(f.get("file_idx") or 0), int(f["path_id"])): f["data"] for f in inv.get("fonts") or []}
+        tmps = {(int(t.get("file_idx") or 0), int(t["path_id"])): t for t in inv.get("tmp_fonts") or []}
+        st = inv.get("tmp_settings")
+        for p in fpatches:
+            action = p.get("action")
+            if action == "replace_font":
+                key = (int(p.get("file_idx", 0)), int(p["path_id"]))
+                if fonts.get(key) != p["data"]:
+                    errors.append(f"Font {key[1]} bytes mismatch")
+            elif action == "tmp_multi_atlas":
+                key = (int(p.get("file_idx", 0)), int(p["path_id"]))
+                t = tmps.get(key)
+                if not t or not t.get("multi_atlas"):
+                    errors.append(f"TMP_FontAsset {key[1]} multi-atlas not enabled")
+            elif action == "tmp_global_fallback":
+                df = int(p.get("file_idx", 0))
+                fkey = (int(p.get("font_file_idx", df)), int(p["font_path_id"]))
+                fbkey = (int(p.get("fallback_file_idx", df)), int(p["fallback_path_id"]))
+                if fonts.get(fkey) != p["data"]:
+                    errors.append(f"Font {fkey[1]} bytes mismatch")
+                fb = tmps.get(fbkey)
+                if not fb or not fb.get("multi_atlas") or int(fb.get("pop_mode") or 0) != 1:
+                    errors.append(f"Fallback TMP_FontAsset {fbkey[1]} not dynamic multi-atlas")
+                fbs = (st or {}).get("fallbacks") or []
+                if not any(isinstance(x, dict) and x.get("m_PathID") == fbkey[1] for x in fbs):
+                    errors.append(f"TMP_Settings missing fallback {fbkey[1]}")
+    if errors:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        prefix = f"{rel}: " if rel else ""
+        raise RuntimeError(f"{prefix}the rebuilt font archive did not verify ({'; '.join(errors)}); the game was not touched")
+
+
+def _write_pak_atomic(out: Path, pak_files: dict[str, bytes], mount: str, version: int,
+                      before_replace: Callable[[str], None] | None = None) -> str:
     tmp = out.with_name(out.name + ".localie-tmp")
     archives.write_patch_pak(tmp, pak_files, mount, version=version)
     with archives.open_archive(tmp, "ue_pak") as check:
@@ -185,11 +285,15 @@ def _write_pak_atomic(out: Path, pak_files: dict[str, bytes], mount: str, versio
             if check.read(member_name) != expected_data:
                 tmp.unlink(missing_ok=True)
                 raise RuntimeError("the patch pak did not verify")
+    digest = _sha1_file(tmp)
+    if before_replace is not None:
+        before_replace(digest)
     try:
         os.replace(tmp, out)
     except PermissionError:
         tmp.unlink(missing_ok=True)
         raise GameLocked(f"{out.name} is in use — is the game running?") from None
+    return digest
 
 
 def _loose_path(game_dir: Path, archive_rel: str, member: str) -> Path:
@@ -230,7 +334,8 @@ def status(p: Project) -> dict:
             loose_paths = [_loose_path(game_dir, rel, r["member"]) for r in res]
             info["writes"] = [str(p_out.relative_to(resolved_game_dir)) for p_out in loose_paths]
             info["installed"] = all(p_out.is_file() for p_out in loose_paths)
-        info["exported"] = any(k.startswith(rel) for k in last.get("files", {}))
+        tracked = (*last.get("files", {}), *last.get("pending", {}))
+        info["exported"] = any(k.startswith(rel) for k in tracked)
         files.append(info)
     return {"generic": True, "game_dir": str(game_dir), "game_exists": game_dir.is_dir(), "files": files,
             "engine": p.config.get("engine") or p.adapter.manifest.get("engine"), "last_export": last or None,
@@ -250,29 +355,20 @@ def _atomic_write(path: Path, data: bytes) -> None:
         raise GameLocked(f"{path.name} is in use — is the game running? Export again when it is closed.") from None
 
 
-def _original_ok(live: Path, expected_sha1: str | None, last_sha1: str | None) -> bool:
-    """The live file is the original (first export) or our last export (later ones)."""
+def _original_ok(live: Path, expected_sha1: str | None, last_sha1: str | None,
+                 pending_sha1: str | None = None) -> bool:
+    """The live file is the original (first export) or our last/pending export (later ones)."""
     if not live.is_file():
         return False
     s = _sha1_file(live)
-    return s == expected_sha1 or s == last_sha1
+    return s in (expected_sha1, last_sha1, pending_sha1)
 
 
 def _write_resource(p: Project, r: dict, base: Path, texts: dict[str, str]) -> tuple[bytes, dict]:
     """A resource's bytes with its translations, and the strings the file format could not hold
     (uid -> what it would have stored). Those keep their original text; if the file still does not read
     back right without them, the whole resource stays in its original language."""
-    prefix = r["id"] + ":"
-    own = {u: t for u, t in texts.items() if u.startswith(prefix)}
-    if not own:
-        return p.adapter.translated_bytes(r, base, {}), {}
-    lost = p.adapter.stored_as(own)
-    if not lost:
-        return p.adapter.translated_bytes(r, base, own), {}
-    keep = {u: t for u, t in own.items() if u not in lost}
-    if p.adapter.stored_as(keep):
-        return p.adapter.translated_bytes(r, base, {}), {u: None for u in own}
-    return p.adapter.translated_bytes(r, base, keep), lost
+    return p.adapter.write_resource(r, base, texts)
 
 
 def _flag_not_stored(p: Project, not_stored: dict[str, str | None]) -> None:
@@ -308,16 +404,55 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
     report_progress(progress, "Collecting translations…", stage="collecting", percent=5)
     texts, counts = collect_texts(p, fallback)
     last = db.get_meta(p.conn, "game_export") or {}
-    written: dict[str, str] = dict(last.get("files", {}))
+    written: dict[str, str] = dict(last.get("files") or {})
+    pending: dict[str, str] = dict(last.get("pending") or {})
     problems = []
     not_stored: dict[str, str | None] = {}
     code = p.config["target_code"]
     font_map = fontfix.saved_replacements(p)
     unity_fonts = _unity_font_patches(font_map, problems)
+    unity_font_sha1: dict[str, str] = {}
+    for fentry in font_map.values():
+        if fentry.get("install") == "unity-font" and fentry.get("path") and fentry.get("sha1"):
+            unity_font_sha1.setdefault(str(fentry["path"]), str(fentry["sha1"]))
     fonts_applied = 0
     wrote_patch_pak: set[Path] = set()
     patch_pak_batches: dict[Path, dict] = {}
     patch_iostore_batches: dict[Path, dict] = {}
+    started_at = last.get("at") or db.now()
+
+    def _save_checkpoint(*, in_progress: bool) -> dict:
+        state = {
+            "at": started_at if in_progress else db.now(),
+            "reason": reason,
+            "counts": counts,
+            "files": dict(written),
+            "pending": dict(pending),
+            "in_progress": in_progress,
+            "problems": list(problems),
+            "not_stored": sorted(not_stored)[:500],
+            "fonts_applied": fonts_applied,
+        }
+        db.set_meta(p.conn, "game_export", state)
+        return state
+
+    def _promote_if_live_matches(key: str, path: Path) -> None:
+        if key in pending and path.is_file() and _sha1_file(path) == pending[key]:
+            written[key] = pending.pop(key)
+
+    def _checkpoint_pending(key: str, sha1: str) -> None:
+        pending[key] = sha1
+        _save_checkpoint(in_progress=True)
+
+    def _clear_pending(key: str) -> None:
+        pending.pop(key, None)
+        _save_checkpoint(in_progress=True)
+
+    def _checkpoint_commit(key: str, sha1: str) -> None:
+        written[key] = sha1
+        pending.pop(key, None)
+        _save_checkpoint(in_progress=True)
+
     targets = list(_targets(p).items())
     total_targets = len(targets)
     for idx, ((install, rel), res) in enumerate(targets, 1):
@@ -339,12 +474,19 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                     if not _original_ok(live, r["sha1"], None):
                         problems.append(f"{rel}: the game's file changed since the project was made (a patch?) — re-scan the game")
                         continue
-                    shutil.copy2(live, backup)
-                elif live.is_file() and not _original_ok(live, r["sha1"], written.get(rel)):
+                    atomic_copy(live, backup)
+                elif live.is_file() and not _original_ok(live, r["sha1"], written.get(rel), pending.get(rel)):
                     problems.append(f"{rel}: changed by someone else since the last export — not overwritten")
                     continue
-                _atomic_write(live, new[r["id"]])
-                written[rel] = hashlib.sha1(new[r["id"]]).hexdigest()
+                target_sha1 = hashlib.sha1(new[r["id"]]).hexdigest()
+                _promote_if_live_matches(rel, live)
+                _checkpoint_pending(rel, target_sha1)
+                try:
+                    _atomic_write(live, new[r["id"]])
+                except GameLocked:
+                    _clear_pending(rel)
+                    raise
+                _checkpoint_commit(rel, target_sha1)
             elif install == "archive":
                 facts = res[0].get("archive") or {}
                 backup = live.with_name(live.name + BACKUP)
@@ -352,32 +494,50 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                     if facts.get("sha1") and not _original_ok(live, facts["sha1"], None):
                         problems.append(f"{rel}: the game's archive changed since the project was made — re-scan the game")
                         continue
-                    shutil.copy2(live, backup)
-                elif facts.get("sha1") and live.is_file() and not _original_ok(live, facts["sha1"], written.get(rel)):
+                    atomic_copy(live, backup)
+                elif facts.get("sha1") and live.is_file() and not _original_ok(live, facts["sha1"], written.get(rel), pending.get(rel)):
                     problems.append(f"{rel}: changed by someone else since the last export — not overwritten")
                     continue
                 tmp = live.with_name(live.name + ".localie-build")
                 is_unity = res[0].get("container") == "unity"
                 fpatches = unity_fonts.pop(rel, []) if is_unity else []
-                with archives.open_archive(backup, res[0].get("container") or None) as ar:
-                    if is_unity and fpatches:
-                        ar.rebuild(tmp, {r["member"]: new[r["id"]] for r in res}, font_patches=fpatches)
-                    else:
-                        ar.rebuild(tmp, {r["member"]: new[r["id"]] for r in res})
-                with archives.open_archive(tmp, res[0].get("container") or None) as check:
-                    for r in res:
-                        if check.read(r["member"]) != new[r["id"]]:
-                            tmp.unlink(missing_ok=True)
-                            raise RuntimeError(f"{rel}: the rebuilt archive did not verify; the game was not touched")
+                try:
+                    with archives.open_archive(backup, res[0].get("container") or None) as ar:
+                        if is_unity and fpatches:
+                            ar.rebuild(tmp, {r["member"]: new[r["id"]] for r in res}, font_patches=fpatches)
+                        else:
+                            ar.rebuild(tmp, {r["member"]: new[r["id"]] for r in res})
+                    with archives.open_archive(tmp, res[0].get("container") or None) as check:
+                        for r in res:
+                            if check.read(r["member"]) != new[r["id"]]:
+                                raise RuntimeError(f"{rel}: the rebuilt archive did not verify; the game was not touched")
+                        if is_unity and fpatches:
+                            try:
+                                _verify_unity_fonts(check, fpatches)
+                            except Exception as exc:
+                                raise RuntimeError(
+                                    f"{rel}: patched fonts did not verify ({exc}); the game was not touched"
+                                ) from None
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                target_sha1 = _sha1_file(tmp)
+                _promote_if_live_matches(rel, live)
+                _checkpoint_pending(rel, target_sha1)
                 try:
                     os.replace(tmp, live)
                 except PermissionError:
                     tmp.unlink(missing_ok=True)
+                    _clear_pending(rel)
                     raise GameLocked(f"{live.name} is in use — is the game running?") from None
-                written[rel] = _sha1_file(live)
                 fonts_applied += len(fpatches)
+                _checkpoint_commit(rel, target_sha1)
                 if is_unity:
-                    _unity_catalog(game_dir, rel, written)
+                    _unity_catalog(game_dir, rel, written,
+                                   on_pending=_checkpoint_pending,
+                                   on_commit=_checkpoint_commit,
+                                   on_abort=_clear_pending,
+                                   on_promote=_promote_if_live_matches)
             elif install == "patch-pak":
                 facts = res[0].get("archive") or {}
                 out = _patch_pak_path(game_dir, rel, code)
@@ -483,11 +643,20 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                 for r in res:
                     out = _loose_path(game_dir, rel, r["member"])
                     key = str(out.relative_to(resolved_game_dir)).replace("\\", "/")
-                    if out.is_file() and _sha1_file(out) != written.get(key):
-                        problems.append(f"{key}: a file Localie did not write is already there — not overwritten")
-                        continue
-                    _atomic_write(out, new[r["id"]])
-                    written[key] = hashlib.sha1(new[r["id"]]).hexdigest()
+                    if out.is_file():
+                        owned = {s for s in (written.get(key), pending.get(key)) if s}
+                        if _sha1_file(out) not in owned:
+                            problems.append(f"{key}: a file Localie did not write is already there — not overwritten")
+                            continue
+                    target_sha1 = hashlib.sha1(new[r["id"]]).hexdigest()
+                    _promote_if_live_matches(key, out)
+                    _checkpoint_pending(key, target_sha1)
+                    try:
+                        _atomic_write(out, new[r["id"]])
+                    except GameLocked:
+                        _clear_pending(key)
+                        raise
+                    _checkpoint_commit(key, target_sha1)
             else:
                 problems.append(f"{rel}: unknown install method {install}")
         except GameLocked:
@@ -495,62 +664,133 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
     for out, batch in patch_pak_batches.items():
         if batch["conflict"]:
             continue
+        pak_key = batch["out_rel"]
         pak_files = dict(batch["files"])
         extra_fonts, n_fonts = _patch_pak_fonts(font_map, batch["rels"][0], problems)
         pak_files.update(extra_fonts)
         fonts_applied += n_fonts
-        _write_pak_atomic(out, pak_files, batch["mount"], batch["version"])
+        _promote_if_live_matches(pak_key, out)
+        try:
+            digest = _write_pak_atomic(
+                out,
+                pak_files,
+                batch["mount"],
+                batch["version"],
+                before_replace=lambda sha1, k=pak_key: _checkpoint_pending(k, sha1),
+            )
+        except GameLocked:
+            _clear_pending(pak_key)
+            raise
         wrote_patch_pak.add(out)
-        written[batch["out_rel"]] = _sha1_file(out)
+        _checkpoint_commit(pak_key, digest)
     for utoc_out, batch in patch_iostore_batches.items():
         if batch["conflict"]:
             continue
         ucas_out = batch["ucas_out"]
         pak_out = batch["pak_out"]
-        try:
-            archives.write_patch_iostore(
-                utoc_out,
-                batch["chunks"],
-                mount=batch["mount"],
-                toc_version=batch["toc_version"],
-                game_dir=game_dir,
-            )
-        except PermissionError:
-            raise GameLocked(f"{utoc_out.name} is in use — is the game running?") from None
-        written[batch["utoc_rel"]] = _sha1_file(utoc_out)
-        written[str(ucas_out.relative_to(game_dir)).replace("\\", "/")] = _sha1_file(ucas_out)
+        utoc_key = batch["utoc_rel"]
+        ucas_key = str(ucas_out.relative_to(game_dir)).replace("\\", "/")
+        utoc_out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=utoc_out.parent, prefix=".localie-iostore-") as stage_dir:
+            stage_utoc = Path(stage_dir) / utoc_out.name
+            stage_ucas = Path(stage_dir) / ucas_out.name
+            try:
+                archives.write_patch_iostore(
+                    stage_utoc,
+                    batch["chunks"],
+                    mount=batch["mount"],
+                    toc_version=batch["toc_version"],
+                )
+            except PermissionError:
+                raise GameLocked(f"{utoc_out.name} is in use — is the game running?") from None
+            with archives.open_archive(stage_utoc, "ue_iostore", game_dir=game_dir) as check:
+                for member, expected in batch["chunks"].values():
+                    if check.read(member) != expected:
+                        raise RuntimeError("the IoStore patch container did not verify")
+            ucas_sha1 = _sha1_file(stage_ucas)
+            utoc_sha1 = _sha1_file(stage_utoc)
+            _promote_if_live_matches(ucas_key, ucas_out)
+            _checkpoint_pending(ucas_key, ucas_sha1)
+            try:
+                os.replace(stage_ucas, ucas_out)
+            except PermissionError:
+                _clear_pending(ucas_key)
+                raise GameLocked(f"{ucas_out.name} is in use — is the game running?") from None
+            _checkpoint_commit(ucas_key, ucas_sha1)
+
+            _promote_if_live_matches(utoc_key, utoc_out)
+            _checkpoint_pending(utoc_key, utoc_sha1)
+            try:
+                os.replace(stage_utoc, utoc_out)
+            except PermissionError:
+                _clear_pending(utoc_key)
+                raise GameLocked(f"{utoc_out.name} is in use — is the game running?") from None
+            _checkpoint_commit(utoc_key, utoc_sha1)
         if pak_out not in wrote_patch_pak and pak_out not in patch_pak_batches:
+            pak_key = str(pak_out.relative_to(game_dir)).replace("\\", "/")
             extra_fonts, n_fonts = _patch_pak_fonts(font_map, batch["rels"][0], problems)
             fonts_applied += n_fonts
-            _write_pak_atomic(pak_out, extra_fonts, batch["mount"], 8)
+            _promote_if_live_matches(pak_key, pak_out)
+            try:
+                digest = _write_pak_atomic(
+                    pak_out,
+                    extra_fonts,
+                    batch["mount"],
+                    8,
+                    before_replace=lambda sha1, k=pak_key: _checkpoint_pending(k, sha1),
+                )
+            except GameLocked:
+                _clear_pending(pak_key)
+                raise
             wrote_patch_pak.add(pak_out)
-            written[str(pak_out.relative_to(game_dir)).replace("\\", "/")] = _sha1_file(pak_out)
+            _checkpoint_commit(pak_key, digest)
     for frel, fpatches in unity_fonts.items():
         flive = game_dir / frel
         if not flive.is_file():
             problems.append(f"{frel}: not found in the game folder — is the game folder right?")
             continue
         fbackup = flive.with_name(flive.name + BACKUP)
+        expected_sha1 = unity_font_sha1.get(frel)
         if not fbackup.is_file():
-            shutil.copy2(flive, fbackup)
+            if expected_sha1 and not _original_ok(flive, expected_sha1, None):
+                problems.append(f"{frel}: the game's archive changed since the project was made — re-scan the game")
+                continue
+            atomic_copy(flive, fbackup)
+        else:
+            orig_sha1 = expected_sha1 or _sha1_file(fbackup)
+            if flive.is_file() and not _original_ok(flive, orig_sha1, written.get(frel)):
+                problems.append(f"{frel}: changed by someone else since the last export — not overwritten")
+                continue
         ftmp = flive.with_name(flive.name + ".localie-build")
         report_progress(progress, f"Patching fonts in {frel}…", stage="fonts")
         try:
             with archives.open_archive(fbackup, "unity") as ar:
                 ar.rebuild(ftmp, {}, font_patches=fpatches)
+            with archives.open_archive(ftmp, "unity") as check:
+                _verify_unity_fonts(check, fpatches)
+            target_sha1 = _sha1_file(ftmp)
+            _promote_if_live_matches(frel, flive)
+            _checkpoint_pending(frel, target_sha1)
             try:
                 os.replace(ftmp, flive)
             except PermissionError:
                 ftmp.unlink(missing_ok=True)
+                _clear_pending(frel)
                 raise GameLocked(f"{flive.name} is in use — is the game running?") from None
-            written[frel] = _sha1_file(flive)
-            _unity_catalog(game_dir, frel, written)
             fonts_applied += len(fpatches)
+            _checkpoint_commit(frel, target_sha1)
+            _unity_catalog(game_dir, frel, written,
+                           on_pending=_checkpoint_pending,
+                           on_commit=_checkpoint_commit,
+                           on_abort=_clear_pending,
+                           on_promote=_promote_if_live_matches)
         except (GameLocked, Cancelled):
             ftmp.unlink(missing_ok=True)
             raise
         except Exception as exc:
             ftmp.unlink(missing_ok=True)
+            if frel in pending:
+                _clear_pending(frel)
             problems.append(f"font {frel}: {exc}")
     for fentry in font_map.values():
         if fentry.get("install") == "replace" and fentry.get("path"):
@@ -566,23 +806,45 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                 problems.append(f"font {frel}: {exc}")
                 continue
             fbackup = flive.with_name(flive.name + BACKUP)
+            expected_sha1 = fentry.get("sha1")
             if not fbackup.is_file():
-                shutil.copy2(flive, fbackup)
-            _atomic_write(flive, fdata)
-            written[frel] = hashlib.sha1(fdata).hexdigest()
+                if expected_sha1 and not _original_ok(flive, expected_sha1, None):
+                    problems.append(f"{frel}: the game's file changed since the project was made (a patch?) — re-scan the game")
+                    continue
+                atomic_copy(flive, fbackup)
+            else:
+                orig_sha1 = expected_sha1 or _sha1_file(fbackup)
+                if flive.is_file() and not _original_ok(flive, orig_sha1, written.get(frel)):
+                    problems.append(f"{frel}: changed by someone else since the last export — not overwritten")
+                    continue
+            target_sha1 = hashlib.sha1(fdata).hexdigest()
+            _promote_if_live_matches(frel, flive)
+            _checkpoint_pending(frel, target_sha1)
+            try:
+                _atomic_write(flive, fdata)
+            except GameLocked:
+                _clear_pending(frel)
+                raise
             fonts_applied += 1
+            _checkpoint_commit(frel, target_sha1)
     if not_stored:
         problems.append(f"{len(not_stored)} strings could not be stored as written in the game's file format; "
                         f"they were left in the original language (see Quality checks: “{FORMAT_LABEL}”)")
         _flag_not_stored(p, not_stored)
-    info = {"at": db.now(), "reason": reason, "counts": counts, "files": written, "problems": problems,
-            "not_stored": sorted(not_stored)[:500], "fonts_applied": fonts_applied}
-    db.set_meta(p.conn, "game_export", info)
+    info = _save_checkpoint(in_progress=False)
     db.set_meta(p.conn, "last_export", {"at": info["at"], "counts": counts, "reason": reason})
     return info
 
 
-def _unity_catalog(game_dir: Path, rel: str, written: dict) -> None:
+def _unity_catalog(
+    game_dir: Path,
+    rel: str,
+    written: dict,
+    on_pending: Callable[[str, str], None] | None = None,
+    on_commit: Callable[[str, str], None] | None = None,
+    on_abort: Callable[[str], None] | None = None,
+    on_promote: Callable[[str, Path], None] | None = None,
+) -> None:
     """A rebuilt Addressables bundle no longer matches the checksum in catalog.json: switch the check off
     there (the catalog's original is kept once, like every file Localie replaces)."""
     from ..archives import unity
@@ -594,27 +856,51 @@ def _unity_catalog(game_dir: Path, rel: str, written: dict) -> None:
     if n:
         backup = catalog.with_name(catalog.name + BACKUP)
         if not backup.is_file():
-            shutil.copy2(catalog, backup)
-        _atomic_write(catalog, patched)
-        written[str(catalog.relative_to(game_dir)).replace("\\", "/")] = hashlib.sha1(patched).hexdigest()
+            atomic_copy(catalog, backup)
+        key = str(catalog.relative_to(game_dir)).replace("\\", "/")
+        target_sha1 = hashlib.sha1(patched).hexdigest()
+        if on_promote is not None:
+            on_promote(key, catalog)
+        if on_pending is not None:
+            on_pending(key, target_sha1)
+        try:
+            _atomic_write(catalog, patched)
+        except GameLocked:
+            if on_abort is not None:
+                on_abort(key)
+            raise
+        if on_commit is not None:
+            on_commit(key, target_sha1)
+        else:
+            written[key] = target_sha1
 
 
 def restore(p: Project) -> dict:
     """Put the originals back: backups are copied over, files Localie added are deleted."""
     game_dir = Path(p.settings.get("game_dir") or "")
     last = db.get_meta(p.conn, "game_export") or {}
+    files: dict[str, str] = dict(last.get("files") or {})
+    pending: dict[str, str] = dict(last.get("pending") or {})
     done, kept = [], []
     done_set: set[str] = set()
-    for key in last.get("files", {}):           # Addressables catalogs, loose replaced fonts, and font-only Unity assets
+
+    def _persist_progress(key: str) -> None:
+        files.pop(key, None)
+        pending.pop(key, None)
+        if last:
+            updated = dict(last)
+            updated["files"] = dict(files)
+            updated["pending"] = dict(pending)
+            db.set_meta(p.conn, "game_export", updated)
+
+    for key in list(dict.fromkeys([*files, *pending])):  # Addressables catalogs, loose replaced fonts, and font-only Unity assets
         target = game_dir / key
         backup = target.with_name(target.name + BACKUP)
         if backup.is_file():
-            try:
-                shutil.copy2(backup, target)
-            except PermissionError:
-                raise GameLocked(f"{target.name} is in use — close the game first.") from None
+            atomic_copy(backup, target, f"{target.name} is in use — close the game first.")
             done.append(key)
             done_set.add(key)
+            _persist_progress(key)
     for (install, rel), res in _targets(p).items():
         live = game_dir / rel
         try:
@@ -623,28 +909,35 @@ def restore(p: Project) -> dict:
                     continue
                 backup = live.with_name(live.name + BACKUP)
                 if backup.is_file():
-                    shutil.copy2(backup, live)
+                    atomic_copy(backup, live, f"{live.name} is in use — close the game first.")
                     done.append(rel)
                     done_set.add(rel)
+                    _persist_progress(rel)
             elif install == "patch-pak":
                 out = _patch_pak_path(game_dir, rel, p.config["target_code"])
+                key = str(out.relative_to(game_dir)).replace("\\", "/")
                 if out.is_file():
                     out.unlink()
                     done.append(str(out.relative_to(game_dir)))
+                    _persist_progress(key)
             elif install == "patch-iostore":
                 for p_out in _patch_iostore_paths(game_dir, rel, p.config["target_code"]):
+                    key = str(p_out.relative_to(game_dir)).replace("\\", "/")
                     if p_out.is_file():
                         p_out.unlink()
                         done.append(str(p_out.relative_to(game_dir)))
+                        _persist_progress(key)
             elif install == "loose":
                 resolved_game_dir = game_dir.resolve()
                 for r in res:
                     out = _loose_path(game_dir, rel, r["member"])
                     key = str(out.relative_to(resolved_game_dir)).replace("\\", "/")
                     if out.is_file():
-                        if _sha1_file(out) == last.get("files", {}).get(key):
+                        known = {s for s in (files.get(key), pending.get(key)) if s}
+                        if _sha1_file(out) in known:
                             out.unlink()
                             done.append(key)
+                            _persist_progress(key)
                         else:
                             kept.append(key)
         except PermissionError:
@@ -664,7 +957,10 @@ def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dic
         raise ValueError("set the game folder first")
     man = p.adapter.manifest
     base = p.adapter.manifest_path.parent
-    last = (db.get_meta(p.conn, "game_export") or {}).get("files", {})
+    last_meta = db.get_meta(p.conn, "game_export") or {}
+    last_files = last_meta.get("files") or {}
+    last_pending = last_meta.get("pending") or {}
+    in_progress = bool(last_meta.get("in_progress"))
     changed = []
     pending_writes: list[tuple[dict, bytes, str, dict | None]] = []
     resources = man["resources"]
@@ -675,10 +971,18 @@ def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dic
         if r.get("install") in ("replace", "archive"):
             backup = live.with_name(live.name + BACKUP)
             if backup.is_file() and live.is_file():
-                if _sha1_file(live) == last.get(r["path"]):
+                live_sha1 = _sha1_file(live)
+                known_ours = {s for s in (last_files.get(r["path"]), last_pending.get(r["path"])) if s}
+                orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
+                if live_sha1 in known_ours:
                     source = backup                      # the game still has our export
+                elif in_progress:
+                    if live_sha1 == orig_sha1:
+                        atomic_copy(live, backup)        # live matches recorded original; non-destructive
+                    else:
+                        source = backup                  # incomplete export: block destructive backup overwrite
                 else:
-                    shutil.copy2(live, backup)           # the game put a new original in place
+                    atomic_copy(live, backup)            # the game put a new original in place
         report_progress(progress, f"Reading {r.get('member') or r['path']}…",
                         stage="rescanning", current=idx, total=max(1, total_res))
         if r.get("member"):

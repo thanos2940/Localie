@@ -87,6 +87,42 @@ export async function api(path, { method = 'GET', body, signal } = {}) {
   return data;
 }
 
+export async function apiUpload(path, formData) {
+  const res = await fetch('/api' + path, {
+    method: 'POST',
+    headers: { 'X-Localie-Token': API_TOKEN },
+    body: formData,
+  });
+  let data = null;
+  try { data = await res.json(); } catch { /* empty */ }
+  if (!res.ok) throw new Error((data && (data.error || data.detail)) || res.statusText);
+  return data;
+}
+
+export async function apiDownload(path, fallbackName = 'download') {
+  const res = await fetch('/api' + path, {
+    headers: { 'X-Localie-Token': API_TOKEN },
+  });
+  if (!res.ok) {
+    let data = null;
+    try { data = await res.json(); } catch { /* empty */ }
+    throw new Error((data && (data.error || data.detail)) || res.statusText);
+  }
+  const cd = res.headers.get('content-disposition') || '';
+  const match = cd.match(/filename="?([^";]+)"?/i);
+  const filename = match ? match[1] : fallbackName;
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return filename;
+}
+
 export function toast(msg, kind = '', opts = null) {
   const action = opts?.action;
   const t = h('div', { class: `toast ${kind}${action ? ' with-action' : ''}`, role: 'status' },

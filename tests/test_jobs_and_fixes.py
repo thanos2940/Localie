@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from localie import cli, paths
-from localie.core import gamefiles, gamefolder, glossary, project as proj_mod
+from localie.core import db, gamefiles, gamefolder, glossary, project as proj_mod
 from localie.server import app as server
 from localie.server import jobs, runner
 
@@ -70,6 +70,7 @@ def _wait_job(job_id: str, timeout: float = 5.0) -> dict:
 def _close_jobs_conn():
     yield
     jobs.close()
+    db.close_all_pools()
 
 
 def _use_tmp_jobs(tmp_path: Path, monkeypatch) -> Path:
@@ -246,7 +247,10 @@ def test_cancellation_safety_for_import_rescan_export_and_glossary(tmp_path: Pat
             engine={"id": "unknown", "name": "Unknown"},
             progress=cancel_on_second,
         )
-    assert not (folder.parent / "aborted-game").exists()
+    aborted_folder = folder.parent / "aborted-game"
+    assert not aborted_folder.exists()
+    aborted_db_key = db._pool_key(aborted_folder / "localie.db")
+    assert aborted_db_key not in db._POOLS
 
     # 2. refresh (rescan) cancelled midway leaves manifest and originals untouched
     (game_dir / "a.json").write_text('{"k1": "Changed", "k2": "World"}', encoding="utf-8")
