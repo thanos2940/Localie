@@ -113,48 +113,96 @@ def main_loca_name(reader: PakReader) -> str:
     return max(candidates, key=lambda e: e.size).name
 
 
-def extract(path: str | Path) -> list[LocaEntry]:
-    """Strings from a .pak, a .loca, or an LSLib .xml export."""
-    path = Path(path)
+def _source_kind(path: Path) -> str:
     with open(path, "rb") as f:  # by content, so backups (*.localie-original) and temp files work too
-        magic = f.read(5)
+        magic = f.read(8)
     if magic[:4] == b"LSPK":
-        reader = PakReader(path)
-        return read_loca(reader.read(main_loca_name(reader)))
+        return "pak"
     if magic[:4] == b"LOCA":
-        return read_loca(path.read_bytes())
+        return "loca"
     if magic.lstrip(b"\xef\xbb\xbf").startswith(b"<?xml") or path.suffix.lower() == ".xml":
-        root = ET.parse(path).getroot()
-        return [LocaEntry(c.get("contentuid"), int(c.get("version") or 1), c.text or "")
-                for c in root.iter("content")]
+        return "xml"
     raise ValueError(f"unsupported source file: {path.name} (expected .pak, .loca or .xml)")
 
 
-def build(source_path: str | Path, out_path: str | Path, texts: dict[str, str], fast: bool = False) -> dict:
-    """Write a copy of the source pak whose main .loca uses ``texts`` (uid -> text).
+def _read_xml(path: Path) -> list[LocaEntry]:
+    root = ET.parse(path).getroot()
+    return [LocaEntry(c.get("contentuid"), int(c.get("version") or 1), c.text or "")
+            for c in root.iter("content")]
 
-    Handles, versions and entry order are kept exactly as in the source; strings
-    missing from ``texts`` keep their source text. Other files are copied as-is.
-    ``fast`` uses quicker, slightly weaker compression (for frequent automatic exports).
-    """
-    reader = PakReader(source_path)
-    main = main_loca_name(reader)
-    entries = read_loca(reader.read(main))
+
+def _apply_texts(entries: list[LocaEntry], texts: dict[str, str]) -> int:
     replaced = 0
     for e in entries:
         new = texts.get(e.uid)
         if new is not None:
             e.text = new
             replaced += 1
-    files = [(name, write_loca(entries) if name == main else reader.read(name)) for name in reader.names()]
-    write_pak(out_path, files, priority=reader.priority, fast=fast, flags=reader.flags)
-    return {"entries": len(entries), "replaced": replaced, "main": main, "files": len(files)}
+    return replaced
+
+
+def _write_atomic(out_path: Path, data: bytes) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(out_path.name + ".tmp")
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(out_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def extract(path: str | Path) -> list[LocaEntry]:
+    """Strings from a .pak, a .loca, or an LSLib .xml export."""
+    path = Path(path)
+    kind = _source_kind(path)
+    if kind == "pak":
+        reader = PakReader(path)
+        return read_loca(reader.read(main_loca_name(reader)))
+    if kind == "loca":
+        return read_loca(path.read_bytes())
+    return _read_xml(path)
+
+
+def build(source_path: str | Path, out_path: str | Path, texts: dict[str, str], fast: bool = False) -> dict:
+    """Write a translated copy of a .pak, .loca, or .xml source using ``texts`` (uid -> text).
+
+    Handles, versions and entry order are kept exactly as in the source; strings
+    missing from ``texts`` keep their source text. For .pak sources, other files are copied as-is.
+    ``fast`` uses quicker, slightly weaker compression (for frequent automatic exports).
+    """
+    source_path = Path(source_path)
+    out_path = Path(out_path)
+    kind = _source_kind(source_path)
+    if kind == "pak":
+        reader = PakReader(source_path)
+        main = main_loca_name(reader)
+        entries = read_loca(reader.read(main))
+        replaced = _apply_texts(entries, texts)
+        files = [(name, write_loca(entries) if name == main else reader.read(name)) for name in reader.names()]
+        write_pak(out_path, files, priority=reader.priority, fast=fast, flags=reader.flags)
+        return {"entries": len(entries), "replaced": replaced, "main": main, "files": len(files)}
+    if kind == "loca":
+        entries = read_loca(source_path.read_bytes())
+        replaced = _apply_texts(entries, texts)
+        _write_atomic(out_path, write_loca(entries))
+        return {"entries": len(entries), "replaced": replaced, "main": source_path.name, "files": 1}
+    entries = _read_xml(source_path)
+    replaced = _apply_texts(entries, texts)
+    _write_atomic(out_path, to_xml(entries).encode("utf-8"))
+    return {"entries": len(entries), "replaced": replaced, "main": source_path.name, "files": 1}
 
 
 def verify_build(out_path: str | Path) -> dict:
     """Cross-check a built .pak with LSLib when available."""
     from . import lslib
     if not lslib.available():
+        return {}
+    try:
+        with open(out_path, "rb") as f:
+            if f.read(4) != b"LSPK":
+                return {}
+    except OSError:
         return {}
     try:
         return {"lslib_files": len(lslib.list_package(out_path))}
