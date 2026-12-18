@@ -107,6 +107,180 @@ def engine_status() -> dict:
     return {name: (" ".join(engine_command(name) or []) or None) for name in LOCATORS}
 
 
+_CLI_LABELS = {
+    "antigravity": "Antigravity CLI",
+    "claude": "Claude Code",
+    "gemini": "Gemini CLI",
+}
+_CLI_LOGIN_HINTS = {
+    "antigravity": "Not logged in — run agy login",
+    "claude": "Not logged in — run claude login",
+    "gemini": "Not logged in — run gemini to sign in",
+}
+
+
+def _scrub_all_keys(text: str) -> str:
+    out = text or ""
+    for prov in api_engine.PROVIDERS:
+        key = api_engine.key_for(prov)
+        if key:
+            out = api_engine._scrub(out, key)
+    return out
+
+
+def probe_cli_auth(engine: str, timeout: float = 8.0) -> dict:
+    """Run a short, non-destructive auth readiness check for a CLI agent (timeout <= 10s)."""
+    eng = (engine or "").strip().lower()
+    if eng not in LOCATORS:
+        raise ValueError(f"unknown CLI engine: {engine!r}")
+    limit = max(1.0, min(float(timeout), 10.0))
+    exe = engine_command(eng)
+    if not exe:
+        return {
+            "provider": eng,
+            "kind": "cli",
+            "name": _CLI_LABELS[eng],
+            "installed": False,
+            "path": None,
+            "status": "not_configured",
+            "ok": False,
+            "message": "Not installed",
+        }
+
+    path_str = " ".join(exe)
+    flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+    started = time.monotonic()
+
+    if eng == "antigravity":
+        cmd = [*exe, "-p", "/quota", "--output-format", "json"]
+    elif eng == "claude":
+        cmd = [*exe, "auth", "status"]
+    else:
+        cmd = [*exe, "--version"]
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=limit,
+            creationflags=flags,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "provider": eng,
+            "kind": "cli",
+            "name": _CLI_LABELS[eng],
+            "installed": True,
+            "path": path_str,
+            "status": "unreachable",
+            "ok": False,
+            "message": f"Timed out after {int(limit)}s",
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+    except OSError as exc:
+        return {
+            "provider": eng,
+            "kind": "cli",
+            "name": _CLI_LABELS[eng],
+            "installed": True,
+            "path": path_str,
+            "status": "unreachable",
+            "ok": False,
+            "message": _scrub_all_keys(str(exc))[:240],
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    combined = "\n".join(part for part in (stdout, stderr) if part)
+    low = combined.lower()
+
+    if eng == "antigravity":
+        if classify_failure(combined) == "auth":
+            status, ok, msg = "auth_error", False, _CLI_LOGIN_HINTS[eng]
+        elif proc.returncode == 0:
+            status, ok, msg = "ok", True, "Logged in"
+        else:
+            detail = _scrub_all_keys(combined)[:200] or f"exited with code {proc.returncode}"
+            status, ok, msg = "unreachable", False, detail
+    elif eng == "claude":
+        logged_in: bool | None = None
+        if stdout.startswith("{"):
+            try:
+                parsed = json.loads(stdout)
+                if isinstance(parsed, dict):
+                    if "loggedIn" in parsed:
+                        logged_in = bool(parsed["loggedIn"])
+                    elif "logged_in" in parsed:
+                        logged_in = bool(parsed["logged_in"])
+                    elif "authenticated" in parsed:
+                        logged_in = bool(parsed["authenticated"])
+            except json.JSONDecodeError:
+                pass
+        if logged_in is False or "not logged in" in low or classify_failure(combined) == "auth":
+            status, ok, msg = "auth_error", False, _CLI_LOGIN_HINTS[eng]
+        elif proc.returncode == 0:
+            status, ok, msg = "ok", True, "Logged in"
+        else:
+            detail = _scrub_all_keys(combined)[:200] or f"exited with code {proc.returncode}"
+            status, ok, msg = "unreachable", False, detail
+    else:
+        # Gemini CLI: verify binary runs and either API key env or cached OAuth creds exist.
+        if proc.returncode != 0:
+            if classify_failure(combined) == "auth":
+                status, ok, msg = "auth_error", False, _CLI_LOGIN_HINTS[eng]
+            else:
+                detail = _scrub_all_keys(combined)[:200] or f"exited with code {proc.returncode}"
+                status, ok, msg = "unreachable", False, detail
+        else:
+            oauth_file = Path.home() / ".gemini" / "oauth_creds.json"
+            has_oauth = False
+            try:
+                if oauth_file.is_file() and oauth_file.stat().st_size > 2:
+                    has_oauth = True
+            except OSError:
+                pass
+            has_env = bool((os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip())
+            if has_oauth or has_env:
+                status, ok, msg = "ok", True, "Logged in"
+            else:
+                status, ok, msg = "auth_error", False, _CLI_LOGIN_HINTS[eng]
+
+    return {
+        "provider": eng,
+        "kind": "cli",
+        "name": _CLI_LABELS[eng],
+        "installed": True,
+        "path": path_str,
+        "status": status,
+        "ok": ok,
+        "message": _scrub_all_keys(msg)[:240],
+        "latency_ms": latency_ms,
+    }
+
+
+def cli_status() -> list[dict]:
+    """Installed status and executable paths for CLI agents without spawning subprocesses."""
+    out: list[dict] = []
+    for name in ("antigravity", "claude", "gemini"):
+        exe = engine_command(name)
+        path_str = " ".join(exe) if exe else None
+        out.append({
+            "id": name,
+            "name": _CLI_LABELS[name],
+            "installed": bool(path_str),
+            "path": path_str,
+            "status": "installed" if path_str else "not_installed",
+            "message": "" if path_str else "Not installed",
+        })
+    return out
+
+
 _MODELS_LOCK = threading.Lock()
 _MODELS_CACHE: tuple[float, list[dict]] | None = None
 _MODELS_TTL = 300.0
@@ -289,8 +463,11 @@ class Reply:
     tokens_in: int = 0
     cached_tokens: int = 0
     tokens_out: int = 0
+    cached_in: int = 0
+    cost_usd: float | None = None
+    cost_unknown: bool = False
     seconds: float = 0.0
-    failure: str = ""        # "", quota, rate, auth, error, stopped
+    failure: str = ""        # "", quota, rate, auth, blocked, budget, error, stopped
     message: str = ""
     wait: float | None = None
     tools_used: list = field(default_factory=list)
@@ -424,6 +601,71 @@ def _extract_usage(ev: dict) -> tuple[int, int]:
         if total_in or total_out:
             return total_in, total_out
     return _extract_token_counts(stats)
+
+
+def _seconds_until_midnight(now: datetime | None = None) -> float:
+    now = now or datetime.now()
+    next_day = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(1.0, (next_day - now).total_seconds())
+
+
+def api_spend(conn) -> dict:
+    """Daily and cumulative project spend recorded for ``engine = 'api'``."""
+    today = conn.execute(
+        "SELECT COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), COALESCE(SUM(cost_usd), 0.0) "
+        "FROM usage WHERE engine='api' AND day=date('now','localtime')"
+    ).fetchone()
+    proj = conn.execute(
+        "SELECT COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), COALESCE(SUM(cost_usd), 0.0) "
+        "FROM usage WHERE engine='api'"
+    ).fetchone()
+    return {
+        "today_tokens": int(today[0] or 0),
+        "today_cost": float(today[1] or 0.0),
+        "project_tokens": int(proj[0] or 0),
+        "project_cost": float(proj[1] or 0.0),
+    }
+
+
+def budget_status(conn, settings: dict) -> dict:
+    """Evaluate API-only daily/project token and USD caps against recorded usage."""
+    lim_day = max(0, int(settings.get("budget_tokens_day") or 0))
+    lim_proj_tok = max(0, int(settings.get("budget_tokens_project") or 0))
+    lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
+    spend = api_spend(conn)
+
+    reasons: list[str] = []
+    project_hit = False
+    day_hit = False
+    if lim_proj_cost > 0 and spend["project_cost"] >= lim_proj_cost:
+        project_hit = True
+        reasons.append(
+            f"Project API cost budget reached (${spend['project_cost']:.4f} / ${lim_proj_cost:.2f})"
+        )
+    if lim_proj_tok > 0 and spend["project_tokens"] >= lim_proj_tok:
+        project_hit = True
+        reasons.append(
+            f"Project API token budget reached ({spend['project_tokens']:,} / {lim_proj_tok:,} tokens)"
+        )
+    if lim_day > 0 and spend["today_tokens"] >= lim_day:
+        day_hit = True
+        reasons.append(
+            f"Daily API token budget reached ({spend['today_tokens']:,} / {lim_day:,} tokens)"
+        )
+
+    scope = "project" if project_hit else ("day" if day_hit else None)
+    return {
+        "blocked": bool(reasons),
+        "scope": scope,
+        "reason": reasons[0] if reasons else "",
+        "reasons": reasons,
+        "limits": {
+            "tokens_day": lim_day,
+            "tokens_project": lim_proj_tok,
+            "cost_project": lim_proj_cost,
+        },
+        "spend": spend,
+    }
 
 
 def build_command(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts,
@@ -581,9 +823,13 @@ class Runner:
         self.slug = self.folder.name
         self.exe_override = exe_override or {}
         self.lock = threading.RLock()
+        self.claim_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.draining = threading.Event()   # graceful stop: finish running batches, take no new ones
         self.ready = threading.Event()      # the project's guides are in place: lanes may take batches
+        self.wake_event = threading.Event()
+        self._wake_cond = threading.Condition()
+        self._wake_seq = 0
         self._settings_cache: tuple[float, dict] | None = None
         self._model_warnings: set[tuple] = set()
         self.started = 0                    # batches taken this session (for "stop after N batches")
@@ -593,7 +839,10 @@ class Runner:
         self.held: set[str] = set()
         self.log_lines: deque = deque(maxlen=1500)
         self.seq = 0
-        self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "cached_in": 0, "tokens_out": 0, "calls": 0, "quota_hits": 0}
+        self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "tokens_out": 0,
+                        "cached_in": 0, "cost_usd": 0.0, "calls": 0, "quota_hits": 0}
+        self._budget_paused: set[str] = set()
+        self._budget_logged: str | None = None
         self.consecutive_errors = 0
         state = self._load()
         self.enabled = bool(state.get("enabled"))
@@ -615,38 +864,23 @@ class Runner:
 
     # ---- persistence ------------------------------------------------------------------------
     def _conn(self):
-        conn = db.connect(self.folder / "localie.db")
-        try:
-            db.init(conn)
-        except Exception:
-            conn.close()
-            raise
-        return conn
+        return db.pooled(self.folder / "localie.db")
 
     def _load(self) -> dict:
-        conn = self._conn()
-        try:
+        with self._conn() as conn:
             return db.get_meta(conn, "runner", {}) or {}
-        finally:
-            conn.close()
 
     def _save(self) -> None:
         with self.lock:
             state = {"enabled": self.enabled, "config": self.config, "pauses": self.pauses,
                      "batch_sizes": self.batch_sizes, "status": self.status,
                      "message": self.message, "updated_at": db.now()}
-        conn = self._conn()
-        try:
+        with self._conn() as conn:
             db.set_meta(conn, "runner", state)
-        finally:
-            conn.close()
 
     def _usage(self, engine: str, model: str, **counts) -> None:
-        conn = self._conn()
-        try:
+        with self._conn() as conn:
             db.add_usage(conn, engine, model, **counts)
-        finally:
-            conn.close()
 
     def log(self, text: str, level: str = "info") -> None:
         with self.lock:
@@ -684,10 +918,20 @@ class Runner:
     def start(self, config: dict | None = None, resumed: bool = False) -> dict:
         with self.lock:
             if self.running():
+                updated = False
                 if config:
                     self.config.update({k: v for k, v in config.items() if k in DEFAULT_CONFIG})
                     self._model_warnings.clear()
-                    self._save()
+                    updated = True
+                if not updated:
+                    return self.info()
+            else:
+                updated = None
+        if updated:
+            self._save()
+            return self.info()
+        with self.lock:
+            if self.running():
                 return self.info()
             if config:
                 self.config = {**DEFAULT_CONFIG, **{k: v for k, v in config.items() if k in DEFAULT_CONFIG}}
@@ -712,7 +956,13 @@ class Runner:
             self.stop_event = threading.Event()
             self.draining = threading.Event()
             self.ready = threading.Event()      # set by lane 0 once the project's guides are in place
-            self.session = {k: 0 for k in self.session}
+            self.wake_event = threading.Event()
+            self._wake_cond = threading.Condition()
+            self._wake_seq = 0
+            self._settings_cache = None         # settings saved just before Start apply at once
+            self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "tokens_out": 0,
+                            "cached_in": 0, "cost_usd": 0.0, "calls": 0, "quota_hits": 0}
+            self._budget_logged = None
             self.started = 0
             self.consecutive_errors = 0
             self.held = set()
@@ -741,6 +991,7 @@ class Runner:
                     self.status, self.message = "stopping", reason or "Finishing the current batches, then stopping."
                 else:
                     self.status, self.message = "stopped", reason or "Stopped."
+            self._wake()
             self._save()
             self.log(self.message, "warn")
             return self.info()
@@ -751,10 +1002,27 @@ class Runner:
             self.draining.set()
             self.stop_event.set()
             procs = list(self.procs.values())
+        self._wake()
         for p in procs:
             _kill(p)
         self._save()
         self.log(self.message + " Requests in flight were cut off; finished lines are kept.", "warn")
+        return self.info()
+
+    def _wake(self) -> None:
+        with self._wake_cond:
+            self._wake_seq += 1
+            self.wake_event.set()
+            self._wake_cond.notify_all()
+
+    def resume_now(self) -> dict:
+        """Forget quota pauses and wake sleeping lanes immediately."""
+        with self.lock:
+            self.pauses.clear()
+            self.recovering.clear()
+        self._wake()
+        self._save()
+        self.log("Pauses cleared by you; trying again now.", "warn")
         return self.info()
 
     def _no_new_work(self) -> str | None:
@@ -767,9 +1035,24 @@ class Runner:
         return None
 
     def _sleep(self, seconds: float) -> None:
-        end = time.time() + seconds
-        while time.time() < end and not (self.stop_event.is_set() or self.draining.is_set()):
-            self.stop_event.wait(min(1.0, end - time.time()))
+        end = time.monotonic() + seconds
+        with self._wake_cond:
+            if self.wake_event.is_set():
+                self.wake_event.clear()
+                return
+            seq = self._wake_seq
+        while not (self.stop_event.is_set() or self.draining.is_set()):
+            rem = end - time.monotonic()
+            if rem <= 0:
+                break
+            with self._wake_cond:
+                if self._wake_seq != seq or self.wake_event.is_set():
+                    self.wake_event.clear()
+                    break
+                self._wake_cond.wait(min(0.25, rem))
+                if self._wake_seq != seq or self.wake_event.is_set():
+                    self.wake_event.clear()
+                    break
 
     def _wrap_up(self) -> None:
         """Called by the last lane to leave: set the final status if nothing else did."""
@@ -793,6 +1076,7 @@ class Runner:
             self.status = status
             self.message = message
             self.stop_event.set()
+        self._wake()
         self._save()
         self.log(message, level)
 
@@ -889,12 +1173,68 @@ class Runner:
             out.append(m)
         return out
 
+    def _all_api_models(self, settings: dict | None = None) -> list[str]:
+        seen: list[str] = []
+        for p in PHASES:
+            for m in self._models(p, settings):
+                if api_engine.is_api(m) and m not in seen:
+                    seen.append(m)
+        return seen
+
+    def _check_budget(self, settings: dict | None = None) -> dict:
+        """Check API-only budget caps and pause/unpause configured ``api:`` models accordingly."""
+        s = self._settings() if settings is None else settings
+        with self._conn() as conn:
+            status = budget_status(conn, s)
+        api_models = self._all_api_models(s)
+        save_needed = False
+        log_msg = ""
+        with self.lock:
+            if status["blocked"]:
+                if status["scope"] == "day":
+                    until_ts = time.time() + _seconds_until_midnight()
+                    for m in api_models:
+                        if self.pauses.get(m, 0) < until_ts - 60:
+                            save_needed = True
+                        self.pauses[m] = max(self.pauses.get(m, 0), until_ts)
+                        self.recovering[m] = None
+                        self._budget_paused.add(m)
+                else:
+                    for m in api_models:
+                        self._budget_paused.add(m)
+                if self._budget_logged != status["reason"]:
+                    self._budget_logged = status["reason"]
+                    suffix = ("API models paused until local midnight."
+                              if status["scope"] == "day"
+                              else "API models paused until you raise the cap in Settings.")
+                    log_msg = f"{status['reason']} — {suffix}"
+            else:
+                if self._budget_paused:
+                    for m in self._budget_paused:
+                        if m in self.pauses:
+                            self.pauses.pop(m, None)
+                            save_needed = True
+                        self.recovering.pop(m, None)
+                    self._budget_paused.clear()
+                self._budget_logged = None
+        if save_needed:
+            self._save()
+        if log_msg:
+            self.log(log_msg, "warn")
+        return status
+
+    def refresh_budget(self) -> dict:
+        """Reload settings from disk and re-evaluate budget caps immediately."""
+        self._settings_cache = None
+        return self._check_budget()
+
     def _pick(self, phase: str, lane: int | None = None, settings: dict | None = None) -> tuple[str | None, float]:
         """The first usable model for ``phase``. With ``lane`` (about to start a batch): after a pause,
         only one lane may test a model until that test succeeds, and the provider's quota is checked first."""
         s = self._settings() if settings is None else settings
         if lane is not None:
             self._check_quota(phase, settings=s)
+        budget = self._check_budget(s)
         now = time.time()
         with self.lock:
             models = self._models(phase, s)
@@ -902,6 +1242,10 @@ class Runner:
                 return None, 0.0
             waits = []
             for m in models:
+                if api_engine.is_api(m) and budget["blocked"]:
+                    if budget["scope"] == "day":
+                        waits.append(_seconds_until_midnight())
+                    continue
                 key = m or "default"
                 until = self.pauses.get(key, 0)
                 if until > now:
@@ -915,7 +1259,11 @@ class Runner:
                     if lane is not None:
                         self.recovering[key] = lane
                 return m, 0.0
-        return None, min(waits) if waits else 60.0
+        if waits:
+            return None, min(waits)
+        if budget["blocked"] and budget["scope"] == "project":
+            return None, 0.0
+        return None, 60.0
 
     def _pause(self, model: str, seconds: float, why: str, group: list[str] | None = None) -> None:
         """Pause ``model`` (and the other models of its quota ``group``). Several lanes reporting the
@@ -957,6 +1305,8 @@ class Runner:
     def _quota_group(self, model: str, configured: set[str] | None = None,
                      settings: dict | None = None) -> tuple[dict | None, list[str]]:
         """The provider's quota group for ``model`` and the configured models that share it."""
+        if api_engine.is_api(model):
+            return None, [model]
         q = self.quota_status()
         if not q:
             return None, [model]
@@ -965,6 +1315,7 @@ class Runner:
             return None, [model]
         if configured is None:
             configured = self._configured_models(settings)
+        configured = {m for m in configured if not api_engine.is_api(m)}
         return group, sorted(m for m in configured if group_of(m, q["groups"]) is group) or [model]
 
     def _check_quota(self, phase: str, settings: dict | None = None) -> None:
@@ -972,6 +1323,8 @@ class Runner:
         s = self._settings() if settings is None else settings
         configured: set[str] | None = None
         for m in self._models(phase, s):
+            if api_engine.is_api(m):
+                continue
             if self.pauses.get(m or "default", 0) > time.time():
                 continue
             if configured is None:
@@ -1040,55 +1393,92 @@ class Runner:
         s = self._settings() if settings is None else settings
         share = int(s.get("review_share", 20) or 0)
         floor = risk.review_floor(project.conn, share)
-        if floor > 100 and not self.review_done_said:
-            self.review_done_said = True
-            self.log(f"Review: nothing more to do — the riskiest {share}% of the translations have been looked at, "
-                     "or no other translation shows a warning sign. Raise “Share to review” in Settings "
-                     "(100 reviews everything).")
+        if floor > 100:
+            with self.lock:
+                should_log = not self.review_done_said
+                self.review_done_said = True
+            if should_log:
+                self.log(f"Review: nothing more to do — the riskiest {share}% of the translations have been looked at, "
+                         "or no other translation shows a warning sign. Raise “Share to review” in Settings "
+                         "(100 reviews everything).")
         return floor
 
     # ---- work selection ---------------------------------------------------------------------------
     def _next(self, project: Project, lane: int, settings: dict | None = None) -> tuple:
-        """(task_row, phase, wait) — unfinished batches of this runner first, then new work by phase.
+        """(task_row, phase, wait, model) — unfinished batches of this runner first, then new work by phase.
         ``wait`` > 0 means there may be work but its models are paused."""
         wait = 0.0
-        if self._no_new_work():
-            return None, None, 0.0, None
+        with self.lock:
+            if self._no_new_work():
+                return None, None, 0.0, None
         s = self._settings() if settings is None else settings
-        for t in tasks.open_runner_tasks(project):
-            with self.lock:
-                if t["id"] in self.held:
-                    continue
-            model, w = self._pick(t["kind"], lane, settings=s)
-            if model is None:
-                wait = max(wait, w)
-                continue
-            with self.lock:
-                if t["id"] in self.held or self._no_new_work():
-                    self._release_probe(model, lane)
-                    continue
-                self.held.add(t["id"])
-                self.started += 1
-            return t, t["kind"], 0.0, model
-        for phase in self.config["phases"]:
-            model, w = self._pick(phase, lane, settings=s)
-            if model is None:
-                wait = max(wait, w)
-                continue
-            size = self._batch_size(model, settings=s) if phase == "translate" else (int(self.config.get("batch_units") or 0) or None)
+        pending_workspace: tuple[str, str, list, set[str], str | None] | None = None
+        with self.claim_lock:
             with self.lock:
                 if self._no_new_work():
-                    self._release_probe(model, lane)
                     return None, None, 0.0, None
-                info = tasks.claim(project, kind=phase, unit_kind=(self.config.get("unit_kind") or None) if phase == "translate" else None,
-                                   agent=f"runner:{self.config['engine']}/{model or 'default'}", max_units=size, commands=False,
-                                   max_attempts=MAX_ATTEMPTS, min_risk=self._review_floor(project, settings=s) if phase == "review" else 0)
-                if info:
-                    self.held.add(info["id"])
+            for t in tasks.open_runner_tasks(project):
+                with self.lock:
+                    if t["id"] in self.held:
+                        continue
+                model, w = self._pick(t["kind"], lane, settings=s)
+                if model is None:
+                    wait = max(wait, w)
+                    continue
+                with self.lock:
+                    if t["id"] in self.held or self._no_new_work():
+                        self._release_probe(model, lane)
+                        continue
+                    self.held.add(t["id"])
                     self.started += 1
-            if info:
-                return project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone(), phase, 0.0, model
-            self._release_probe(model, lane)
+                return t, t["kind"], 0.0, model
+            for phase in self.config["phases"]:
+                model, w = self._pick(phase, lane, settings=s)
+                if model is None:
+                    wait = max(wait, w)
+                    continue
+                size = self._batch_size(model, settings=s) if phase == "translate" else (int(self.config.get("batch_units") or 0) or None)
+                with self.lock:
+                    if self._no_new_work():
+                        self._release_probe(model, lane)
+                        return None, None, 0.0, None
+                agent_name = f"runner:{self.config['engine']}/{model or 'default'}"
+                if phase == "glossary":
+                    info = tasks.claim_glossary(project, agent=agent_name, max_units=size, commands=False)
+                    if info:
+                        with self.lock:
+                            self.held.add(info["id"])
+                            self.started += 1
+                        return project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone(), phase, 0.0, model
+                else:
+                    min_risk = self._review_floor(project, settings=s) if phase == "review" else 0
+                    claimed = tasks._claim_db(
+                        project,
+                        kind=phase,
+                        unit_kind=(self.config.get("unit_kind") or None) if phase == "translate" else None,
+                        agent=agent_name,
+                        max_units=size,
+                        max_attempts=MAX_ATTEMPTS,
+                        min_risk=min_risk,
+                    )
+                    if claimed:
+                        task_id, picked, hashes = claimed
+                        with self.lock:
+                            self.held.add(task_id)
+                            self.started += 1
+                        pending_workspace = (task_id, phase, picked, hashes, model)
+                        break
+                self._release_probe(model, lane)
+        if pending_workspace is not None:
+            task_id, phase, picked, hashes, model = pending_workspace
+            try:
+                tasks._finalize_claim(project, task_id, phase, picked, hashes, commands=False)
+            except Exception:
+                with self.lock:
+                    self.held.discard(task_id)
+                self._release_probe(model, lane)
+                raise
+            return project.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone(), phase, 0.0, model
         return None, None, wait, None
 
     def _release_probe(self, model: str | None, lane: int) -> None:
@@ -1118,8 +1508,12 @@ class Runner:
                     break
                 phase_models = [self._pick(p, settings=settings) for p in self.config["phases"]]
                 if all(m is None for m, _ in phase_models):
-                    waits = [w for _, w in phase_models if w > 0]
-                    wait = min(waits) if waits else 60.0
+                    wait = min(w for _, w in phase_models)
+                    if wait <= 0:
+                        budget = self._check_budget(settings)
+                        msg = budget["reason"] or "API budget reached and no usable models remain."
+                        self._finish("stopped", msg, "warn")
+                        break
                     with self.lock:
                         self.status = "waiting"
                         self.message = f"All models are paused (see the log). Resuming at {datetime.now() + timedelta(seconds=wait):%H:%M}."
@@ -1134,7 +1528,8 @@ class Runner:
                         self.lanes[lane].update(state="waiting", task=None)
                         self._sleep(min(wait + 1, 60))
                         continue
-                    busy = any(l.get("task") for i, l in self.lanes.items() if i != lane)
+                    with self.lock:
+                        busy = bool(self.held) or any(l.get("task") for i, l in self.lanes.items() if i != lane)
                     if not busy:
                         self._finish("done", "Nothing left to do for the selected work. Runner stopped.")
                         break
@@ -1284,24 +1679,34 @@ class Runner:
                 msg = f"Blocked API model {model} because 'CLI only' is enabled."
                 self.log(f"Lane {lane + 1}: {msg}", "warn")
                 return Reply(failure="error", message=msg)
+            budget = self._check_budget()
+            if budget["blocked"]:
+                return Reply(failure="budget", message=budget["reason"])
             r = api_engine.call(model, prompt, self.stop_event)
-            reply = Reply(text=r.text, tokens_in=r.tokens_in, cached_tokens=r.cached_tokens,
-                          tokens_out=r.tokens_out, seconds=r.seconds,
+            cached = r.cached_in or r.cached_tokens
+            reply = Reply(text=r.text, tokens_in=r.tokens_in, tokens_out=r.tokens_out,
+                          cached_tokens=cached, cached_in=cached,
+                          cost_usd=r.cost_usd, cost_unknown=r.cost_unknown, seconds=r.seconds,
                           failure=r.failure, message=r.message, wait=r.wait)
             engine = "api"
         else:
             reply = call_model(engine, exe, model, prompt, folder, self.stop_event,
                                on_proc=lambda p: self.procs.__setitem__(lane, p))
             self.procs.pop(lane, None)
+        cost = float(reply.cost_usd or 0.0)
+        cached_val = reply.cached_in or reply.cached_tokens
         with self.lock:
             self.session["calls"] += 1
             self.session["tokens_in"] += reply.tokens_in
-            self.session["cached_in"] += reply.cached_tokens
+            self.session["cached_in"] += cached_val
             self.session["tokens_out"] += reply.tokens_out
-        self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, cached_in=reply.cached_tokens,
-                    tokens_out=reply.tokens_out, seconds=reply.seconds,
+            self.session["cost_usd"] += cost
+        self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
+                    cached_in=cached_val, cost_usd=cost, seconds=reply.seconds,
                     failures=int(bool(reply.failure) and reply.failure not in ("stopped", "blocked")),
                     quota_hits=int(reply.failure == "quota"))
+        if engine == "api":
+            self._check_budget()
         if reply.tools_used:
             self.log(f"Lane {lane + 1}: the model used tools ({', '.join(map(str, reply.tools_used[:5]))}) — answers are "
                      f"still read from its reply.", "warn")
@@ -1512,6 +1917,7 @@ class Runner:
             self.log(f"Lane {lane + 1}: the safety filter refused {len(items)} lines; retrying once.", "warn")
             return [{**ch, "tries": 1}]
         base_ctx = ch.get("ctx") if ch.get("ctx") is not None else ctx
+        budget = self._check_budget()
         if len(items) > 1 and not ch.get("isolated"):
             plain = {n: re.sub(r"<[^>]+>", " ", sources.get(n, "")) for n in items}
             risky = [n for n in items if SENSITIVE.search(plain[n])]
@@ -1536,15 +1942,16 @@ class Runner:
                     if "ctx" in ch:
                         nxt["ctx"] = ch["ctx"]
                     return [nxt]
-            for alt in models:
-                if (api_engine.is_api(alt) and alt != ch["model"] and api_engine.available(alt)
-                        and self._available(alt) and alt not in ch.get("tried", ())):
-                    self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
-                    nxt = {"items": items, "model": alt, "tries": 1, "isolated": True,
-                           "tried": (*ch.get("tried", ()), ch["model"], alt)}
-                    if "ctx" in ch:
-                        nxt["ctx"] = ch["ctx"]
-                    return [nxt]
+            if not budget["blocked"]:
+                for alt in models:
+                    if (api_engine.is_api(alt) and alt != ch["model"] and api_engine.available(alt)
+                            and self._available(alt) and alt not in ch.get("tried", ())):
+                        self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
+                        nxt = {"items": items, "model": alt, "tries": 1, "isolated": True,
+                               "tried": (*ch.get("tried", ()), ch["model"], alt)}
+                        if "ctx" in ch:
+                            nxt["ctx"] = ch["ctx"]
+                        return [nxt]
         if len(items) > 1:
             mid = len(items) // 2
             self.log(f"Lane {lane + 1}: splitting {len(items)} refused lines to find the one the filter objects to.", "warn")
@@ -1564,7 +1971,7 @@ class Runner:
 
     def _failure(self, reply: Reply, model: str, lane: int, task_id: str) -> None:
         kind = reply.failure
-        if kind == "stopped":
+        if kind in ("stopped", "budget"):
             return
         key = model or "default"
         if kind == "auth" and api_engine.is_api(model):
@@ -1583,7 +1990,7 @@ class Runner:
                 streak = self.quota_streak.get(key, 0) + 1
                 self.quota_streak[key] = streak
             members = [model]
-            if self.config.get("engine") == "antigravity":  # ask when it refills, for the whole quota group
+            if self.config.get("engine") == "antigravity" and not api_engine.is_api(model):  # ask when it refills, for the whole quota group
                 self.quota_status(force=True)
                 group, members = self._quota_group(model)
                 until = (exhausted_until(group) or exhausted_until(group, 0.10)) if group else None
@@ -1709,19 +2116,55 @@ def stop_all() -> None:
     """Shutdown: stop the processes but leave 'enabled' set so the runner resumes next time."""
     for r in list(_RUNNERS.values()):
         r.stop_event.set()
+        r._wake()
         for p in list(r.procs.values()):
             _kill(p)
 
 
 def usage_summary(project: Project) -> dict:
     conn = project.conn
-    today = [dict(r) for r in conn.execute("SELECT * FROM usage WHERE day=date('now','localtime') ORDER BY tokens_in DESC")]
-    week = conn.execute("SELECT sum(calls), sum(tokens_in), sum(cached_in), sum(tokens_out), sum(saved), sum(seconds), sum(quota_hits) "
-                        "FROM usage WHERE day >= date('now','localtime','-6 days')").fetchone()
-    calls, tin, cin, tout, saved, secs, qh = (week[i] or 0 for i in range(7))
-    per_line_in = tin / saved if saved else None
+    today = []
+    for row in conn.execute("SELECT * FROM usage WHERE day=date('now','localtime') ORDER BY tokens_in DESC"):
+        r = dict(row)
+        cost_unknown = False
+        if r.get("engine") == "api" and api_engine.is_api(r.get("model")):
+            try:
+                provider, model_name = api_engine.parse(r["model"])
+                cost_unknown = api_engine.price_for(provider, model_name) is None
+            except ValueError:
+                cost_unknown = True
+        r["cost_unknown"] = cost_unknown
+        today.append(r)
+    week = conn.execute(
+        "SELECT sum(calls), sum(tokens_in), sum(tokens_out), sum(cached_in), sum(cost_usd), "
+        "sum(saved), sum(seconds), sum(quota_hits) "
+        "FROM usage WHERE day >= date('now','localtime','-6 days')"
+    ).fetchone()
+    calls, tin, tout, cached, cost_w, saved, secs, qh = (week[i] or 0 for i in range(8))
+    per_line_in = (tin + cached) / saved if saved else None
     per_line_out = tout / saved if saved else None
     rate = saved / secs * 3600 if secs else None   # strings per hour of model time (one lane)
-    return {"today": today, "week": {"calls": calls, "tokens_in": tin, "cached_in": cin, "tokens_out": tout, "saved": saved,
-                                     "seconds": secs, "quota_hits": qh},
-            "per_line_in": per_line_in, "per_line_out": per_line_out, "lines_per_hour": rate}
+    budget = budget_status(conn, getattr(project, "settings", {}))
+    today_cost = sum(float(r.get("cost_usd") or 0.0) for r in today)
+    cost_per_1000 = (float(cost_w) / saved * 1000.0) if saved and cost_w else None
+    return {
+        "today": today,
+        "today_cost": today_cost,
+        "week": {
+            "calls": calls,
+            "tokens_in": tin,
+            "tokens_out": tout,
+            "cached_in": cached,
+            "cost_usd": float(cost_w),
+            "saved": saved,
+            "seconds": secs,
+            "quota_hits": qh,
+        },
+        "api": budget["spend"],
+        "budget": budget,
+        "cost_per_1000": cost_per_1000,
+        "prices_updated": api_engine.price_updated(),
+        "per_line_in": per_line_in,
+        "per_line_out": per_line_out,
+        "lines_per_hour": rate,
+    }

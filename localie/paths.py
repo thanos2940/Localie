@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,7 +27,35 @@ def load_config() -> dict:
 
 def save_config(**changes) -> dict:
     cfg = {**load_config(), **changes}
-    CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    payload = json.dumps(cfg, indent=2)
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(CONFIG_FILE.parent), prefix=".localie.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, CONFIG_FILE)
+        if os.name != "nt":
+            try:
+                os.chmod(CONFIG_FILE, 0o600)
+            except OSError:
+                pass
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return cfg
 
 

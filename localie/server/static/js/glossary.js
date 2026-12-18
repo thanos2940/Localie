@@ -1,11 +1,11 @@
 import {
-  api, fail, field, fmt, h, head, main, modal, pill, rich, runJob, select, sleep, state, toast,
+  api, apiDownload, apiUpload, confirmDialog, fail, field, fmt, h, head, main, modal, pill, rich, runJob, select, sleep, state, toast,
 } from './core.js';
 
 export async function glossaryPage(params = {}) {
-  const g = { status: params.status ?? 'proposed', q: '', type: '', sort: 'freq', offset: 0, limit: 100 };
+  const g = { status: params.status ?? 'proposed', q: '', type: '', sort: 'freq', limit: 100 };
   const tabs = h('div', { class: 'tabs' });
-  const q = h('input', { placeholder: 'Search terms or translations…', style: { flex: 1, minWidth: '200px' } });
+  const q = h('input', { placeholder: 'Search terms or translations…', style: { flex: '1 1 240px', minWidth: '0' } });
   const typeSel = h('select');
   const sortSel = select([['freq', 'Most used first'], ['term', 'A → Z'], ['updated', 'Recently changed']], 'freq');
   const tbody = h('tbody');
@@ -57,28 +57,60 @@ export async function glossaryPage(params = {}) {
       if (btn) btn.disabled = false;
     }
   }
+  let total = null, nav = { cursor: '', direction: 'next', page: 1 };
+  let nextCursor = null, prevCursor = null;
 
-  async function load() {
-    const qs = new URLSearchParams({ status: g.status, q: q.value, type: typeSel.value, sort: sortSel.value, offset: g.offset, limit: g.limit });
+  const resetNav = () => { nav = { cursor: '', direction: 'next', page: 1 }; total = null; };
+
+  async function load(fetchTotal = true) {
+    const needTotal = fetchTotal || total === null;
+    const qs = new URLSearchParams({
+      status: g.status, q: q.value, type: typeSel.value, sort: sortSel.value, limit: g.limit,
+      include_total: needTotal ? '1' : '0',
+    });
+    if (nav.cursor) {
+      qs.set('cursor', nav.cursor);
+      qs.set('direction', nav.direction);
+    }
     const r = await api(`/p/${state.slug}/glossary?${qs}`);
+    if (!r.rows.length && nav.cursor) {
+      resetNav();
+      return load(true);
+    }
     meta = r;
     rowsCache = r.rows;
     if (r.propagation_job) watchPropagation(r.propagation_job);
+    if (r.total !== null && r.total !== undefined) total = r.total;
+    nextCursor = r.next_cursor || null;
+    prevCursor = r.prev_cursor || null;
+    if (!prevCursor) nav.page = 1;
     if (!typeSel.options.length) {
       typeSel.replaceChildren(...[['', 'Any type'], ...r.types.map((t) => [t, t])].map(([v, l]) => h('option', { value: v }, l)));
     }
     const tabDefs = [['candidate', 'Candidates'], ['proposed', 'Proposed'], ['approved', 'Approved'], ['rejected', 'Rejected'], ['', 'All']];
     tabs.replaceChildren(...tabDefs.map(([s, l]) => h('button', {
       class: g.status === s ? 'active' : '',
-      onclick: () => { g.status = s; g.offset = 0; selected.clear(); load().catch(fail); },
+      onclick: () => { g.status = s; resetNav(); selected.clear(); load(true).catch(fail); },
     }, `${l}${s ? ` (${fmt(r.counts[s] || 0)})` : ''}`)));
-    info.textContent = `${fmt(r.total)} terms`;
+    info.textContent = `${fmt(total ?? r.rows.length)} terms`;
     tbody.replaceChildren(...r.rows.map(row));
-    const page = Math.floor(g.offset / g.limit) + 1;
+    const pages = Math.max(1, Math.ceil((total ?? r.rows.length) / g.limit));
     pager.replaceChildren(
-      h('span', { class: 'muted small' }, `Page ${page} of ${Math.max(1, Math.ceil(r.total / g.limit))}`),
-      h('button', { disabled: g.offset === 0, onclick: () => { g.offset -= g.limit; load().catch(fail); } }, '‹ Prev'),
-      h('button', { disabled: g.offset + g.limit >= r.total, onclick: () => { g.offset += g.limit; load().catch(fail); } }, 'Next ›'));
+      h('span', { class: 'muted small' }, `Page ${nav.page} of ${fmt(pages)}`),
+      h('button', {
+        disabled: !prevCursor,
+        onclick: () => {
+          nav = { cursor: prevCursor, direction: 'prev', page: Math.max(1, nav.page - 1) };
+          load(false).catch(fail);
+        },
+      }, '‹ Prev'),
+      h('button', {
+        disabled: !nextCursor,
+        onclick: () => {
+          nav = { cursor: nextCursor, direction: 'next', page: nav.page + 1 };
+          load(false).catch(fail);
+        },
+      }, 'Next ›'));
   }
 
   async function patch(id, body) {
@@ -139,27 +171,34 @@ export async function glossaryPage(params = {}) {
     const ok = r.counts.used;
     const missCount = r.counts.missing;
     const ctx = r.counts.context;
+    let closeUsage = () => {};
     const requeue = missCount
       ? h('button', {
           class: 'small',
           title: 'Clears those translations and puts the strings back in the translation queue (the old text stays in their history). Your own edits and approved strings are not touched.',
           onclick: async (e) => {
-            if (!confirm(`Translate again the ${missCount} strings whose translation does not use “${t.translation}”?`)) return;
-            e.target.disabled = true;
+            const btn = e.currentTarget;
+            if (!(await confirmDialog({
+              title: 'Translate strings again?',
+              message: `Translate again the ${missCount} strings whose translation does not use “${t.translation}”?`,
+              confirmLabel: `Translate ${missCount} again`,
+              danger: true,
+            }))) return;
+            btn.disabled = true;
             try {
               const res = await api(`/p/${state.slug}/glossary/${t.id}/requeue`, { method: 'POST' });
               toast(`${fmt(res.count)} strings are back in the translation queue.`, 'ok');
-              document.querySelector('.modal-back')?.remove();
+              closeUsage();
               load().catch(fail);
             } catch (err) {
               fail(err);
-              e.target.disabled = false;
+              btn.disabled = false;
             }
           },
         }, `Translate those ${missCount} again`)
       : null;
 
-    modal(`“${t.term}” → ${t.translation || '—'}`, h('div', {},
+    closeUsage = modal(`“${t.term}” → ${t.translation || '—'}`, h('div', {},
       h('p', { class: 'muted' },
         `${fmt(r.total)} strings contain this term · ${ok} translations use it · ${missCount} don't`
         + (ctx ? ` · ${ctx} by context (the word may mean something else there)` : '')
@@ -177,7 +216,7 @@ export async function glossaryPage(params = {}) {
         h('td', {}, h('div', {}, rich(x.source)), x.target ? h('div', { class: 'muted' }, rich(x.target)) : null),
         h('td', {}, h('a', {
           href: `#/p/${state.slug}/strings?field=uid&q=${x.uid}&id=${x.id}`,
-          onclick: () => document.querySelector('.modal-back')?.remove(),
+          onclick: () => closeUsage(),
         }, 'Edit'))))))));
   }
 
@@ -196,7 +235,8 @@ export async function glossaryPage(params = {}) {
       const res = await runJob(r.job, status);
       toast(`${fmt(res.added)} new candidates (${fmt(res.candidates)} found).`, 'ok');
       g.status = 'candidate';
-      load();
+      resetNav();
+      load(true);
     } catch (err) { fail(err); } finally {
       e.target.disabled = false;
       status.textContent = '';
@@ -233,16 +273,82 @@ export async function glossaryPage(params = {}) {
       }, 'Add (approved)'))));
   }
 
-  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { g.offset = 0; load().catch(fail); } });
-  [typeSel, sortSel].forEach((el) => el.addEventListener('change', () => { g.offset = 0; load().catch(fail); }));
+  function exportGlossaryModal() {
+    const fmtSel = select([['csv', 'CSV (.csv)'], ['tsv', 'TSV (.tsv)'], ['tbx', 'TBX (.tbx)']], 'csv');
+    const stSel = select([
+      ['', 'All terms'],
+      ['approved', 'Approved only'],
+      ['proposed', 'Proposed only'],
+      ['candidate', 'Candidates only'],
+      ['rejected', 'Rejected only'],
+    ], g.status || '');
+    const close = modal('Export glossary', h('div', { class: 'stack' },
+      h('div', { class: 'grid g2' }, field('Format', fmtSel), field('Terms to include', stSel)),
+      h('div', { class: 'row' }, h('button', {
+        class: 'primary',
+        onclick: async (e) => {
+          const btn = e.target;
+          btn.disabled = true;
+          try {
+            const qs = new URLSearchParams({ format: fmtSel.value, status: stSel.value });
+            const name = await apiDownload(`/p/${state.slug}/glossary/export?${qs}`, `${state.slug}-glossary.${fmtSel.value}`);
+            close();
+            toast(`Downloaded ${name}.`, 'ok');
+          } catch (err) {
+            fail(err);
+            btn.disabled = false;
+          }
+        },
+      }, 'Download'))), [], { narrow: true });
+  }
+
+  function importGlossaryModal() {
+    const fileInput = h('input', { type: 'file', accept: '.csv,.tsv,.tbx,.xml' });
+    const statusSel = select([['proposed', 'Proposed (review before approving)'], ['approved', 'Approved']], 'proposed');
+    const close = modal('Import glossary', h('div', { class: 'stack' },
+      field('Glossary file (CSV, TSV, or TBX)', fileInput, 'Existing source terms are updated in place without creating duplicates.'),
+      field('Imported term status', statusSel),
+      h('div', { class: 'row' }, h('button', {
+        class: 'primary',
+        onclick: async (e) => {
+          const file = fileInput.files?.[0];
+          if (!file) return toast('Choose a CSV, TSV, or TBX file first.');
+          const btn = e.target;
+          btn.disabled = true;
+          try {
+            const fd = new FormData();
+            fd.append('file', file);
+            fd.append('target_status', statusSel.value);
+            const res = await apiUpload(`/p/${state.slug}/glossary/import`, fd);
+            close();
+            toast(`Glossary imported (${res.format.toUpperCase()}): ${fmt(res.created)} created, ${fmt(res.updated)} updated.`, 'ok');
+            g.status = statusSel.value;
+            resetNav();
+            load(true);
+          } catch (err) {
+            fail(err);
+            btn.disabled = false;
+          }
+        },
+      }, 'Import glossary'))), [], { narrow: true });
+  }
+
+  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { resetNav(); load(true).catch(fail); } });
+  [typeSel, sortSel].forEach((el) => el.addEventListener('change', () => { resetNav(); load(true).catch(fail); }));
 
   main.append(
     head('Glossary', 'Every agent batch is told how to render the terms it contains. Approve what is right; edit what is not.',
       h('button', { onclick: bootstrap }, 'Find candidates in the source'),
       h('button', { onclick: addTerm }, 'Add term'),
+      h('button', { onclick: importGlossaryModal }, 'Import glossary…'),
+      h('button', { onclick: exportGlossaryModal }, 'Export glossary'),
       h('button', {
         onclick: async () => {
-          if (!confirm('Approve every proposed term?')) return;
+          if (!(await confirmDialog({
+            title: 'Approve all proposed terms?',
+            message: 'Approve every proposed glossary term so it is used in future agent batches?',
+            confirmLabel: 'Approve all',
+          }))) return;
           const r = await api(`/p/${state.slug}/glossary/bulk`, { method: 'POST', body: { action: 'approve_all_proposed' } });
           if (r?.propagation_job) watchPropagation(r.propagation_job);
           toast(`${r.count} approved.`, 'ok');
@@ -258,14 +364,25 @@ export async function glossaryPage(params = {}) {
     status,
     h('div', { class: 'card' },
       tabs,
-      h('div', { class: 'row', style: { marginBottom: '10px' } },
-        q, typeSel, sortSel,
-        h('span', { class: 'spacer' }),
-        h('span', { class: 'small muted' }, 'Selected:'),
-        h('button', { class: 'small', onclick: () => bulk('approved') }, 'Approve'),
-        h('button', { class: 'small', onclick: () => bulk('rejected') }, 'Reject'),
-        h('button', { class: 'small', onclick: () => bulk('candidate') }, 'Back to candidates'),
-        h('button', { class: 'small danger', onclick: () => confirm('Delete the selected terms?') && bulk('delete') }, 'Delete')),
+      h('div', { class: 'row between', style: { marginBottom: '10px', gap: '8px 12px' } },
+        h('div', { class: 'row', style: { flex: '1 1 420px', minWidth: '0' } }, q, typeSel, sortSel),
+        h('div', { class: 'row' },
+          h('span', { class: 'small muted' }, 'Selected:'),
+          h('button', { class: 'small', onclick: () => bulk('approved') }, 'Approve'),
+          h('button', { class: 'small', onclick: () => bulk('rejected') }, 'Reject'),
+          h('button', { class: 'small', onclick: () => bulk('candidate') }, 'Back to candidates'),
+          h('button', {
+            class: 'small danger',
+            onclick: async () => {
+              if (!selected.size) return toast('Select terms first.');
+              if (await confirmDialog({
+                title: 'Delete selected terms?',
+                message: `Permanently delete the ${fmt(selected.size)} selected glossary term${selected.size === 1 ? '' : 's'}?`,
+                confirmLabel: 'Delete',
+                danger: true,
+              })) bulk('delete');
+            },
+          }, 'Delete'))),
       info,
       h('div', { style: { overflowX: 'auto' } },
         h('table', {},
@@ -274,7 +391,7 @@ export async function glossaryPage(params = {}) {
               type: 'checkbox',
               onchange: (e) => {
                 rowsCache.forEach((r) => (e.target.checked ? selected.add(r.id) : selected.delete(r.id)));
-                load();
+                load(false);
               },
             })),
             h('th', {}, 'Term'), h('th', {}, 'Translation'), h('th', {}, 'Type'), h('th', {}, 'Gender'),

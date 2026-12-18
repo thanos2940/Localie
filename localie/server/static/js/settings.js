@@ -2,7 +2,7 @@ import {
   antigravityModelSelect, api, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, runJob, state, toast,
 } from './core.js';
 
-export async function settings() {
+export async function settings(params = {}) {
   const i = state.info;
   const s = i.settings;
   const slug = state.slug;
@@ -31,6 +31,9 @@ export async function settings() {
     gemini_model: h('input', { value: s.gemini_model || '', placeholder: 'empty = the CLI default' }),
     api_fallbacks: h('input', { value: s.api_fallbacks || '', placeholder: 'e.g. api:<provider>:<model>' }),
     cli_only: h('input', { type: 'checkbox', checked: !!s.cli_only }),
+    budget_tokens_day: h('input', { type: 'number', min: 0, step: 1000, value: s.budget_tokens_day ?? 0 }),
+    budget_tokens_project: h('input', { type: 'number', min: 0, step: 1000, value: s.budget_tokens_project ?? 0 }),
+    budget_cost_project: h('input', { type: 'number', min: 0, step: 0.5, value: s.budget_cost_project ?? 0 }),
     review_share: h('input', { type: 'number', min: 0, max: 100, value: s.review_share ?? 20, style: { width: '90px' } }),
     keep_work_days: h('input', { type: 'number', min: 0, value: s.keep_work_days ?? 30 }),
     keep_history: h('input', { type: 'number', min: 0, value: s.keep_history ?? 3 }),
@@ -81,12 +84,75 @@ export async function settings() {
   inputs.antigravity_fallbacks.addEventListener('input', renderFbChips);
   renderFbChips();
 
+  const usd = (n) => {
+    if (n === null || n === undefined) return 'unknown';
+    const v = Number(n);
+    if (!Number.isFinite(v)) return 'unknown';
+    if (v > 0 && v < 0.01) return `$${v.toFixed(4)}`;
+    return `$${v.toFixed(2)}`;
+  };
+  const tok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(Math.round(n || 0)));
+
+  const estimateEl = h('div', { class: 'small' }, 'Estimating…');
+  const renderEstimate = (est) => {
+    const tiles = h('div', { class: 'grid g4' },
+      h('div', { class: 'card tile', style: { marginTop: 0, padding: '10px 12px' } },
+        h('div', { class: 'label' }, 'Remaining'),
+        h('div', { class: 'value', style: { fontSize: '18px' } }, fmt(est.unique_left)),
+        h('div', { class: 'sub' }, `${fmt(est.chars_left)} chars`)),
+      h('div', { class: 'card tile', style: { marginTop: 0, padding: '10px 12px' } },
+        h('div', { class: 'label' }, 'Est. requests'),
+        h('div', { class: 'value', style: { fontSize: '18px' } }, fmt(est.requests)),
+        h('div', { class: 'sub' }, est.basis === 'history' ? 'from project history' : 'from prompt & text size')),
+      h('div', { class: 'card tile', style: { marginTop: 0, padding: '10px 12px' } },
+        h('div', { class: 'label' }, 'Est. input tokens'),
+        h('div', { class: 'value', style: { fontSize: '18px' } }, tok((est.tokens_in || 0) + (est.cached_in || 0))),
+        h('div', { class: 'sub' }, `static ~${tok(est.static_tokens)}/req`)),
+      h('div', { class: 'card tile', style: { marginTop: 0, padding: '10px 12px' } },
+        h('div', { class: 'label' }, 'Est. output tokens'),
+        h('div', { class: 'value', style: { fontSize: '18px' } }, tok(est.tokens_out)),
+        h('div', { class: 'sub' }, `total ${tok(est.total_tokens)} tokens`)));
+    const modelTable = est.models && est.models.length
+      ? h('table', { style: { marginTop: '8px' } },
+          h('thead', {}, h('tr', {},
+            h('th', {}, 'API fallback model'),
+            h('th', { class: 'num' }, 'Rates ($/1M in / out / cached)'),
+            h('th', { class: 'num' }, 'Est. USD cost'))),
+          h('tbody', {}, est.models.map((m) => h('tr', {},
+            h('td', { class: 'mono' }, m.model),
+            h('td', { class: 'num muted' }, m.known && m.rates ? `$${m.rates.in} / $${m.rates.out} / $${m.rates.cached_in}` : 'unlisted'),
+            h('td', { class: 'num' }, m.known ? h('b', {}, usd(m.cost_usd)) : h('span', { class: 'pill' }, 'unknown'))))))
+      : h('div', { class: 'muted', style: { marginTop: '6px' } },
+          'Add an api:<provider>:<model> fallback above to preview USD cost estimates.');
+    fill(estimateEl,
+      tiles,
+      modelTable,
+      h('div', { class: 'muted', style: { marginTop: '6px' } },
+        `Price table updated ${est.prices_updated || '—'}. Estimates assume API fallback translates all remaining strings.`));
+  };
+  let estTimer = null;
+  const refreshEstimate = () => {
+    const q = encodeURIComponent(inputs.api_fallbacks.value || '');
+    api(`/p/${slug}/estimate?api_fallbacks=${q}`).then(renderEstimate).catch(() => fill(estimateEl, 'Could not estimate cost.'));
+  };
+  inputs.api_fallbacks.addEventListener('input', () => {
+    clearTimeout(estTimer);
+    estTimer = setTimeout(refreshEstimate, 300);
+  });
+  refreshEstimate();
+
+  const budgetKeys = new Set(['budget_tokens_day', 'budget_tokens_project', 'budget_cost_project']);
   const save = async () => {
-    const body = Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.type === 'checkbox' ? el.checked : el.value]));
+    const body = Object.fromEntries(Object.entries(inputs).map(([k, el]) => {
+      if (el.type === 'checkbox') return [k, el.checked];
+      if (budgetKeys.has(k) && el.value === '') return [k, 0];
+      return [k, el.value];
+    }));
     body.antigravity_model = agyPicker.value();
     try {
       const updated = await api(`/p/${slug}/settings`, { method: 'PUT', body });
       state.info.settings = updated;
+      refreshEstimate();
       toast('Settings saved.', 'ok');
     } catch (e) { fail(e); }
   };
@@ -154,6 +220,266 @@ export async function settings() {
 
   const t = state.meta.tools;
 
+  // ---- Provider Credentials & CLI Auth Readiness ----------------------------------------------
+  const providersHost = h('div', { class: 'provider-section' },
+    h('div', { class: 'provider-section-head' },
+      h('h2', {}, 'Provider Credentials & Connection'),
+      h('span', { class: 'small muted' }, 'Loading…')));
+  const cliHost = h('div', { class: 'provider-section' },
+    h('h2', { style: { margin: 0 } }, 'CLI Agents & Auth Readiness'),
+    h('div', { class: 'small muted' }, 'Loading…'));
+
+  let providerData = { api: [], cli: [] };
+  const testingKeys = new Set();
+  const showCustomUrl = new Set();
+  let testingAll = false;
+  let autoProbedCli = false;
+
+  const apiStatusInfo = (p) => {
+    if (testingKeys.has(`api:${p.id}`)) return { cls: 'muted', text: 'Testing connection…' };
+    const lt = p.last_test;
+    if (lt) {
+      if (lt.status === 'ok') {
+        const src = p.source === 'env' ? 'environment variable' : (p.source || 'localie.json');
+        const ms = typeof lt.latency_ms === 'number' ? ` (${lt.latency_ms} ms)` : '';
+        return { cls: 'ok', text: `Connected · ${src}${ms}` };
+      }
+      if (lt.status === 'auth_error' || lt.status === 'unreachable') {
+        return { cls: 'err', text: lt.message || 'Connection failed' };
+      }
+    }
+    if (p.source === 'env') {
+      return { cls: 'env', text: 'Controlled by environment variable' };
+    }
+    if (p.configured) {
+      const preview = p.masked_key ? ` · ${p.masked_key}` : '';
+      return { cls: 'ok', text: `Configured · localie.json${preview}` };
+    }
+    return { cls: 'muted', text: 'Not configured' };
+  };
+
+  const cliStatusInfo = (c) => {
+    if (!c.installed) return { cls: 'muted', text: 'Not installed' };
+    if (testingKeys.has(`cli:${c.id}`)) return { cls: 'muted', text: 'Checking…' };
+    if (c.status === 'ok') return { cls: 'ok', text: 'Ready' };
+    if (c.status === 'auth_error') return { cls: 'warn', text: c.message || 'Not logged in' };
+    if (c.status === 'unreachable') return { cls: 'err', text: c.message || 'Unreachable' };
+    return { cls: 'muted', text: 'Installed — click Test' };
+  };
+
+  const runSingleTest = async (kind, id, { silent = false } = {}) => {
+    const key = `${kind}:${id}`;
+    testingKeys.add(key);
+    renderProviders();
+    try {
+      const res = await api('/providers/test', { method: 'POST', body: { provider: id, kind } });
+      if (kind === 'api') {
+        providerData.api = providerData.api.map((p) => (p.id === id ? { ...p, last_test: res } : p));
+      } else {
+        providerData.cli = providerData.cli.map((c) => (c.id === id
+          ? { ...c, status: res.status, message: res.message, ok: Boolean(res.ok), last_test: res }
+          : c));
+      }
+      if (!silent) {
+        if (res.ok) toast(`${res.name || id}: connected.`, 'ok');
+        else toast(`${res.name || id}: ${res.message || res.status}`, res.status === 'not_configured' ? 'warn' : 'error');
+      }
+    } catch (e) {
+      if (!silent) fail(e);
+    } finally {
+      testingKeys.delete(key);
+      renderProviders();
+    }
+  };
+
+  const runTestAll = async () => {
+    testingAll = true;
+    providerData.api.forEach((p) => testingKeys.add(`api:${p.id}`));
+    providerData.cli.filter((c) => c.installed).forEach((c) => testingKeys.add(`cli:${c.id}`));
+    renderProviders();
+    try {
+      const res = await api('/providers/test', { method: 'POST', body: { provider: 'all' } });
+      if (res.providers) providerData = res.providers;
+      toast('Connection checks completed.', 'ok');
+    } catch (e) {
+      fail(e);
+    } finally {
+      testingAll = false;
+      testingKeys.clear();
+      renderProviders();
+    }
+  };
+
+  const renderProviders = () => {
+    const testAllBtn = h('button', {
+      type: 'button',
+      class: 'small',
+      disabled: testingAll,
+      onclick: runTestAll,
+    }, testingAll ? 'Testing…' : 'Test all');
+
+    const apiRows = providerData.api.map((p) => {
+      const st = apiStatusInfo(p);
+      const isEnvKey = p.source === 'env' && Boolean(p.env_var);
+      const isEnvUrl = p.base_url_source === 'env' && Boolean(p.base_url_env_var);
+      const busy = testingAll || testingKeys.has(`api:${p.id}`);
+
+      const keyInput = isEnvKey
+        ? h('input', {
+            type: 'text',
+            disabled: true,
+            value: `Controlled by ${p.env_var}`,
+            'aria-label': `${p.name} key`,
+          })
+        : h('input', {
+            type: 'password',
+            autocomplete: 'off',
+            placeholder: p.masked_key || 'Enter API key',
+            'aria-label': `${p.name} key`,
+          });
+
+      const showUrlInline = p.id === 'openai' || Boolean(p.base_url) || showCustomUrl.has(p.id);
+      const urlInput = showUrlInline
+        ? h('input', {
+            type: 'url',
+            class: 'url-input',
+            disabled: isEnvUrl,
+            value: isEnvUrl ? `Controlled by ${p.base_url_env_var}` : (p.base_url || ''),
+            placeholder: p.default_base_url,
+            title: 'Base URL (optional)',
+            'aria-label': `${p.name} base URL (optional)`,
+          })
+        : null;
+
+      const saveBtn = !isEnvKey
+        ? h('button', {
+            type: 'button',
+            class: 'primary small',
+            disabled: busy,
+            onclick: async () => {
+              const payload = {};
+              const rawKey = keyInput.value.trim();
+              if (rawKey) payload.api_key = rawKey;
+              if (urlInput && !isEnvUrl) {
+                const rawUrl = urlInput.value.trim();
+                if (rawUrl !== (p.base_url || '')) payload.base_url = rawUrl;
+                else if (!rawKey && rawUrl) payload.base_url = rawUrl;
+              }
+              if (!Object.keys(payload).length) {
+                toast('Enter an API key or base URL to save.', 'warn');
+                return;
+              }
+              saveBtn.disabled = true;
+              try {
+                const updated = await api(`/providers/${p.id}`, { method: 'PUT', body: payload });
+                providerData.api = providerData.api.map((x) => (x.id === p.id ? { ...updated, last_test: null } : x));
+                toast(`${p.name} credentials saved.`, 'ok');
+                renderProviders();
+              } catch (e) {
+                fail(e);
+                saveBtn.disabled = false;
+              }
+            },
+          }, 'Save')
+        : null;
+
+      const testBtn = h('button', {
+        type: 'button',
+        class: 'small',
+        disabled: busy,
+        onclick: () => runSingleTest('api', p.id),
+      }, testingKeys.has(`api:${p.id}`) ? 'Testing…' : 'Test');
+
+      const clearBtn = (p.has_stored_key || p.has_stored_url)
+        ? h('button', {
+            type: 'button',
+            class: 'danger small',
+            disabled: busy,
+            onclick: async () => {
+              clearBtn.disabled = true;
+              try {
+                const updated = await api(`/providers/${p.id}`, { method: 'DELETE' });
+                providerData.api = providerData.api.map((x) => (x.id === p.id ? { ...updated, last_test: null } : x));
+                showCustomUrl.delete(p.id);
+                toast(`${p.name} stored credentials cleared.`, 'ok');
+                renderProviders();
+              } catch (e) {
+                fail(e);
+                clearBtn.disabled = false;
+              }
+            },
+          }, 'Clear')
+        : null;
+
+      const urlToggle = (!showUrlInline && !isEnvKey)
+        ? h('button', {
+            type: 'button',
+            class: 'ghost small',
+            title: 'Set a custom base URL for this provider',
+            onclick: () => { showCustomUrl.add(p.id); renderProviders(); },
+          }, '+ URL')
+        : null;
+
+      return h('div', { class: 'provider-row', 'data-provider': p.id },
+        h('div', { class: 'provider-meta' },
+          h('div', { class: 'provider-name' }, p.name),
+          h('div', { class: `provider-status ${st.cls}` }, st.text)),
+        h('div', { class: 'provider-controls' },
+          keyInput,
+          urlInput,
+          saveBtn,
+          testBtn,
+          clearBtn,
+          urlToggle));
+    });
+
+    fill(providersHost,
+      h('div', { class: 'provider-section-head' },
+        h('h2', {}, 'Provider Credentials & Connection'),
+        testAllBtn),
+      h('div', { class: 'provider-list' }, apiRows));
+
+    const cliRows = providerData.cli.map((c) => {
+      const st = cliStatusInfo(c);
+      const busy = testingAll || testingKeys.has(`cli:${c.id}`);
+      return h('div', { class: 'cli-row', 'data-cli': c.id },
+        h('div', { class: 'cli-info' },
+          h('span', { class: 'cli-name' }, c.name),
+          c.installed && c.path ? h('code', { class: 'cli-path' }, c.path) : null,
+          h('span', { class: `provider-status ${st.cls}` }, st.text)),
+        c.installed
+          ? h('button', {
+              type: 'button',
+              class: 'small',
+              disabled: busy,
+              onclick: () => runSingleTest('cli', c.id),
+            }, testingKeys.has(`cli:${c.id}`) ? 'Testing…' : 'Test')
+          : null);
+    });
+
+    fill(cliHost,
+      h('h2', { style: { margin: 0 } }, 'CLI Agents & Auth Readiness'),
+      h('div', { class: 'cli-list' }, cliRows));
+  };
+
+  const loadProviders = async () => {
+    try {
+      providerData = await api('/providers');
+      renderProviders();
+      if (!autoProbedCli) {
+        autoProbedCli = true;
+        const toProbe = providerData.cli.filter((c) => c.installed && !c.last_test);
+        for (const c of toProbe) {
+          runSingleTest('cli', c.id, { silent: true });
+        }
+      }
+    } catch (e) {
+      fill(providersHost, h('div', { class: 'issue error' }, `Could not load provider credentials: ${e.message}`));
+      fill(cliHost);
+    }
+  };
+  loadProviders();
+
   // Tab panels (all stay mounted so Save preserves edits across tabs)
   const panels = {
     batches: h('div', { class: 'card stack' },
@@ -171,23 +497,34 @@ export async function settings() {
       h('label', { class: 'check' }, inputs.include_reference, 'Show the reference (old) translation to agents as a hint'),
       h('label', { class: 'check' }, inputs.stage_notes, 'Include the game’s stage notes for dialogue lines (better tone, ~25% more tokens)')),
 
-    models: h('div', { class: 'card stack' },
-      h('h2', {}, 'Models & Agents'),
-      field('Antigravity model', agyPicker.el, 'Default model used by the Antigravity CLI runner.'),
-      field('Antigravity fallback models', h('div', { class: 'stack', style: { gap: '4px' } }, inputs.antigravity_fallbacks, fallbackChips),
-        'Used while the main model’s quota is used up, whenever the Agents panel leaves fallbacks empty. Comma-separated.'),
-      h('div', { class: 'grid g2' },
-        field('Claude Code model', inputs.claude_model),
-        field('Gemini CLI model', inputs.gemini_model)),
-      h('h3', {}, 'API models as a fallback'),
-      field('API fallback models', inputs.api_fallbacks, 'Used only when the agents above cannot work: every model is out of quota, or the agent’s safety filter refused lines. Written api:<gemini|anthropic|openai>:<model>, comma-separated. Keys come from GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY (or "keys" in localie.json); OPENAI_BASE_URL points at any OpenAI-compatible server.'),
-      h('label', { class: 'check' }, inputs.cli_only, 'CLI only: never call an API model, even if one is listed'),
-      h('h3', {}, 'Detected tools'),
-      h('div', { class: 'small stack', style: { gap: '3px' } },
-        [['lslib', 'LSLib'], ['aesdumpster', 'AESDumpster (Unreal AES)'], ['retoc', 'retoc (UE5 IoStore)'], ['claude', 'Claude Code'], ['antigravity', 'Antigravity CLI'], ['gemini', 'Gemini CLI']].map(([k, l]) =>
-          h('div', {}, h('span', { class: `dot ${t[k] ? 'on' : 'off'}` }), `${l}: `, t[k] || 'not found'))),
-      h('h3', {}, 'Project folder'),
-      h('div', { class: 'small mono' }, `${state.meta.projects_dir}\\${slug}`)),
+    models: h('div', { class: 'card stack', style: { gap: '16px' } },
+      providersHost,
+      cliHost,
+      h('div', { class: 'provider-section' },
+        h('h3', { style: { margin: 0 } }, 'API models & fallback options'),
+        field('API fallback models', inputs.api_fallbacks, 'Used only when CLI agents cannot work (quota exhausted or safety filter refusal). Format: api:<gemini|anthropic|openai>:<model>, comma-separated. Configure provider keys above or via environment variables.'),
+        h('label', { class: 'check' }, inputs.cli_only, 'CLI only: never call an API model, even if one is listed'),
+        h('h3', {}, 'API spend budgets'),
+        h('div', { class: 'grid g3' },
+          field('Daily API token cap (0 = no limit)', inputs.budget_tokens_day, 'Pauses API models until local midnight once reached. Free CLI models keep running.'),
+          field('Project API token cap (0 = no limit)', inputs.budget_tokens_project, 'Pauses API models until you raise this limit.'),
+          field('Project API USD budget (0 = no limit)', inputs.budget_cost_project, 'Estimated from the bundled price table; pauses API models once reached.')),
+        h('h3', {}, 'Pre-run cost estimate'),
+        estimateEl),
+      h('div', { class: 'provider-section' },
+        h('h3', { style: { margin: 0 } }, 'CLI Agent Models'),
+        field('Antigravity model', agyPicker.el, 'Default model used by the Antigravity CLI runner.'),
+        field('Antigravity fallback models', h('div', { class: 'stack', style: { gap: '4px' } }, inputs.antigravity_fallbacks, fallbackChips),
+          'Used while the main model’s quota is used up, whenever the Agents panel leaves fallbacks empty. Comma-separated.'),
+        h('div', { class: 'grid g2' },
+          field('Claude Code model', inputs.claude_model),
+          field('Gemini CLI model', inputs.gemini_model))),
+      h('div', { class: 'provider-section' },
+        h('h3', { style: { margin: 0 } }, 'Game Archive Tools & Project Folder'),
+        h('div', { class: 'small stack', style: { gap: '3px' } },
+          [['lslib', 'LSLib'], ['aesdumpster', 'AESDumpster (Unreal AES)'], ['retoc', 'retoc (UE5 IoStore)']].map(([k, l]) =>
+            h('div', {}, h('span', { class: `dot ${t[k] ? 'on' : 'off'}` }), `${l}: `, t[k] || 'not found'))),
+        h('div', { class: 'small mono muted' }, `${state.meta.projects_dir}\\${slug}`))),
 
     storage: h('div', { class: 'card stack' },
       h('h2', {}, 'Storage & Cleanup'),
@@ -221,7 +558,7 @@ export async function settings() {
     ['storage', 'Storage'],
     ['danger', 'Danger Zone'],
   ];
-  let activeTab = 'batches';
+  let activeTab = panels[params.tab] ? params.tab : 'batches';
   const tabsBar = h('div', { class: 'tabs' });
   const showTab = (id) => {
     activeTab = id;

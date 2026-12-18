@@ -109,7 +109,24 @@ function renderTools() {
 
 state.onSidebarDoctorRefresh = () => renderTools();
 
+const sidebar = $('#sidebar');
+const sidebarToggle = $('#sidebar-toggle');
+
+function setSidebarOpen(open) {
+  if (!sidebar || !sidebarToggle) return;
+  sidebar.classList.toggle('open', open);
+  sidebarToggle.setAttribute('aria-expanded', String(open));
+  sidebarToggle.textContent = open ? 'Close' : 'Menu';
+}
+
+if (sidebarToggle) {
+  sidebarToggle.addEventListener('click', () => {
+    setSidebarOpen(!sidebar.classList.contains('open'));
+  });
+}
+
 async function route() {
+  setSidebarOpen(false);
   state.timers.forEach(clearInterval);
   state.timers = [];
   state.onStateChange = null;

@@ -1,18 +1,29 @@
 """Direct API calls (Gemini, Anthropic, OpenAI-compatible) used as a fallback from CLI agents."""
 from __future__ import annotations
 
+import base64
+import email.utils
 import http.client
 import json
 import math
 import os
+import re
+import socket
+import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 
 from .. import paths
 from ..core.prompts import PromptParts
+
+PRICES_PATH = Path(__file__).with_name("prices.json")
+_PRICES_CACHE: dict | None = None
 
 PREFIX = "api:"
 PROVIDERS = ("gemini", "anthropic", "openai")
@@ -23,11 +34,22 @@ _DEFAULT_URLS = {
     "anthropic": "https://api.anthropic.com",
     "openai": "https://api.openai.com/v1",
 }
+_PROVIDER_LABELS = {
+    "gemini": "Gemini API",
+    "anthropic": "Anthropic API",
+    "openai": "OpenAI-compatible API",
+}
+_KEY_VARS = {
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "openai": ("OPENAI_API_KEY",),
+}
 _URL_VARS = {
     "gemini": "GEMINI_BASE_URL",
     "anthropic": "ANTHROPIC_BASE_URL",
     "openai": "OPENAI_BASE_URL",
 }
+_AUTH_ERROR_TERMS = ("api key", "api_key_invalid", "invalid_api_key", "unauthenticated", "authentication", "unauthorized")
 _SAFETY_CATEGORIES = (
     "HARM_CATEGORY_HARASSMENT",
     "HARM_CATEGORY_HATE_SPEECH",
@@ -99,6 +121,179 @@ def available(model: str) -> bool:
     return provider == "openai" and bool(setting("OPENAI_BASE_URL"))
 
 
+def mask_key(key: str) -> str:
+    """Return a masked preview showing at most the last 4 characters, never the full key."""
+    s = (key or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 4:
+        return "••••"
+    return f"••••••••••••{s[-4:]}"
+
+
+def _setting_with_source(name: str, keys_cfg: dict | None = None) -> tuple[str, str | None, str | None]:
+    """Return ``(value, source, env_var)`` matching ``setting()`` precedence."""
+    env_val = (os.environ.get(name) or "").strip()
+    if env_val:
+        return env_val, "env", name
+    keys = keys_cfg if keys_cfg is not None else paths.load_config().get("keys")
+    if isinstance(keys, dict):
+        val = keys.get(name.lower())
+        if val is not None:
+            cleaned = str(val).strip()
+            if cleaned:
+                return cleaned, "localie.json", None
+    return "", None, None
+
+
+def provider_info(provider: str) -> dict:
+    """Return sanitized provider credential metadata (never includes raw secrets)."""
+    p = (provider or "").strip().lower()
+    if p not in PROVIDERS:
+        raise ValueError(f"unknown provider: {provider!r} (expected one of {', '.join(PROVIDERS)})")
+
+    cfg = paths.load_config()
+    keys_cfg = cfg.get("keys") if isinstance(cfg.get("keys"), dict) else {}
+
+    active_key = ""
+    key_source: str | None = None
+    key_env_var: str | None = None
+    for var in _KEY_VARS[p]:
+        val, src, evar = _setting_with_source(var, keys_cfg)
+        if val:
+            active_key, key_source, key_env_var = val, src, evar
+            break
+
+    has_stored_key = any(bool(str(keys_cfg.get(v.lower()) or "").strip()) for v in _KEY_VARS[p])
+
+    url_var = _URL_VARS[p]
+    custom_url, url_source, url_env_var = _setting_with_source(url_var, keys_cfg)
+    has_stored_url = bool(str(keys_cfg.get(url_var.lower()) or "").strip())
+
+    configured = bool(active_key) or (p == "openai" and bool(custom_url))
+    return {
+        "id": p,
+        "name": _PROVIDER_LABELS[p],
+        "configured": configured,
+        "masked_key": mask_key(active_key),
+        "source": key_source or (url_source if configured else None),
+        "env_var": key_env_var,
+        "has_stored_key": has_stored_key,
+        "base_url": custom_url,
+        "default_base_url": _DEFAULT_URLS[p],
+        "base_url_source": url_source,
+        "base_url_env_var": url_env_var,
+        "has_stored_url": has_stored_url,
+    }
+
+
+def all_provider_info() -> list[dict]:
+    """Return sanitized credential metadata for all direct API providers."""
+    return [provider_info(p) for p in PROVIDERS]
+
+
+def _extract_error_detail(body: str) -> str:
+    text = (body or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                msg = err.get("message") or err.get("status") or err.get("type")
+                if msg:
+                    return str(msg).strip()
+            elif isinstance(err, str) and err.strip():
+                return err.strip()
+            msg = parsed.get("message")
+            if isinstance(msg, str) and msg.strip():
+                return msg.strip()
+    except json.JSONDecodeError:
+        pass
+    return text
+
+
+def test_connection(provider: str, timeout: float = 8.0) -> dict:
+    """Execute a lightweight, zero-token live check against ``provider`` (timeout <= 10s)."""
+    p = (provider or "").strip().lower()
+    if p not in PROVIDERS:
+        raise ValueError(f"unknown provider: {provider!r} (expected one of {', '.join(PROVIDERS)})")
+    limit = max(1.0, min(float(timeout), 10.0))
+
+    key = key_for(p)
+    custom_url = setting(_URL_VARS[p])
+    if not key and not (p == "openai" and custom_url):
+        return {
+            "provider": p,
+            "kind": "api",
+            "status": "not_configured",
+            "ok": False,
+            "message": f"Not configured",
+        }
+
+    base = base_url(p)
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if p == "gemini":
+        url = f"{base}/v1beta/models?pageSize=1"
+        headers["x-goog-api-key"] = key
+    elif p == "anthropic":
+        url = f"{base}/v1/models?limit=1"
+        headers["x-api-key"] = key
+        headers["anthropic-version"] = "2023-06-01"
+    else:
+        url = f"{base}/models"
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=limit) as resp:
+            resp.read(4096)
+        latency_ms = int((time.monotonic() - started) * 1000)
+        return {
+            "provider": p,
+            "kind": "api",
+            "status": "ok",
+            "ok": True,
+            "message": "Connected",
+            "latency_ms": latency_ms,
+        }
+    except urllib.error.HTTPError as exc:
+        latency_ms = int((time.monotonic() - started) * 1000)
+        try:
+            body = exc.read(16384).decode("utf-8", errors="replace")[:4000]
+        except OSError:
+            body = ""
+        detail = _scrub(_extract_error_detail(body), key)[:220]
+        low = body.lower()
+        is_auth = exc.code in (401, 403) or (
+            exc.code == 400 and any(term in low for term in _AUTH_ERROR_TERMS)
+        )
+        status = "auth_error" if is_auth else "unreachable"
+        prefix = f"Authentication failed (HTTP {exc.code})" if is_auth else f"HTTP {exc.code}"
+        msg = _scrub(f"{prefix}: {detail}" if detail else prefix, key)[:260]
+        return {
+            "provider": p,
+            "kind": "api",
+            "status": status,
+            "ok": False,
+            "message": msg,
+            "latency_ms": latency_ms,
+        }
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        latency_ms = int((time.monotonic() - started) * 1000)
+        return {
+            "provider": p,
+            "kind": "api",
+            "status": "unreachable",
+            "ok": False,
+            "message": _scrub(str(exc), key)[:260] or "Connection failed",
+            "latency_ms": latency_ms,
+        }
+
+
 @dataclass
 class ApiReply:
     """Outcome of a single API call, shaped to match the runner's Reply fields."""
@@ -107,10 +302,86 @@ class ApiReply:
     tokens_in: int = 0
     cached_tokens: int = 0
     tokens_out: int = 0
+    cached_in: int = 0
+    cost_usd: float | None = None
+    cost_unknown: bool = False
     seconds: float = 0.0
     failure: str = ""        # "", "quota", "rate", "auth", "blocked", "error", "stopped"
     message: str = ""
     wait: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.cached_in and not self.cached_tokens:
+            self.cached_tokens = self.cached_in
+        elif self.cached_tokens and not self.cached_in:
+            self.cached_in = self.cached_tokens
+
+
+def price_table() -> dict:
+    """Return the bundled token price table (cached)."""
+    global _PRICES_CACHE
+    if _PRICES_CACHE is None:
+        try:
+            _PRICES_CACHE = json.loads(PRICES_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            _PRICES_CACHE = {"updated": "", "providers": {}}
+    return _PRICES_CACHE
+
+
+def price_updated() -> str:
+    """Return the ISO date string when the bundled price table was last updated."""
+    return str(price_table().get("updated") or "")
+
+
+def price_for(provider: str, model_name: str) -> dict[str, float] | None:
+    """Look up per-million token rates (``in``, ``out``, ``cached_in``) for a provider/model, or None."""
+    providers = price_table().get("providers") or {}
+    models = providers.get((provider or "").lower())
+    if not isinstance(models, dict):
+        return None
+    target = (model_name or "").strip().lower()
+    if not target:
+        return None
+    # Exact match first (case-insensitive)
+    for k, rates in models.items():
+        if k.lower() == target and isinstance(rates, dict):
+            return {
+                "in": float(rates.get("in", 0.0)),
+                "out": float(rates.get("out", 0.0)),
+                "cached_in": float(rates.get("cached_in", rates.get("in", 0.0))),
+            }
+    # Longest hyphen-delimited prefix match (e.g. "claude-sonnet-4-5-20250929" -> "claude-sonnet-4-5")
+    best_key = ""
+    best_rates = None
+    for k, rates in models.items():
+        kl = k.lower()
+        if target.startswith(kl + "-") and len(kl) > len(best_key) and isinstance(rates, dict):
+            best_key = kl
+            best_rates = rates
+    if best_rates is not None:
+        return {
+            "in": float(best_rates.get("in", 0.0)),
+            "out": float(best_rates.get("out", 0.0)),
+            "cached_in": float(best_rates.get("cached_in", best_rates.get("in", 0.0))),
+        }
+    return None
+
+
+def calculate_cost(
+    provider: str,
+    model_name: str,
+    tokens_in: int,
+    tokens_out: int,
+    cached_in: int = 0,
+) -> float | None:
+    """Compute USD cost for one call from the bundled price table, or None when unlisted."""
+    rates = price_for(provider, model_name)
+    if rates is None:
+        return None
+    billable_in = max(0, int(tokens_in))
+    cached = max(0, int(cached_in))
+    out = max(0, int(tokens_out))
+    return (billable_in * rates["in"] + cached * rates["cached_in"] + out * rates["out"]) / 1_000_000.0
 
 
 def _scrub(text: str, key: str) -> str:
@@ -130,17 +401,89 @@ def _classify(status: int, body: str) -> str:
     return "error"
 
 
-def _retry_after(headers) -> float | None:
-    if not headers:
+_DURATION_RE = re.compile(r"(?:\d+(?:\.\d+)?\s*(?:ms|h|m|s)\s*)+", re.I)
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|h|m|s)", re.I)
+_DURATION_SCALE = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+_RETRY_KEYS = ("retryDelay", "retry_delay", "retryAfter", "retry_after")
+
+
+def _parse_duration(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
         return None
-    raw = headers.get("Retry-After")
+    if isinstance(value, (int, float)):
+        val = float(value)
+        return val if math.isfinite(val) and val >= 0 else None
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
     if not raw:
         return None
     try:
-        val = float(str(raw).strip())
+        val = float(raw)
+        return val if math.isfinite(val) and val >= 0 else None
     except ValueError:
+        pass
+    if not _DURATION_RE.fullmatch(raw):
         return None
-    return val if math.isfinite(val) and val >= 0 else None
+    total = 0.0
+    for num, unit in _DURATION_PART_RE.findall(raw):
+        total += float(num) * _DURATION_SCALE[unit.lower()]
+    return total if math.isfinite(total) and total >= 0 else None
+
+
+def _retry_from_body(body: str) -> float | None:
+    if not body:
+        return None
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        data = data[0]
+    if not isinstance(data, dict):
+        return None
+    containers: list[dict] = [data]
+    err = data.get("error")
+    if isinstance(err, dict):
+        containers.append(err)
+        details = err.get("details")
+        if isinstance(details, list):
+            containers.extend(item for item in details if isinstance(item, dict))
+    for obj in containers:
+        for key in _RETRY_KEYS:
+            if key in obj:
+                parsed = _parse_duration(obj.get(key))
+                if parsed is not None:
+                    return parsed
+    return None
+
+
+def _retry_after(headers, body: str = "") -> float | None:
+    raw = None
+    if headers:
+        raw = headers.get("Retry-After")
+        if raw is None and isinstance(headers, dict):
+            for k, v in headers.items():
+                if str(k).lower() == "retry-after":
+                    raw = v
+                    break
+    if raw is not None:
+        text = str(raw).strip()
+        if text:
+            try:
+                val = float(text)
+                if math.isfinite(val) and val >= 0:
+                    return val
+            except ValueError:
+                try:
+                    dt = email.utils.parsedate_to_datetime(text)
+                except (TypeError, ValueError, IndexError, OverflowError):
+                    dt = None
+                if dt is not None:
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+    return _retry_from_body(body)
 
 
 def _build_request(provider: str, model_name: str, prompt: str | PromptParts, key: str) -> urllib.request.Request:
@@ -191,42 +534,42 @@ def _build_request(provider: str, model_name: str, prompt: str | PromptParts, ke
 
 def _parse_gemini(data: dict) -> ApiReply:
     usage = data.get("usageMetadata") or {}
-    tokens_in = int(usage.get("promptTokenCount") or 0)
-    cached_tokens = int(usage.get("cachedContentTokenCount") or 0)
+    cached_in = int(usage.get("cachedContentTokenCount") or 0)
+    prompt_tokens = int(usage.get("promptTokenCount") or 0)
+    tokens_in = max(0, prompt_tokens - cached_in)
     tokens_out = int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)
     block_reason = (data.get("promptFeedback") or {}).get("blockReason")
     if block_reason:
-        return ApiReply(tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
                         failure="blocked", message=str(block_reason))
     candidates = data.get("candidates") or []
     if not candidates:
-        return ApiReply(tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
                         failure="blocked", message="no candidates")
     cand = candidates[0]
     parts = (cand.get("content") or {}).get("parts") or []
     text = "".join(p.get("text") or "" for p in parts if isinstance(p, dict))
     finish = str(cand.get("finishReason") or "")
     if finish in _GEMINI_BLOCK_REASONS and not text:
-        return ApiReply(tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
                         failure="blocked", message=finish)
-    return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out)
+    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in)
 
 
 def _parse_anthropic(data: dict) -> ApiReply:
     blocks = data.get("content") or []
     text = "".join(b.get("text") or "" for b in blocks if isinstance(b, dict) and b.get("type") == "text")
     usage = data.get("usage") or {}
-    cached_tokens = int(usage.get("cache_read_input_tokens") or 0)
+    cached_in = int(usage.get("cache_read_input_tokens") or 0)
     tokens_in = (
         int(usage.get("input_tokens") or 0)
-        + cached_tokens
         + int(usage.get("cache_creation_input_tokens") or 0)
     )
     tokens_out = int(usage.get("output_tokens") or 0)
     if str(data.get("stop_reason") or "") == "refusal":
-        return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+        return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
                         failure="blocked", message="refusal")
-    return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out)
+    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in)
 
 
 def _parse_openai(data: dict) -> ApiReply:
@@ -234,16 +577,17 @@ def _parse_openai(data: dict) -> ApiReply:
     content = (choice.get("message") or {}).get("content")
     text = "" if content is None else str(content)
     usage = data.get("usage") or {}
-    tokens_in = int(usage.get("prompt_tokens") or 0)
-    prompt_details = usage.get("prompt_tokens_details")
-    cached_tokens = int(prompt_details.get("cached_tokens") or 0) if isinstance(prompt_details, dict) else 0
+    details = usage.get("prompt_tokens_details") or {}
+    cached_in = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    tokens_in = max(0, prompt_tokens - cached_in)
     tokens_out = int(usage.get("completion_tokens") or 0)
     if str(choice.get("finish_reason") or "") == "content_filter":
         return ApiReply(
-            text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+            text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
             failure="blocked", message="content_filter"
         )
-    return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out)
+    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in)
 
 
 def _parse_response(provider: str, data: object) -> ApiReply:
@@ -254,6 +598,72 @@ def _parse_response(provider: str, data: object) -> ApiReply:
     if provider == "anthropic":
         return _parse_anthropic(data)
     return _parse_openai(data)
+
+
+def _open_connection(url: str, timeout: float) -> tuple[http.client.HTTPConnection, str, dict[str, str]]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"unsupported API URL: {url!r}")
+    host = parsed.hostname
+    port = parsed.port
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+
+    extra_headers: dict[str, str] = {}
+    proxies = urllib.request.getproxies()
+    proxy_raw = proxies.get(scheme) if not urllib.request.proxy_bypass(host) else None
+    if proxy_raw:
+        proxy_url = urllib.parse.urlsplit(proxy_raw if "://" in proxy_raw else f"{scheme}://{proxy_raw}")
+        proxy_host = proxy_url.hostname
+        if not proxy_host:
+            raise ValueError(f"invalid proxy URL: {proxy_raw!r}")
+        proxy_port = proxy_url.port or (443 if proxy_url.scheme.lower() == "https" else 80)
+        proxy_headers: dict[str, str] = {}
+        if proxy_url.username is not None:
+            user = urllib.parse.unquote(proxy_url.username)
+            pwd = urllib.parse.unquote(proxy_url.password or "")
+            token = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+            proxy_headers["Proxy-Authorization"] = f"Basic {token}"
+        if scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                proxy_host, proxy_port, timeout=timeout, context=ssl.create_default_context()
+            )
+            conn.set_tunnel(host, port or 443, headers=proxy_headers or None)
+            return conn, target, extra_headers
+        conn = http.client.HTTPConnection(proxy_host, proxy_port, timeout=timeout)
+        extra_headers.update(proxy_headers)
+        return conn, url, extra_headers
+
+    if scheme == "https":
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    return conn, target, extra_headers
+
+
+def _abort_connection(conn: http.client.HTTPConnection) -> None:
+    sock = conn.sock
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            # On Windows, sock.close() only decrements _io_refs while HTTPResponse's
+            # makefile() holds a reference, leaving Winsock recv() blocked.
+            super(socket.socket, sock).close()
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+    try:
+        conn.close()
+    except OSError:
+        pass
 
 
 def call(model: str, prompt: str | PromptParts, stop: threading.Event | None = None, timeout: float = 600.0) -> ApiReply:
@@ -275,39 +685,84 @@ def call(model: str, prompt: str | PromptParts, stop: threading.Event | None = N
     key = key_for(provider)
     req = _build_request(provider, model_name, prompt, key)
     started = time.monotonic()
+    conn: http.client.HTTPConnection | None = None
+    done = threading.Event()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        conn, target, extra_headers = _open_connection(req.full_url, timeout)
+        if stop is not None:
+            active_conn = conn
+
+            def _watch() -> None:
+                while not done.is_set():
+                    if stop.wait(0.05):
+                        while not done.is_set():
+                            _abort_connection(active_conn)
+                            done.wait(0.05)
+                        return
+
+            threading.Thread(target=_watch, name="api-stop-watcher", daemon=True).start()
+
+        headers = dict(req.header_items())
+        headers.update(extra_headers)
+        conn.request(req.get_method(), target, body=req.data, headers=headers)
+        resp = conn.getresponse()
+        if resp.status < 200 or resp.status >= 300:
+            try:
+                body = resp.read(65536).decode("utf-8", errors="replace")
+            except OSError:
+                body = ""
+            if stop is not None and stop.is_set():
+                return ApiReply(seconds=time.monotonic() - started, failure="stopped")
+            safe_body = _scrub(body, key)
+            return ApiReply(
+                seconds=time.monotonic() - started,
+                failure=_classify(resp.status, body),
+                message=f"HTTP {resp.status}: {safe_body[:300]}",
+                wait=_retry_after(resp.headers, body),
+            )
+        raw = resp.read().decode("utf-8", errors="replace")
+        if stop is not None and stop.is_set() and not raw:
+            return ApiReply(seconds=time.monotonic() - started, failure="stopped")
         reply = _parse_response(provider, json.loads(raw))
-    except urllib.error.HTTPError as exc:
-        try:
-            body = exc.read(16384).decode("utf-8", errors="replace")[:4000]
-        except OSError:
-            body = ""
-        safe_body = _scrub(body, key)
-        return ApiReply(
-            seconds=time.monotonic() - started,
-            failure=_classify(exc.code, body),
-            message=f"HTTP {exc.code}: {safe_body[:300]}",
-            wait=_retry_after(exc.headers),
-        )
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        OSError,
-        http.client.HTTPException,
-        json.JSONDecodeError,
-        KeyError,
-        IndexError,
-        TypeError,
-    ) as exc:
+    except Exception as exc:
+        if stop is not None and stop.is_set():
+            return ApiReply(seconds=time.monotonic() - started, failure="stopped")
+        if not isinstance(
+            exc,
+            (
+                urllib.error.URLError,
+                TimeoutError,
+                OSError,
+                http.client.HTTPException,
+                json.JSONDecodeError,
+                KeyError,
+                IndexError,
+                TypeError,
+                ValueError,
+            ),
+        ):
+            raise
         return ApiReply(
             seconds=time.monotonic() - started,
             failure="error",
             message=_scrub(str(exc), key)[:300],
         )
+    finally:
+        done.set()
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     reply.seconds = time.monotonic() - started
+    cost = calculate_cost(provider, model_name, reply.tokens_in, reply.tokens_out, reply.cached_in)
+    if cost is None:
+        reply.cost_usd = None
+        reply.cost_unknown = True
+    else:
+        reply.cost_usd = cost
+        reply.cost_unknown = False
     if reply.message:
         reply.message = _scrub(reply.message, key)[:300]
     if stop is not None and stop.is_set() and not reply.text:

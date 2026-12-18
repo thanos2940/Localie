@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import concurrent.futures
 import hmac
+import io
 import json
 import os
 import re
@@ -13,18 +16,20 @@ import sys
 import threading
 import time
 import webbrowser
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from .. import __version__, adapters
+from .. import __version__, adapters, paths
 from ..adapters.bg3 import lslib
 from ..core import build as builder
-from ..core import context, db, gamefiles, glossary, langs, markup, qa, retention, sections, tasks
+from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, qa, retention, sections, tasks
+from ..formats.base import FormatError
 from ..core.project import (
     DEFAULT_SETTINGS,
     LEGACY_ANTIGRAVITY_MODELS,
@@ -36,6 +41,7 @@ from ..core.project import (
     delete_project,
     slugify,
 )
+from ..engines import api as api_engine
 from ..paths import LSLIB_DIVINE, PROJECTS_DIR, STATIC_DIR
 from . import jobs, runner
 
@@ -47,6 +53,7 @@ async def lifespan(_app):
         print(f"Resumed continuous translation for: {', '.join(resumed)}")
     yield
     runner.stop_all()
+    db.close_all_pools()
 
 
 app = FastAPI(title="Localie", version=__version__, lifespan=lifespan)
@@ -70,13 +77,8 @@ def _host_name(value: str) -> str:
         return host
     return s
 
-TARGET_LANGUAGES = [
-    ("el", "Greek"), ("bg", "Bulgarian"), ("cs", "Czech"), ("da", "Danish"), ("nl", "Dutch"), ("fi", "Finnish"),
-    ("hu", "Hungarian"), ("no", "Norwegian"), ("ro", "Romanian"), ("ru", "Russian"), ("sr", "Serbian"),
-    ("sv", "Swedish"), ("tr", "Turkish"), ("uk", "Ukrainian"), ("ja", "Japanese"), ("ko", "Korean"),
-    ("zh", "Chinese"),
-]
-USER_ERRORS = (ValueError, LookupError, FileNotFoundError, FileExistsError, tasks.TaskError, KeyError, db.SchemaError)
+TARGET_LANGUAGES = langs.target_languages()
+USER_ERRORS = (ValueError, LookupError, FileNotFoundError, FileExistsError, tasks.TaskError, KeyError, db.SchemaError, FormatError)
 
 
 @app.exception_handler(Exception)
@@ -115,7 +117,7 @@ def proj(slug: str) -> Project:
 
 
 class opened:
-    """``with opened(slug) as p:`` — a project with its own connection, closed afterwards."""
+    """``with opened(slug) as p:`` — a project borrowing a pooled connection, returned afterwards."""
 
     def __init__(self, slug: str):
         self.p = proj(slug)
@@ -242,6 +244,142 @@ def list_models(refresh: bool = False):
     }
 
 
+# ---- providers & credentials ---------------------------------------------------------------
+_PROVIDER_CACHE_LOCK = threading.Lock()
+_PROVIDER_TEST_CACHE: dict[tuple[str, str], dict] = {}
+
+
+def _provider_payload() -> dict:
+    api_rows = []
+    with _PROVIDER_CACHE_LOCK:
+        cache_snap = dict(_PROVIDER_TEST_CACHE)
+    for info in api_engine.all_provider_info():
+        last = cache_snap.get(("api", info["id"]))
+        api_rows.append({**info, "last_test": last})
+    cli_rows = []
+    for info in runner.cli_status():
+        last = cache_snap.get(("cli", info["id"]))
+        row = dict(info)
+        if last and info["installed"]:
+            row["status"] = last.get("status") or row["status"]
+            row["message"] = last.get("message") or row["message"]
+            row["ok"] = bool(last.get("ok"))
+            row["last_test"] = last
+        else:
+            row["ok"] = False
+            row["last_test"] = None
+        cli_rows.append(row)
+    return {"api": api_rows, "cli": cli_rows}
+
+
+@app.get("/api/providers")
+def get_providers():
+    return _provider_payload()
+
+
+@app.put("/api/providers/{provider}")
+def save_provider(provider: str, body: dict = Body(...)):
+    p = (provider or "").strip().lower()
+    if p not in api_engine.PROVIDERS:
+        raise HTTPException(400, f"unknown provider '{provider}' (expected one of {', '.join(api_engine.PROVIDERS)})")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "invalid request body")
+
+    cfg = paths.load_config()
+    keys = dict(cfg.get("keys") or {}) if isinstance(cfg.get("keys"), dict) else {}
+    changed = False
+
+    if "api_key" in body and body["api_key"] is not None:
+        raw_key = str(body["api_key"]).strip()
+        if raw_key:
+            keys[f"{p}_api_key"] = raw_key
+            changed = True
+
+    if "base_url" in body and body["base_url"] is not None:
+        raw_url = str(body["base_url"]).strip()
+        if raw_url:
+            if not (raw_url.startswith("http://") or raw_url.startswith("https://")):
+                raise HTTPException(400, "Base URL must start with http:// or https://")
+            keys[f"{p}_base_url"] = raw_url.rstrip("/")
+        else:
+            keys.pop(f"{p}_base_url", None)
+        changed = True
+
+    if not changed:
+        raise HTTPException(400, "enter an API key or base URL to save")
+
+    paths.save_config(keys=keys)
+    with _PROVIDER_CACHE_LOCK:
+        _PROVIDER_TEST_CACHE.pop(("api", p), None)
+    return api_engine.provider_info(p)
+
+
+@app.delete("/api/providers/{provider}")
+def delete_provider(provider: str):
+    p = (provider or "").strip().lower()
+    if p not in api_engine.PROVIDERS:
+        raise HTTPException(400, f"unknown provider '{provider}' (expected one of {', '.join(api_engine.PROVIDERS)})")
+
+    cfg = paths.load_config()
+    keys = dict(cfg.get("keys") or {}) if isinstance(cfg.get("keys"), dict) else {}
+    keys.pop(f"{p}_api_key", None)
+    keys.pop(f"{p}_base_url", None)
+    if p == "gemini":
+        keys.pop("google_api_key", None)
+    paths.save_config(keys=keys)
+    with _PROVIDER_CACHE_LOCK:
+        _PROVIDER_TEST_CACHE.pop(("api", p), None)
+    return api_engine.provider_info(p)
+
+
+def _run_one_provider_test(kind: str, prov: str, timeout: float = 8.0) -> dict:
+    if kind == "api":
+        res = api_engine.test_connection(prov, timeout=timeout)
+    else:
+        res = runner.probe_cli_auth(prov, timeout=timeout)
+    with _PROVIDER_CACHE_LOCK:
+        _PROVIDER_TEST_CACHE[(kind, prov)] = dict(res)
+    return res
+
+
+@app.post("/api/providers/test")
+def test_provider(body: dict = Body(default={})):
+    if not isinstance(body, dict):
+        raise HTTPException(400, "invalid request body")
+    raw_provider = (body.get("provider") or "all").strip().lower()
+    raw_kind = (body.get("kind") or "").strip().lower()
+    timeout = min(float(body.get("timeout") or 8.0), 10.0)
+
+    if raw_provider == "all":
+        targets = [("api", p) for p in api_engine.PROVIDERS] + [("cli", c) for c in ("antigravity", "claude", "gemini")]
+        results: dict[str, dict] = {"api": {}, "cli": {}}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            futs = {pool.submit(_run_one_provider_test, k, p, timeout): (k, p) for k, p in targets}
+            for fut, (k, p) in futs.items():
+                results[k][p] = fut.result()
+        return {"results": results, "providers": _provider_payload()}
+
+    if raw_provider.startswith("cli:"):
+        kind, prov = "cli", raw_provider.split(":", 1)[1]
+    elif raw_provider == "gemini_cli":
+        kind, prov = "cli", "gemini"
+    elif raw_kind in ("api", "cli"):
+        kind, prov = raw_kind, raw_provider
+    elif raw_provider in api_engine.PROVIDERS:
+        kind, prov = "api", raw_provider
+    elif raw_provider in runner.LOCATORS:
+        kind, prov = "cli", raw_provider
+    else:
+        raise HTTPException(400, f"unknown provider '{raw_provider}'")
+
+    if kind == "api" and prov not in api_engine.PROVIDERS:
+        raise HTTPException(400, f"unknown API provider '{prov}'")
+    if kind == "cli" and prov not in runner.LOCATORS:
+        raise HTTPException(400, f"unknown CLI provider '{prov}'")
+
+    return _run_one_provider_test(kind, prov, timeout=timeout)
+
+
 @app.get("/api/projects")
 def list_projects():
     out = []
@@ -304,11 +442,13 @@ def create_project(body: dict = Body(...)):
     slug = p.slug
     p.close()
 
+    as_editable = bool(body.get("import_reference_as_editable"))
+
     def work(progress):
         with opened(slug) as pp:
             res = pp.import_source(progress=progress)
             if reference:
-                res["reference"] = pp.import_reference(progress=progress)
+                res["reference"] = pp.import_reference(progress=progress, as_editable=as_editable)
             return res
     return {"slug": slug, "job": jobs.start("import", work)}
 
@@ -319,7 +459,9 @@ def scan_game(body: dict = Body(...)):
     folder = (body.get("folder") or "").strip().strip('"')
     file = (body.get("file") or "").strip().strip('"')
     source = (body.get("source_lang") or "en").strip().lower()
-    target = (body.get("target_code") or "el").strip().lower()
+    target = (body.get("target_code") or "").strip().lower()
+    if not target:
+        raise HTTPException(400, "choose a target language")
     if not folder and not file:
         raise ValueError("choose the game's folder")
     if folder and not Path(folder).is_dir():
@@ -351,10 +493,18 @@ def create_from_scan(body: dict = Body(...)):
     if (PROJECTS_DIR / slugify(name)).exists():
         raise FileExistsError(f"a project named '{name}' already exists")
 
+    reference_path = (body.get("reference_path") or "").strip().strip('"') or None
+    if reference_path and not Path(reference_path).is_file():
+        raise FileNotFoundError(f"reference file not found: {reference_path}")
+    as_editable = bool(body.get("import_reference_as_editable"))
+
     def work(progress):
         res = gamefolder.create_project(name, lang, code, game_dir, resources, body.get("title") or name,
                                         body.get("engine") or {}, body.get("source_lang") or "en",
-                                        reference=body.get("reference") or None, progress=progress)
+                                        reference=body.get("reference") or None,
+                                        reference_path=reference_path,
+                                        import_reference_as_editable=as_editable,
+                                        progress=progress)
         with opened(res["slug"]) as p:      # labels no player sees are switched off before any quota is spent
             res["switched_off"] = sections.skip_suggested(p)
         if body.get("start"):
@@ -463,7 +613,20 @@ def project_info(slug: str):
 @app.put("/api/p/{slug}/settings")
 def save_settings(slug: str, body: dict = Body(...)):
     with opened(slug) as p:
-        return p.update_settings(body)
+        try:
+            updated = p.update_settings(body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    r = runner._RUNNERS.get(slug)
+    if r is not None:
+        r.refresh_budget()
+    return updated
+
+
+@app.get("/api/p/{slug}/estimate")
+def project_estimate(slug: str, api_fallbacks: str | None = None):
+    with opened(slug) as p:
+        return estimate.estimate_project(p, models=api_fallbacks)
 
 
 @app.post("/api/p/{slug}/migrate-model")
@@ -536,7 +699,7 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
                 has_project = True
                 new_logs = info.get("log") or []
                 runner_state = {k: v for k, v in info.items() if k != "log"}
-            except Exception:
+            except (HTTPException, FileNotFoundError, OSError):
                 pass
 
         state_key = (active_runners, has_project, runner_state)
@@ -588,12 +751,13 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
 def reimport(slug: str, body: dict = Body(default={})):
     source = (body.get("source_path") or "").strip().strip('"') or None
     reference = (body.get("reference_path") or "").strip().strip('"') or None
+    as_editable = bool(body.get("import_reference_as_editable"))
 
     def work(progress):
         with opened(slug) as p:
             res = p.import_source(source, progress=progress)
             if reference or p.config.get("reference_path"):
-                res["reference"] = p.import_reference(reference, progress=progress)
+                res["reference"] = p.import_reference(reference, progress=progress, as_editable=as_editable)
             return res
     return {"job": jobs.start("import", work)}
 
@@ -617,55 +781,161 @@ def put_doc(slug: str, name: str, body: dict = Body(...)):
 
 # ---- strings ----------------------------------------------------------------------------------
 STATUS_GROUPS = {"todo": ("new", "claimed"), "done": TRANSLATED}
+_UNIT_FTS_COLS = {
+    "both": ("source", "target", "ref"),
+    "source": ("source",),
+    "target": ("target",),
+    "ref": ("ref",),
+}
+
+
+def _encode_cursor(values: list) -> str:
+    raw = json.dumps(values, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _decode_cursor(cursor: str, expected_len: int) -> list | None:
+    if not cursor:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
+        vals = json.loads(raw.decode("utf-8"))
+        if isinstance(vals, list) and len(vals) == expected_len:
+            return vals
+    except Exception:
+        pass
+    raise HTTPException(400, "invalid cursor")
+
+
+def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "both",
+                 flagged: bool = False, code: str = "", sort: str = "") -> tuple[str, list[str], list]:
+    where, params = ["u.status != 'obsolete'"], []
+    from_sql = "units u"
+    if sort == "risk":       # the review queue for people: what a model translated, most doubtful first
+        where.append("u.status IN ('translated','checked') AND u.risk > 0")
+    if status == "stuck":
+        where.append(f"u.status='new' AND u.attempts >= {STUCK_AFTER}")
+    elif status in STATUS_GROUPS:
+        where.append(f"u.status IN ({','.join('?' * len(STATUS_GROUPS[status]))})")
+        params += STATUS_GROUPS[status]
+    elif status:
+        where.append("u.status = ?")
+        params.append(status)
+    if kind:
+        where.append("u.kind = ?")
+        params.append(kind)
+    if code:
+        where.append("u.id IN (SELECT unit_id FROM unit_flags WHERE code = ?)")
+        params.append(code)
+    elif flagged:
+        where.append("u.id IN (SELECT unit_id FROM unit_flags)")
+    q = (q or "").strip()
+    if q:
+        if field == "uid":
+            where.append("u.uid LIKE ?")
+            params.append(q + "%")
+        else:
+            cols = _UNIT_FTS_COLS.get(field, ("source", "target", "ref"))
+            match_expr = db.fts_query(q, cols)
+            if match_expr is not None:
+                from_sql = "units_fts f JOIN units u ON u.id = f.rowid"
+                where.insert(0, "units_fts MATCH ?")
+                params.insert(0, match_expr)
+            else:
+                like = f"%{langs.fold(q)}%"
+                parts = []
+                if "source" in cols:
+                    parts.append("fold(u.source) LIKE ?")
+                    params.append(like)
+                if "target" in cols:
+                    parts.append("fold(coalesce(u.target, '')) LIKE ?")
+                    params.append(like)
+                if "ref" in cols:
+                    parts.append("fold(coalesce(u.ref, '')) LIKE ?")
+                    params.append(like)
+                where.append("(" + " OR ".join(parts) + ")")
+    return from_sql, where, params
 
 
 @app.get("/api/p/{slug}/units")
 def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str = "both", flagged: bool = False,
-          code: str = "", offset: int = 0, limit: int = 50, sort: str = ""):
-    where, params = ["status != 'obsolete'"], []
-    if sort == "risk":       # the review queue for people: what a model translated, most doubtful first
-        where.append("status IN ('translated','checked') AND risk > 0")
-    if status == "stuck":
-        where.append(f"status='new' AND attempts >= {STUCK_AFTER}")
-    elif status in STATUS_GROUPS:
-        where.append(f"status IN ({','.join('?' * len(STATUS_GROUPS[status]))})")
-        params += STATUS_GROUPS[status]
-    elif status:
-        where.append("status = ?")
-        params.append(status)
-    if kind:
-        where.append("kind = ?")
-        params.append(kind)
-    if code:
-        where.append("id IN (SELECT unit_id FROM unit_flags WHERE code = ?)")
-        params.append(code)
-    elif flagged:
-        where.append("id IN (SELECT unit_id FROM unit_flags)")
-    q = q.strip()
-    if q:
-        if field == "uid":
-            where.append("uid LIKE ?")
-            params.append(q + "%")
+          code: str = "", offset: int = 0, limit: int = 50, sort: str = "",
+          cursor: str = "", direction: str = "next", include_total: bool = True):
+    if direction not in ("next", "prev"):
+        raise HTTPException(400, "invalid direction")
+    from_sql, where, params = _units_query(
+        status=status, kind=kind, q=q, field=field, flagged=flagged, code=code, sort=sort
+    )
+    page_limit = max(1, min(limit, 500))
+    base_where = " AND ".join(where)
+    page_where = list(where)
+    page_params = list(params)
+
+    if sort == "risk":
+        cur_vals = _decode_cursor(cursor, 2)
+        key_fn = lambda r: [r["risk"], r["id"]]
+        if cur_vals is not None:
+            c_risk, c_id = cur_vals
+            if direction == "prev":
+                page_where.append("(u.risk > ? OR (u.risk = ? AND u.id < ?))")
+                order_sql = "u.risk ASC, u.id DESC"
+            else:
+                page_where.append("(u.risk < ? OR (u.risk = ? AND u.id > ?))")
+                order_sql = "u.risk DESC, u.id ASC"
+            page_params += [c_risk, c_risk, c_id]
         else:
-            like = f"%{langs.fold(q)}%"
-            parts = []
-            if field in ("both", "source"):
-                parts.append("source LIKE ?")
-                params.append(f"%{q}%")
-            if field in ("both", "target"):
-                parts.append("fold(coalesce(target, '')) LIKE ?")
-                params.append(like)
-            if field in ("both", "ref"):
-                parts.append("fold(coalesce(ref, '')) LIKE ?")
-                params.append(like)
-            where.append("(" + " OR ".join(parts) + ")")
-    sql_where = " AND ".join(where)
+            order_sql = "u.risk DESC, u.id ASC"
+    else:
+        cur_vals = _decode_cursor(cursor, 1)
+        key_fn = lambda r: [r["id"]]
+        if cur_vals is not None:
+            (c_id,) = cur_vals
+            if direction == "prev":
+                page_where.append("u.id < ?")
+                order_sql = "u.id DESC"
+            else:
+                page_where.append("u.id > ?")
+                order_sql = "u.id ASC"
+            page_params.append(c_id)
+        else:
+            order_sql = "u.id ASC"
+
+    sql_page_where = " AND ".join(page_where)
     with opened(slug) as p:
-        total = p.conn.execute(f"SELECT count(*) FROM units WHERE {sql_where}", params).fetchone()[0]
-        rows = p.conn.execute(
-            f"SELECT id, uid, kind, status, source, target, ref, flags, origin, task_id, risk FROM units WHERE {sql_where} "
-            f"ORDER BY {'risk DESC, id' if sort == 'risk' else 'id'} LIMIT ? OFFSET ?", (*params, min(limit, 500), offset)).fetchall()
-        return {"total": total, "rows": [_row(r) for r in rows]}
+        total = (p.conn.execute(f"SELECT count(*) FROM {from_sql} WHERE {base_where}", params).fetchone()[0]
+                 if include_total else None)
+        if cur_vals is not None:
+            fetched = p.conn.execute(
+                f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.ref, u.flags, u.origin, u.task_id, u.risk "
+                f"FROM {from_sql} WHERE {sql_page_where} ORDER BY {order_sql} LIMIT ?",
+                (*page_params, page_limit + 1)).fetchall()
+        else:
+            fetched = p.conn.execute(
+                f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.ref, u.flags, u.origin, u.task_id, u.risk "
+                f"FROM {from_sql} WHERE {sql_page_where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                (*page_params, page_limit + 1, max(0, offset))).fetchall()
+        has_extra = len(fetched) > page_limit
+        rows = fetched[:page_limit]
+        if cur_vals is not None and direction == "prev":
+            rows.reverse()
+            prev_cursor = _encode_cursor(key_fn(rows[0])) if (has_extra and rows) else None
+            next_cursor = _encode_cursor(key_fn(rows[-1])) if rows else None
+            has_more = bool(next_cursor)
+        elif cur_vals is not None:
+            prev_cursor = _encode_cursor(key_fn(rows[0])) if rows else None
+            next_cursor = _encode_cursor(key_fn(rows[-1])) if (has_extra and rows) else None
+            has_more = has_extra
+        else:
+            prev_cursor = _encode_cursor(key_fn(rows[0])) if (offset > 0 and rows) else None
+            next_cursor = _encode_cursor(key_fn(rows[-1])) if (has_extra and rows) else None
+            has_more = has_extra
+        return {
+            "total": total,
+            "rows": [_row(r) for r in rows],
+            "next_cursor": next_cursor,
+            "prev_cursor": prev_cursor,
+            "has_more": has_more,
+        }
 
 
 def _row(r) -> dict:
@@ -709,10 +979,12 @@ def _trim_breaks(text: str, source: str) -> str:
     return text
 
 
-def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid: str | None = None) -> list[dict]:
+def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid: str | None = None,
+              *, keep: set[str] | None = None, matcher=None) -> list[dict]:
     """Issues for one translation; with ``uid`` also what depends on the string's file: whether its line
     breaks are free (subtitles) and whether the file format can hold the text as written."""
-    keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+    if keep is None:
+        keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
     free = getattr(p.adapter, "free_line_breaks", None)
     issues = markup.validate(source, target, p.adapter, p.lang, kind, allow_latin=keep, vocab=p.vocab(),
                              strict_breaks=not (uid and free and free(uid)))
@@ -720,7 +992,8 @@ def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid
     if uid and stored_as and target.strip() and target.strip() != source.strip():
         issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
     if matches is None:
-        matches = glossary.matcher(p.conn, p.vocab()).find(source)
+        m = matcher if matcher is not None else glossary.matcher(p.conn, p.vocab())
+        matches = m.find(source)
     return issues + glossary.check_terms(target, matches, p.lang)
 
 
@@ -832,26 +1105,317 @@ def restore_unit_history(slug: str, uid: int, hid: int):
         return {"ok": True, "target": restored, "status": status, "issues": issues, "history_id": cur.lastrowid}
 
 
+def _select_bulk_units(p: Project, body: dict) -> list[sqlite3.Row]:
+    """Resolve units targeted by explicit ``ids`` or a ``filter`` object matching GET /units."""
+    ids = body.get("ids")
+    flt = body.get("filter")
+    if ids is not None:
+        clean_ids = [int(i) for i in ids]
+        if not clean_ids:
+            return []
+        rows: list[sqlite3.Row] = []
+        for i in range(0, len(clean_ids), 500):
+            chunk = clean_ids[i:i + 500]
+            rows += p.conn.execute(
+                f"SELECT id, uid, kind, status, source, target, target_f, origin, task_id FROM units "
+                f"WHERE status != 'obsolete' AND id IN ({','.join('?' * len(chunk))}) ORDER BY id",
+                chunk,
+            ).fetchall()
+        return rows
+    if isinstance(flt, dict):
+        raw_flagged = flt.get("flagged", False)
+        flagged = (
+            raw_flagged.lower() in ("1", "true", "yes")
+            if isinstance(raw_flagged, str)
+            else bool(raw_flagged)
+        )
+        sort = flt.get("sort") or ""
+        from_sql, where, params = _units_query(
+            status=flt.get("status") or "",
+            kind=flt.get("kind") or "",
+            q=flt.get("q") or "",
+            field=flt.get("field") or "both",
+            flagged=flagged,
+            code=flt.get("code") or "",
+            sort=sort,
+        )
+        sql_where = " AND ".join(where)
+        order = "u.risk DESC, u.id" if sort == "risk" else "u.id"
+        return p.conn.execute(
+            f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.target_f, u.origin, u.task_id FROM {from_sql} "
+            f"WHERE {sql_where} ORDER BY {order}",
+            params,
+        ).fetchall()
+    raise HTTPException(400, "either ids or filter is required")
+
+
+def _make_replacer(find: str, replace: str, *, case_sensitive: bool = True, regex: bool = False):
+    if not find:
+        raise HTTPException(400, "find text is empty")
+    if regex:
+        flags = 0 if case_sensitive else re.IGNORECASE
+        try:
+            pat = re.compile(find, flags)
+        except re.error as e:
+            raise HTTPException(400, f"invalid regular expression: {e}") from e
+        return lambda text: pat.sub(replace, text)
+    if case_sensitive:
+        return lambda text: text.replace(find, replace)
+    pat = re.compile(re.escape(find), re.IGNORECASE)
+    return lambda text: pat.sub(lambda _: replace, text)
+
+
+@app.post("/api/p/{slug}/units/bulk")
+def units_bulk(slug: str, body: dict = Body(...)):
+    action = body.get("action")
+    if action not in ("approve", "reset", "skip", "unskip", "replace"):
+        raise HTTPException(400, f"unknown action {action}")
+
+    with opened(slug) as p:
+        rows = _select_bulk_units(p, body)
+        locked = [r for r in rows if r["task_id"] is not None]
+        unlocked = [r for r in rows if r["task_id"] is None]
+        stamp = db.now()
+
+        if action == "replace":
+            replacer = _make_replacer(
+                str(body.get("find") or ""),
+                str(body.get("replace") or ""),
+                case_sensitive=bool(body.get("case_sensitive", True)),
+                regex=bool(body.get("regex", False)),
+            )
+            dry_run = bool(body.get("dry_run", False))
+            force = bool(body.get("force", False))
+            skip_errors = bool(body.get("skip_errors", False))
+            exclude_ids = {int(i) for i in (body.get("exclude_ids") or [])}
+
+            keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+            matcher = glossary.matcher(p.conn, p.vocab())
+
+            candidates = []
+            for r in unlocked:
+                if r["id"] in exclude_ids:
+                    continue
+                old_target = r["target"]
+                if not old_target:
+                    continue
+                try:
+                    replaced = replacer(old_target)
+                except re.error as e:
+                    raise HTTPException(400, f"invalid replacement template: {e}") from e
+                new_target = _trim_breaks(replaced, r["source"])
+                if new_target == old_target:
+                    continue
+                issues = _validate(p, r["source"], new_target, r["kind"], uid=r["uid"], keep=keep, matcher=matcher)
+                has_err = markup.has_errors(issues)
+                candidates.append((r, old_target, new_target, issues, has_err))
+
+            error_rows = [c for c in candidates if c[4]]
+            warning_rows = [c for c in candidates if not c[4] and c[3]]
+
+            if dry_run:
+                preview_limit = 200
+                preview = [
+                    {
+                        "id": r["id"],
+                        "uid": r["uid"],
+                        "source": r["source"],
+                        "before": old_t,
+                        "after": new_t,
+                        "issues": issues,
+                        "has_error": has_err,
+                    }
+                    for r, old_t, new_t, issues, has_err in candidates[:preview_limit]
+                ]
+                return {
+                    "ok": True,
+                    "action": "replace",
+                    "dry_run": True,
+                    "matched": len(candidates),
+                    "skipped_locked": len(locked),
+                    "error_count": len(error_rows),
+                    "warning_count": len(warning_rows),
+                    "preview_truncated": len(candidates) > preview_limit,
+                    "rows": preview,
+                }
+
+            if error_rows and not force and not skip_errors:
+                return {
+                    "ok": False,
+                    "action": "replace",
+                    "updated": 0,
+                    "skipped_locked": len(locked),
+                    "error_count": len(error_rows),
+                    "errors": [
+                        {"id": r["id"], "uid": r["uid"], "issues": issues}
+                        for r, _o, _n, issues, _e in error_rows[:50]
+                    ],
+                }
+
+            to_commit = [c for c in candidates if not c[4]] if (skip_errors and not force) else candidates
+            skipped_errors = len(candidates) - len(to_commit)
+
+            with db.Tx(p.conn):
+                for r, _old_t, new_t, issues, _has_err in to_commit:
+                    flags_json = json.dumps(issues, ensure_ascii=False) if issues else None
+                    p.conn.execute(
+                        "UPDATE units SET target=?, origin='human', flags=?, risk=0, updated_at=? "
+                        "WHERE id=? AND task_id IS NULL",
+                        (new_t, flags_json, stamp, r["id"]),
+                    )
+                    p.conn.execute(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        (r["id"], new_t, "human", stamp),
+                    )
+            return {
+                "ok": True,
+                "action": "replace",
+                "updated": len(to_commit),
+                "skipped_locked": len(locked),
+                "skipped_errors": skipped_errors,
+                "error_count": len(error_rows),
+            }
+
+        # Status actions: approve, reset, skip, unskip
+        skipped_untranslated = 0
+        updated = 0
+        with db.Tx(p.conn):
+            if action == "approve":
+                eligible = [r for r in unlocked if r["target"] and r["target"].strip()]
+                skipped_untranslated = len(unlocked) - len(eligible)
+                p.conn.executemany(
+                    "UPDATE units SET status='reviewed', risk=0, updated_at=? WHERE id=? AND task_id IS NULL",
+                    [(stamp, r["id"]) for r in eligible],
+                )
+                updated = len(eligible)
+            elif action == "reset":
+                hist_rows = [(r["id"], r["target"], r["origin"], stamp) for r in unlocked if r["target"]]
+                if hist_rows:
+                    p.conn.executemany(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        hist_rows,
+                    )
+                p.conn.executemany(
+                    "UPDATE units SET status='new', target=NULL, target_f=NULL, origin=NULL, flags=NULL, "
+                    "attempts=0, risk=0, updated_at=? WHERE id=? AND task_id IS NULL",
+                    [(stamp, r["id"]) for r in unlocked],
+                )
+                updated = len(unlocked)
+            elif action in ("skip", "unskip"):
+                new_status = "skip" if action == "skip" else "new"
+                p.conn.executemany(
+                    "UPDATE units SET status=?, flags=NULL, risk=0, updated_at=? WHERE id=? AND task_id IS NULL",
+                    [(new_status, stamp, r["id"]) for r in unlocked],
+                )
+                updated = len(unlocked)
+
+        res = {"ok": True, "action": action, "updated": updated, "skipped_locked": len(locked)}
+        if action == "approve":
+            res["skipped_untranslated"] = skipped_untranslated
+        return res
+
+
 # ---- glossary -----------------------------------------------------------------------------
 @app.get("/api/p/{slug}/glossary")
 def glossary_list(slug: str, status: str = "", q: str = "", type: str = "", offset: int = 0, limit: int = 100,
-                  sort: str = "freq"):
+                  sort: str = "freq", cursor: str = "", direction: str = "next", include_total: bool = True):
+    if direction not in ("next", "prev"):
+        raise HTTPException(400, "invalid direction")
     where, params = ["1=1"], []
+    from_sql = "glossary g"
     if status:
-        where.append("status=?")
+        where.append("g.status=?")
         params.append(status)
     if type:
-        where.append("type=?")
+        where.append("g.type=?")
         params.append(type)
+    q = q.strip()
     if q:
-        where.append("(term LIKE ? OR fold(coalesce(translation,'')) LIKE ? OR note LIKE ?)")
-        params += [f"%{q}%", f"%{langs.fold(q)}%", f"%{q}%"]
-    order = {"freq": "freq DESC, term", "term": "term COLLATE NOCASE", "updated": "updated_at DESC"}.get(sort, "freq DESC")
+        match_expr = db.fts_query(q, ("term", "translation", "note"))
+        if match_expr is not None:
+            from_sql = "glossary_fts f JOIN glossary g ON g.id = f.rowid"
+            where.insert(0, "glossary_fts MATCH ?")
+            params.insert(0, match_expr)
+        else:
+            like = f"%{langs.fold(q)}%"
+            where.append("(fold(g.term) LIKE ? OR fold(coalesce(g.translation,'')) LIKE ? OR fold(coalesce(g.note,'')) LIKE ?)")
+            params += [like, like, like]
+
+    page_limit = max(1, min(limit, 500))
+    base_where = " AND ".join(where)
+    page_where = list(where)
+    page_params = list(params)
+
+    if sort == "term":
+        cur_vals = _decode_cursor(cursor, 2)
+        key_fn = lambda r: [r["term"], r["id"]]
+        if cur_vals is not None:
+            c_term, c_id = cur_vals
+            if direction == "prev":
+                page_where.append("(g.term COLLATE NOCASE < ? OR (g.term COLLATE NOCASE = ? AND g.id < ?))")
+                order_sql = "g.term COLLATE NOCASE DESC, g.id DESC"
+            else:
+                page_where.append("(g.term COLLATE NOCASE > ? OR (g.term COLLATE NOCASE = ? AND g.id > ?))")
+                order_sql = "g.term COLLATE NOCASE ASC, g.id ASC"
+            page_params += [c_term, c_term, c_id]
+        else:
+            order_sql = "g.term COLLATE NOCASE ASC, g.id ASC"
+    elif sort == "updated":
+        cur_vals = _decode_cursor(cursor, 2)
+        key_fn = lambda r: [r["updated_at"] or "", r["id"]]
+        if cur_vals is not None:
+            c_upd, c_id = cur_vals
+            if direction == "prev":
+                page_where.append("(coalesce(g.updated_at, '') > ? OR (coalesce(g.updated_at, '') = ? AND g.id > ?))")
+                order_sql = "coalesce(g.updated_at, '') ASC, g.id ASC"
+            else:
+                page_where.append("(coalesce(g.updated_at, '') < ? OR (coalesce(g.updated_at, '') = ? AND g.id < ?))")
+                order_sql = "coalesce(g.updated_at, '') DESC, g.id DESC"
+            page_params += [c_upd, c_upd, c_id]
+        else:
+            order_sql = "coalesce(g.updated_at, '') DESC, g.id DESC"
+    else:
+        cur_vals = _decode_cursor(cursor, 3)
+        key_fn = lambda r: [r["freq"], r["term"], r["id"]]
+        if cur_vals is not None:
+            c_freq, c_term, c_id = cur_vals
+            if direction == "prev":
+                page_where.append("(g.freq > ? OR (g.freq = ? AND (g.term < ? OR (g.term = ? AND g.id < ?))))")
+                order_sql = "g.freq ASC, g.term DESC, g.id DESC"
+            else:
+                page_where.append("(g.freq < ? OR (g.freq = ? AND (g.term > ? OR (g.term = ? AND g.id > ?))))")
+                order_sql = "g.freq DESC, g.term ASC, g.id ASC"
+            page_params += [c_freq, c_freq, c_term, c_term, c_id]
+        else:
+            order_sql = "g.freq DESC, g.term ASC, g.id ASC"
+
+    sql_page_where = " AND ".join(page_where)
     with opened(slug) as p:
-        w = " AND ".join(where)
-        total = p.conn.execute(f"SELECT count(*) FROM glossary WHERE {w}", params).fetchone()[0]
-        rows = p.conn.execute(f"SELECT * FROM glossary WHERE {w} ORDER BY {order} LIMIT ? OFFSET ?",
-                              (*params, min(limit, 500), offset)).fetchall()
+        total = (p.conn.execute(f"SELECT count(*) FROM {from_sql} WHERE {base_where}", params).fetchone()[0]
+                 if include_total else None)
+        if cur_vals is not None:
+            fetched = p.conn.execute(
+                f"SELECT g.* FROM {from_sql} WHERE {sql_page_where} ORDER BY {order_sql} LIMIT ?",
+                (*page_params, page_limit + 1)).fetchall()
+        else:
+            fetched = p.conn.execute(
+                f"SELECT g.* FROM {from_sql} WHERE {sql_page_where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                (*page_params, page_limit + 1, max(0, offset))).fetchall()
+        has_extra = len(fetched) > page_limit
+        rows = fetched[:page_limit]
+        if cur_vals is not None and direction == "prev":
+            rows.reverse()
+            prev_cursor = _encode_cursor(key_fn(rows[0])) if (has_extra and rows) else None
+            next_cursor = _encode_cursor(key_fn(rows[-1])) if rows else None
+            has_more = bool(next_cursor)
+        elif cur_vals is not None:
+            prev_cursor = _encode_cursor(key_fn(rows[0])) if rows else None
+            next_cursor = _encode_cursor(key_fn(rows[-1])) if (has_extra and rows) else None
+            has_more = has_extra
+        else:
+            prev_cursor = _encode_cursor(key_fn(rows[0])) if (offset > 0 and rows) else None
+            next_cursor = _encode_cursor(key_fn(rows[-1])) if (has_extra and rows) else None
+            has_more = has_extra
         counts = {r[0]: r[1] for r in p.conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
         stale_counts = glossary.get_stale_counts(p.conn)
         out = []
@@ -861,7 +1425,14 @@ def glossary_list(slug: str, status: str = "", q: str = "", type: str = "", offs
             d["stale_count"] = stale_counts.get(str(d["id"]), 0)
             out.append(d)
         return {
-            "total": total, "rows": out, "counts": counts, "types": glossary.TYPES, "genders": glossary.GENDERS,
+            "total": total,
+            "rows": out,
+            "counts": counts,
+            "types": glossary.TYPES,
+            "genders": glossary.GENDERS,
+            "next_cursor": next_cursor,
+            "prev_cursor": prev_cursor,
+            "has_more": has_more,
             "propagation_job": jobs.active_job(f"glossary_propagate:{slug}"),
         }
 
@@ -977,6 +1548,35 @@ def glossary_bootstrap(slug: str, body: dict = Body(default={})):
     return {"job": jobs.start("glossary", work)}
 
 
+@app.get("/api/p/{slug}/glossary/export")
+def glossary_export(slug: str, format: str = "csv", status: str = ""):
+    with opened(slug) as p:
+        data, filename, media_type, _ = interchange.export_glossary(p, fmt=format, status=status)
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/p/{slug}/glossary/import")
+async def glossary_import(
+    slug: str,
+    file: UploadFile = File(...),
+    target_status: str = Form("proposed"),
+    format: str = Form(""),
+):
+    data = await file.read()
+    with opened(slug) as p:
+        return interchange.import_glossary(
+            p,
+            data,
+            filename=file.filename or "",
+            fmt=format or None,
+            target_status=target_status,
+        )
+
+
 @app.post("/api/p/{slug}/glossary/{gid}/requeue")
 def glossary_requeue(slug: str, gid: int):
     """Lines whose translation does not use the term's rendering go back to the translation queue."""
@@ -1086,7 +1686,8 @@ def runner_info(slug: str, since: int = 0, quota: bool = False):
         default_models = {e: p.settings.get(f"{e}_model", "") for e in runner.ENGINES}
         if not default_models.get("antigravity"):
             default_models["antigravity"] = _default_antigravity_model()
-        info.update(usage=use, unique_left=left, stuck=s["stuck"],
+        info.update(usage=use, budget=use["budget"], estimate=estimate.estimate_project(p),
+                    unique_left=left, stuck=s["stuck"],
                     eta_hours=round(left / (rate * lanes), 1) if rate else None,
                     default_models=default_models)
     return info
@@ -1105,11 +1706,7 @@ def runner_action(slug: str, action: str, body: dict = Body(default={})):
     if action == "stop-now":
         return r.stop(now=True)
     if action == "resume-now":  # forget quota pauses and try again immediately
-        with r.lock:
-            r.pauses.clear()
-        r._save()
-        r.log("Pauses cleared by you; trying again now.", "warn")
-        return r.info()
+        return r.resume_now()
     raise HTTPException(404)
 
 
@@ -1243,10 +1840,70 @@ def qa_send_back(slug: str, body: dict = Body(...)):
         return qa.send_back(p, body.get("codes") or [])
 
 
+@app.get("/api/p/{slug}/interchange/export")
+def interchange_export(slug: str, format: str = "csv", scope: str = "active"):
+    with opened(slug) as p:
+        data, filename, media_type, _ = interchange.export_strings(p, fmt=format, scope=scope)
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/p/{slug}/interchange/import")
+async def interchange_import(
+    slug: str,
+    file: UploadFile = File(...),
+    conflict_mode: str = Form("overwrite_unapproved"),
+    dry_run: bool = Form(True),
+    format: str = Form(""),
+):
+    data = await file.read()
+    with opened(slug) as p:
+        return interchange.import_strings(
+            p,
+            data,
+            filename=file.filename or "",
+            fmt=format or None,
+            conflict_mode=conflict_mode,
+            dry_run=dry_run,
+        )
+
+
 @app.get("/api/p/{slug}/builds")
 def builds(slug: str):
     with opened(slug) as p:
         return builder.list_builds(p)
+
+
+@app.get("/api/p/{slug}/builds/{build_name}/download")
+def build_download(slug: str, build_name: str):
+    with opened(slug) as p:
+        try:
+            artifact, filename, is_manifest = builder.resolve_build_artifact(p, build_name)
+        except FileNotFoundError:
+            raise HTTPException(404, f"build '{build_name}' not found")
+        if is_manifest:
+            buf = io.BytesIO()
+            build_dir = artifact.parent
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.write(artifact, arcname="manifest.json")
+                files_dir = build_dir / "files"
+                if files_dir.is_dir():
+                    for f in sorted(files_dir.rglob("*")):
+                        if f.is_file():
+                            zf.write(f, arcname=f.relative_to(build_dir).as_posix())
+            return Response(
+                content=buf.getvalue(),
+                media_type="application/zip",
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
+        return FileResponse(
+            path=str(artifact),
+            filename=filename,
+            media_type="application/octet-stream",
+        )
 
 
 @app.post("/api/p/{slug}/build")
