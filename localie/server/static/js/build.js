@@ -70,7 +70,8 @@ function interchangeCard(slug, getFallback, onApplied) {
         r.new_target ? h('div', { class: 'cell-text' }, r.new_target) : null),
       h('td', {},
         h('span', { class: `pill ${r.action === 'update' ? 'approved' : r.action === 'invalid' ? 'error' : r.action === 'unknown' ? 'proposed' : ''}` }, r.action),
-        r.reason ? h('div', { class: 'small muted', style: { marginTop: '2px' } }, r.reason) : null)));
+        r.reason ? h('div', { class: 'small muted', style: { marginTop: '2px' } }, r.reason) : null,
+        ...(r.warnings || []).map((w) => h('div', { class: 'small', style: { marginTop: '2px', color: 'var(--warn, #b45309)' } }, w)))));
 
     const table = previewRows.length
       ? h('table', { class: 'fixed' },
