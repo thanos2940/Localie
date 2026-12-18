@@ -126,24 +126,41 @@ const TOKEN_PARTS = {
   printf: '%(?:\\d+\\$)?[-+#0]*(?:\\d+|\\*)?(?:\\.\\d+)?(?:hh|h|ll|l|L|z)?[sdifuxXoeEgGcpS@]',
   bracket: '\\[\\d+\\]|\\[[A-Za-z][A-Za-z0-9]*_[\\w-]+\\]',
 };
-const TOKEN = new RegExp(Object.values(TOKEN_PARTS).join('|'), 'g');
+const FALLBACK_TOKEN = new RegExp(Object.values(TOKEN_PARTS).join('|'), 'g');
+let _tokSource = null;
+let _tokRegex = FALLBACK_TOKEN;
 
-function tokenRegex(syntax) {
-  if (!Array.isArray(syntax) || !syntax.length) return TOKEN;
-  const parts = syntax.map((k) => TOKEN_PARTS[k]).filter(Boolean);
-  return parts.length ? new RegExp(parts.join('|'), 'g') : TOKEN;
+export function tokenRegex(pattern = state.info?.highlight || state.info?.capabilities?.placeholder_syntax) {
+  if (Array.isArray(pattern)) {
+    const parts = pattern.map((k) => TOKEN_PARTS[k]).filter(Boolean);
+    return parts.length ? new RegExp(parts.join('|'), 'g') : FALLBACK_TOKEN;
+  }
+  const src = typeof pattern === 'string' && pattern ? pattern : null;
+  if (src === _tokSource) return _tokRegex;
+  _tokSource = src;
+  if (!src) {
+    _tokRegex = FALLBACK_TOKEN;
+    return _tokRegex;
+  }
+  try {
+    _tokRegex = new RegExp(src, 'g');
+  } catch {
+    _tokRegex = FALLBACK_TOKEN;
+  }
+  return _tokRegex;
 }
 
-export function rich(text, syntax = state.info?.capabilities?.placeholder_syntax) {
+export function rich(text, pattern) {
   const frag = document.createDocumentFragment();
-  const s = text || '';
-  const rx = tokenRegex(syntax);
+  const str = text || '';
+  const rx = pattern !== undefined ? tokenRegex(pattern) : tokenRegex();
   let last = 0;
-  for (const m of s.matchAll(rx)) {
-    frag.append(s.slice(last, m.index), h('span', { class: 'tok' }, m[0]));
+  for (const m of str.matchAll(rx)) {
+    if (!m[0]) continue;
+    frag.append(str.slice(last, m.index), h('span', { class: 'tok' }, m[0]));
     last = m.index + m[0].length;
   }
-  frag.append(s.slice(last));
+  frag.append(str.slice(last));
   return frag;
 }
 
@@ -386,7 +403,7 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
   const sel = h('select');
   const customInput = h('input', {
     value: curVal,
-    placeholder: 'e.g. gemini-4-hydrogen-low',
+    placeholder: 'Enter Antigravity model ID',
     style: { display: 'none', flex: 1, minWidth: '160px' },
   });
   const refreshBtn = h('button', {
@@ -409,13 +426,13 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
   }, 'Refresh models');
 
   const getModels = () => state.meta?.models?.antigravity || [];
-  const getDef = () => defaultLabel || state.meta?.models?.default_antigravity || state.info?.default_models?.antigravity || 'gemini-4-hydrogen-low';
+  const getDef = () => defaultLabel || state.meta?.models?.default_antigravity || state.info?.default_models?.antigravity || getModels()[0]?.id || '';
 
   function populate() {
     const models = getModels();
     const defId = getDef();
     const defEntry = models.find((m) => m.id === defId);
-    const defText = defEntry ? `${defEntry.name} (${defId})` : defId;
+    const defText = defEntry ? `${defEntry.name} (${defId})` : (defId || 'CLI default (auto)');
     const opts = [];
     if (includeDefaultOption) opts.push(['', `Default — ${defText}`]);
     for (const m of models) opts.push([m.id, `${m.name} (${m.id})`]);

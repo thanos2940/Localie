@@ -88,7 +88,8 @@ def _make_generic_project(tmp_path: Path, monkeypatch, name: str = "Test Game", 
 
 
 def test_default_antigravity_model():
-    assert proj_mod.DEFAULT_SETTINGS["antigravity_model"] == "gemini-4-hydrogen-low"
+    assert proj_mod.DEFAULT_SETTINGS["antigravity_model"] == ""
+    assert proj_mod.DEFAULT_SETTINGS["antigravity_fallbacks"] == ""
     assert "gemini-3.8-flash-low" in proj_mod.LEGACY_ANTIGRAVITY_MODELS
     assert "gemini-hydrogen-low" in proj_mod.LEGACY_ANTIGRAVITY_MODELS
 
@@ -134,7 +135,76 @@ def test_antigravity_models_parsing_and_cache(monkeypatch):
     assert runner.antigravity_models(force=True) == []
 
 
+def test_antigravity_models_does_not_cache_empty_output(monkeypatch):
+    monkeypatch.setattr(runner, "_MODELS_CACHE", None)
+    monkeypatch.setattr(runner, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+
+    outputs = [
+        SimpleNamespace(returncode=0, stdout="", stderr=""),
+        SimpleNamespace(returncode=0, stdout="no tab separator here\n", stderr=""),
+        SimpleNamespace(returncode=0, stdout="live-flash-1\tLive Flash 1\n", stderr=""),
+    ]
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return outputs[len(calls) - 1]
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # Empty stdout on exit code 0 must NOT populate _MODELS_CACHE
+    assert runner.antigravity_models() == []
+    assert runner._MODELS_CACHE is None
+    assert len(calls) == 1
+
+    # Non-tab-separated output also must NOT populate _MODELS_CACHE
+    assert runner.antigravity_models() == []
+    assert runner._MODELS_CACHE is None
+    assert len(calls) == 2
+
+    # Next call retries immediately and caches once a valid model is parsed
+    models = runner.antigravity_models()
+    assert models == [{"id": "live-flash-1", "name": "Live Flash 1"}]
+    assert runner._MODELS_CACHE is not None
+    assert len(calls) == 3
+
+    # Subsequent call uses the cache
+    assert runner.antigravity_models() == models
+    assert len(calls) == 3
+
+
+def test_api_meta_and_models_resolve_live_default(monkeypatch):
+    live = [
+        {"id": "live-flash-1", "name": "Live Flash 1"},
+        {"id": "live-pro-2", "name": "Live Pro 2"},
+    ]
+    monkeypatch.setattr(runner, "antigravity_models", lambda force=False: list(live))
+
+    status, body = _call("GET", "/api/meta", headers=AUTH)
+    assert status == 200
+    meta = json.loads(body)
+    assert meta["models"]["antigravity"] == live
+    assert meta["models"]["default_antigravity"] == "live-flash-1"
+
+    status, body = _call("GET", "/api/models", query="refresh=1", headers=AUTH)
+    assert status == 200
+    models_resp = json.loads(body)
+    assert models_resp["antigravity"] == live
+    assert models_resp["default_antigravity"] == "live-flash-1"
+
+    # When discovery returns empty, default_antigravity is ""
+    monkeypatch.setattr(runner, "antigravity_models", lambda force=False: [])
+    status, body = _call("GET", "/api/models", headers=AUTH)
+    assert status == 200
+    assert json.loads(body)["default_antigravity"] == ""
+
+
 def test_projects_detail_and_migrate_model(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        runner,
+        "antigravity_models",
+        lambda force=False: [{"id": "live-flash-1", "name": "Live Flash 1"}],
+    )
     slug, folder, game_dir, _ = _make_generic_project(tmp_path, monkeypatch, model="gemini-3.8-flash-low")
     try:
         status, body = _call("GET", "/api/projects", headers=AUTH)
@@ -153,7 +223,7 @@ def test_projects_detail_and_migrate_model(tmp_path: Path, monkeypatch):
         assert status == 200
         detail = json.loads(body)
         assert detail["legacy_model"] == "gemini-3.8-flash-low"
-        assert detail["default_models"]["antigravity"] == "gemini-4-hydrogen-low"
+        assert detail["default_models"]["antigravity"] == "live-flash-1"
         assert detail["pipeline"]["context_ready"] is True
         assert detail["pipeline"]["exported"] is False
 
@@ -166,7 +236,7 @@ def test_projects_detail_and_migrate_model(tmp_path: Path, monkeypatch):
         )
         assert status == 200
         updated = json.loads(body)
-        assert updated["antigravity_model"] == "gemini-4-hydrogen-low"
+        assert updated["antigravity_model"] == "live-flash-1"
 
         status, body = _call("GET", f"/api/p/{slug}", headers=AUTH)
         assert status == 200
@@ -443,3 +513,102 @@ def test_project_info_exposes_capabilities_and_rtl(tmp_path: Path, monkeypatch):
     finally:
         runner.drop(slug_ar)
         runner.drop(slug_bg3)
+
+
+def test_runner_resume_now_wakes_sleeping_lane(tmp_path: Path, monkeypatch):
+    import threading
+    import time
+
+    slug, folder, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Resume Game")
+    try:
+        r = runner.get(folder)
+        r.pauses["gemini-3.8-flash-low"] = time.time() + 3600
+        started = threading.Event()
+
+        def _sleeper() -> None:
+            started.set()
+            r._sleep(60)
+
+        t = threading.Thread(target=_sleeper, daemon=True)
+        t.start()
+        assert started.wait(timeout=1.0)
+        time.sleep(0.05)
+
+        t0 = time.monotonic()
+        status, body = _call("POST", f"/api/p/{slug}/runner/resume-now", headers=AUTH)
+        t.join(timeout=1.0)
+        elapsed = time.monotonic() - t0
+
+        assert status == 200
+        assert json.loads(body)["pauses"] == {}
+        assert not t.is_alive(), "resume-now did not wake sleeping lane within 1 second"
+        assert elapsed < 1.0
+    finally:
+        runner.drop(slug)
+
+
+def test_budget_settings_validation_and_runner_estimate(tmp_path: Path, monkeypatch):
+    slug, folder, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Budget Game")
+    try:
+        # Save valid budget settings
+        status, body = _call(
+            "PUT",
+            f"/api/p/{slug}/settings",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({
+                "api_fallbacks": "api:gemini:gemini-2.5-flash, api:openai:custom-unlisted",
+                "budget_tokens_day": 50000,
+                "budget_tokens_project": 250000,
+                "budget_cost_project": 2.5,
+            }).encode("utf-8"),
+        )
+        assert status == 200
+        saved = json.loads(body)
+        assert saved["budget_tokens_day"] == 50000
+        assert saved["budget_tokens_project"] == 250000
+        assert saved["budget_cost_project"] == 2.5
+
+        # Negative numbers are rejected with 400
+        for bad in ({"budget_tokens_day": -1}, {"budget_tokens_project": -100}, {"budget_cost_project": -0.5}):
+            status, _ = _call(
+                "PUT",
+                f"/api/p/{slug}/settings",
+                headers={**AUTH, "Content-Type": "application/json"},
+                body=json.dumps(bad).encode("utf-8"),
+            )
+            assert status == 400
+
+        # /estimate returns pre-run cost estimate
+        status, body = _call("GET", f"/api/p/{slug}/estimate", headers=AUTH)
+        assert status == 200
+        est = json.loads(body)
+        assert est["unique_left"] == 1
+        assert len(est["models"]) == 2
+        assert est["models"][0]["known"] is True
+        assert est["models"][1]["known"] is False
+
+        # /runner exposes usage.budget, usage.api, and estimate
+        status, body = _call("GET", f"/api/p/{slug}/runner", headers=AUTH)
+        assert status == 200
+        info = json.loads(body)
+        assert info["budget"]["limits"] == {
+            "tokens_day": 50000,
+            "tokens_project": 250000,
+            "cost_project": 2.5,
+        }
+        assert info["usage"]["api"]["project_cost"] == 0.0
+        assert info["estimate"]["unique_left"] == 1
+
+        # Updating settings refreshes active runner budget cache immediately
+        r = runner.get(folder)
+        assert r._settings()["budget_cost_project"] == 2.5
+        status, _ = _call(
+            "PUT",
+            f"/api/p/{slug}/settings",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"budget_cost_project": 10.0}).encode("utf-8"),
+        )
+        assert status == 200
+        assert r._settings()["budget_cost_project"] == 10.0
+    finally:
+        runner.drop(slug)

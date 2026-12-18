@@ -10,6 +10,7 @@ import pytest
 
 from localie.archives import oodle
 from localie.archives import uepak
+from localie.archives.base import ArchiveCorruptError, ArchiveError, ArchiveMissingCodecError
 from localie.archives.uepak import PakEntry
 
 
@@ -43,7 +44,7 @@ def test_fake_pyooz_wrong_length_raises(monkeypatch):
     monkeypatch.setattr(oodle, "find", lambda extra_dirs=None: None)
     monkeypatch.setattr(oodle, "_LIB", None)
 
-    with pytest.raises(RuntimeError, match="could not decompress"):
+    with pytest.raises(ArchiveCorruptError, match="could not decompress"):
         oodle.decompress(b"compressed_data", 50)
 
 
@@ -60,7 +61,7 @@ def test_fake_pyooz_exception_no_dll_raises(monkeypatch):
     monkeypatch.setattr(oodle, "find", lambda extra_dirs=None: None)
     monkeypatch.setattr(oodle, "_LIB", None)
 
-    with pytest.raises(RuntimeError, match="could not decompress"):
+    with pytest.raises(ArchiveCorruptError, match="could not decompress"):
         oodle.decompress(b"compressed_data", 50)
 
 
@@ -72,8 +73,9 @@ def test_no_backend_raises_install_hint(monkeypatch):
 
     assert oodle.backend() is None
     assert oodle.available() is False
-    with pytest.raises(RuntimeError) as exc_info:
+    with pytest.raises(ArchiveMissingCodecError) as exc_info:
         oodle.decompress(b"compressed_data", 50)
+    assert isinstance(exc_info.value, ArchiveError)
     assert "pyooz" in str(exc_info.value)
     assert "Oodle" in str(exc_info.value)
     assert str(exc_info.value) == oodle.INSTALL_HINT
@@ -168,7 +170,7 @@ def test_dll_decompression_failure_raises(monkeypatch):
 
     monkeypatch.setattr(oodle, "_load", lambda extra_dirs=None: fake_dll_fn)
 
-    with pytest.raises(RuntimeError, match="could not decompress"):
+    with pytest.raises(ArchiveCorruptError, match="could not decompress"):
         oodle.decompress(b"compressed", 13)
 
 

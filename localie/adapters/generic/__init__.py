@@ -159,6 +159,9 @@ class GenericAdapter:
     OPENERS = fbase.STYLE_OPENERS
     CLOSERS = fbase.STYLE_CLOSERS
     KIND_NOTES = KIND_NOTES
+    PROMPT_EXTRAS: dict[str, str] = {}
+    NOTE_LABEL = "context"
+    PROMPT_NOTE_LABEL = "context (id, comment or column from the game's file)"
     GLOSSARY_SEEDS: dict = {}
     BACKUP_SUFFIX = ".localie-original"
 
@@ -171,6 +174,7 @@ class GenericAdapter:
                              if formats.get(r["format"]).free_line_breaks}
         fids = sorted({r["format"] for r in self.manifest.get("resources", [])}) or ["json"]
         self.PROTECTED = formats.protected_pattern(fids)
+        self.HIGHLIGHT = self.PROTECTED.pattern
         self.MARKUP_HELP = formats.markup_help(fids)
         self.GAME_NAME = self.manifest.get("title") or config.get("name") or GAME_NAME
 
@@ -200,7 +204,12 @@ class GenericAdapter:
                 opts["view"] = "written"
             if r["format"] == "renpy":
                 opts["speakers"] = speakers
-            entries = list(fmt.read(self._resource_data(base, r), opts))
+            try:
+                entries = list(fmt.read(self._resource_data(base, r), opts))
+            except fbase.FormatError:
+                raise
+            except (ValueError, KeyError, IndexError, LookupError, TypeError, UnicodeError, struct.error) as exc:
+                raise fbase.FormatError(f"{r.get('member') or r['path']} ({r['format']}): {exc}") from exc
             for e, (scene, order) in zip(entries, sequence.assign(entries)):
                 group = f"{r['id']}:{scene}" if scene else ""
                 out.append(Unit(f"{r['id']}:{e.key}", e.text, e.note, self._kind(e), group, order, e.speaker))
@@ -273,7 +282,7 @@ class GenericAdapter:
             try:
                 new = fmt.write(self._resource_data(base, r), own, opts)
                 back = {e.key: e.text for e in fmt.read(new, {**opts, "view": "written"})}
-            except (ValueError, KeyError, UnicodeError, struct.error):
+            except (fbase.FormatError, ValueError, KeyError, IndexError, LookupError, TypeError, UnicodeError, struct.error):
                 for key in own:
                     out[prefix + key] = None
                 continue
@@ -314,7 +323,18 @@ class GenericAdapter:
         return {"entries": entries, "replaced": replaced, "main": f"{len(new_resources)} files",
                 "files": len(new_resources)}
 
-    def install_target(self, game_dir: Path, file_name: str) -> Path:   # used by the BG3-style install only
+    def install(self, project, built: str, game_dir: str) -> dict:
+        """Export all translated files into the game folder."""
+        from ...core import gamefiles
+        project.update_settings({"game_dir": game_dir})
+        return gamefiles.export_to_game(project, reason="install")
+
+    def restore(self, project, game_dir: str, name: str) -> dict:
+        """Restore backed-up original files in the game folder."""
+        from ...core import gamefiles
+        return gamefiles.restore_original(project)
+
+    def install_target(self, game_dir: Path, file_name: str) -> Path:   # used by single-file install only
         return Path(game_dir) / file_name
 
     def detect_game_dirs(self) -> list[str]:

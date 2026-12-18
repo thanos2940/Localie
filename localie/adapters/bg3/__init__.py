@@ -37,6 +37,43 @@ MARKUP_HELP = (
 )
 OPENERS = {"<i>": "i", "<b>": "b", "<hl>": "hl", "<I>": "i", "<B>": "b"}
 CLOSERS = {"</i>": "i", "</b>": "b", "</hl>": "hl", "</I>": "i", "</B>": "b", "</LSTag>": "LSTag"}
+HIGHLIGHT = PROTECTED.pattern
+NOTE_LABEL = "stage note"
+PROMPT_NOTE_LABEL = "stage note"
+
+KIND_NOTES = {
+    "name": "Item, spell, location and UI names. Short, idiomatic, consistent with the glossary. "
+            "Capitalise like a title only where the target language does so; no final full stop.",
+    "rules": "Game-mechanics text. Precise and consistent wording; every <LSTag> term is a game "
+             "keyword — translate the words inside the tag using the glossary, declined to fit the sentence. "
+             "[1], [2] are numbers/values filled in by the game: keep them exactly.",
+    "description": "Item lore, journal and codex text. Written register, consistent tense.",
+    "dialogue": "Spoken lines. Natural spoken language for the speaker's personality; keep the "
+                "address form (singular/plural, familiar/formal) consistent between the same characters.",
+    "narration": "The narrator (the Dungeon Master voice) speaking to the player in the second person, "
+                 "wrapped in *asterisks*. Keep the asterisks and the narrator's literary tone.",
+    "book": "Whole in-game texts (books, letters, notes). Keep <br> line breaks where they are; keep the "
+            "author's voice and the document's register.",
+}
+
+PROMPT_EXTRAS = {
+    "brief_markup": (
+        "Keep markup exactly: `<LSTag …>` … `</LSTag>` (translate only the words between them and decline "
+        "them to fit the sentence), `<i>` `</i>` `<b>` `</b>` `<br>` and `[1]`-style placeholders."
+    ),
+    "brief_format_extra": (
+        "- When a line must change for a **female player character** (adjectives/participles about the "
+        "player), first try a wording that works for any gender. If impossible, write the masculine form "
+        "on `N|` and add the feminine form on a line `N.f| …` directly below it.\n"
+    ),
+    "translate_format_extra": (
+        "- When a line must change for a female player character (adjectives/participles about the player), "
+        "first try a wording that works for any gender. Only if impossible, give the masculine on `N|` and add "
+        "the feminine on a line `N.f| …` right after it.\n"
+    ),
+    "glossary_mechanics": "D&D/game mechanics",
+    "glossary_rules": "D&D/game rules",
+}
 
 # In-world words the game writes in lowercase like ordinary nouns, so frequency statistics alone
 # would miss them. They are proposed as glossary candidates only if they occur in the text.
@@ -118,6 +155,17 @@ def build(source_path: str | Path, out_path: str | Path, texts: dict[str, str], 
     files = [(name, write_loca(entries) if name == main else reader.read(name)) for name in reader.names()]
     write_pak(out_path, files, priority=reader.priority, fast=fast, flags=reader.flags)
     return {"entries": len(entries), "replaced": replaced, "main": main, "files": len(files)}
+
+
+def verify_build(out_path: str | Path) -> dict:
+    """Cross-check a built .pak with LSLib when available."""
+    from . import lslib
+    if not lslib.available():
+        return {}
+    try:
+        return {"lslib_files": len(lslib.list_package(out_path))}
+    except Exception as exc:  # LSLib is a cross-check only
+        return {"lslib_error": str(exc)[:300]}
 
 
 def install_target(game_dir: Path, file_name: str) -> Path:
