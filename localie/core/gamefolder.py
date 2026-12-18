@@ -570,18 +570,42 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
         pak_out = batch["pak_out"]
         utoc_key = batch["utoc_rel"]
         ucas_key = str(ucas_out.relative_to(game_dir)).replace("\\", "/")
-        try:
-            archives.write_patch_iostore(
-                utoc_out,
-                batch["chunks"],
-                mount=batch["mount"],
-                toc_version=batch["toc_version"],
-                game_dir=game_dir,
-            )
-        except PermissionError:
-            raise GameLocked(f"{utoc_out.name} is in use — is the game running?") from None
-        _checkpoint_commit(utoc_key, _sha1_file(utoc_out))
-        _checkpoint_commit(ucas_key, _sha1_file(ucas_out))
+        utoc_out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=utoc_out.parent, prefix=".localie-iostore-") as stage_dir:
+            stage_utoc = Path(stage_dir) / utoc_out.name
+            stage_ucas = Path(stage_dir) / ucas_out.name
+            try:
+                archives.write_patch_iostore(
+                    stage_utoc,
+                    batch["chunks"],
+                    mount=batch["mount"],
+                    toc_version=batch["toc_version"],
+                )
+            except PermissionError:
+                raise GameLocked(f"{utoc_out.name} is in use — is the game running?") from None
+            with archives.open_archive(stage_utoc, "ue_iostore", game_dir=game_dir) as check:
+                for member, expected in batch["chunks"].values():
+                    if check.read(member) != expected:
+                        raise RuntimeError("the IoStore patch container did not verify")
+            ucas_sha1 = _sha1_file(stage_ucas)
+            utoc_sha1 = _sha1_file(stage_utoc)
+            _promote_if_live_matches(ucas_key, ucas_out)
+            _checkpoint_pending(ucas_key, ucas_sha1)
+            try:
+                os.replace(stage_ucas, ucas_out)
+            except PermissionError:
+                _clear_pending(ucas_key)
+                raise GameLocked(f"{ucas_out.name} is in use — is the game running?") from None
+            _checkpoint_commit(ucas_key, ucas_sha1)
+
+            _promote_if_live_matches(utoc_key, utoc_out)
+            _checkpoint_pending(utoc_key, utoc_sha1)
+            try:
+                os.replace(stage_utoc, utoc_out)
+            except PermissionError:
+                _clear_pending(utoc_key)
+                raise GameLocked(f"{utoc_out.name} is in use — is the game running?") from None
+            _checkpoint_commit(utoc_key, utoc_sha1)
         if pak_out not in wrote_patch_pak and pak_out not in patch_pak_batches:
             pak_key = str(pak_out.relative_to(game_dir)).replace("\\", "/")
             extra_fonts, n_fonts = _patch_pak_fonts(font_map, batch["rels"][0], problems)
