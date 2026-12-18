@@ -3,10 +3,56 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from dataclasses import dataclass
+from functools import lru_cache
 
 from . import langs
 
 ERROR, WARNING = "error", "warning"
+_LSTAG_INNER = re.compile(r"<LSTag\b[^>]*[^/]>(.*?)</LSTag>")
+_LETTER = re.compile(r"[^\W\d_]")
+_ITALIC = re.compile(r"<i>(.*?)</i>", re.S | re.I)
+
+
+@lru_cache(maxsize=64)
+def _cached_style(openers: tuple[str, ...], closers: tuple[str, ...]) -> frozenset[str]:
+    return frozenset(openers) | frozenset(c for c in closers if c != "</LSTag>")
+
+
+def _style_tags(adapter) -> frozenset[str]:
+    return _cached_style(tuple(getattr(adapter, "OPENERS", ())), tuple(getattr(adapter, "CLOSERS", ())))
+
+
+@dataclass(slots=True)
+class ValidationContext:
+    """Precomputed validator state reused across units during a QA sweep."""
+
+    adapter: object
+    lang: langs.Language
+    style: frozenset[str]
+    allowed_latin: frozenset[str]
+    vocab: set[str] | frozenset[str] | None
+    known_set: frozenset[str]
+    mixed_pattern: re.Pattern | None
+
+
+def context(
+    adapter,
+    lang: langs.Language,
+    allow_latin: set[str] | None = None,
+    vocab: set[str] | None = None,
+) -> ValidationContext:
+    """Precompute reusable style, Latin allowlist, English vocabulary, and mixed-script pattern."""
+    allowed = frozenset(w.lower() for a in (allow_latin or ()) for w in langs.LATIN_WORD.findall(a))
+    return ValidationContext(
+        adapter=adapter,
+        lang=lang,
+        style=_style_tags(adapter),
+        allowed_latin=allowed,
+        vocab=vocab,
+        known_set=langs.english_known_set(vocab),
+        mixed_pattern=langs.mixed_script_pattern(lang),
+    )
 
 
 def issue(level: str, code: str, msg: str) -> dict:
@@ -67,11 +113,12 @@ def format_issue(stored: str | None) -> dict:
 
 def validate(source: str, target: str, adapter, lang: langs.Language, kind: str = "",
              allow_latin: set[str] | None = None, vocab: set[str] | None = None,
-             strict_breaks: bool = True) -> list[dict]:
+             strict_breaks: bool = True, *, ctx: ValidationContext | None = None) -> list[dict]:
     """Issues for one translated string. Errors block a submit; warnings are kept for QA.
 
     ``allow_latin``: words that may legitimately stay in Latin script (glossary keep-original terms).
     ``strict_breaks``: False for formats whose text may be re-wrapped (subtitles).
+    ``ctx``: optional precomputed ValidationContext reused across units in a sweep.
     """
     out: list[dict] = []
     t = (target or "").strip()
@@ -81,7 +128,15 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
     src_plain = strip_markup(source, protected)
     tgt_plain = strip_markup(target, protected)
 
-    style = set(getattr(adapter, "OPENERS", {})) | {c for c in getattr(adapter, "CLOSERS", {}) if c != "</LSTag>"}
+    if ctx is not None:
+        style = ctx.style
+        vocab_use = ctx.vocab if vocab is None else vocab
+        known_set = ctx.known_set if vocab is None else None
+    else:
+        style = _style_tags(adapter)
+        vocab_use = vocab
+        known_set = None
+
     src_all = tokens(_drop_empty_style(source), protected)
     tgt_all = tokens(_drop_empty_style(target), protected)
     # tooltips, placeholders, variables and line breaks must match exactly
@@ -106,10 +161,11 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
     elif src_style != tgt_style and src_style:
         out.append(issue(WARNING, "emphasis", "emphasis (<i>/<b>) differs from the original — check it reads right"))
 
-    for inner in re.findall(r"<LSTag\b[^>]*[^/]>(.*?)</LSTag>", target):
-        if not inner.strip():
-            out.append(issue(ERROR, "markup", "an <LSTag> has no words inside it"))
-            break
+    if "<LSTag" in target:
+        for inner in _LSTAG_INNER.findall(target):
+            if not inner.strip():
+                out.append(issue(ERROR, "markup", "an <LSTag> has no words inside it"))
+                break
 
     # only line breaks inside the text count; a stray Enter at the start or end is trimmed on save
     src_breaks, tgt_breaks = source.strip("\r\n").count("\n"), target.strip("\r\n").count("\n")
@@ -117,24 +173,31 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
         level = ERROR if strict_breaks else WARNING
         out.append(issue(level, "newlines", f"source has {src_breaks} line breaks, translation has {tgt_breaks}"))
 
-    src_has_letters = bool(re.search(r"[^\W\d_]", src_plain))
-    kept_as_is = t == source.strip() and not langs.looks_like_english(src_plain, vocab)  # keys, spells, codes
+    src_has_letters = bool(_LETTER.search(src_plain))
+    kept_as_is = (t == source.strip()
+                  and not langs.looks_like_english(src_plain, vocab_use, known_set=known_set))  # keys, spells, codes
     if kept_as_is and len(src_plain.split()) >= 3:  # safety net: a whole phrase left as it is gets a look
         out.append(issue(WARNING, "kept", "left unchanged — check that it should stay in the original language"))
     if src_has_letters and lang.script is not None and not kept_as_is:
         if not langs.has_target_script(tgt_plain, lang):
             out.append(issue(ERROR, "untranslated", f"no {lang.name} text — still in the source language"))
         else:
-            allowed = {w.lower() for a in (allow_latin or ()) for w in langs.LATIN_WORD.findall(a)}
+            if ctx is not None and allow_latin is None:
+                allowed = ctx.allowed_latin
+            else:
+                allowed = {w.lower() for a in (allow_latin or ()) for w in langs.LATIN_WORD.findall(a)}
             leftovers = {w for w in langs.LATIN_WORD.findall(tgt_plain) if not w.isupper() and w.lower() not in allowed}
             src_words = {w.lower() for w in langs.LATIN_WORD.findall(src_plain)}
             # words the original sets in italics are foreign on purpose (incantations, other languages)
-            italic = {w.lower() for seg in re.findall(r"<i>(.*?)</i>", source, re.S | re.I)
-                      for w in langs.LATIN_WORD.findall(seg)}
+            if "<i" in source or "<I" in source:
+                italic = {w.lower() for seg in _ITALIC.findall(source)
+                          for w in langs.LATIN_WORD.findall(seg)}
+            else:
+                italic = ()
             copied = sorted(w for w in leftovers if w.lower() in src_words and w.lower() not in italic)
             # ordinary English words left in are untranslated; names, brands, keys and rare foreign words
             # (passwords, invented languages) are usually kept on purpose
-            hard = [w for w in copied if w[:1].islower() and langs.is_english_word(w, vocab)]
+            hard = [w for w in copied if w[:1].islower() and langs.is_english_word(w, vocab_use)]
             soft = [w for w in copied if w not in hard]
             other = sorted(w for w in leftovers if w.lower() not in src_words)
             if hard:
@@ -146,7 +209,10 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
     elif src_has_letters and t == source.strip() and not kept_as_is and len(src_plain.split()) > 2:
         out.append(issue(ERROR, "untranslated", "translation is identical to the source"))
 
-    mixed = langs.mixed_script_words(tgt_plain, lang)
+    if ctx is not None:
+        mixed = ctx.mixed_pattern.findall(tgt_plain) if ctx.mixed_pattern is not None and tgt_plain else []
+    else:
+        mixed = langs.mixed_script_words(tgt_plain, lang)
     if mixed:
         out.append(issue(ERROR, "script", "letters of two alphabets mixed in a word: " + ", ".join(mixed[:4])))
     for pattern, msg in lang.punctuation_checks:

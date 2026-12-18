@@ -300,6 +300,7 @@ def scan(root: str | Path, source_lang: str = "en", target_lang: str = "el",
     arch.sort(key=lambda t: (not (LOC_WORDS.search(t[0].lower()) or language.from_path(t[0])), t[1]))
     arch_index = _lang_index(r for r, _ in arch)
     font_data: list[tuple[str, bytes]] = []
+    unreadable_fonts = 0
     seen_archives = 0
     for rel, size in arch:
         if seen_archives >= MAX_ARCHIVES or budget.over():
@@ -337,7 +338,7 @@ def scan(root: str | Path, source_lang: str = "en", target_lang: str = "el",
                 try:
                     font_data.append((f"{rel} › {m.name}", ar.read(m.name)))
                 except Exception:
-                    pass
+                    unreadable_fonts += 1
             for m in members:
                 if budget.over():
                     break
@@ -379,14 +380,14 @@ def scan(root: str | Path, source_lang: str = "en", target_lang: str = "el",
     # 3. Unity: the text is inside objects of the asset files
     unity_fonts: list[dict] = []
     if "unity" in engine_ids:
-        _unity_pass(report, root, files, resources, source_lang, target_lang, budget, progress, unity_fonts)
+        unreadable_fonts += _unity_pass(report, root, files, resources, source_lang, target_lang, budget, progress, unity_fonts)
 
     # 4. what Localie sees but cannot read
     _unreadable(report, files, engine_ids, resources)
     _choose(report, resources, source_lang, target_lang)
     _unity_choice(resources)
     report.resources = resources
-    report.fonts = _fonts(root, files, font_data, target_lang, unity_fonts)
+    report.fonts = _fonts(root, files, font_data, target_lang, unity_fonts, unreadable=unreadable_fonts)
     hint = engines.HINTS.get(top.id)
     chosen = any(r.selected for r in resources)
     why = _why_nothing(files, resources, engine_ids, chosen)
@@ -430,18 +431,19 @@ def _unity_files(files) -> list[tuple[str, int]]:
 
 
 def _unity_pass(report: Report, root: Path, files, resources: list[Resource], source_lang: str, target_lang: str,
-                budget: _Budget, progress, unity_fonts: list[dict]) -> None:
+                budget: _Budget, progress, unity_fonts: list[dict]) -> int:
     from ..archives import unity
     todo = _unity_files(files)
     if not todo:
-        return
+        return 0
     if not unity.have_unitypy():
         report.notes.append(unity.INSTALL_HINT + ", then scan again.")
-        return
+        return 0
     script = fonts.script_for(target_lang)
     problems: set[str] = set()
     later: list[tuple[str, list[str]]] = []     # strings of ordinary script objects: read only if nothing better
     primary = opened = 0
+    unreadable_fonts = 0
 
     def take(ar, rel: str, name: str) -> int:
         res = Resource(path=rel, member=name, container="unity", install="archive")
@@ -514,8 +516,10 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
                             cov = sum(1 for cp in sample if cp in f["chars"]) / len(sample)
                         if cov is not None:
                             unity_fonts.append({"path": f"{rel} › {f['name']}", "name": f["name"], "coverage": round(cov, 2)})
+                        else:
+                            unreadable_fonts += 1
                 except Exception:
-                    pass
+                    unreadable_fonts += 1
     if primary < 20:
         # no localization system found: the text is typed into script objects and UI components
         for i, (rel, names) in enumerate(later):
@@ -538,6 +542,7 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
     for p in sorted(problems)[:3]:
         report.notes.append(f"Unity: {p}.")
     report.stats["unity_files"] = opened
+    return unreadable_fonts
 
 
 def _unity_choice(resources: list[Resource]) -> None:
@@ -741,15 +746,16 @@ def _choose(report: Report, resources: list[Resource], source_lang: str, target_
         report.notes.append(f"The game already contains {language.name(target_lang)} text in some files.")
 
 
-def _fonts(root: Path, files, font_data, target_lang: str, known: list[dict] | None = None) -> dict:
+def _fonts(root: Path, files, font_data, target_lang: str, known: list[dict] | None = None, unreadable: int = 0) -> dict:
     script = fonts.script_for(target_lang)
     found = list(known or [])
+    unreadable_count = unreadable
     loose = [(r, s) for r, s in files if _ext(r) in FONT_EXTS and s < 40 * 1024 * 1024][:60]
     for rel, _ in loose:
         try:
             font_data.append((rel, (root / rel).read_bytes()))
         except OSError:
-            pass
+            unreadable_count += 1
     game_fonts = [(label, data) for label, data in font_data
                   if not ENGINE_TEXT.search(label.split(" › ", 1)[-1])]
     if game_fonts:
@@ -757,7 +763,9 @@ def _fonts(root: Path, files, font_data, target_lang: str, known: list[dict] | N
     for label, data in font_data:
         cov = fonts.coverage(data, script)
         name = fonts.font_name(data)
-        if cov is not None and "lastresort" not in (name + label).lower().replace(" ", ""):  # a placeholder font
+        if cov is None:
+            unreadable_count += 1
+        elif "lastresort" not in (name + label).lower().replace(" ", ""):  # a placeholder font
             found.append({"path": label, "name": name, "coverage": round(cov, 2)})
     if not found:
         verdict = "unknown"
@@ -767,7 +775,7 @@ def _fonts(root: Path, files, font_data, target_lang: str, known: list[dict] | N
         verdict = "partial"
     else:
         verdict = "missing"
-    return {"script": script, "verdict": verdict, "fonts": found}
+    return {"script": script, "verdict": verdict, "fonts": found, "unreadable": unreadable_count}
 
 
 def _suggest(report: Report) -> dict:

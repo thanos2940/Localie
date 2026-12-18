@@ -133,9 +133,11 @@ _STOP = set("that this with have from they them their there what when where whic
             "your yours been were will just like into than then only some more very also here want know".split())
 
 
-def similar_examples(project: Project, units: list, limit: int) -> list[dict]:
+def similar_examples(project: Project, units: list, limit: int, max_chars: int | None = None) -> list[dict]:
     """Already-translated lines that share vocabulary with this batch (translation memory)."""
-    if limit <= 0:
+    if max_chars is None:
+        max_chars = project.settings.get("tm_example_chars", 4000)
+    if limit <= 0 or max_chars <= 0:
         return []
     conn = project.conn
     batch_ids = {u["id"] for u in units}
@@ -165,8 +167,18 @@ def similar_examples(project: Project, units: list, limit: int) -> list[dict]:
             bonus = {"reviewed": 0.3, "checked": 0.1}.get(r["status"], 0)
             if r["id"] not in scored or scored[r["id"]][0] < sim + bonus:
                 scored[r["id"]] = (sim + bonus, dict(r))
-    best = sorted(scored.values(), key=lambda x: -x[0])[:limit]
-    return [r for _, r in best]
+    ranked = sorted(scored.values(), key=lambda x: (-x[0], x[1]["id"]))
+    picked: list[dict] = []
+    total_chars = 0
+    for _, r in ranked:
+        size = len(r["source"]) + len(r["target"])
+        if total_chars + size > max_chars:
+            continue
+        picked.append(r)
+        total_chars += size
+        if len(picked) >= limit:
+            break
+    return picked
 
 
 def _brief(project: Project, task_id: str, kind: str, units: list, matches: list[dict], examples: list[dict],
@@ -349,7 +361,7 @@ def claim(project: Project, kind: str = "translate", unit_kind: str | None = Non
     conn = project.conn
     s = project.settings
     max_units = max_units or (s["review_units"] if kind == "review" else s["batch_units"])
-    max_chars = max_chars or s["batch_chars"]
+    max_chars = max_chars or (s["review_chars"] if kind == "review" else s["batch_chars"])
     want_status = "translated" if kind == "review" else "new"
     kind_rank = "CASE kind " + " ".join(f"WHEN '{k}' THEN {i}" for i, k in enumerate(KIND_ORDER)) + " ELSE 99 END"
     # standalone names first (they feed the glossary), then whole conversations in story order,
@@ -376,20 +388,43 @@ def claim(project: Project, kind: str = "translate", unit_kind: str | None = Non
             params.append(unit_kind)
         rows = conn.execute(f"SELECT * FROM units WHERE {where} ORDER BY {order} LIMIT ?",
                             (*params, max_units * 25)).fetchall()
-        picked, hashes, chars = [], set(), 0
+        lane_rows, seen_hashes = [], set()
         first_kind = None
+        lookahead = int(max_units * 1.5) + 2
         for r in rows:
-            if r["source_hash"] in busy or r["source_hash"] in hashes:
+            if r["source_hash"] in busy or r["source_hash"] in seen_hashes:
                 continue
             lane = "dialog" if r["grp"] else r["kind"]
             if first_kind is None:
                 first_kind = lane
             if lane != first_kind:
                 break  # conversations together; other text one kind at a time
+            lane_rows.append(r)
+            seen_hashes.add(r["source_hash"])
+            if len(lane_rows) >= lookahead:
+                break
+        total = len(lane_rows)
+        # If remaining eligible lines in this lane would leave a tail smaller than 20% of
+        # max_units, split them evenly across the final two batches.
+        limit = (total + 1) // 2 if max_units < total < max_units * 1.2 else max_units
+        picked, hashes, chars = [], set(), 0
+        for idx, r in enumerate(lane_rows):
             size = len(r["source"]) + (len(r["target"] or "") if kind == "review" else 0)
-            if picked and (len(picked) >= max_units or chars + size > max_chars):
-                if not r["grp"] or r["grp"] != picked[-1]["grp"] or len(picked) >= max_units * 1.5:
-                    break
+            if picked and (len(picked) >= limit or chars + size > max_chars):
+                same_grp = bool(r["grp"] and r["grp"] == picked[-1]["grp"])
+                over_review_chars = kind == "review" and chars + size > max_chars
+                if over_review_chars or not same_grp or len(picked) >= max_units * 1.5:
+                    # If finishing a conversation group pushed us past limit and only a tiny tail
+                    # (<= 10% over max_units, < 20% of max_units remaining) is left, absorb it if
+                    # it stays within max_chars.
+                    rem = total - idx
+                    if (not over_review_chars and not same_grp and total <= max_units * 1.1
+                            and rem < max_units * 0.2
+                            and chars + sum(len(x["source"]) + (len(x["target"] or "") if kind == "review" else 0)
+                                            for x in lane_rows[idx:]) <= max_chars):
+                        pass
+                    else:
+                        break
             picked.append(r)
             hashes.add(r["source_hash"])
             chars += size
@@ -421,7 +456,9 @@ def _write_workspace(project: Project, task_id: str, kind: str, units: list, twi
     for u in units:
         for hit in m.find(u["source"]):
             matches[hit["id"]] = hit
-    examples = similar_examples(project, units, project.settings["tm_examples"]) if kind == "translate" else []
+    examples = (similar_examples(project, units, project.settings["tm_examples"],
+                                 project.settings.get("tm_example_chars"))
+                if kind == "translate" else [])
     around = _around(project, units)
     (folder / BRIEF).write_text(_brief(project, task_id, kind, units, list(matches.values()), examples, commands),
                                 encoding="utf-8")
@@ -728,12 +765,19 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
     items = {int(k): v for k, v in manifest["items"].items()}
     stamp = db.now()
     terms_result = {}
+    affected_terms: list[str] = []
     with db.Tx(conn):
         if task["kind"] == "glossary":
             for n, gid in items.items():
                 parsed = report["lines"].get(n)
                 if parsed is None:
                     continue
+                term_text = manifest["sources"].get(str(n), "")
+                if not term_text:
+                    grow = conn.execute("SELECT term FROM glossary WHERE id=?", (gid,)).fetchone()
+                    term_text = grow[0] if grow else ""
+                if term_text:
+                    affected_terms.append(term_text)
                 if parsed.get("reject"):
                     conn.execute("UPDATE glossary SET status='rejected', origin=?, updated_at=? WHERE id=?", (origin, stamp, gid))
                 elif parsed.get("keep"):
@@ -792,11 +836,15 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
             try:
                 items_json = json.loads(terms_file.read_text(encoding="utf-8") or "[]")
                 if isinstance(items_json, list):
-                    terms_result = glossary.ingest_new_terms(conn, items_json, origin, project.vocab())
+                    terms_result = glossary.ingest_new_terms(
+                        conn, items_json, origin, project.vocab(), _changed_terms=affected_terms
+                    )
             except json.JSONDecodeError as exc:
                 report["problems"].append(f"{TERMS} is not valid JSON and was ignored: {exc}")
         conn.execute("UPDATE tasks SET status='submitted', finished_at=?, report=? WHERE id=?",
                      (stamp, json.dumps({"saved": saved, "released": released, "terms": terms_result}), task["id"]))
+    if affected_terms:
+        glossary.propagate(conn, project.lang, ordinary=project.vocab(), terms=affected_terms)
     retention.trim_task(project.path("work", task["id"]))   # the brief and the context are not read again
     report.update(ok=True, saved=saved, released=released, terms=terms_result)
     return report
