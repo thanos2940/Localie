@@ -641,7 +641,12 @@ def migrate_model(slug: str, body: dict = Body(default={})):
 
 
 @app.delete("/api/p/{slug}")
-def delete_one_project(slug: str, restore: bool = False, body: dict | None = Body(default=None)):
+def delete_one_project(
+    slug: str,
+    restore: bool = False,
+    force_delete_without_restore: bool = False,
+    body: dict | None = Body(default=None),
+):
     if not slug or "/" in slug or "\\" in slug or slug in (".", ".."):
         raise HTTPException(400, f"invalid project name '{slug}'")
     projects_root = PROJECTS_DIR.resolve()
@@ -649,11 +654,26 @@ def delete_one_project(slug: str, restore: bool = False, body: dict | None = Bod
     if folder.parent != projects_root or not folder.is_dir():
         raise HTTPException(404, f"no project '{slug}'")
     do_restore = bool(restore or (body or {}).get("restore"))
+    force_delete = bool(force_delete_without_restore or (body or {}).get("force_delete_without_restore"))
     restored = None
     if do_restore and (folder / "project.json").is_file():
         try:
             with opened(slug) as p:
+                _ = p.conn  # fail fast on corrupt/future-schema projects before restore
                 restored = gamefiles.restore_original(p)
+        except (FileNotFoundError, ValueError, gamefiles.GameLocked) as exc:
+            if not force_delete:
+                msg = str(exc) or "Could not restore original game files before deleting the project."
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": msg,
+                        "detail": msg,
+                        "code": "restore_failed",
+                        "can_force_delete": True,
+                    },
+                )
+            restored = None
         except Exception:
             restored = None
     # Remove project.json first so /api/events and /api/projects stop re-opening localie.db.
@@ -1819,12 +1839,31 @@ def storage(slug: str):
 @app.post("/api/p/{slug}/storage/clean")
 def storage_clean(slug: str, body: dict = Body(default={})):
     """Trim and pack finished batch folders, drop old history rows and builds (per the project's settings)."""
+    overrides: dict[str, int] = {}
+    for key in ("keep_work_days", "keep_history", "keep_builds"):
+        if key in body and body[key] is not None and body[key] != "":
+            val = body[key]
+            if isinstance(val, bool):
+                raise HTTPException(400, f"{key} must be a non-negative integer")
+            try:
+                ival = int(val)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(400, f"{key} must be a non-negative integer") from exc
+            if ival < 0:
+                raise HTTPException(400, f"{key} must be non-negative")
+            overrides[key] = ival
+
     def work(progress):
         with opened(slug) as p:
             busy = runner.get(p.folder).running()      # compacting needs the database to itself
             if busy:
                 progress("Translation is running: the database is compacted next time.")
-            return retention.clean(p, vacuum=bool(body.get("vacuum", True)) and not busy, progress=progress)
+            return retention.clean(
+                p,
+                vacuum=bool(body.get("vacuum", True)) and not busy,
+                progress=progress,
+                **overrides,
+            )
     return {"job": jobs.start("clean", work)}
 
 

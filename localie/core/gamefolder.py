@@ -51,7 +51,11 @@ def create_project(name: str, target_lang: str, target_code: str, game_dir: str,
                        extra_config={"engine": engine, "game_title": title})
     try:
         manifest = generic.create_manifest(p.folder, game_dir, resources, title, engine, source_lang, progress)
-        p.config["source_path"] = str(manifest)
+        try:
+            rel_manifest = manifest.resolve().relative_to(p.folder.resolve()).as_posix()
+        except ValueError:
+            rel_manifest = str(manifest)
+        p.config["source_path"] = rel_manifest
         p.settings["game_dir"] = str(game_dir)
         p.save_config()
         (p.folder / "context_guide.md").write_text(generic.context_guide(title, engine, resources), encoding="utf-8")

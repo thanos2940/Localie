@@ -1,5 +1,5 @@
 import {
-  antigravityModelSelect, api, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, runJob, state, toast,
+  antigravityModelSelect, api, confirmDialog, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, runJob, state, toast,
 } from './core.js';
 
 export async function settings(params = {}) {
@@ -192,29 +192,81 @@ export async function settings(params = {}) {
   renderBanner();
 
   // Storage card
+  let lastStorage = null;
   const storageEl = h('div', { class: 'small' }, 'Measuring…');
   const cleanStatus = h('span', { class: 'progress-msgs' });
-  const showStorage = (z) => fill(storageEl,
-    h('div', { class: 'grid g4' },
-      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Whole project'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.total))),
-      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Database'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.database)), h('div', { class: 'sub' }, `${fmt(z.history)} history rows`)),
-      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Batch folders'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.work.bytes)), h('div', { class: 'sub' }, `${fmt(z.work.folders)} folders, ${z.work.archives} zips`)),
-      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Builds & Backups'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.builds.bytes + z.backups)), h('div', { class: 'sub' }, `${z.builds.count} builds · src ${mb(z.source)}`))));
+  const showStorage = (z) => {
+    lastStorage = z;
+    fill(storageEl,
+      h('div', { class: 'grid g4' },
+        h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Whole project'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.total))),
+        h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Database'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.database)), h('div', { class: 'sub' }, `${fmt(z.history)} history rows`)),
+        h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Batch folders'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.work.bytes)), h('div', { class: 'sub' }, `${fmt(z.work.folders)} folders, ${z.work.archives} zips`)),
+        h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Builds & Backups'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.builds.bytes + z.backups)), h('div', { class: 'sub' }, `${z.builds.count} builds · src ${mb(z.source)}`))));
+  };
   api(`/p/${slug}/storage`).then(showStorage).catch(() => fill(storageEl, 'Could not measure the folder.'));
 
+  const readRetention = (el, fallback) => {
+    const raw = String(el.value ?? '').trim();
+    if (raw === '') return fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+  };
+
   const cleanBtn = h('button', {
+    type: 'button',
     title: 'Packs finished batch folders into monthly zip files, removes old history rows and old builds as set above, and compacts the database. Translations, your own edits and backups of game files are never removed.',
     onclick: async (e) => {
-      e.target.disabled = true;
+      const btn = e.currentTarget;
+      const keepWorkDays = readRetention(inputs.keep_work_days, s.keep_work_days ?? 30);
+      const keepHistory = readRetention(inputs.keep_history, s.keep_history ?? 3);
+      const keepBuilds = readRetention(inputs.keep_builds, s.keep_builds ?? 3);
+      const curFolders = lastStorage?.work?.folders ?? 0;
+      const curArchives = lastStorage?.work?.archives ?? 0;
+      const curHistory = lastStorage?.history ?? 0;
+      const curBuilds = lastStorage?.builds?.count ?? 0;
+      const buildsToRemove = keepBuilds > 0 ? Math.max(0, curBuilds - keepBuilds) : 0;
+
+      const archiveSummary = keepWorkDays > 0
+        ? `Pack finished batch folders older than ${fmt(keepWorkDays)} day${keepWorkDays === 1 ? '' : 's'} into monthly zip archives (currently ${fmt(curFolders)} folders, ${fmt(curArchives)} zips).`
+        : `Keep batch folders unarchived (0 days; rebuildable files in finished batches will still be trimmed).`;
+      const historySummary = keepHistory > 0
+        ? `Prune older model translation history beyond the newest ${fmt(keepHistory)} per string (currently ${fmt(curHistory)} history rows; your own edits are always kept).`
+        : `Keep all ${fmt(curHistory)} history rows (0 = keep everything).`;
+      const buildsSummary = keepBuilds > 0
+        ? `Remove old standalone builds beyond the newest ${fmt(keepBuilds)} (${fmt(curBuilds)} currently on disk; ${fmt(buildsToRemove)} will be removed).`
+        : `Keep all ${fmt(curBuilds)} standalone builds (0 = keep every build).`;
+
+      const ok = await confirmDialog({
+        title: 'Clean up project storage?',
+        message: h('div', { class: 'stack', style: { gap: '6px' } },
+          h('p', { style: { margin: 0 } }, 'This cleanup runs with the storage retention values shown on this tab without saving edits from other settings tabs:'),
+          h('ul', { class: 'small', style: { margin: '2px 0 0 18px', padding: 0 } },
+            h('li', {}, archiveSummary),
+            h('li', {}, historySummary),
+            h('li', {}, buildsSummary),
+            h('li', {}, 'Compact the SQLite database if translation is not running.')),
+          h('p', { class: 'small muted', style: { margin: 0 } }, 'Translations, your own edits, and game file backups are never removed.')),
+        confirmLabel: 'Clean up now',
+      });
+      if (!ok) return;
+
+      btn.disabled = true;
       try {
-        await save();
-        const { job } = await api(`/p/${slug}/storage/clean`, { method: 'POST', body: {} });
+        const { job } = await api(`/p/${slug}/storage/clean`, {
+          method: 'POST',
+          body: {
+            keep_work_days: keepWorkDays,
+            keep_history: keepHistory,
+            keep_builds: keepBuilds,
+          },
+        });
         const r = await runJob(job, cleanStatus);
         showStorage(r.after);
         cleanStatus.textContent = '';
         toast(`Freed ${mb(Math.max(0, r.freed))}.`, 'ok');
       } catch (err) { fail(err); }
-      e.target.disabled = false;
+      btn.disabled = false;
     },
   }, 'Clean up now');
 
@@ -396,6 +448,13 @@ export async function settings(params = {}) {
             class: 'danger small',
             disabled: busy,
             onclick: async () => {
+              const ok = await confirmDialog({
+                title: `Clear ${p.name} credentials?`,
+                message: `Remove the stored ${p.name} API key and custom base URL from localie.json?`,
+                confirmLabel: 'Clear credentials',
+                danger: true,
+              });
+              if (!ok) return;
               clearBtn.disabled = true;
               try {
                 const updated = await api(`/providers/${p.id}`, { method: 'DELETE' });

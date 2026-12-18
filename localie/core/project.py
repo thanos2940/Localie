@@ -348,6 +348,15 @@ class Project:
     def path(self, *parts: str) -> Path:
         return self.folder.joinpath(*parts)
 
+    def resolve_source_path(self, path: str | Path | None = None) -> Path | None:
+        raw = path if path is not None else self.config.get("source_path")
+        if not raw:
+            return None
+        p = Path(raw)
+        if not p.is_absolute():
+            return self.folder / p
+        return p
+
     def read_text(self, name: str) -> str:
         p = self.path(name)
         return p.read_text(encoding="utf-8") if p.is_file() else ""
@@ -450,11 +459,13 @@ class Project:
                 f"Use it as the reference file instead.")
 
     def import_source(self, path: str | None = None, progress: Callable[[str], None] = lambda m: None) -> dict:
-        path = path or self.config.get("source_path")
-        if not path:
+        raw_path = path or self.config.get("source_path")
+        if not raw_path:
             raise ValueError("no source file set for this project")
-        progress(f"Reading {Path(path).name}…")
-        entries = self.adapter.extract(path)
+        resolved = self.resolve_source_path(raw_path)
+        assert resolved is not None
+        progress(f"Reading {resolved.name}…")
+        entries = self.adapter.extract(resolved)
         self.check_source_language(entries)
         latest: dict = {}
         for e in entries:  # a handle can appear twice; keep the highest version
@@ -522,7 +533,13 @@ class Project:
         if bulk:
             db.create_units_fts_triggers(conn)  # restores the insert trigger
         added, changed = len(inserts), len(changes)
-        self.config["source_path"] = str(path)
+        if path is None:
+            self.config["source_path"] = str(raw_path)
+        else:
+            try:
+                self.config["source_path"] = Path(path).resolve().relative_to(self.folder.resolve()).as_posix()
+            except ValueError:
+                self.config["source_path"] = str(path)
         self.config["imported_at"] = db.now()
         self.save_config()
         return {"total": len(entries), "added": added, "changed": changed, "obsolete": len(gone),

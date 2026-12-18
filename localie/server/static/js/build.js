@@ -352,15 +352,30 @@ export async function buildPage() {
           }),
         }, 'Save settings'),
         h('button', {
+          type: 'button',
           class: 'primary',
-          onclick: (e) => runAction(e.target, async () => {
-            const j = await api(`/p/${slug}/game/export`, { method: 'POST', body: { fallback: fallback.value } });
-            const r = await runJob(j.job, exportStatus);
-            toast(`Exported ${fmt(r.counts.translated)} translated strings into the game.${r.game_updated ? ' The game had been updated: source re-imported.' : ''}`, 'ok');
-            exportStatus.textContent = '';
-            g = await api(`/p/${slug}/game`);
-            render();
-          }),
+          onclick: async (e) => {
+            const btn = e.currentTarget;
+            const targetPath = g.source?.path || g.game_dir || '—';
+            const ok = await confirmDialog({
+              title: 'Export to the game?',
+              message: h('div', { class: 'stack', style: { gap: '6px' } },
+                h('p', { style: { margin: 0 } }, 'Write the translated localization file into your game folder?'),
+                h('div', { class: 'small' }, h('b', {}, 'Target path: '), h('span', { class: 'mono' }, targetPath)),
+                h('div', { class: 'small' }, h('b', {}, 'Files: '), '1 file'),
+                h('div', { class: 'small' }, h('b', {}, 'Install mode: '), `replace — ${INSTALL_LABEL.replace}`)),
+              confirmLabel: 'Export to game',
+            });
+            if (!ok) return;
+            runAction(btn, async () => {
+              const j = await api(`/p/${slug}/game/export`, { method: 'POST', body: { fallback: fallback.value } });
+              const r = await runJob(j.job, exportStatus);
+              toast(`Exported ${fmt(r.counts.translated)} translated strings into the game.${r.game_updated ? ' The game had been updated: source re-imported.' : ''}`, 'ok');
+              exportStatus.textContent = '';
+              g = await api(`/p/${slug}/game`);
+              render();
+            });
+          },
         }, 'Export to the game now'),
         exportStatus),
       h('p', { class: 'small muted', style: { marginTop: '8px' } }, last
@@ -468,16 +483,35 @@ function genericGamePage(g, body) {
           }),
         }, 'Save settings'),
         h('button', {
+          type: 'button',
           class: 'primary',
-          onclick: (e) => runAction(e.target, async () => {
-            const j = await api(`/p/${slug}/game/export`, { method: 'POST', body: { fallback: fallback.value } });
-            const r = await runJob(j.job, exportStatus);
-            exportStatus.textContent = '';
-            if (r.problems?.length) r.problems.forEach((p) => toast(p, 'error'));
-            const fnote = r.fonts_applied ? ` (+ ${r.fonts_applied} font replacement${r.fonts_applied > 1 ? 's' : ''})` : '';
-            toast(`Exported ${fmt(r.counts.translated)} translated strings${fnote} into the game.`, 'ok');
-            await reload();
-          }),
+          onclick: async (e) => {
+            const btn = e.currentTarget;
+            const fileCount = (g.files || []).length;
+            const modes = [...new Set((g.files || []).map((f) => f.install).filter(Boolean))];
+            const modeText = modes.length
+              ? modes.map((m) => (INSTALL_LABEL[m] ? `${m} — ${INSTALL_LABEL[m]}` : m)).join('; ')
+              : 'default';
+            const ok = await confirmDialog({
+              title: 'Export to the game?',
+              message: h('div', { class: 'stack', style: { gap: '6px' } },
+                h('p', { style: { margin: 0 } }, 'Write translated files into your game folder?'),
+                h('div', { class: 'small' }, h('b', {}, 'Target game folder: '), h('span', { class: 'mono' }, g.game_dir || '—')),
+                h('div', { class: 'small' }, h('b', {}, 'Files: '), `${fmt(fileCount)} file${fileCount === 1 ? '' : 's'}`),
+                h('div', { class: 'small' }, h('b', {}, 'Install mode: '), modeText)),
+              confirmLabel: 'Export to game',
+            });
+            if (!ok) return;
+            runAction(btn, async () => {
+              const j = await api(`/p/${slug}/game/export`, { method: 'POST', body: { fallback: fallback.value } });
+              const r = await runJob(j.job, exportStatus);
+              exportStatus.textContent = '';
+              if (r.problems?.length) r.problems.forEach((p) => toast(p, 'error'));
+              const fnote = r.fonts_applied ? ` (+ ${r.fonts_applied} font replacement${r.fonts_applied > 1 ? 's' : ''})` : '';
+              toast(`Exported ${fmt(r.counts.translated)} translated strings${fnote} into the game.`, 'ok');
+              await reload();
+            });
+          },
         }, 'Export to the game now'),
         h('button', {
           class: 'danger',
