@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -53,6 +54,8 @@ QUOTA_MARGIN = 30  # seconds added to a reported reset time
 FIX_MIN = 12       # fewer failed lines than this (or 5% of a batch) go back to the queue instead of a fix round
 BATCH_MIN = 40     # a model's batch size is not cut below this many lines
 BATCH_CLEAN = 2    # full batches without a slip before a cut size grows again
+API_RESERVATION_OUT_FLOOR = 500  # conservative output-token floor for pre-call API budget reservation
+API_RESERVATION_WAIT = 0.5       # short retry wait (seconds) while in-flight API reservations saturate a cap
 CLAUDE_SYSTEM = "You are an expert video-game localizer. Follow the user's instructions exactly. Answer in plain text."
 # Stay safely under Windows CreateProcess 32,767-char command-line limit when passing --system-prompt.
 CLAUDE_SYSTEM_PROMPT_MAX_CHARS = 24_000
@@ -843,6 +846,9 @@ class Runner:
                         "cached_in": 0, "cost_usd": 0.0, "calls": 0, "quota_hits": 0}
         self._budget_paused: set[str] = set()
         self._budget_logged: str | None = None
+        self._api_reservations: dict[int, dict] = {}
+        self._api_reservation_seq: int = 0
+        self._api_recent_out: deque[int] = deque(maxlen=16)
         self.consecutive_errors = 0
         state = self._load()
         self.enabled = bool(state.get("enabled"))
@@ -963,6 +969,9 @@ class Runner:
             self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "tokens_out": 0,
                             "cached_in": 0, "cost_usd": 0.0, "calls": 0, "quota_hits": 0}
             self._budget_logged = None
+            self._api_reservations.clear()
+            self._api_reservation_seq = 0
+            self._api_recent_out.clear()
             self.started = 0
             self.consecutive_errors = 0
             self.held = set()
@@ -1181,12 +1190,88 @@ class Runner:
                     seen.append(m)
         return seen
 
-    def _check_budget(self, settings: dict | None = None) -> dict:
-        """Check API-only budget caps and pause/unpause configured ``api:`` models accordingly."""
-        s = self._settings() if settings is None else settings
-        with self._conn() as conn:
-            status = budget_status(conn, s)
-        api_models = self._all_api_models(s)
+    def _reserved_spend(self) -> dict:
+        """Aggregate active in-flight API budget reservations under ``self.lock``."""
+        with self.lock:
+            today_tokens = sum(int(r["tokens_day"]) for r in self._api_reservations.values())
+            project_tokens = sum(int(r["tokens_project"]) for r in self._api_reservations.values())
+            project_cost = sum(float(r["cost_usd"]) for r in self._api_reservations.values())
+            in_flight = len(self._api_reservations)
+            cost_unknown = any(bool(r["cost_unknown"]) for r in self._api_reservations.values())
+        return {
+            "today_tokens": today_tokens,
+            "project_tokens": project_tokens,
+            "project_cost": project_cost,
+            "in_flight": in_flight,
+            "cost_unknown": cost_unknown,
+        }
+
+    @staticmethod
+    def _model_cost_unknown(model: str | None) -> bool:
+        if not model or not api_engine.is_api(model):
+            return False
+        try:
+            provider, model_name = api_engine.parse(model)
+        except ValueError:
+            return True
+        return api_engine.price_for(provider, model_name) is None
+
+    def _estimate_api_call(self, model: str, prompt: str | prompts.PromptParts) -> dict:
+        """Conservative pre-call token and USD estimate for an API request."""
+        if isinstance(prompt, prompts.PromptParts):
+            total_chars = len(prompt.static) + len(prompt.dynamic)
+            dynamic_chars = len(prompt.dynamic)
+        else:
+            text = str(prompt or "")
+            total_chars = len(text)
+            dynamic_chars = total_chars
+        tokens_in = max(1, math.ceil(total_chars / 4.0))
+        dynamic_out = math.ceil(dynamic_chars / 3.5) if dynamic_chars else 0
+        with self.lock:
+            recent = list(self._api_recent_out)
+        recent_out = math.ceil(sum(recent) / len(recent)) if recent else 0
+        tokens_out = max(API_RESERVATION_OUT_FLOOR, recent_out, dynamic_out)
+        total_tokens = tokens_in + tokens_out
+
+        cost_usd: float | None = None
+        try:
+            provider, model_name = api_engine.parse(model)
+        except ValueError:
+            cost_usd = None
+        else:
+            cost_usd = api_engine.calculate_cost(provider, model_name, tokens_in, tokens_out)
+        cost_unknown = cost_usd is None
+        return {
+            "model": model,
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+            "tokens_day": total_tokens,
+            "tokens_project": total_tokens,
+            "cost_usd": 0.0 if cost_unknown else float(cost_usd),
+            "cost_unknown": cost_unknown,
+        }
+
+    def _is_reservation_saturated(self, budget: dict, model: str | None = None) -> bool:
+        """Return True when active in-flight reservations currently saturate a configured API cap."""
+        lim = budget["limits"]
+        committed = budget["spend"]
+        with self.lock:
+            reserved = self._reserved_spend()
+        if reserved["in_flight"] <= 0:
+            return False
+        if lim["cost_project"] > 0 and (reserved["cost_unknown"] or self._model_cost_unknown(model)):
+            return True
+        if lim["cost_project"] > 0 and committed["project_cost"] + reserved["project_cost"] >= lim["cost_project"]:
+            return True
+        if lim["tokens_project"] > 0 and committed["project_tokens"] + reserved["project_tokens"] >= lim["tokens_project"]:
+            return True
+        if lim["tokens_day"] > 0 and committed["today_tokens"] + reserved["today_tokens"] >= lim["tokens_day"]:
+            return True
+        return False
+
+    def _apply_budget_status(self, status: dict, settings: dict) -> None:
+        """Update committed-cap pause state and logging without holding ``self.lock`` during I/O."""
+        api_models = self._all_api_models(settings)
         save_needed = False
         log_msg = ""
         with self.lock:
@@ -1221,12 +1306,96 @@ class Runner:
             self._save()
         if log_msg:
             self.log(log_msg, "warn")
+
+    def _check_budget(self, settings: dict | None = None) -> dict:
+        """Check API-only budget caps and pause/unpause configured ``api:`` models accordingly."""
+        s = self._settings() if settings is None else settings
+        with self._conn() as conn:
+            status = budget_status(conn, s)
+        self._apply_budget_status(status, s)
         return status
+
+    def _reserve_api_budget(
+        self,
+        model: str,
+        prompt: str | prompts.PromptParts,
+        settings: dict | None = None,
+    ) -> tuple[int | None, str, bool]:
+        """Atomically check committed + reserved API spend under ``self.lock`` and record a reservation.
+
+        Returns ``(reservation_id, reason, saturated)``. When ``reservation_id`` is None and
+        ``saturated`` is True, committed spend is still below all caps and only in-flight
+        reservations saturate the remaining headroom.
+        """
+        s = self._settings() if settings is None else settings
+        est = self._estimate_api_call(model, prompt)
+        blocked_status: dict | None = None
+        unpause_status: dict | None = None
+        with self.lock:
+            with self._conn() as conn:
+                status = budget_status(conn, s)
+            if status["blocked"]:
+                blocked_status = status
+            else:
+                if self._budget_paused:
+                    unpause_status = status
+                reserved = self._reserved_spend()
+                lim = status["limits"]
+                committed = status["spend"]
+                admit = False
+                if reserved["in_flight"] == 0:
+                    admit = True
+                else:
+                    cost_serial = lim["cost_project"] > 0 and (est["cost_unknown"] or reserved["cost_unknown"])
+                    cost_ok = (
+                        lim["cost_project"] <= 0
+                        or committed["project_cost"] + reserved["project_cost"] + est["cost_usd"] <= lim["cost_project"] + 1e-12
+                    )
+                    proj_tok_ok = (
+                        lim["tokens_project"] <= 0
+                        or committed["project_tokens"] + reserved["project_tokens"] + est["tokens_project"] <= lim["tokens_project"]
+                    )
+                    day_tok_ok = (
+                        lim["tokens_day"] <= 0
+                        or committed["today_tokens"] + reserved["today_tokens"] + est["tokens_day"] <= lim["tokens_day"]
+                    )
+                    admit = (not cost_serial) and cost_ok and proj_tok_ok and day_tok_ok
+                if admit:
+                    self._api_reservation_seq += 1
+                    call_id = self._api_reservation_seq
+                    self._api_reservations[call_id] = {
+                        "model": model,
+                        "tokens_day": est["tokens_day"],
+                        "tokens_project": est["tokens_project"],
+                        "cost_usd": est["cost_usd"],
+                        "cost_unknown": est["cost_unknown"],
+                    }
+                    if unpause_status is None:
+                        return call_id, "", False
+                    admitted_id: int | None = call_id
+                else:
+                    admitted_id = None
+        if blocked_status is not None:
+            self._apply_budget_status(blocked_status, s)
+            return None, blocked_status["reason"], False
+        if unpause_status is not None:
+            self._apply_budget_status(unpause_status, s)
+        if admitted_id is not None:
+            return admitted_id, "", False
+        return None, "API budget headroom is currently reserved by in-flight requests.", True
+
+    def _release_api_reservation(self, call_id: int) -> None:
+        with self.lock:
+            removed = self._api_reservations.pop(call_id, None) is not None
+        if removed:
+            self._wake()
 
     def refresh_budget(self) -> dict:
         """Reload settings from disk and re-evaluate budget caps immediately."""
         self._settings_cache = None
-        return self._check_budget()
+        status = self._check_budget()
+        self._wake()
+        return status
 
     def _pick(self, phase: str, lane: int | None = None, settings: dict | None = None) -> tuple[str | None, float]:
         """The first usable model for ``phase``. With ``lane`` (about to start a batch): after a pause,
@@ -1242,10 +1411,14 @@ class Runner:
                 return None, 0.0
             waits = []
             for m in models:
-                if api_engine.is_api(m) and budget["blocked"]:
-                    if budget["scope"] == "day":
-                        waits.append(_seconds_until_midnight())
-                    continue
+                if api_engine.is_api(m):
+                    if budget["blocked"]:
+                        if budget["scope"] == "day":
+                            waits.append(_seconds_until_midnight())
+                        continue
+                    if self._is_reservation_saturated(budget, model=m):
+                        waits.append(API_RESERVATION_WAIT)
+                        continue
                 key = m or "default"
                 until = self.pauses.get(key, 0)
                 if until > now:
@@ -1515,18 +1688,22 @@ class Runner:
                         self._finish("stopped", msg, "warn")
                         break
                     with self.lock:
-                        self.status = "waiting"
-                        self.message = f"All models are paused (see the log). Resuming at {datetime.now() + timedelta(seconds=wait):%H:%M}."
+                        has_reserved = bool(self._api_reservations)
+                        if not has_reserved:
+                            self.status = "waiting"
+                            self.message = f"All models are paused (see the log). Resuming at {datetime.now() + timedelta(seconds=wait):%H:%M}."
                     self.lanes[lane].update(state="waiting", task=None)
-                    self._sleep(min(wait + 1, 60))
+                    self._sleep(min(wait, 2.0) if has_reserved else min(wait + 1, 60))
                     continue
                 task, phase, wait, model = self._next(project, lane, settings=settings)
                 if task is None:
                     if self._no_new_work():
                         break
-                    if wait > 0:  # work exists, but its models are paused
+                    if wait > 0:  # work exists, but its models are paused or budget-reserved
+                        with self.lock:
+                            has_reserved = bool(self._api_reservations)
                         self.lanes[lane].update(state="waiting", task=None)
-                        self._sleep(min(wait + 1, 60))
+                        self._sleep(min(wait, 2.0) if has_reserved else min(wait + 1, 60))
                         continue
                     with self.lock:
                         busy = bool(self.held) or any(l.get("task") for i, l in self.lanes.items() if i != lane)
@@ -1674,37 +1851,45 @@ class Runner:
     def _call(self, lane: int, engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts,
               folder: Path) -> Reply:
         model = (model or "").strip()
+        reservation_id: int | None = None
         if api_engine.is_api(model):       # a fallback model reached over HTTP, not through the agent CLI
             if bool(self._settings().get("cli_only")):
                 msg = f"Blocked API model {model} because 'CLI only' is enabled."
                 self.log(f"Lane {lane + 1}: {msg}", "warn")
                 return Reply(failure="error", message=msg)
-            budget = self._check_budget()
-            if budget["blocked"]:
-                return Reply(failure="budget", message=budget["reason"])
-            r = api_engine.call(model, prompt, self.stop_event)
-            cached = r.cached_in or r.cached_tokens
-            reply = Reply(text=r.text, tokens_in=r.tokens_in, tokens_out=r.tokens_out,
-                          cached_tokens=cached, cached_in=cached,
-                          cost_usd=r.cost_usd, cost_unknown=r.cost_unknown, seconds=r.seconds,
-                          failure=r.failure, message=r.message, wait=r.wait)
-            engine = "api"
-        else:
-            reply = call_model(engine, exe, model, prompt, folder, self.stop_event,
-                               on_proc=lambda p: self.procs.__setitem__(lane, p))
-            self.procs.pop(lane, None)
-        cost = float(reply.cost_usd or 0.0)
-        cached_val = reply.cached_in or reply.cached_tokens
-        with self.lock:
-            self.session["calls"] += 1
-            self.session["tokens_in"] += reply.tokens_in
-            self.session["cached_in"] += cached_val
-            self.session["tokens_out"] += reply.tokens_out
-            self.session["cost_usd"] += cost
-        self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
-                    cached_in=cached_val, cost_usd=cost, seconds=reply.seconds,
-                    failures=int(bool(reply.failure) and reply.failure not in ("stopped", "blocked")),
-                    quota_hits=int(reply.failure == "quota"))
+            reservation_id, reason, _saturated = self._reserve_api_budget(model, prompt)
+            if reservation_id is None:
+                return Reply(failure="budget", message=reason)
+        try:
+            if api_engine.is_api(model):
+                r = api_engine.call(model, prompt, self.stop_event)
+                cached = r.cached_in or r.cached_tokens
+                reply = Reply(text=r.text, tokens_in=r.tokens_in, tokens_out=r.tokens_out,
+                              cached_tokens=cached, cached_in=cached,
+                              cost_usd=r.cost_usd, cost_unknown=r.cost_unknown, seconds=r.seconds,
+                              failure=r.failure, message=r.message, wait=r.wait)
+                engine = "api"
+            else:
+                reply = call_model(engine, exe, model, prompt, folder, self.stop_event,
+                                   on_proc=lambda p: self.procs.__setitem__(lane, p))
+                self.procs.pop(lane, None)
+            cost = float(reply.cost_usd or 0.0)
+            cached_val = reply.cached_in or reply.cached_tokens
+            with self.lock:
+                self.session["calls"] += 1
+                self.session["tokens_in"] += reply.tokens_in
+                self.session["cached_in"] += cached_val
+                self.session["tokens_out"] += reply.tokens_out
+                self.session["cost_usd"] += cost
+                if engine == "api" and reply.tokens_out > 0:
+                    self._api_recent_out.append(int(reply.tokens_out))
+            self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
+                        cached_in=cached_val, cost_usd=cost, seconds=reply.seconds,
+                        failures=int(bool(reply.failure) and reply.failure not in ("stopped", "blocked")),
+                        quota_hits=int(reply.failure == "quota"))
+        finally:
+            if reservation_id is not None:
+                self._release_api_reservation(reservation_id)
         if engine == "api":
             self._check_budget()
         if reply.tools_used:
@@ -1769,6 +1954,9 @@ class Runner:
                 if reply.failure:
                     self._failure(reply, ch["model"], lane, task_id)
                     self._release_probe(ch["model"], lane)
+                    if reply.failure == "budget" and tokens == [0, 0]:
+                        with self.lock:
+                            self.started = max(0, self.started - 1)
                     if self.stop_event.is_set():
                         interrupted = True
                         break
@@ -1945,7 +2133,8 @@ class Runner:
             if not budget["blocked"]:
                 for alt in models:
                     if (api_engine.is_api(alt) and alt != ch["model"] and api_engine.available(alt)
-                            and self._available(alt) and alt not in ch.get("tried", ())):
+                            and self._available(alt) and alt not in ch.get("tried", ())
+                            and not self._is_reservation_saturated(budget, model=alt)):
                         self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
                         nxt = {"items": items, "model": alt, "tries": 1, "isolated": True,
                                "tried": (*ch.get("tried", ()), ch["model"], alt)}

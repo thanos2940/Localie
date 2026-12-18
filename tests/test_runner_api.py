@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -483,3 +484,324 @@ def test_project_cost_budget_blocks_api_and_stops_cleanly_when_only_api(project,
     wait_done(r2)
     assert api == []
     assert project.conn.execute("SELECT count(*) FROM units WHERE kind='rules' AND status='translated'").fetchone()[0] > 0
+
+
+def _translate_api_reply(prompt, *, tokens_in=300, tokens_out=200, cost_usd=0.05):
+    text = prompt.dynamic if isinstance(prompt, PromptParts) else str(prompt)
+    lines = [f"{m.group(1)}| {greekify(m.group(2))}"
+             for m in re.finditer(r"^(\d+)\| (.*)$", text.split("## Lines to", 1)[-1], re.M)]
+    return ApiReply(
+        text="\n".join(lines) + "\n",
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        cost_usd=cost_usd,
+        seconds=0.01,
+    )
+
+
+@pytest.mark.parametrize("lanes", [4, 6])
+@pytest.mark.parametrize(
+    "cap_settings,expect_waiting",
+    [
+        ({"budget_cost_project": 0.05}, False),
+        ({"budget_tokens_project": 500}, False),
+        ({"budget_tokens_day": 500}, True),
+    ],
+)
+def test_concurrent_lanes_barrier_stops_after_one_api_call_at_cap(
+    tmp_path, monkeypatch, lanes, cap_settings, expect_waiting
+):
+    model = "api:anthropic:claude-opus-4-6"
+    strings = [(f"h{i:04d}", f"Concurrent budget line {i} heading north.") for i in range(1, lanes * 4 + 1)]
+    p = _make_batch_project(tmp_path, monkeypatch, strings, f"Cap_{lanes}_{next(iter(cap_settings))}")
+    try:
+        p.update_settings({"antigravity_fallbacks": "", "api_fallbacks": model, **cap_settings})
+        call_count = 0
+        call_lock = threading.Lock()
+        barrier = threading.Barrier(lanes, timeout=5.0)
+        barrier_done = threading.Event()
+
+        def fake_api_call(m, prompt, stop=None, timeout=600.0):
+            nonlocal call_count
+            with call_lock:
+                call_count += 1
+            time.sleep(0.05)
+            return _translate_api_reply(prompt, tokens_in=300, tokens_out=200, cost_usd=0.05)
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        orig_call = r._call
+
+        def synchronized_call(lane, engine, exe, m, prompt, folder):
+            if not barrier_done.is_set():
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                barrier_done.set()
+            return orig_call(lane, engine, exe, m, prompt, folder)
+
+        monkeypatch.setattr(r, "_call", synchronized_call)
+        r.start({
+            "engine": "antigravity",
+            "model": model,
+            "phases": ["translate"],
+            "lanes": lanes,
+            "batch_units": 2,
+            "auto_guides": False,
+            "auto_fonts": False,
+        })
+
+        if expect_waiting:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and r.status != "waiting":
+                time.sleep(0.05)
+            assert r.status == "waiting"
+            assert model in r.pauses
+            r.stop(now=True)
+            wait_done(r)
+        else:
+            wait_done(r, timeout=10.0)
+            assert r.status == "stopped"
+
+        assert call_count == 1
+        assert r._reserved_spend()["in_flight"] == 0
+        summary = usage_summary(p)
+        assert summary["api"]["project_tokens"] == 500
+        assert summary["api"]["project_cost"] == pytest.approx(0.05, abs=1e-6)
+    finally:
+        p.close()
+
+
+def test_generous_caps_preserve_parallel_multi_lane_api_execution(tmp_path, monkeypatch):
+    lanes = 4
+    model = "api:gemini:gemini-2.5-flash"
+    strings = [(f"h{i:04d}", f"Parallel line {i} for generous cap run.") for i in range(1, lanes * 2 + 1)]
+    p = _make_batch_project(tmp_path, monkeypatch, strings, "GenerousParallel")
+    try:
+        p.update_settings({
+            "antigravity_fallbacks": "",
+            "api_fallbacks": model,
+            "budget_tokens_day": 500_000,
+            "budget_tokens_project": 500_000,
+            "budget_cost_project": 50.0,
+        })
+        in_call_barrier = threading.Barrier(lanes, timeout=5.0)
+        max_concurrent = 0
+        active = 0
+        lock = threading.Lock()
+        barrier_passed = False
+
+        def fake_api_call(m, prompt, stop=None, timeout=600.0):
+            nonlocal active, max_concurrent, barrier_passed
+            with lock:
+                active += 1
+                max_concurrent = max(max_concurrent, active)
+            try:
+                if not barrier_passed:
+                    in_call_barrier.wait()
+                    barrier_passed = True
+                return _translate_api_reply(prompt, tokens_in=100, tokens_out=50, cost_usd=0.0001)
+            finally:
+                with lock:
+                    active -= 1
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.start({
+            "engine": "antigravity",
+            "model": model,
+            "phases": ["translate"],
+            "lanes": lanes,
+            "batch_units": 2,
+            "auto_guides": False,
+            "auto_fonts": False,
+        })
+        wait_done(r, timeout=10.0)
+        assert r.status == "done"
+        assert barrier_passed is True
+        assert max_concurrent == lanes
+        assert r._reserved_spend()["in_flight"] == 0
+    finally:
+        p.close()
+
+
+def test_failed_and_under_estimate_api_calls_release_reservations_for_waiting_lanes(tmp_path, monkeypatch):
+    model = "api:gemini:gemini-2.5-flash"
+    strings = [(f"h{i:04d}", f"Release headroom line {i}.") for i in range(1, 7)]
+    p = _make_batch_project(tmp_path, monkeypatch, strings, "ReleaseHeadroom")
+    try:
+        p.update_settings({
+            "antigravity_fallbacks": "",
+            "api_fallbacks": model,
+            "budget_tokens_project": 500,
+        })
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        calls: list[int] = []
+        call_lock = threading.Lock()
+
+        def fake_api_call(m, prompt, stop=None, timeout=600.0):
+            with call_lock:
+                idx = len(calls) + 1
+                calls.append(idx)
+            if idx == 1:
+                first_entered.set()
+                release_first.wait(timeout=5.0)
+                # Network failure: 0 tokens committed; reservation must release cleanly
+                return ApiReply(failure="error", message="transient network error", tokens_in=0, tokens_out=0, seconds=0.01)
+            if idx == 2:
+                # Under-estimate usage: only 150 tokens committed (< 500 cap)
+                return _translate_api_reply(prompt, tokens_in=100, tokens_out=50, cost_usd=0.0001)
+            return _translate_api_reply(prompt, tokens_in=200, tokens_out=150, cost_usd=0.0002)
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.start({
+            "engine": "antigravity",
+            "model": model,
+            "phases": ["translate"],
+            "lanes": 2,
+            "batch_units": 2,
+            "auto_guides": False,
+            "auto_fonts": False,
+        })
+
+        assert first_entered.wait(timeout=5.0)
+        # While call 1 is in flight, reservation saturates the 500-token cap without pausing the model
+        assert r._reserved_spend()["in_flight"] == 1
+        assert model not in r.pauses
+        assert model not in r._budget_paused
+        # Committed spend in budget_status remains 0 (no double-counting of estimates)
+        assert runner_mod.budget_status(p.conn, p.settings)["spend"]["project_tokens"] == 0
+
+        release_first.set()
+        wait_done(r, timeout=15.0)
+
+        assert len(calls) >= 3
+        assert r._reserved_spend()["in_flight"] == 0
+        # All 6 lines translated using remaining headroom after failure + under-estimate call
+        translated = p.conn.execute("SELECT count(*) FROM units WHERE status='translated'").fetchone()[0]
+        assert translated >= 4
+    finally:
+        p.close()
+
+
+def test_unlisted_api_model_serializes_when_project_cost_cap_active(tmp_path, monkeypatch):
+    lanes = 4
+    model = "api:gemini:unlisted-custom-model"
+    assert runner_mod.api_engine.price_for("gemini", "unlisted-custom-model") is None
+    strings = [(f"h{i:04d}", f"Unlisted model line {i}.") for i in range(1, lanes * 4 + 1)]
+    p = _make_batch_project(tmp_path, monkeypatch, strings, "UnlistedCostCap")
+    try:
+        p.update_settings({
+            "antigravity_fallbacks": "",
+            "api_fallbacks": model,
+            "budget_cost_project": 0.05,
+        })
+        barrier = threading.Barrier(lanes, timeout=5.0)
+        barrier_done = threading.Event()
+        active = 0
+        max_active = 0
+        calls = 0
+        lock = threading.Lock()
+
+        def fake_api_call(m, prompt, stop=None, timeout=600.0):
+            nonlocal active, max_active, calls
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+                calls += 1
+            try:
+                time.sleep(0.05)
+                return _translate_api_reply(prompt, tokens_in=100, tokens_out=50, cost_usd=0.05)
+            finally:
+                with lock:
+                    active -= 1
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        orig_call = r._call
+
+        def synchronized_call(lane, engine, exe, m, prompt, folder):
+            if not barrier_done.is_set():
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                barrier_done.set()
+            return orig_call(lane, engine, exe, m, prompt, folder)
+
+        monkeypatch.setattr(r, "_call", synchronized_call)
+        r.start({
+            "engine": "antigravity",
+            "model": model,
+            "phases": ["translate"],
+            "lanes": lanes,
+            "batch_units": 2,
+            "auto_guides": False,
+            "auto_fonts": False,
+        })
+        wait_done(r, timeout=10.0)
+        assert r.status == "stopped"
+        assert "Project API cost budget reached" in r.message
+        assert max_active == 1
+        assert calls == 1
+        assert usage_summary(p)["api"]["project_cost"] == pytest.approx(0.05, abs=1e-6)
+    finally:
+        p.close()
+
+
+def test_reservation_saturation_in_pick_after_block_refresh_and_start_reset(project, monkeypatch, api):
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": API,
+        "budget_tokens_project": 500,
+    })
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+    r._pause("fake-1", 300, "quota test")
+
+    # Reserve headroom directly to simulate an active in-flight API call saturating the cap
+    call_id, reason, saturated = r._reserve_api_budget(API, "prompt")
+    assert call_id is not None and reason == "" and saturated is False
+
+    # _pick sees saturation -> returns short retry wait, does NOT pause API model
+    picked, wait = r._pick("translate")
+    assert picked is None and 0 < wait <= 1.0
+    assert API not in r.pauses
+    assert API not in r._budget_paused
+
+    # _after_block skips API fallback while reservations saturate the cap
+    ch = {"items": [1, 2], "model": "fake-1", "tries": 1}
+    nxt = r._after_block(ch, ["fake-1", API], 0, {1: "a", 2: "b"})
+    assert all(not runner_mod.api_engine.is_api(c["model"]) for c in nxt)
+
+    # Raising cap + refresh_budget wakes waiting lanes and allows new reservations immediately
+    woken = threading.Event()
+    orig_wake = r._wake
+
+    def track_wake():
+        woken.set()
+        orig_wake()
+
+    monkeypatch.setattr(r, "_wake", track_wake)
+    project.update_settings({"budget_tokens_project": 5000})
+    r.refresh_budget()
+    assert woken.is_set()
+    picked2, wait2 = r._pick("translate")
+    assert picked2 == API and wait2 == 0.0
+
+    # Runner.start resets stale in-memory reservations cleanly
+    r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "unit_kind": "rules", "max_batches": 1})
+    wait_done(r)
+    assert r._reserved_spend()["in_flight"] == 0
+
