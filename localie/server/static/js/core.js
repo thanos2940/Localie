@@ -11,6 +11,7 @@ export const state = {
   timers: [],
   sseAbort: null,
   sseConnected: false,
+  sessionExpired: false,
   onStateChange: null,
   onDoctorRefresh: null,
   onSidebarDoctorRefresh: null,
@@ -48,6 +49,68 @@ export function fill(el, ...kids) {
 
 export const API_TOKEN = document.querySelector('meta[name="localie-token"]')?.content || '';
 
+function makeWarningIcon() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('class', 'session-banner-icon');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  path.setAttribute('d', 'M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z');
+  svg.append(path);
+  return svg;
+}
+
+export function showSessionExpiredBanner() {
+  if (!main) return;
+  if ($('#session-expired-banner')) return;
+  const banner = h('section', {
+    id: 'session-expired-banner',
+    class: 'session-banner',
+    role: 'alert',
+  },
+  h('div', { class: 'session-banner-body' },
+    makeWarningIcon(),
+    h('div', { class: 'session-banner-copy' },
+      h('p', { class: 'session-banner-title' }, 'Server restarted — session expired'),
+      h('p', { class: 'session-banner-sub' }, 'Live updates and background timers are paused. Reload to reconnect with a fresh session.'))),
+  h('button', {
+    type: 'button',
+    class: 'primary session-banner-btn',
+    onclick: () => window.location.reload(),
+  }, 'Reload page'));
+  main.prepend(banner);
+}
+
+export function handleSessionExpired() {
+  state.sessionExpired = true;
+  disconnectEvents();
+  state.timers.forEach(clearInterval);
+  state.timers = [];
+  showSessionExpiredBanner();
+}
+
+function checkSessionExpired(res, data) {
+  if (res.status === 403 && data?.code === 'session_expired') {
+    handleSessionExpired();
+    return true;
+  }
+  return false;
+}
+
+function apiError(res, data) {
+  checkSessionExpired(res, data);
+  const err = new Error((data && (data.error || data.detail)) || res.statusText);
+  if (data?.code) err.code = data.code;
+  err.status = res.status;
+  return err;
+}
+
 export async function api(path, { method = 'GET', body } = {}) {
   const res = await fetch('/api' + path, {
     method,
@@ -59,7 +122,7 @@ export async function api(path, { method = 'GET', body } = {}) {
   });
   let data = null;
   try { data = await res.json(); } catch { /* empty */ }
-  if (!res.ok) throw new Error((data && (data.error || data.detail)) || res.statusText);
+  if (!res.ok) throw apiError(res, data);
   return data;
 }
 
@@ -71,7 +134,7 @@ export async function apiUpload(path, formData) {
   });
   let data = null;
   try { data = await res.json(); } catch { /* empty */ }
-  if (!res.ok) throw new Error((data && (data.error || data.detail)) || res.statusText);
+  if (!res.ok) throw apiError(res, data);
   return data;
 }
 
@@ -82,7 +145,7 @@ export async function apiDownload(path, fallbackName = 'download') {
   if (!res.ok) {
     let data = null;
     try { data = await res.json(); } catch { /* empty */ }
-    throw new Error((data && (data.error || data.detail)) || res.statusText);
+    throw apiError(res, data);
   }
   const cd = res.headers.get('content-disposition') || '';
   const match = cd.match(/filename="?([^";]+)"?/i);
@@ -207,6 +270,7 @@ export function select(options, value, attrs = {}) {
 }
 
 export function every(ms, fn) {
+  if (state.sessionExpired) return null;
   const id = setInterval(fn, ms);
   state.timers.push(id);
   return id;
@@ -318,7 +382,10 @@ export async function pickFile(input, opts = {}) {
       input.value = r.path;
       input.dispatchEvent(new Event('change'));
     }
-  } catch (e) { fail(e); }
+  } catch (e) {
+    fail(e);
+    if (input && typeof input.focus === 'function') input.focus();
+  }
 }
 
 export function pathInput(value, placeholder, opts = {}) {
@@ -393,14 +460,15 @@ export function disconnectEvents() {
  */
 export function connectEvents(slug, onEvent, onFallbackPoll) {
   disconnectEvents();
+  if (state.sessionExpired) return () => {};
   const controller = new AbortController();
   state.sseAbort = controller;
   let fallbackTimer = null;
 
   const startFallback = () => {
-    if (controller.signal.aborted || fallbackTimer || !onFallbackPoll) return;
+    if (controller.signal.aborted || state.sessionExpired || fallbackTimer || !onFallbackPoll) return;
     fallbackTimer = setInterval(() => {
-      if (!controller.signal.aborted) onFallbackPoll();
+      if (!controller.signal.aborted && !state.sessionExpired) onFallbackPoll();
     }, 4500);
     state.timers.push(fallbackTimer);
   };
@@ -414,13 +482,21 @@ export function connectEvents(slug, onEvent, onFallbackPoll) {
 
   (async () => {
     let retryMs = 2000;
-    while (!controller.signal.aborted) {
+    while (!controller.signal.aborted && !state.sessionExpired) {
       try {
         const qs = slug ? `?slug=${encodeURIComponent(slug)}` : '';
         const res = await fetch(`/api/events${qs}`, {
           headers: { 'X-Localie-Token': API_TOKEN, Accept: 'text/event-stream' },
           signal: controller.signal,
         });
+        if (res.status === 403) {
+          let data = null;
+          try { data = await res.json(); } catch { /* empty */ }
+          if (checkSessionExpired(res, data)) {
+            stopFallback();
+            return;
+          }
+        }
         if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`);
         state.sseConnected = true;
         retryMs = 2000;

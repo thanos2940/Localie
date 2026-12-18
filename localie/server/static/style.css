@@ -132,6 +132,24 @@ code, .mono { font-family: var(--mono); font-size: 12.5px; }
   background: var(--warn-bg); border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--border)); }
 .setup-drawer .cmd-row, .engine-callout .cmd-row { background: var(--panel); }
 
+/* session recovery banner */
+.session-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  margin-bottom: 18px; padding: 14px 18px; border-radius: 12px;
+  background: var(--warn-bg); border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--border));
+  box-shadow: var(--shadow);
+}
+.session-banner-body { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
+.session-banner-icon { width: 20px; height: 20px; color: var(--warn); flex: none; margin-top: 1px; }
+.session-banner-copy { min-width: 0; }
+.session-banner-title { margin: 0; font-size: 14px; font-weight: 650; color: var(--text); }
+.session-banner-sub { margin: 2px 0 0; font-size: 12.5px; color: var(--warn); }
+.session-banner-btn { flex: none; white-space: nowrap; }
+@media (max-width: 640px) {
+  .session-banner { flex-direction: column; align-items: stretch; }
+  .session-banner-btn { align-self: flex-start; }
+}
+
 /* main */
 #main { flex: 1; min-width: 0; padding: 22px 28px 60px; overflow-x: clip; }
 .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 18px; flex-wrap: wrap; }

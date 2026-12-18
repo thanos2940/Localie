@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -103,7 +104,10 @@ async def _guard(request: Request, call_next):
         token = request.headers.get("x-localie-token", "")
         if not hmac.compare_digest(token.encode(), API_TOKEN.encode()):
             return JSONResponse(
-                {"error": "Reload the Localie page (its session token is missing or out of date)."},
+                {
+                    "error": "Reload the Localie page (its session token is missing or out of date).",
+                    "code": "session_expired",
+                },
                 status_code=403,
             )
     return await call_next(request)
@@ -570,7 +574,20 @@ def pick_file(body: dict = Body(default={})):
         code = ("import tkinter as t, tkinter.filedialog as f, sys\n"
                 "r = t.Tk(); r.withdraw(); r.attributes('-topmost', 1)\n"
                 "sys.stdout.write(f.askdirectory(title='Choose a folder') or '')\n")
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600)
+    try:
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return JSONResponse(
+            {"error": f"Native file dialog is unavailable ({exc}). Paste or type the path directly in the field."},
+            status_code=503,
+        )
+    if out.returncode != 0:
+        lines = [line.strip() for line in (out.stderr or "").splitlines() if line.strip()]
+        reason = lines[-1] if lines else f"exit code {out.returncode}"
+        return JSONResponse(
+            {"error": f"Native file dialog is unavailable ({reason}). Paste or type the path directly in the field."},
+            status_code=503,
+        )
     return {"path": str(Path(out.stdout.strip())) if out.stdout.strip() else ""}
 
 
@@ -1930,13 +1947,53 @@ def install(slug: str, body: dict = Body(...)):
 
 
 # ---- run --------------------------------------------------------------------------------------
+def _bind_socket(host: str, port: int) -> socket.socket:
+    """Bind and listen on (host, port), raising OSError if the port is unavailable."""
+    bind_host = host.strip("[]")
+    infos = socket.getaddrinfo(bind_host, port, type=socket.SOCK_STREAM)
+    last_err: OSError | None = None
+    for family, socktype, proto, _, sockaddr in infos:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            if os.name != "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(sockaddr)
+            sock.listen(128)
+            return sock
+        except OSError as exc:
+            sock.close()
+            last_err = exc
+    raise last_err or OSError(f"Could not bind to {host}:{port}")
+
+
 def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
     import uvicorn
 
     LOCAL_HOSTS.add(host.lower())
     PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
-    url = f"http://{host}:{port}/"
+    try:
+        sock = _bind_socket(host, port)
+    except OSError as exc:
+        print(
+            f"Error: Could not start Localie on {host}:{port} ({exc}).\n"
+            f"Port {port} may already be in use. Try another port, e.g.: localie gui --port {port + 1}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from exc
+
+    display_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    url = f"http://{display_host}:{port}/"
+    timer = None
     if open_browser:
-        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+        timer = threading.Timer(1.2, lambda: webbrowser.open(url))
+        timer.daemon = True
+        timer.start()
     print(f"Localie GUI running at {url}  (Ctrl+C to stop)")
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    try:
+        server.run(sockets=[sock])
+    finally:
+        if timer is not None:
+            timer.cancel()
+        sock.close()
