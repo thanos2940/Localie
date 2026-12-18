@@ -200,36 +200,47 @@ def character_names(paks: list[str | Path], work_dir: str | Path, text_of: Calla
     if work.exists():
         shutil.rmtree(work)
     (work / "lsf").mkdir(parents=True)
-    count = 0
-    for pak in paks:
-        if not Path(pak).is_file():
-            continue
-        reader = PakReader(pak)
-        for e in reader.entries:
-            kind = "char" if CHARACTERS_FILE.search(e.name) else "tmpl" if ROOT_TEMPLATES_FILE.search(e.name) else None
-            if kind:
-                count += 1
-                (work / "lsf" / f"{kind}{count:04d}.lsf").write_bytes(reader.read(e.name))
-    if not count or not LSLIB_DIVINE.is_file():
-        return {}
-    progress(f"Converting {count} character and template files with LSLib…")
-    subprocess.run([str(LSLIB_DIVINE), "-g", "bg3", "-a", "convert-resources", "-s", str(work / "lsf"),
-                    "-d", str(work / "lsx"), "-i", "lsf", "-o", "lsx"], capture_output=True, timeout=1800)
     placed: dict[str, dict] = {}
     templates: dict[str, str] = {}
-    for f in sorted((work / "lsx").glob("*.lsx")):
-        progress(f"Reading {f.name}…")
-        for attrs in _game_objects(f):
-            key = attrs.get("MapKey")
-            if not key:
+    try:
+        count = 0
+        for pak in paks:
+            if not Path(pak).is_file():
                 continue
-            label = text_of(attrs["DisplayName"]) if attrs.get("DisplayName") else None
-            if f.name.startswith("tmpl"):
-                if label and key not in templates:
-                    templates[key] = label
-            elif key not in placed:
-                placed[key] = {"label": label, "template": attrs.get("TemplateName"), "name": attrs.get("Name", "")}
-    shutil.rmtree(work, ignore_errors=True)
+            reader = PakReader(pak)
+            for e in reader.entries:
+                kind = "char" if CHARACTERS_FILE.search(e.name) else "tmpl" if ROOT_TEMPLATES_FILE.search(e.name) else None
+                if kind:
+                    count += 1
+                    (work / "lsf" / f"{kind}{count:04d}.lsf").write_bytes(reader.read(e.name))
+        if not count or not LSLIB_DIVINE.is_file():
+            return {}
+        progress(f"Converting {count} character and template files with LSLib…")
+        proc = subprocess.run(
+            [str(LSLIB_DIVINE), "-g", "bg3", "-a", "convert-resources", "-s", str(work / "lsf"),
+             "-d", str(work / "lsx"), "-i", "lsf", "-o", "lsx"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[-2000:]
+            msg = f"LSLib failed with exit code {proc.returncode}"
+            if detail:
+                msg = f"{msg}: {detail}"
+            raise RuntimeError(msg)
+        for f in sorted((work / "lsx").glob("*.lsx")):
+            progress(f"Reading {f.name}…")
+            for attrs in _game_objects(f):
+                key = attrs.get("MapKey")
+                if not key:
+                    continue
+                label = text_of(attrs["DisplayName"]) if attrs.get("DisplayName") else None
+                if f.name.startswith("tmpl"):
+                    if label and key not in templates:
+                        templates[key] = label
+                elif key not in placed:
+                    placed[key] = {"label": label, "template": attrs.get("TemplateName"), "name": attrs.get("Name", "")}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     names = {}
     for key, p in placed.items():
         names[key] = p["label"] or templates.get(p["template"] or "") or _readable(p["name"])

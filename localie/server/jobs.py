@@ -11,12 +11,13 @@ import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from .. import paths
 from ..core import db
 
 _JOBS: dict[str, dict] = {}
+_COALESCED: dict[str, dict] = {}
 _LOCK = threading.Lock()
 _CONN: sqlite3.Connection | None = None
 _CONN_PATH: Path | None = None
@@ -265,6 +266,7 @@ def init() -> dict:
     """Initialize job persistence on server startup: mark unfinished jobs interrupted and prune old rows."""
     with _LOCK:
         _JOBS.clear()
+        _COALESCED.clear()
         _close_conn()
     interrupted = mark_interrupted()
     pruned = prune()
@@ -408,3 +410,139 @@ def cancel(job_id: str) -> bool:
             return False
         job["_stop"] = True
         return True
+
+
+def active_job(key: str) -> str | None:
+    """Job ID of an active coalesced job for ``key``, or None if idle."""
+    with _LOCK:
+        slot = _COALESCED.get(key)
+        if slot and slot["running"]:
+            return slot["job_id"]
+    return None
+
+
+def coalesce(
+    key: str,
+    label: str,
+    items: Iterable,
+    fn: Callable[[list, Callable[..., None]], object],
+) -> str:
+    """Queue ``items`` onto a single background worker per ``key``.
+
+    If a worker is already running for ``key``, ``items`` are merged into its pending queue and the
+    running job's ID is returned without starting a second concurrent thread. The worker drains
+    queued items in batches until empty so overlapping requests never contend on SQLite writes."""
+    _forget_old()
+    prune()
+    batch_items = [x for x in items if x is not None]
+    with _LOCK:
+        slot = _COALESCED.setdefault(key, {"running": False, "pending": set(), "job_id": None})
+        slot["pending"].update(batch_items)
+        if slot["running"] and slot["job_id"]:
+            return slot["job_id"]
+        job_id = uuid.uuid4().hex[:10]
+        job = {
+            "id": job_id,
+            "label": label,
+            "status": "running",
+            "messages": [],
+            "result": None,
+            "error": None,
+            "started_at": db.now(),
+            "finished_at": None,
+            "can_cancel": label in CANCELLABLE,
+            "percent": None,
+            "current": None,
+            "total": None,
+            "stage": None,
+            "_stop": False,
+            "_done": 0.0,
+            "_finished_ts": None,
+        }
+        _JOBS[job_id] = job
+        _insert_job(job)
+        slot["running"] = True
+        slot["job_id"] = job_id
+
+    def progress(
+        msg: str | None = None,
+        *,
+        percent: float | None = None,
+        current: int | None = None,
+        total: int | None = None,
+        stage: str | None = None,
+    ) -> None:
+        if job["_stop"]:
+            raise Cancelled()
+        with _LOCK:
+            if msg is not None:
+                job["messages"].append(str(msg))
+                del job["messages"][:-MAX_MESSAGES]
+            if current is not None:
+                job["current"] = int(current)
+            if total is not None:
+                job["total"] = int(total)
+            if percent is not None:
+                job["percent"] = max(0.0, min(100.0, round(float(percent), 1)))
+            elif current is not None and total is not None and total > 0:
+                job["percent"] = max(0.0, min(100.0, round(100.0 * current / total, 1)))
+            if stage is not None:
+                job["stage"] = str(stage)
+            _update_job(job)
+
+    progress._structured = True
+
+    def runner():
+        acc = None
+        status = "done"
+        err = None
+        trace = None
+        try:
+            while True:
+                with _LOCK:
+                    if not slot["pending"]:
+                        slot["running"] = False
+                        break
+                    batch = list(slot["pending"])
+                    slot["pending"].clear()
+                res = fn(batch, progress)
+                if isinstance(acc, dict) and isinstance(res, dict):
+                    merged = dict(acc)
+                    for k, v in res.items():
+                        if isinstance(v, int) and isinstance(merged.get(k), int):
+                            merged[k] += v
+                        elif isinstance(v, dict) and isinstance(merged.get(k), dict):
+                            merged[k] = {**merged[k], **v}
+                        else:
+                            merged[k] = v
+                    acc = merged
+                else:
+                    acc = res
+        except Cancelled:
+            status = "cancelled"
+        except Exception as exc:
+            status = "error"
+            err = str(exc)
+            trace = traceback.format_exc()[-3000:]
+        finally:
+            with _LOCK:
+                if slot.get("job_id") == job_id:
+                    slot["running"] = False
+                job["status"] = status
+                if status == "done":
+                    job["result"] = acc
+                    if job["percent"] is not None:
+                        job["percent"] = 100.0
+                elif status == "cancelled":
+                    job["messages"].append("Stopped.")
+                    del job["messages"][:-MAX_MESSAGES]
+                elif status == "error":
+                    job["error"] = err
+                    job["trace"] = trace
+                job["finished_at"] = db.now()
+                job["_finished_ts"] = time.time()
+                job["_done"] = time.monotonic()
+                _update_job(job)
+
+    threading.Thread(target=runner, name=f"job-{label}", daemon=True).start()
+    return job_id

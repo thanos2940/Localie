@@ -110,7 +110,7 @@ def build(source_path: str | Path, out_path: str | Path, texts: dict[str, str], 
             e.text = new
             replaced += 1
     files = [(name, write_loca(entries) if name == main else reader.read(name)) for name in reader.names()]
-    write_pak(out_path, files, priority=reader.priority, fast=fast)
+    write_pak(out_path, files, priority=reader.priority, fast=fast, flags=reader.flags)
     return {"entries": len(entries), "replaced": replaced, "main": main, "files": len(files)}
 
 

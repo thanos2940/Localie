@@ -4,6 +4,7 @@ export const main = $('#main');
 
 export const state = {
   meta: null,
+  doctor: null,
   slug: null,
   info: null,
   projects: [],
@@ -12,7 +13,11 @@ export const state = {
   sseAbort: null,
   sseConnected: false,
   onStateChange: null,
+  onDoctorRefresh: null,
+  onSidebarDoctorRefresh: null,
 };
+
+export const isBrokenProject = (p) => Boolean(p && (p.status === 'error' || p.error));
 
 export const fmt = (n) => (n ?? 0).toLocaleString();
 export const mb = (n) => `${((n ?? 0) / 1048576).toFixed((n ?? 0) > 10485760 ? 0 : 1)} MB`;
@@ -82,10 +87,30 @@ export async function api(path, { method = 'GET', body, signal } = {}) {
   return data;
 }
 
-export function toast(msg, kind = '') {
-  const t = h('div', { class: `toast ${kind}` }, msg);
+export function toast(msg, kind = '', opts = null) {
+  const action = opts?.action;
+  const t = h('div', { class: `toast ${kind}${action ? ' with-action' : ''}`, role: 'status' },
+    h('span', { class: 'toast-msg' }, msg));
+  const ms = opts?.duration ?? (kind === 'error' ? 9000 : (action ? 7000 : 4500));
+  const timer = setTimeout(() => t.remove(), ms);
+  if (action) {
+    const btn = h('button', {
+      type: 'button',
+      class: 'toast-action',
+      onclick: async () => {
+        clearTimeout(timer);
+        btn.disabled = true;
+        try {
+          await action.onClick();
+        } finally {
+          t.remove();
+        }
+      },
+    }, action.label);
+    t.append(btn);
+  }
   $('#toasts').append(t);
-  setTimeout(() => t.remove(), kind === 'error' ? 9000 : 4500);
+  return t;
 }
 
 export const isAbortError = (e) => Boolean(e && (e.name === 'AbortError' || e.aborted));
@@ -572,8 +597,9 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
 export function openDeleteProjectModal(project, onDeleted) {
   const slug = project.slug;
   const name = project.name || slug;
-  const totalStrings = project.total ?? project.stats?.total ?? project.active ?? 0;
-  const hasGameDir = Boolean(project.game_dir || project.settings?.game_dir);
+  const broken = isBrokenProject(project);
+  const totalStrings = broken ? 0 : (project.total ?? project.stats?.total ?? project.active ?? 0);
+  const hasGameDir = !broken && Boolean(project.game_dir || project.settings?.game_dir);
 
   const restoreBox = h('input', { type: 'checkbox', checked: hasGameDir });
   const statusEl = h('span', { class: 'progress-msgs' });
@@ -585,7 +611,7 @@ export function openDeleteProjectModal(project, onDeleted) {
       delBtn.disabled = true;
       statusEl.textContent = 'Deleting project…';
       try {
-        const restore = restoreBox.checked;
+        const restore = !broken && restoreBox.checked;
         const res = await api(`/p/${encodeURIComponent(slug)}?restore=${restore ? '1' : '0'}`, {
           method: 'DELETE',
           body: { restore },
@@ -604,12 +630,12 @@ export function openDeleteProjectModal(project, onDeleted) {
 
   const body = h('div', { class: 'stack' },
     h('div', { class: 'danger-box' },
-      h('b', {}, 'This permanently deletes the project folder '),
+      h('b', {}, broken ? 'This permanently deletes the broken project folder ' : 'This permanently deletes the project folder '),
       h('code', {}, slug),
       totalStrings > 0
         ? ` including its database (${fmt(totalStrings)} strings), translations, glossary, batch logs, and builds.`
         : ' and all of its local data.'),
-    h('label', { class: 'check' }, restoreBox, 'Put original game files back into the game first (if exported/backed up)'),
+    broken ? null : h('label', { class: 'check' }, restoreBox, 'Put original game files back into the game first (if exported/backed up)'),
     h('div', { class: 'row', style: { marginTop: '6px' } }, delBtn, statusEl));
 
   closeFn = modal(`Delete "${name}"?`, body, [], { narrow: true });
