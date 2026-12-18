@@ -88,7 +88,9 @@ def test_encrypted_archives_are_named_even_when_some_text_was_found():
 
 
 def test_a_font_file_is_cut_out_of_its_object_without_walking_it():
-    ttf = b"\x00\x01\x00\x00" + bytes(range(256)) * 8
-    raw = struct.pack("<i", 5) + b"Arial" + b"\0" * 3 + b"\x07" * 40 + struct.pack("<i", len(ttf)) + ttf + b"\0" * 12
+    from localie.core import fontfix
+    ttf = fontfix.font_bytes("open-sans-regular")
+    pad = (-len(ttf)) & 3
+    raw = struct.pack("<i", 5) + b"Arial" + b"\0" * 3 + b"\x07" * 40 + struct.pack("<I", len(ttf)) + ttf + b"\0" * pad + b"\0" * 12
     assert unity._font_blob(raw) == ("Arial", ttf)
     assert unity._font_blob(struct.pack("<i", 5) + b"Arial" + b"\0" * 60) == ("Arial", b"")     # a system font

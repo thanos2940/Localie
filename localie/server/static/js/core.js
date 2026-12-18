@@ -4,6 +4,7 @@ export const main = $('#main');
 
 export const state = {
   meta: null,
+  doctor: null,
   slug: null,
   info: null,
   projects: [],
@@ -11,7 +12,11 @@ export const state = {
   sseAbort: null,
   sseConnected: false,
   onStateChange: null,
+  onDoctorRefresh: null,
+  onSidebarDoctorRefresh: null,
 };
+
+export const isBrokenProject = (p) => Boolean(p && (p.status === 'error' || p.error));
 
 export const fmt = (n) => (n ?? 0).toLocaleString();
 export const mb = (n) => `${((n ?? 0) / 1048576).toFixed((n ?? 0) > 10485760 ? 0 : 1)} MB`;
@@ -58,10 +63,66 @@ export async function api(path, { method = 'GET', body } = {}) {
   return data;
 }
 
-export function toast(msg, kind = '') {
-  const t = h('div', { class: `toast ${kind}` }, msg);
+export async function apiUpload(path, formData) {
+  const res = await fetch('/api' + path, {
+    method: 'POST',
+    headers: { 'X-Localie-Token': API_TOKEN },
+    body: formData,
+  });
+  let data = null;
+  try { data = await res.json(); } catch { /* empty */ }
+  if (!res.ok) throw new Error((data && (data.error || data.detail)) || res.statusText);
+  return data;
+}
+
+export async function apiDownload(path, fallbackName = 'download') {
+  const res = await fetch('/api' + path, {
+    headers: { 'X-Localie-Token': API_TOKEN },
+  });
+  if (!res.ok) {
+    let data = null;
+    try { data = await res.json(); } catch { /* empty */ }
+    throw new Error((data && (data.error || data.detail)) || res.statusText);
+  }
+  const cd = res.headers.get('content-disposition') || '';
+  const match = cd.match(/filename="?([^";]+)"?/i);
+  const filename = match ? match[1] : fallbackName;
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return filename;
+}
+
+export function toast(msg, kind = '', opts = null) {
+  const action = opts?.action;
+  const t = h('div', { class: `toast ${kind}${action ? ' with-action' : ''}`, role: 'status' },
+    h('span', { class: 'toast-msg' }, msg));
+  const ms = opts?.duration ?? (kind === 'error' ? 9000 : (action ? 7000 : 4500));
+  const timer = setTimeout(() => t.remove(), ms);
+  if (action) {
+    const btn = h('button', {
+      type: 'button',
+      class: 'toast-action',
+      onclick: async () => {
+        clearTimeout(timer);
+        btn.disabled = true;
+        try {
+          await action.onClick();
+        } finally {
+          t.remove();
+        }
+      },
+    }, action.label);
+    t.append(btn);
+  }
   $('#toasts').append(t);
-  setTimeout(() => t.remove(), kind === 'error' ? 9000 : 4500);
+  return t;
 }
 
 export const fail = (e) => toast(e?.message || String(e), 'error');
@@ -93,15 +154,37 @@ export async function runJob(jobId, statusEl) {
   }
 }
 
-const TOKEN = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]/g;
-export function rich(text) {
+const FALLBACK_TOKEN = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]/g;
+let _tokSource = null;
+let _tokRegex = FALLBACK_TOKEN;
+
+export function tokenRegex(pattern = state.info?.highlight) {
+  const src = typeof pattern === 'string' && pattern ? pattern : null;
+  if (src === _tokSource) return _tokRegex;
+  _tokSource = src;
+  if (!src) {
+    _tokRegex = FALLBACK_TOKEN;
+    return _tokRegex;
+  }
+  try {
+    _tokRegex = new RegExp(src, 'g');
+  } catch {
+    _tokRegex = FALLBACK_TOKEN;
+  }
+  return _tokRegex;
+}
+
+export function rich(text, pattern) {
+  const str = text || '';
+  const rx = pattern !== undefined ? tokenRegex(pattern) : tokenRegex();
   const frag = document.createDocumentFragment();
   let last = 0;
-  for (const m of (text || '').matchAll(TOKEN)) {
-    frag.append(text.slice(last, m.index), h('span', { class: 'tok' }, m[0]));
+  for (const m of str.matchAll(rx)) {
+    if (!m[0]) continue;
+    frag.append(str.slice(last, m.index), h('span', { class: 'tok' }, m[0]));
     last = m.index + m[0].length;
   }
-  frag.append((text || '').slice(last));
+  frag.append(str.slice(last));
   return frag;
 }
 
@@ -398,7 +481,7 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
   const sel = h('select');
   const customInput = h('input', {
     value: curVal,
-    placeholder: 'e.g. gemini-4-hydrogen-low',
+    placeholder: 'Enter Antigravity model ID',
     style: { display: 'none', flex: 1, minWidth: '160px' },
   });
   const refreshBtn = h('button', {
@@ -421,13 +504,13 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
   }, 'Refresh models');
 
   const getModels = () => state.meta?.models?.antigravity || [];
-  const getDef = () => defaultLabel || state.meta?.models?.default_antigravity || state.info?.default_models?.antigravity || 'gemini-4-hydrogen-low';
+  const getDef = () => defaultLabel || state.meta?.models?.default_antigravity || state.info?.default_models?.antigravity || getModels()[0]?.id || '';
 
   function populate() {
     const models = getModels();
     const defId = getDef();
     const defEntry = models.find((m) => m.id === defId);
-    const defText = defEntry ? `${defEntry.name} (${defId})` : defId;
+    const defText = defEntry ? `${defEntry.name} (${defId})` : (defId || 'CLI default (auto)');
     const opts = [];
     if (includeDefaultOption) opts.push(['', `Default — ${defText}`]);
     for (const m of models) opts.push([m.id, `${m.name} (${m.id})`]);
@@ -479,8 +562,9 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
 export function openDeleteProjectModal(project, onDeleted) {
   const slug = project.slug;
   const name = project.name || slug;
-  const totalStrings = project.total ?? project.stats?.total ?? project.active ?? 0;
-  const hasGameDir = Boolean(project.game_dir || project.settings?.game_dir);
+  const broken = isBrokenProject(project);
+  const totalStrings = broken ? 0 : (project.total ?? project.stats?.total ?? project.active ?? 0);
+  const hasGameDir = !broken && Boolean(project.game_dir || project.settings?.game_dir);
 
   const restoreBox = h('input', { type: 'checkbox', checked: hasGameDir });
   const confirmId = `confirm-delete-${++modalSeq}`;
@@ -513,7 +597,7 @@ export function openDeleteProjectModal(project, onDeleted) {
       delBtn.disabled = true;
       statusEl.textContent = 'Deleting project…';
       try {
-        const restore = restoreBox.checked;
+        const restore = !broken && restoreBox.checked;
         const res = await api(`/p/${encodeURIComponent(slug)}?restore=${restore ? '1' : '0'}`, {
           method: 'DELETE',
           body: { restore },
@@ -536,12 +620,12 @@ export function openDeleteProjectModal(project, onDeleted) {
 
   const body = h('div', { class: 'stack', style: { gap: '12px' } },
     h('div', { class: 'danger-box' },
-      'This permanently deletes the project folder ',
+      h('b', {}, broken ? 'This permanently deletes the broken project folder ' : 'This permanently deletes the project folder '),
       h('code', {}, slug),
       totalStrings > 0
         ? ` including its database (${fmt(totalStrings)} strings), translations, glossary, batch logs, and builds.`
         : ' and all of its local data.'),
-    h('label', { class: 'check' }, restoreBox, 'Put original game files back into the game first (if exported/backed up)'),
+    broken ? null : h('label', { class: 'check' }, restoreBox, 'Put original game files back into the game first (if exported/backed up)'),
     h('div', { class: 'stack', style: { gap: '5px' } },
       h('label', { for: confirmId, class: 'small' }, 'Type ', h('code', {}, slug), ' to confirm'),
       confirmInput,

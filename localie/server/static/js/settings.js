@@ -6,14 +6,15 @@ export async function settings() {
   const i = state.info;
   const s = i.settings;
   const slug = state.slug;
-  const defaultAgy = i.default_models?.antigravity || state.meta?.models?.default_antigravity || 'gemini-4-hydrogen-low';
-  const defaultEntry = (state.meta?.models?.antigravity || []).find((m) => m.id === defaultAgy);
-  const defaultAgyLabel = defaultEntry ? `${defaultEntry.name}` : 'Gemini 4 Hydrogen (Low)';
+  const agyModels = state.meta?.models?.antigravity || [];
+  const defaultAgy = i.default_models?.antigravity || state.meta?.models?.default_antigravity || agyModels[0]?.id || '';
+  const defaultEntry = agyModels.find((m) => m.id === defaultAgy);
+  const defaultAgyLabel = defaultEntry ? `${defaultEntry.name}` : (defaultAgy || 'the CLI default model');
 
   const agyPicker = antigravityModelSelect({
     value: s.antigravity_model || '',
     defaultLabel: defaultAgy,
-    includeDefaultOption: false,
+    includeDefaultOption: true,
   });
 
   const inputs = {
@@ -22,13 +23,17 @@ export async function settings() {
     review_units: h('input', { type: 'number', min: 10, value: s.review_units }),
     glossary_units: h('input', { type: 'number', min: 10, value: s.glossary_units }),
     tm_examples: h('input', { type: 'number', min: 0, value: s.tm_examples }),
+    tm_example_chars: h('input', { type: 'number', min: 0, value: s.tm_example_chars ?? 4000 }),
     include_reference: h('input', { type: 'checkbox', checked: s.include_reference }),
     stage_notes: h('input', { type: 'checkbox', checked: s.stage_notes }),
     claude_model: h('input', { value: s.claude_model || '', placeholder: 'e.g. opus, sonnet' }),
-    antigravity_fallbacks: h('input', { value: s.antigravity_fallbacks || '', placeholder: 'e.g. claude-sonnet-5-5-low' }),
+    antigravity_fallbacks: h('input', { value: s.antigravity_fallbacks || '', placeholder: 'optional, comma-separated model IDs' }),
     gemini_model: h('input', { value: s.gemini_model || '', placeholder: 'empty = the CLI default' }),
-    api_fallbacks: h('input', { value: s.api_fallbacks || '', placeholder: 'e.g. api:gemini:gemini-3.8-flash, api:anthropic:claude-sonnet-5-5' }),
+    api_fallbacks: h('input', { value: s.api_fallbacks || '', placeholder: 'e.g. api:<provider>:<model>' }),
     cli_only: h('input', { type: 'checkbox', checked: !!s.cli_only }),
+    budget_tokens_day: h('input', { type: 'number', min: 0, step: 1000, value: s.budget_tokens_day ?? 0 }),
+    budget_tokens_project: h('input', { type: 'number', min: 0, step: 1000, value: s.budget_tokens_project ?? 0 }),
+    budget_cost_project: h('input', { type: 'number', min: 0, step: 0.5, value: s.budget_cost_project ?? 0 }),
     review_share: h('input', { type: 'number', min: 0, max: 100, value: s.review_share ?? 20, style: { width: '90px' } }),
     keep_work_days: h('input', { type: 'number', min: 0, value: s.keep_work_days ?? 30 }),
     keep_history: h('input', { type: 'number', min: 0, value: s.keep_history ?? 3 }),
@@ -79,12 +84,75 @@ export async function settings() {
   inputs.antigravity_fallbacks.addEventListener('input', renderFbChips);
   renderFbChips();
 
+  const usd = (n) => {
+    if (n === null || n === undefined) return 'unknown';
+    const v = Number(n);
+    if (!Number.isFinite(v)) return 'unknown';
+    if (v > 0 && v < 0.01) return `$${v.toFixed(4)}`;
+    return `$${v.toFixed(2)}`;
+  };
+  const tok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(Math.round(n || 0)));
+
+  const estimateEl = h('div', { class: 'small' }, 'Estimating…');
+  const renderEstimate = (est) => {
+    const tiles = h('div', { class: 'grid g4' },
+      h('div', { class: 'card tile', style: { marginTop: 0, padding: '10px 12px' } },
+        h('div', { class: 'label' }, 'Remaining'),
+        h('div', { class: 'value', style: { fontSize: '18px' } }, fmt(est.unique_left)),
+        h('div', { class: 'sub' }, `${fmt(est.chars_left)} chars`)),
+      h('div', { class: 'card tile', style: { marginTop: 0, padding: '10px 12px' } },
+        h('div', { class: 'label' }, 'Est. requests'),
+        h('div', { class: 'value', style: { fontSize: '18px' } }, fmt(est.requests)),
+        h('div', { class: 'sub' }, est.basis === 'history' ? 'from project history' : 'from prompt & text size')),
+      h('div', { class: 'card tile', style: { marginTop: 0, padding: '10px 12px' } },
+        h('div', { class: 'label' }, 'Est. input tokens'),
+        h('div', { class: 'value', style: { fontSize: '18px' } }, tok((est.tokens_in || 0) + (est.cached_in || 0))),
+        h('div', { class: 'sub' }, `static ~${tok(est.static_tokens)}/req`)),
+      h('div', { class: 'card tile', style: { marginTop: 0, padding: '10px 12px' } },
+        h('div', { class: 'label' }, 'Est. output tokens'),
+        h('div', { class: 'value', style: { fontSize: '18px' } }, tok(est.tokens_out)),
+        h('div', { class: 'sub' }, `total ${tok(est.total_tokens)} tokens`)));
+    const modelTable = est.models && est.models.length
+      ? h('table', { style: { marginTop: '8px' } },
+          h('thead', {}, h('tr', {},
+            h('th', {}, 'API fallback model'),
+            h('th', { class: 'num' }, 'Rates ($/1M in / out / cached)'),
+            h('th', { class: 'num' }, 'Est. USD cost'))),
+          h('tbody', {}, est.models.map((m) => h('tr', {},
+            h('td', { class: 'mono' }, m.model),
+            h('td', { class: 'num muted' }, m.known && m.rates ? `$${m.rates.in} / $${m.rates.out} / $${m.rates.cached_in}` : 'unlisted'),
+            h('td', { class: 'num' }, m.known ? h('b', {}, usd(m.cost_usd)) : h('span', { class: 'pill' }, 'unknown'))))))
+      : h('div', { class: 'muted', style: { marginTop: '6px' } },
+          'Add an api:<provider>:<model> fallback above to preview USD cost estimates.');
+    fill(estimateEl,
+      tiles,
+      modelTable,
+      h('div', { class: 'muted', style: { marginTop: '6px' } },
+        `Price table updated ${est.prices_updated || '—'}. Estimates assume API fallback translates all remaining strings.`));
+  };
+  let estTimer = null;
+  const refreshEstimate = () => {
+    const q = encodeURIComponent(inputs.api_fallbacks.value || '');
+    api(`/p/${slug}/estimate?api_fallbacks=${q}`).then(renderEstimate).catch(() => fill(estimateEl, 'Could not estimate cost.'));
+  };
+  inputs.api_fallbacks.addEventListener('input', () => {
+    clearTimeout(estTimer);
+    estTimer = setTimeout(refreshEstimate, 300);
+  });
+  refreshEstimate();
+
+  const budgetKeys = new Set(['budget_tokens_day', 'budget_tokens_project', 'budget_cost_project']);
   const save = async () => {
-    const body = Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.type === 'checkbox' ? el.checked : el.value]));
-    body.antigravity_model = agyPicker.value() || defaultAgy;
+    const body = Object.fromEntries(Object.entries(inputs).map(([k, el]) => {
+      if (el.type === 'checkbox') return [k, el.checked];
+      if (budgetKeys.has(k) && el.value === '') return [k, 0];
+      return [k, el.value];
+    }));
+    body.antigravity_model = agyPicker.value();
     try {
       const updated = await api(`/p/${slug}/settings`, { method: 'PUT', body });
       state.info.settings = updated;
+      refreshEstimate();
       toast('Settings saved.', 'ok');
     } catch (e) { fail(e); }
   };
@@ -116,7 +184,9 @@ export async function settings() {
     fill(bannerHost, h('div', { class: 'upgrade-banner' },
       h('div', { class: 'stack', style: { gap: '2px' } },
         h('b', {}, `Legacy model configured: ${state.info.legacy_model}`),
-        h('span', { class: 'small muted' }, `Upgrade to the recommended default (${defaultAgy}) for better quality and quota reliability.`)),
+        h('span', { class: 'small muted' }, defaultAgy
+          ? `Upgrade to the recommended default (${defaultAgy}) for better quality and quota reliability.`
+          : 'Switch to the live CLI default model for better quality and quota reliability.')),
       upgradeBtn));
   };
   renderBanner();
@@ -162,7 +232,8 @@ export async function settings() {
         field('Share to review (%)', h('div', { class: 'row' }, reviewRange, inputs.review_share),
           'The review agent reads this share of the translations, the riskiest first. 100 reviews everything.'),
         field('Terms per glossary batch', inputs.glossary_units),
-        field('Similar translated lines shown per batch', inputs.tm_examples, 'Translation memory: keeps wording consistent with earlier batches.')),
+        field('Similar translated lines shown per batch', inputs.tm_examples, 'Translation memory: keeps wording consistent with earlier batches.'),
+        field('Max characters for similar lines', inputs.tm_example_chars, 'Caps total source + target characters across translation-memory examples.')),
       h('label', { class: 'check' }, inputs.include_reference, 'Show the reference (old) translation to agents as a hint'),
       h('label', { class: 'check' }, inputs.stage_notes, 'Include the game’s stage notes for dialogue lines (better tone, ~25% more tokens)')),
 
@@ -177,6 +248,13 @@ export async function settings() {
       h('h3', {}, 'API models as a fallback'),
       field('API fallback models', inputs.api_fallbacks, 'Used only when the agents above cannot work: every model is out of quota, or the agent’s safety filter refused lines. Written api:<gemini|anthropic|openai>:<model>, comma-separated. Keys come from GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY (or "keys" in localie.json); OPENAI_BASE_URL points at any OpenAI-compatible server.'),
       h('label', { class: 'check' }, inputs.cli_only, 'CLI only: never call an API model, even if one is listed'),
+      h('h3', {}, 'API spend budgets'),
+      h('div', { class: 'grid g3' },
+        field('Daily API token cap (0 = no limit)', inputs.budget_tokens_day, 'Pauses API models until local midnight once reached. Free CLI models keep running.'),
+        field('Project API token cap (0 = no limit)', inputs.budget_tokens_project, 'Pauses API models until you raise this limit.'),
+        field('Project API USD budget (0 = no limit)', inputs.budget_cost_project, 'Estimated from the bundled price table; pauses API models once reached.')),
+      h('h3', {}, 'Pre-run cost estimate'),
+      estimateEl,
       h('h3', {}, 'Detected tools'),
       h('div', { class: 'small stack', style: { gap: '3px' } },
         [['lslib', 'LSLib'], ['aesdumpster', 'AESDumpster (Unreal AES)'], ['retoc', 'retoc (UE5 IoStore)'], ['claude', 'Claude Code'], ['antigravity', 'Antigravity CLI'], ['gemini', 'Gemini CLI']].map(([k, l]) =>

@@ -5,11 +5,13 @@ import difflib
 import gc
 import hashlib
 import json
+import math
 import re
 import shutil
 import sqlite3
 import time
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -25,6 +27,7 @@ DEFAULT_SETTINGS = {
     "batch_units": 300,          # max strings per translation batch (bigger = less fixed overhead per string)
     "batch_chars": 20000,        # max source characters per batch
     "review_units": 300,
+    "review_chars": 50000,       # max source+target characters per review batch
     "review_share": 20,          # the review phase takes this percent of the translations, riskiest first (100 = all)
     "keep_work_days": 30,        # finished batch folders older than this are packed into a monthly zip
     "keep_history": 3,           # earlier model translations kept per string (your own edits are always kept)
@@ -33,6 +36,7 @@ DEFAULT_SETTINGS = {
     "include_reference": False,  # show the old machine translation to agents as a hint
     "stage_notes": True,         # include the game's stage directions for dialogue lines (more tokens, better tone)
     "tm_examples": 18,           # similar already-translated lines shown in each brief
+    "tm_example_chars": 4000,    # max total source+target characters across those examples
     "build_fallback": "reference",  # untranslated strings in a build: reference | source
     "game_dir": "",              # the game's install folder; its files are read and written in place
     "game_source_file": "",      # override: the game's localization file (default: from the game folder)
@@ -42,11 +46,14 @@ DEFAULT_SETTINGS = {
     "export_min_gap": 3,         # minutes between automatic exports in 'batch' mode
     "export_interval": 15,       # minutes between exports in 'interval' mode
     "claude_model": "",
-    "antigravity_model": "gemini-4-hydrogen-low",
-    "antigravity_fallbacks": "claude-sonnet-5-5-low",  # used while the main model's quota group is used up
+    "antigravity_model": "",
+    "antigravity_fallbacks": "",  # used while the main model's quota group is used up
     "api_fallbacks": "",         # api:<provider>:<model>, comma-separated: used when the CLI models are out of
                                  # quota or their safety filter refuses lines (keys: environment or localie.json)
     "cli_only": False,           # never use an API model, even if one is listed
+    "budget_tokens_day": 0,      # max API tokens per day (0 = no limit)
+    "budget_tokens_project": 0,  # max API tokens for the whole project (0 = no limit)
+    "budget_cost_project": 0.0,  # max API USD spend for the whole project (0 = no limit)
     "claude_fallbacks": "",
     "gemini_fallbacks": "",
     "gemini_model": "",
@@ -73,18 +80,22 @@ def delete_project(folder: Path) -> None:
     """
     folder = Path(folder)
     clear_caches(folder)
+    db_path = folder / "localie.db"
     if not folder.exists():
+        db.close_pool(db_path)
         return
     try:
         (folder / "project.json").unlink(missing_ok=True)
     except OSError:
         pass
+    db.close_pool(db_path)
     for attempt in range(25):
         gc.collect()
         try:
             shutil.rmtree(folder)
             return
         except PermissionError:
+            db.close_pool(db_path)
             if attempt == 24:
                 raise
             time.sleep(0.1)
@@ -107,6 +118,110 @@ def slugify(name: str) -> str:
 
 def text_hash(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass
+class ProjectLoadError:
+    """Structured error descriptor for a project folder that could not be opened."""
+
+    folder: Path
+    slug: str
+    name: str
+    error_type: str
+    error: str
+    hint: str
+
+    def to_dict(self) -> dict:
+        return {
+            "slug": self.slug,
+            "name": self.name,
+            "status": "error",
+            "error_type": self.error_type,
+            "error": self.error,
+            "error_hint": self.hint,
+            "folder": str(self.folder),
+        }
+
+
+def _best_effort_name(folder: Path, config: dict | None = None) -> str:
+    if isinstance(config, dict) and isinstance(config.get("name"), str) and config["name"].strip():
+        return config["name"].strip()
+    cfg = folder / "project.json"
+    if cfg.is_file():
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("name"), str) and data["name"].strip():
+                return data["name"].strip()
+        except Exception:
+            pass
+    return folder.name
+
+
+def classify_project_error(folder: Path, exc: Exception, config: dict | None = None) -> ProjectLoadError:
+    """Translate a project load/open exception into a plain-language, actionable descriptor."""
+    folder = Path(folder)
+    slug = folder.name
+    name = _best_effort_name(folder, config)
+    detail = str(exc).strip() or exc.__class__.__name__
+
+    if isinstance(exc, db.SchemaError):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="schema_version",
+            error=f"Project folder '{slug}' uses a newer database version: {detail}",
+            hint="Update Localie to a newer version to open this project.",
+        )
+
+    if isinstance(exc, sqlite3.OperationalError) and ("locked" in detail.lower() or "busy" in detail.lower()):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="database_locked",
+            error=f"Project folder '{slug}' could not open localie.db because the database is locked ({detail}).",
+            hint="Close any other Localie window or tool accessing localie.db, then retry.",
+        )
+
+    if isinstance(exc, sqlite3.DatabaseError):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="database_corrupt",
+            error=f"Project folder '{slug}' has a damaged or unreadable localie.db ({detail}).",
+            hint="Restore localie.db from a backup, or delete this broken project folder if you no longer need it.",
+        )
+
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError, AttributeError)):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="config_invalid",
+            error=f"Project folder '{slug}' has an invalid or incomplete project.json ({detail}).",
+            hint="Check or restore project.json in this folder, or delete the broken project.",
+        )
+
+    if isinstance(exc, (FileNotFoundError, ValueError, LookupError)):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="adapter_error",
+            error=f"Project folder '{slug}' could not be loaded ({detail}).",
+            hint="Check the project folder's configuration and source manifest, or delete the broken project.",
+        )
+
+    return ProjectLoadError(
+        folder=folder,
+        slug=slug,
+        name=name,
+        error_type="unknown",
+        error=f"Project folder '{slug}' could not be opened ({detail}).",
+        hint="Inspect the project folder on disk and retry, or delete the broken project.",
+    )
 
 
 class Project:
@@ -137,14 +252,13 @@ class Project:
     @property
     def conn(self) -> sqlite3.Connection:
         if self._conn is None:
-            self._conn = db.connect(self.folder / "localie.db")
-            db.init(self._conn)
+            self._conn = db.acquire(self.folder / "localie.db")
         return self._conn
 
     def close(self) -> None:
         if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+            conn, self._conn = self._conn, None
+            db.release(conn)
 
     @staticmethod
     def delete(folder: Path) -> None:
@@ -161,7 +275,17 @@ class Project:
             if isinstance(default, bool):
                 v = v if isinstance(v, bool) else str(v).lower() in ("1", "true", "yes", "on")
             elif isinstance(default, int):
+                if isinstance(v, bool):
+                    raise ValueError(f"{k} must be a non-negative integer")
                 v = int(v)
+                if v < 0:
+                    raise ValueError(f"{k} must be non-negative")
+            elif isinstance(default, float):
+                if isinstance(v, bool):
+                    raise ValueError(f"{k} must be a non-negative number")
+                v = float(v)
+                if not math.isfinite(v) or v < 0:
+                    raise ValueError(f"{k} must be a non-negative number")
             else:
                 v = str(v)
             self.settings[k] = v
@@ -224,6 +348,21 @@ class Project:
         return [Project(d) for d in sorted(PROJECTS_DIR.iterdir()) if (d / "project.json").is_file()]
 
     @staticmethod
+    def all_safe() -> list["Project | ProjectLoadError"]:
+        """Enumerate project folders without letting one invalid project abort the scan."""
+        if not PROJECTS_DIR.is_dir():
+            return []
+        items: list[Project | ProjectLoadError] = []
+        for d in sorted(PROJECTS_DIR.iterdir()):
+            if not d.is_dir() or not (d / "project.json").is_file():
+                continue
+            try:
+                items.append(Project(d))
+            except Exception as exc:
+                items.append(classify_project_error(d, exc))
+        return items
+
+    @staticmethod
     def find(query: str | None) -> "Project":
         projects = Project.all()
         if not projects:
@@ -271,7 +410,12 @@ class Project:
         entries = list(latest.values())
         progress(f"Syncing {len(entries):,} strings…")
         conn = self.conn
-        existing = {r["uid"]: r for r in conn.execute("SELECT id, uid, version, source_hash, status, kind, grp FROM units")}
+        existing = {
+            r["uid"]: r
+            for r in conn.execute(
+                "SELECT id, uid, version, source_hash, status, kind, context, grp, ord, speaker FROM units"
+            )
+        }
         seen = set()
         stamp = db.now()
         inserts, changes, versions, reclass, extras = [], [], [], [], []
@@ -282,31 +426,38 @@ class Project:
             # generic projects: the reader already judged the kind and knows context, group and speaker
             kind = getattr(e, "kind", "") or self.adapter.classify(e.text)
             status = "skip" if kind in SKIP_KINDS else "new"
-            if hasattr(e, "note"):
-                extras.append((e.note or None, e.group or None, e.order, e.speaker or None, e.uid))
+            has_extra = hasattr(e, "note")
+            ctx = (e.note or None) if has_extra else None
+            grp = (e.group or None) if has_extra else None
+            ord_val = e.order if has_extra else None
+            speaker = (e.speaker or None) if has_extra else None
             if row is None:
-                inserts.append((e.uid, e.version, e.text, h, kind, status, stamp))
-            elif row["source_hash"] != h:
-                changes.append((e.version, e.text, h, kind, status, stamp[:10], stamp, row["id"]))
+                inserts.append((e.uid, e.version, e.text, h, kind, status, stamp, ctx, grp, ord_val, speaker))
             else:
-                if row["version"] != e.version:
-                    versions.append((e.version, row["id"]))
-                # classification rules improve over time: re-sort strings nobody has worked on yet.
-                # Lines placed in a conversation keep the kind the conversation gave them (unless they are
-                # developer text) — the game's own data knows better than text heuristics.
-                if row["kind"] != kind and row["status"] in ("new", "skip") and (not row["grp"] or kind in SKIP_KINDS):
-                    reclass.append((kind, status, row["id"]))
+                if has_extra and (row["context"], row["grp"], row["ord"], row["speaker"]) != (ctx, grp, ord_val, speaker):
+                    extras.append((ctx, grp, ord_val, speaker, row["id"]))
+                if row["source_hash"] != h:
+                    changes.append((e.version, e.text, h, kind, status, stamp[:10], stamp, row["id"]))
+                else:
+                    if row["version"] != e.version:
+                        versions.append((e.version, row["id"]))
+                    # classification rules improve over time: re-sort strings nobody has worked on yet.
+                    # Lines placed in a conversation keep the kind the conversation gave them (unless they are
+                    # developer text) — the game's own data knows better than text heuristics.
+                    if row["kind"] != kind and row["status"] in ("new", "skip") and (not row["grp"] or kind in SKIP_KINDS):
+                        reclass.append((kind, status, row["id"]))
         gone = [r["id"] for uid, r in existing.items() if uid not in seen and r["status"] != "obsolete"]
         bulk = len(inserts) > 5000
         with db.Tx(conn):
             if bulk:  # indexing row by row is slow; rebuild the search index once instead
                 conn.execute("DROP TRIGGER IF EXISTS units_ai")
             conn.executemany(
-                "INSERT INTO units(uid, version, source, source_hash, kind, status, updated_at) VALUES (?,?,?,?,?,?,?)",
+                "INSERT INTO units(uid, version, source, source_hash, kind, status, updated_at, context, grp, ord, speaker) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 inserts)
             if bulk:
                 progress("Building the search index…")
-                conn.execute("INSERT INTO units_fts(units_fts) VALUES ('rebuild')")
+                db.rebuild_units_fts(conn)
             conn.executemany(
                 "UPDATE units SET version=?, source=?, source_hash=?, kind=?, status=?, task_id=NULL, "
                 "note=trim(coalesce(note,'') || ' [source changed ' || ? || ']'), updated_at=? WHERE id=?", changes)
@@ -314,9 +465,9 @@ class Project:
             conn.executemany("UPDATE units SET kind=?, status=? WHERE id=? AND task_id IS NULL", reclass)
             conn.executemany("UPDATE units SET status='obsolete' WHERE id=?", [(i,) for i in gone])
             if extras:
-                conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=? WHERE uid=?", extras)
+                conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=? WHERE id=?", extras)
         if bulk:
-            db.init(conn)  # restores the insert trigger
+            db.create_units_fts_triggers(conn)  # restores the insert trigger
         added, changed = len(inserts), len(changes)
         self.config["source_path"] = str(path)
         self.config["imported_at"] = db.now()
@@ -324,22 +475,86 @@ class Project:
         return {"total": len(entries), "added": added, "changed": changed, "obsolete": len(gone),
                 "reclassified": len(reclass)}
 
-    def import_reference(self, path: str | None = None, progress: Callable[[str], None] = lambda m: None) -> dict:
+    def _extract_reference_texts(self, path: str) -> dict[str, str]:
+        """Extract uid -> text from a reference translation file for both BG3 and generic projects."""
+        p = Path(path)
+        if self.config.get("game") != "generic" or p.name == "manifest.json":
+            return {e.uid: e.text for e in self.adapter.extract(path)}
+        from .. import formats
+        data = p.read_bytes()
+        man = getattr(self.adapter, "manifest", None) or {}
+        resources = man.get("resources") or []
+        fmt = formats.best(p.name, data)
+        if fmt is None and resources:
+            fmt = formats.get(resources[0]["format"])
+        if fmt is None:
+            raise ValueError(f"cannot read reference file format: {p.name}")
+        opts = dict(fmt.detect(data, p.name, source_lang=self.config.get("target_code") or "el") or {})
+        opts["view"] = "written"
+        entries = list(fmt.read(data, opts))
+        if not entries:
+            opts.pop("view", None)
+            entries = list(fmt.read(data, opts))
+        out: dict[str, str] = {}
+        for e in entries:
+            out[e.key] = e.text
+            for r in resources:
+                out.setdefault(f"{r['id']}:{e.key}", e.text)
+        return out
+
+    def import_reference(self, path: str | None = None, progress: Callable[[str], None] = lambda m: None,
+                         as_editable: bool = False) -> dict:
         path = path or self.config.get("reference_path")
         if not path:
-            return {"matched": 0}
+            return {"matched": 0, "editable_imported": 0}
         if not Path(path).is_file():  # already imported earlier; the file itself is not needed any more
-            return {"matched": 0, "missing": str(path)}
+            return {"matched": 0, "editable_imported": 0, "missing": str(path)}
         progress(f"Reading reference {Path(path).name}…")
-        ref = {e.uid: e.text for e in self.adapter.extract(path)}
+        ref = self._extract_reference_texts(path)
         conn = self.conn
-        ids = {r["uid"]: r["id"] for r in conn.execute("SELECT id, uid FROM units")}
+        rows = {
+            r["uid"]: r
+            for r in conn.execute("SELECT id, uid, source, status, kind, target FROM units WHERE status != 'obsolete'")
+        }
+        matched_pairs = [(text, rows[uid]["id"]) for uid, text in ref.items() if uid in rows]
+        editable_updates = []
+        stamp = db.now()
+        if as_editable:
+            from . import markup
+            for uid, text in ref.items():
+                row = rows.get(uid)
+                if row is None or row["status"] == "skip":
+                    continue
+                val = (text or "").replace("\r\n", "\n")
+                if not val.strip():
+                    continue
+                if row["status"] == "reviewed":
+                    continue
+                issues = markup.validate(row["source"], val, self.adapter, self.lang, row["kind"])
+                if markup.has_errors(issues):
+                    continue
+                editable_updates.append((val, stamp, row["id"]))
         with db.Tx(conn):
-            conn.executemany("UPDATE units SET ref=? WHERE id=?",
-                             [(text, ids[uid]) for uid, text in ref.items() if uid in ids])
+            conn.executemany("UPDATE units SET ref=? WHERE id=?", matched_pairs)
+            if editable_updates:
+                conn.executemany(
+                    "UPDATE units SET target=?, status='translated', origin='import:reference', "
+                    "updated_at=?, attempts=0, risk=0 WHERE id=?",
+                    editable_updates,
+                )
+                conn.executemany(
+                    "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,'import:reference',?)",
+                    [(uid_id, val, st) for val, st, uid_id in editable_updates],
+                )
+        if editable_updates:
+            clear_caches(self.folder)
         self.config["reference_path"] = str(path)
         self.save_config()
-        return {"matched": sum(1 for uid in ref if uid in ids), "reference_total": len(ref)}
+        return {
+            "matched": len(matched_pairs),
+            "reference_total": len(ref),
+            "editable_imported": len(editable_updates),
+        }
 
     def vocab(self) -> set[str]:
         """Frequent lowercase words of the source text (cached per project and process)."""
@@ -389,7 +604,7 @@ class Project:
             "SELECT count(DISTINCT source_hash) FROM units WHERE status IN ('new','claimed')").fetchone()[0]
         gloss = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
         tasks = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
-        flagged = conn.execute("SELECT count(*) FROM units WHERE flags IS NOT NULL AND flags != '[]'").fetchone()[0]
+        flagged = conn.execute("SELECT count(DISTINCT unit_id) FROM unit_flags").fetchone()[0]
         stuck = conn.execute(f"SELECT count(*) FROM units WHERE status='new' AND attempts >= {STUCK_AFTER}").fetchone()[0]
         return {"total": total, "active": active, "done": done, "by_status": by_status, "by_kind": by_kind,
                 "words": words, "unique_left": unique_left, "glossary": gloss, "tasks": tasks, "flagged": flagged,

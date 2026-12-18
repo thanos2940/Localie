@@ -14,7 +14,7 @@ import json
 import struct
 import zlib
 
-from .base import Entry, Format, FormatError
+from .base import Entry, Format, FormatError, parse_json_object, validate_schema
 from .locres import MAGIC, LocresFormat, _fstring, entry_key
 
 MARK = b'{"localie": "uetext"'
@@ -71,12 +71,13 @@ class UnrealAssetTextFormat(Format):
 
     @staticmethod
     def _doc(data: bytes) -> dict:
-        try:
-            doc = json.loads(data.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise FormatError(f"not a text document made by Localie ({exc})") from None
-        if not isinstance(doc, dict) or doc.get("localie") != "uetext":
-            raise FormatError("not a text document made by Localie")
+        doc = parse_json_object(data, "uetext")
+        if doc.get("localie") != "uetext":
+            raise FormatError("uetext: not a text document made by Localie")
+        validate_schema(doc, {"texts": list}, "uetext", optional={"culture": str})
+        for idx, item in enumerate(doc["texts"]):
+            validate_schema(item, {"key": str, "text": str}, "uetext",
+                            optional={"ns": str, "file": str}, context=f"texts[{idx}]")
         return doc
 
     def detect(self, data: bytes, name: str, source_lang: str = "en") -> dict:
