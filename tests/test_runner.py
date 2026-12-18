@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from localie.core import glossary, tasks
+from localie.core import glossary, prompts, tasks
 from localie.core.project import Project
 from localie.server import runner as runner_mod
 from localie.server.runner import Runner, classify_failure, parse_wait
@@ -246,13 +246,18 @@ def test_quota_group_pause_and_fallback_to_another_group(project, monkeypatch, t
     assert info["quota"][0]["name"] == "Gemini Models"
 
 
-def test_default_fallback_model(project):
+def test_default_fallback_model(project, monkeypatch):
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
     r = Runner(project.folder, exe_override={"antigravity": FAKE})
     r.config.update(engine="antigravity", model="gemini-3.8-flash-low", fallback_models=[])
-    assert r._models("translate") == ["gemini-3.8-flash-low", "claude-sonnet-5-5-low"]  # the project default
+    assert r._models("translate") == ["gemini-3.8-flash-low"]  # default antigravity_fallbacks is empty
+    project.update_settings({"antigravity_fallbacks": "fallback-from-settings"})
+    r._settings_cache = None
+    assert r._models("translate") == ["gemini-3.8-flash-low", "fallback-from-settings"]  # the project setting
     r.config["fallback_models"] = ["gemini-3.6-flash-low"]
     assert r._models("translate") == ["gemini-3.8-flash-low", "gemini-3.6-flash-low"]  # the panel wins
     project.update_settings({"antigravity_fallbacks": ""})
+    r._settings_cache = None
     r.config["fallback_models"] = []
     assert r._models("translate") == ["gemini-3.8-flash-low"]
 
@@ -377,4 +382,523 @@ def test_maybe_export_skips_project_instantiation_when_idle_or_manual(project, m
     r.last_export = time.time()
     r.maybe_export()
     assert r.export_thread is None
+
+
+def _make_generic_project(tmp_path: Path, monkeypatch) -> Project:
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    src = tmp_path / "project_source"
+    (src / "originals").mkdir(parents=True)
+    (src / "originals" / "en.json").write_text(json.dumps({"line_1": "Hello"}), encoding="utf-8")
+    manifest = {"title": "Idle Test", "resources": [{"id": "r1", "path": "text/en.json", "format": "json",
+                                                     "original": "originals/en.json", "options": {}}]}
+    (src / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    p = Project.create("Idle Test", "generic", "Greek", "el", source_path=str(src / "manifest.json"))
+    return p
+
+
+@pytest.mark.parametrize("active_quota", [False, True])
+def test_idle_lane0_tick_avoids_manifest_reads_and_redundant_stats(tmp_path, monkeypatch, active_quota):
+    p = _make_generic_project(tmp_path, monkeypatch)
+    try:
+        p.update_settings({"antigravity_fallbacks": "gemini-3.6-flash-low, claude-sonnet-4-6"})
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.config.update(engine="antigravity", model="gemini-3.7-flash-low",
+                        phases=["glossary", "translate", "review"], lanes=2)
+        if active_quota:
+            from datetime import timezone
+            later = datetime.fromtimestamp(time.time() + 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+            r.quota = {
+                "fetched": time.time(),
+                "groups": [
+                    {"name": "Gemini Models", "description": "Models within this group: Gemini Flash, Gemini Pro",
+                     "buckets": [{"window": "5h", "remaining_fraction": 0.5, "reset_time": later}]},
+                    {"name": "Claude and GPT models",
+                     "description": "Models within this group: Claude Opus, Claude Sonnet, GPT-OSS",
+                     "buckets": [{"window": "5h", "remaining_fraction": 1.0, "reset_time": later}]},
+                ],
+            }
+        else:
+            r.quota = {"fetched": time.time(), "groups": []}
+
+        # Keep another lane marked busy so lane 0 stays idle after checking work for all phases.
+        r.lanes[1] = {"state": "working", "task": "t-other"}
+        monkeypatch.setattr(r, "_prepare", lambda proj: r.ready.set())
+
+        orig_stat = Path.stat
+        orig_read_text = Path.read_text
+        recording = False
+        stats: list[Path] = []
+        reads: list[Path] = []
+
+        def counted_stat(self, *args, **kwargs):
+            if recording:
+                stats.append(self)
+            return orig_stat(self, *args, **kwargs)
+
+        def counted_read_text(self, *args, **kwargs):
+            if recording:
+                reads.append(self)
+            return orig_read_text(self, *args, **kwargs)
+
+        ticks = 0
+
+        def fake_sleep(_seconds: float) -> None:
+            nonlocal ticks, recording
+            ticks += 1
+            if ticks == 1:
+                # Tick 1 warmed up _settings_cache; measure tick 2 as a steady-state idle lane-0 tick.
+                recording = True
+            else:
+                recording = False
+                r.stop_event.set()
+
+        monkeypatch.setattr(Path, "stat", counted_stat)
+        monkeypatch.setattr(Path, "read_text", counted_read_text)
+        monkeypatch.setattr(r, "_sleep", fake_sleep)
+
+        r._lane(0)
+
+        assert ticks == 2
+        manifest_reads = [path for path in reads if path.name == "manifest.json"]
+        project_stats = [path for path in stats if path.name == "project.json"]
+        project_reads = [path for path in reads if path.name == "project.json"]
+        assert manifest_reads == []
+        assert len(project_stats) <= 1
+        assert project_reads == []
+    finally:
+        p.close()
+
+
+def test_maybe_export_triggers_with_cached_settings_and_reloads_on_change(tmp_path, monkeypatch):
+    p = _make_generic_project(tmp_path, monkeypatch)
+    try:
+        # Remove export_mode/export_min_gap/export_interval from raw project.json to verify fallback defaults.
+        cfg_path = p.folder / "project.json"
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        for k in ("export_mode", "export_min_gap", "export_interval"):
+            raw["settings"].pop(k, None)
+        cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        exported: list[tuple[int, bool]] = []
+        monkeypatch.setattr(r, "_export", lambda pending, final: exported.append((pending, final)))
+
+        # Default mode is "manual": never exports even with unexported lines.
+        r.unexported = 5
+        r.last_export = 0.0
+        r.maybe_export()
+        assert exported == []
+
+        # Live reload on disk: switch to automatic batch export with a game_dir.
+        game_dir = tmp_path / "game"
+        game_dir.mkdir()
+        p.update_settings({"export_mode": "batch", "game_dir": str(game_dir)})
+        # Bump mtime explicitly in case filesystem timestamp granularity matches the prior write.
+        st = cfg_path.stat()
+        import os
+        os.utime(cfg_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+        # Recent export within default 3-minute gap: skipped unless final=True.
+        r.last_export = time.time()
+        r.maybe_export()
+        assert exported == []
+
+        # Elapsed past default 3-minute gap with positive unexported count: triggers export thread.
+        r.last_export = time.time() - 4 * 60
+        r.maybe_export()
+        assert r.export_thread is not None
+        r.export_thread.join(timeout=5)
+        assert exported == [(5, False)]
+    finally:
+        p.close()
+
+
+def test_fix_prompt_filters_glossary_and_preserves_static_prefix(project):
+    # Include both DB-shaped entries (with id) and synthetic entries without id.
+    entries = [
+        {**({"id": i} if i % 2 else {}), "term": f"EldritchRelic{i}", "translation": f"Κειμήλιο{i}",
+         "type": "item", "gender": "neuter", "status": "approved", "case_sensitive": 0, "keep_original": 0}
+        for i in range(1, 26)
+    ]
+    sources = {i: f"Carry the EldritchRelic{i} across the bridge." for i in range(1, 26)}
+    sources[26] = "A quiet evening by the campfire."
+    ctx = {"glossary": entries}
+    report = {
+        "remaining": [2, 5],
+        "errors": {9: [{"msg": "missing tag"}], 14: [{"msg": "wrong glossary term"}]},
+    }
+    current = {9: "Μετέφερε το Κειμήλιο9.", 14: "Λάθος όρος."}
+
+    prompt = prompts.fix_prompt(project, "translate", ctx, report, sources, current)
+    static = prompts._static(project, "translate")
+    assert prompt.startswith(static)
+
+    # All terms in target lines (remaining | errors) are preserved; unrelated terms are dropped.
+    for n in (2, 5, 9, 14):
+        assert f"- EldritchRelic{n} → Κειμήλιο{n}" in prompt
+    for n in range(1, 26):
+        if n not in (2, 5, 9, 14):
+            assert f"- EldritchRelic{n} →" not in prompt
+
+    # Significant character reduction compared to sending the full batch glossary.
+    full_section = prompts._glossary_section(entries)
+    filtered_section = prompts._glossary_section(prompts.filter_glossary(project, entries, [2, 5, 9, 14], sources))
+    assert len(filtered_section) < len(full_section) * 0.3
+
+    # When zero glossary terms match the target lines, the glossary section is cleanly omitted.
+    empty_prompt = prompts.fix_prompt(project, "translate", ctx, {"remaining": [26], "errors": {}}, sources, {})
+    assert empty_prompt.startswith(static)
+    assert "## Glossary terms in these lines" not in empty_prompt
+
+
+def test_after_block_filters_chunk_ctx_and_preserves_static_prefix(project):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    models = r._models("translate")
+
+    entries = [
+        {"id": i, "term": f"MoonstoneArtifact{i}", "translation": f"Τεχνούργημα{i}",
+         "type": "item", "gender": "neuter", "status": "approved", "case_sensitive": 0, "keep_original": 0}
+        for i in range(1, 31)
+    ]
+    sources = {i: f"Inspect the MoonstoneArtifact{i} inside the vault." for i in range(1, 31)}
+    sources[7] = "Get that kid away from the MoonstoneArtifact7!"
+    sources[22] = "Protect the child near the campfire."
+    examples = [
+        {"source": f"Inspect the MoonstoneArtifact{i} inside the old vault.", "target": f"Εξέτασε το Τεχνούργημα{i}."}
+        for i in range(1, 31)
+    ]
+    examples.append({"source": "Get that kid away from the MoonstoneArtifact7 now!", "target": "Πάρε αυτό το παιδί μακριά!"})
+    ctx = {
+        "glossary": entries,
+        "examples": examples,
+        "kinds": ["dialog"] * 30,
+        "speakers": ["Narrator"] * 30,
+        "groups": [""] * 30,
+    }
+    orig_glossary_len = len(ctx["glossary"])
+    orig_examples_len = len(ctx["examples"])
+
+    # Step 2: sensitive-line isolation splits rest and risky [7, 22] with filtered ctx.
+    big = {"items": list(range(1, 31)), "model": models[0], "tries": 1}
+    parts = r._after_block(big, models, 0, sources, project=project, ctx=ctx)
+    assert [p["items"] for p in parts] == [[n for n in range(1, 31) if n not in (7, 22)], [7, 22]]
+    assert len(ctx["glossary"]) == orig_glossary_len and len(ctx["examples"]) == orig_examples_len  # original ctx untouched
+
+    risky_chunk = parts[1]
+    assert [g["term"] for g in risky_chunk["ctx"]["glossary"]] == ["MoonstoneArtifact7"]
+    assert all("MoonstoneArtifact7" in ex["source"] for ex in risky_chunk["ctx"]["examples"])
+    assert len(risky_chunk["ctx"]["examples"]) >= 1
+
+    # Step 3: cross-family fallback preserves the already-filtered chunk ctx.
+    alt = r._after_block(risky_chunk, models, 0, sources, project=project, ctx=ctx)
+    assert alt[0]["model"] == "claude-sonnet-4-6" and alt[0]["ctx"] is risky_chunk["ctx"]
+
+    # Step 4: binary halving down to 1-line chunks re-filters glossary and TM examples per chunk.
+    halves = r._after_block(alt[0], models, 0, sources, project=project, ctx=ctx)
+    assert [h["items"] for h in halves] == [[7], [22]]
+
+    chunk_7, chunk_22 = halves
+    assert [g["term"] for g in chunk_7["ctx"]["glossary"]] == ["MoonstoneArtifact7"]
+    assert len(chunk_7["ctx"]["examples"]) >= 1
+    assert chunk_22["ctx"]["glossary"] == []
+    assert chunk_22["ctx"]["examples"] == []
+
+    # Compare 1-line translate_prompt with filtered ctx vs unfiltered full-batch ctx.
+    static = prompts._static(project, "translate")
+    p7_filtered = prompts.translate_prompt(project, chunk_7["ctx"], chunk_7["items"], sources)
+    p7_full = prompts.translate_prompt(project, ctx, chunk_7["items"], sources)
+    assert p7_filtered.startswith(static) and p7_full.startswith(static)
+    assert "- MoonstoneArtifact7 → Τεχνούργημα7" in p7_filtered
+    assert "Get that kid away from the MoonstoneArtifact7 now!" in p7_filtered
+    assert len(p7_filtered) < len(p7_full)
+    assert len(p7_filtered) - len(static) < (len(p7_full) - len(static)) * 0.25
+
+    # Line 22 matches no glossary terms or TM examples: both sections are omitted cleanly.
+    p22_filtered = prompts.translate_prompt(project, chunk_22["ctx"], chunk_22["items"], sources)
+    assert p22_filtered.startswith(static)
+    assert "## Glossary terms in these lines" not in p22_filtered
+    assert "## Lines translated earlier" not in p22_filtered
+
+
+def test_prompt_parts_splitting_preserves_combined_prompt(project):
+    info = tasks.claim(project, kind="translate", agent="test", max_units=5, commands=False)
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    sources = {int(k): v for k, v in manifest["sources"].items()}
+    items = sorted(sources)
+    ctx = tasks.batch_context(task)
+
+    t_parts = prompts.translate_prompt_parts(project, ctx, items, sources)
+    assert t_parts.static == prompts._static(project, "translate")
+    assert "## Game context" in t_parts.static
+    assert "## Game context" not in t_parts.batch
+    assert "## Lines to translate" in t_parts.batch
+    assert t_parts.combined == prompts.translate_prompt(project, ctx, items, sources)
+
+    report = {"remaining": [items[0]], "errors": {items[-1]: [{"msg": "missing tag"}]}}
+    current = {items[-1]: "broken"}
+    f_parts = prompts.fix_prompt_parts(project, "translate", ctx, report, sources, current)
+    assert f_parts.static == prompts._static(project, "translate")
+    assert "## Lines to fix" in f_parts.batch and "## Game context" not in f_parts.batch
+    assert f_parts.combined == prompts.fix_prompt(project, "translate", ctx, report, sources, current)
+
+    r_parts = prompts.review_prompt_parts(project, ctx, items, sources, {n: "Μετάφραση" for n in items}, {})
+    assert r_parts.static == prompts._static(project, "review")
+    assert "## Items to review" in r_parts.batch and "## Game context" not in r_parts.batch
+    assert r_parts.combined == prompts.review_prompt(project, ctx, items, sources, {n: "Μετάφραση" for n in items}, {})
+    tasks.release(project, info["id"])
+
+    g_info = tasks.claim(project, kind="glossary", agent="test", max_units=5, commands=False)
+    g_manifest = json.loads((Path(g_info["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    g_ids = [g_manifest["items"][str(n)] for n in sorted(int(k) for k in g_manifest["items"])]
+    g_rows = [project.conn.execute("SELECT * FROM glossary WHERE id=?", (i,)).fetchone() for i in g_ids]
+    g_items = list(range(1, len(g_rows) + 1))
+    g_parts = prompts.glossary_prompt_parts(project, g_rows, g_items)
+    assert g_parts.static == prompts._static(project, "glossary")
+    assert "## Candidate terms" in g_parts.batch and "## Game context" not in g_parts.batch
+    assert g_parts.combined == prompts.glossary_prompt(project, g_rows, g_items)
+    tasks.release(project, g_info["id"])
+
+
+def test_build_command_claude_system_prompt_and_length_fallback():
+    parts = prompts.PromptParts(static="Static guide and style rules.", batch="## Lines to translate (1)\n1| Hello")
+    cmd, stdin, _ = runner_mod.build_command("claude", ["claude"], "claude-sonnet-4-6", parts)
+    assert cmd[cmd.index("--tools") + 1] == ""
+    assert "--strict-mcp-config" in cmd
+    assert cmd[cmd.index("--mcp-config") + 1] == '{"mcpServers":{}}'
+    assert cmd[cmd.index("--system-prompt") + 1] == parts.static
+    assert cmd[cmd.index("--model") + 1] == "claude-sonnet-4-6"
+    assert stdin == parts.batch + "\n"
+    assert parts.static not in stdin
+
+    # Oversized static prompt (> Windows CreateProcess safe threshold) falls back to stdin
+    huge_static = "S" * (runner_mod.CLAUDE_SYSTEM_PROMPT_MAX_CHARS + 100)
+    huge_parts = prompts.PromptParts(static=huge_static, batch="## Lines to translate (1)\n1| Hi")
+    cmd_fb, stdin_fb, _ = runner_mod.build_command("claude", ["claude"], "claude-sonnet-4-6", huge_parts)
+    assert cmd_fb[cmd_fb.index("--system-prompt") + 1] == runner_mod.CLAUDE_SYSTEM
+    assert stdin_fb == huge_parts.combined
+
+    # Plain string prompt keeps CLAUDE_SYSTEM stub
+    cmd_plain, stdin_plain, _ = runner_mod.build_command("claude", ["claude"], "", "Plain prompt")
+    assert cmd_plain[cmd_plain.index("--system-prompt") + 1] == runner_mod.CLAUDE_SYSTEM
+    assert stdin_plain == "Plain prompt"
+
+
+def test_build_command_antigravity_flag_probing_and_degradation(tmp_path):
+    import threading
+
+    help_count = tmp_path / "help_count.txt"
+    cli = tmp_path / "fake_agy_flags.py"
+    cli.write_text(
+        "import json, pathlib, sys\n"
+        f"cnt = pathlib.Path({str(help_count)!r})\n"
+        "if '--help' in sys.argv:\n"
+        "    cnt.write_text(str(int(cnt.read_text()) + 1 if cnt.exists() else 1))\n"
+        "    print('Usage: agy [options]\\n  --no-tools  disable tools\\n  --no-mcp  disable mcp\\n  --no-workspace  no ctx')\n"
+        "    sys.exit(0)\n"
+        "if '--no-tools' in sys.argv:\n"
+        "    sys.stderr.write('error: unknown option --no-tools\\n')\n"
+        "    sys.exit(2)\n"
+        "msg = json.loads(sys.stdin.readline())\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '1| Γειά', "
+        "'usage': {'input_tokens': 12, 'output_tokens': 4}}}))\n",
+        encoding="utf-8",
+    )
+    exe = [sys.executable, str(cli)]
+    parts = prompts.PromptParts(static="Static guide", batch="1| Hello")
+
+    cmd1, stdin1, _ = runner_mod.build_command("antigravity", exe, "m1", parts)
+    cmd2, _, _ = runner_mod.build_command("antigravity", exe, "m1", parts)
+    assert "--disable-slash-commands" in cmd1
+    assert "--no-tools" in cmd1 and "--no-mcp" in cmd1 and "--no-workspace" in cmd1
+    assert cmd1 == cmd2
+    assert int(help_count.read_text()) == 1  # probed once per process
+    assert json.loads(stdin1)["message"]["content"] == parts.combined
+
+    # Runtime unknown-flag rejection degrades safely, retries without optional flags, and remembers the rejection
+    reply = runner_mod.call_model("antigravity", exe, "m1", parts, tmp_path, threading.Event())
+    assert reply.failure == "" and reply.text == "1| Γειά"
+    assert reply.tokens_in == 12 and reply.tokens_out == 4
+    cmd3, _, _ = runner_mod.build_command("antigravity", exe, "m1", parts)
+    assert "--disable-slash-commands" in cmd3
+    assert "--no-tools" not in cmd3
+
+
+def test_gemini_minimal_harness_isolation_and_nested_stats(tmp_path, monkeypatch):
+    import threading
+
+    monkeypatch.setenv("GEMINI_CLI_TRUST_WORKSPACE", "true")
+    record = tmp_path / "gemini_record.json"
+    work_dir = tmp_path / "project_with_files"
+    work_dir.mkdir()
+    (work_dir / "secret.txt").write_text("should not be indexed", encoding="utf-8")
+
+    fake_gemini = tmp_path / "fake_gemini.py"
+    fake_gemini.write_text(
+        "import json, os, pathlib, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('Options:\\n  --extensions <list>  extensions\\n  --allowed-mcp-server-names <list>  mcp')\n"
+        "    sys.exit(0)\n"
+        "prompt = sys.stdin.read()\n"
+        f"pathlib.Path({str(record)!r}).write_text(json.dumps({{\n"
+        "    'cwd': os.getcwd(),\n"
+        "    'files': os.listdir('.'),\n"
+        "    'trust_env': os.environ.get('GEMINI_CLI_TRUST_WORKSPACE'),\n"
+        "    'argv': sys.argv[1:],\n"
+        "    'prompt': prompt,\n"
+        "}))\n"
+        "print(json.dumps({'type': 'message', 'role': 'assistant', 'content': '1| Κόσμε\\n'}))\n"
+        "print(json.dumps({'type': 'result', 'status': 'success', 'stats': {'models': {\n"
+        "    'gemini-2.5-flash': {'tokens': {'prompt': 1000, 'cached': 200, 'candidates': 150, 'thoughts': 30}},\n"
+        "    'gemini-2.5-flash-lite': {'tokens': {'input': 80, 'cached': 20, 'output': 40, 'thoughts': 10}},\n"
+        "}}}))\n",
+        encoding="utf-8",
+    )
+    exe = [sys.executable, str(fake_gemini)]
+    parts = prompts.PromptParts(static="Static guide", batch="1| World")
+
+    cmd, stdin, env = runner_mod.build_command("gemini", exe, "gemini-2.5-flash", parts)
+    assert "GEMINI_CLI_TRUST_WORKSPACE" not in env
+    assert cmd[cmd.index("--extensions") + 1] == "none"
+    assert cmd[cmd.index("--allowed-mcp-server-names") + 1] == ""
+    assert cmd[cmd.index("-m") + 1] == "gemini-2.5-flash"
+    assert stdin == parts.combined
+
+    reply = runner_mod.call_model("gemini", exe, "gemini-2.5-flash", parts, work_dir, threading.Event())
+    assert reply.failure == ""
+    assert reply.text == "1| Κόσμε\n"
+    assert reply.tokens_in == (1000 + 200) + (80 + 20)
+    assert reply.tokens_out == (150 + 30) + (40 + 10)
+
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    assert seen["trust_env"] is None
+    assert Path(seen["cwd"]) != work_dir
+    assert seen["files"] == []
+    assert not Path(seen["cwd"]).exists()  # scratch dir cleaned up after subprocess exit
+
+
+def test_extract_usage_nested_gemini_and_flat_claude():
+    # Claude Code flat usage preserved
+    claude_ev = {
+        "type": "result",
+        "usage": {
+            "input_tokens": 400,
+            "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 250,
+            "output_tokens": 90,
+        },
+    }
+    assert runner_mod._extract_usage(claude_ev) == (1650, 90)
+
+    # Gemini nested stats.models with mixed counter names and zero uncached input
+    gemini_ev = {
+        "type": "result",
+        "stats": {
+            "models": {
+                "m1": {"tokens": {"input": 0, "cached": 500, "output": 120, "thoughts": 30}},
+                "m2": {"tokens": {"input_tokens": 300, "output_tokens": 80}},
+                "m3": {"tokens": {"prompt": 200, "candidates": 50}},
+                "bad": None,
+            }
+        },
+    }
+    assert runner_mod._extract_usage(gemini_ev) == (1000, 280)
+
+    # Flat stats fallback when models is absent
+    flat_stats_ev = {"type": "result", "stats": {"input_tokens": 700, "output_tokens": 140}}
+    assert runner_mod._extract_usage(flat_stats_ev) == (700, 140)
+
+
+def test_runner_models_live_validation_and_retired_fallback(project, monkeypatch):
+    live = [
+        {"id": "live-flash-1", "name": "Live Flash 1"},
+        {"id": "live-sonnet-2", "name": "Live Sonnet 2"},
+    ]
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: list(live))
+
+    # 1. Default (blank) project settings resolve to first live model and log a warning once
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="", review_model="", fallback_models=[])
+    assert r._models("translate") == ["live-flash-1"]
+    assert r._models("translate") == ["live-flash-1"]  # repeated call does not spam warnings
+    warns = [e["text"] for e in r.log_lines if e["level"] == "warn"]
+    assert len(warns) == 1
+    assert "live-flash-1" in warns[0]
+
+    # 2. Retired primary + retired CLI fallback + valid live fallback + API fallback
+    project.update_settings({
+        "antigravity_model": "retired-main-model",
+        "antigravity_fallbacks": "retired-fb-model, live-sonnet-2",
+        "api_fallbacks": "api:gemini:gemini-2.5-flash",
+        "cli_only": False,
+    })
+    r._settings_cache = None
+    r.log_lines.clear()
+    r._model_warnings.clear()
+    models = r._models("translate")
+    assert models == ["live-flash-1", "live-sonnet-2", "api:gemini:gemini-2.5-flash"]
+    # Repeated call does not duplicate warnings
+    assert r._models("translate") == models
+    warns = [e["text"] for e in r.log_lines if e["level"] == "warn"]
+    assert any("retired-main-model" in w and "live-flash-1" in w for w in warns)
+    assert any("retired-fb-model" in w for w in warns)
+    assert len(warns) == 2
+
+    # 3. cli_only still filters out API fallbacks while keeping live CLI models
+    project.update_settings({"cli_only": True})
+    r._settings_cache = None
+    assert r._models("translate") == ["live-flash-1", "live-sonnet-2"]
+
+    # 4. Explicit valid live model is preserved without warning
+    r.log_lines.clear()
+    r._model_warnings.clear()
+    r.config.update(model="live-sonnet-2", review_model="retired-review-model", fallback_models=[])
+    project.update_settings({"antigravity_fallbacks": "", "api_fallbacks": ""})
+    r._settings_cache = None
+    assert r._models("translate") == ["live-sonnet-2"]
+    assert [e for e in r.log_lines if e["level"] == "warn"] == []
+
+    # 5. Retired review model falls back to first live model and logs warning
+    assert r._models("review") == ["live-flash-1"]
+    review_warns = [e["text"] for e in r.log_lines if e["level"] == "warn"]
+    assert len(review_warns) == 1
+    assert "retired-review-model" in review_warns[0] and "live-flash-1" in review_warns[0]
+
+    # 6. Non-Antigravity engines are unaffected by antigravity_models()
+    r.config.update(engine="claude", model="sonnet", review_model="", fallback_models=["opus"])
+    assert r._models("translate") == ["sonnet", "opus"]
+
+    # 7. Empty discovery falls back to configured model string without crashing
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+    r.config.update(engine="antigravity", model="custom-offline-model", fallback_models=["custom-fb"])
+    assert r._models("translate") == ["custom-offline-model", "custom-fb"]
+def test_resume_now_wakes_sleeping_lane(project):
+    import threading
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.pauses["fake-1"] = time.time() + 3600
+    r.recovering["fake-1"] = None
+    started = threading.Event()
+
+    def _sleeper() -> None:
+        started.set()
+        r._sleep(60)
+
+    t = threading.Thread(target=_sleeper, daemon=True)
+    t.start()
+    assert started.wait(timeout=1.0)
+    time.sleep(0.05)
+
+    t0 = time.monotonic()
+    info = r.resume_now()
+    t.join(timeout=1.0)
+    elapsed = time.monotonic() - t0
+
+    assert not t.is_alive(), "sleeping lane did not wake within 1 second"
+    assert elapsed < 1.0
+    assert r.pauses == {}
+    assert info["pauses"] == {}
+    assert any("Pauses cleared by you" in e["text"] for e in r.log_lines)
 

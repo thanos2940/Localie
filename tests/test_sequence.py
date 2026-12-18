@@ -6,16 +6,34 @@ import json
 import pytest
 
 from localie.adapters.generic import sequence
+from localie.core import langs
 from localie.formats.base import Entry
 
 
 @pytest.mark.parametrize("key, scene", [
     ("Intro_Line_012", "Intro_Line"), ("scene3.12", "scene3"), ("lines[4].text", "lines[].text"),
-    ("Dialogue/Tavern/Greeting", "Dialogue/Tavern"), ("row12", "row"), ("ITEM_SWORD", ""), ("17", "lines"),
+    ("Dialogue/Tavern/Greeting", "Dialogue/Tavern"), ("row12", "row"), ("ITEM_SWORD", ""), ("17", ""),
     ("Chapter2/Note_03#2", "Chapter2/Note"), ("menu.options.volume", "menu.options"),
 ])
 def test_scene_of(key, scene):
     assert sequence.scene_of(key)[0] == scene
+
+
+@pytest.mark.parametrize("key", [
+    "1042",
+    "9981",
+    "641234567890123456",
+    "0x4a2f18",
+    "0x4a2f99",
+    "0XDEADBEEF",
+    "str_a1b2c3d4",
+    "str_a1b2c3d5",
+    "550e8400-e29b-41d4-a716-446655440000",
+    "loc_550e8400-e29b-41d4-a716-446655440000",
+    "a1b2c3d4",
+])
+def test_scene_of_rejects_numeric_ids_hex_hashes_and_uuids(key):
+    assert sequence.scene_of(key) == ("", None)
 
 
 def test_the_counter_in_the_key_gives_the_order():
@@ -37,9 +55,107 @@ def test_a_whole_table_is_not_one_passage_but_its_runs_of_sentences_are():
 
 
 def test_prose_and_labels():
+    assert sequence.is_prose is langs.is_prose
     assert sequence.is_prose("Where did you put the key?")
     assert sequence.is_prose("Not here.")
     assert not sequence.is_prose("New Game") and not sequence.is_prose("Options") and not sequence.is_prose("")
+    assert not sequence.is_prose("Preset Accra") and not sequence.is_prose("Cloud Layer 0")
+
+
+@pytest.mark.parametrize("text", [
+    "上の階で何か音が聞こえなかった？",
+    "屋根裏から聞こえたんだ。",
+    "待って！",
+    "「行くぞ」",
+    "你在楼上听到声音了吗？",
+    "这里什么都没有，只有灰尘。",
+    "快走！",
+    "คุณได้ยินเสียงนั้นไหม",
+    "Wait!",
+    "No.",
+    "Run!",
+    "Why?",
+    "Stop…",
+    "Wait...",
+    "\"Wait!\"",
+    "Don't!",
+])
+def test_is_prose_accepts_spaceless_scripts_and_short_spoken_lines(text):
+    assert langs.is_prose(text)
+
+
+@pytest.mark.parametrize("text", [
+    "",
+    "   ",
+    "New Game",
+    "Options",
+    "Preset Accra",
+    "Cloud Layer 0",
+    "OK.",
+    "ERROR!",
+    "WARNING!",
+    "ITEM_SWORD.",
+    "foo_bar.",
+    "camelCase.",
+    "PascalCase!",
+    "v1.2.",
+    "A.",
+    "1.",
+    "新しいゲーム",
+    "設定",
+    "オプション",
+    "新游戏",
+    "音量：50",
+])
+def test_is_prose_rejects_labels_constants_and_identifiers(text):
+    assert not langs.is_prose(text)
+
+
+def test_assign_groups_japanese_dialogue_in_counter_order():
+    entries = [
+        Entry("Scene01_003", "ここにいて。私が見てくる。"),
+        Entry("Scene01_001", "上の階で何か音が聞こえなかった？"),
+        Entry("Scene01_004", "ランプを持っていって！"),
+        Entry("Scene01_002", "屋根裏からだったよ。"),
+    ]
+    assert sequence.assign(entries) == [
+        ("Scene01", 2),
+        ("Scene01", 0),
+        ("Scene01", 3),
+        ("Scene01", 1),
+    ]
+
+
+def test_assign_groups_short_english_dialogue_in_counter_order():
+    entries = [
+        Entry("Chase_04", "Run!"),
+        Entry("Chase_01", "Wait!"),
+        Entry("Chase_05", "Now!"),
+        Entry("Chase_02", "Why?"),
+        Entry("Chase_03", "No."),
+    ]
+    assert sequence.assign(entries) == [
+        ("Chase", 3),
+        ("Chase", 0),
+        ("Chase", 4),
+        ("Chase", 1),
+        ("Chase", 2),
+    ]
+
+
+def test_assign_does_not_merge_numeric_or_hex_hash_keys():
+    entries = [
+        Entry("1042", "Where did you put the key?"),
+        Entry("9981", "It came from the attic."),
+        Entry("641234567890123456", "Stay here and keep quiet."),
+        Entry("0x4a2f18", "Did you hear that noise upstairs?"),
+        Entry("0x4a2f99", "Take the lamp with you."),
+        Entry("0x4a2f42", "The stairs are rotten, be careful."),
+        Entry("str_a1b2c3d4", "You should not have come here."),
+        Entry("str_a1b2c3d5", "I was looking for my father."),
+        Entry("str_a1b2c3d6", "He left this house a long time ago."),
+    ]
+    assert sequence.assign(entries) == [("", None)] * len(entries)
 
 
 def test_a_run_of_spoken_lines_becomes_one_group_in_file_order():

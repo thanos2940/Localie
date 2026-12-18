@@ -1,13 +1,17 @@
 """Tests for localie.engines.api against a local fake HTTP server."""
 from __future__ import annotations
 
+import email.utils
 import http.server
 import json
 import threading
+import time
 from collections import deque
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from localie.core.prompts import PromptParts
 from localie.engines import api
 from localie.engines.api import available, call, is_api, parse
 
@@ -160,8 +164,11 @@ def test_anthropic_success_and_refusal(fake_server):
     ))
     r1 = call("api:anthropic:claude-sonnet-5-5", "Translate")
     assert r1.text == "1| Γειά"
-    assert r1.tokens_in == 150
+    assert r1.tokens_in == 100
+    assert r1.cached_in == 50
     assert r1.tokens_out == 20
+    assert r1.cost_unknown is False
+    assert r1.cost_usd == pytest.approx((100 * 3.0 + 50 * 0.30 + 20 * 15.0) / 1_000_000)
     assert r1.failure == ""
 
     path, headers, body = recorded[0]
@@ -265,3 +272,267 @@ def test_stop_and_network_error(fake_server, monkeypatch):
 
 def test_malformed_name():
     assert call("gemini-3.8-flash", "hi").failure == "error"
+
+
+def test_prompt_parts_native_caching_payloads(fake_server):
+    _, recorded, queue = fake_server
+    parts = PromptParts(static="Static instructions", dynamic="1| Hello\n")
+
+    queue.append((
+        200,
+        {},
+        {
+            "content": [{"type": "text", "text": "1| Γειά"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 20, "cache_read_input_tokens": 80, "output_tokens": 10},
+        },
+    ))
+    r_ant = call("api:anthropic:claude-sonnet-5-5", parts)
+    assert r_ant.failure == ""
+    assert r_ant.tokens_in == 20
+    assert r_ant.cached_tokens == 80
+    _, _, ant_body = recorded[0]
+    assert ant_body["system"] == [
+        {"type": "text", "text": "Static instructions", "cache_control": {"type": "ephemeral"}}
+    ]
+    assert ant_body["messages"] == [{"role": "user", "content": "1| Hello\n"}]
+
+    # Gemini with cachedContentTokenCount
+    queue.append((
+        200,
+        {},
+        {
+            "candidates": [{"content": {"parts": [{"text": "1| Γειά"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 120, "cachedContentTokenCount": 75, "candidatesTokenCount": 15},
+        },
+    ))
+    r_gem = call("api:gemini:gemini-3.8-flash", parts)
+    assert r_gem.failure == ""
+    assert r_gem.tokens_in == 45
+    assert r_gem.cached_tokens == 75
+    _, _, gem_body = recorded[1]
+    assert gem_body["systemInstruction"] == {"parts": [{"text": "Static instructions"}]}
+    assert gem_body["contents"] == [{"role": "user", "parts": [{"text": "1| Hello\n"}]}]
+
+    # OpenAI with prompt_tokens_details.cached_tokens
+    queue.append((
+        200,
+        {},
+        {
+            "choices": [{"message": {"content": "1| Γειά"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 110,
+                "completion_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 64},
+            },
+        },
+    ))
+    r_oai = call("api:openai:gpt-oss-120b", parts)
+    assert r_oai.failure == ""
+    assert r_oai.tokens_in == 46
+    assert r_oai.cached_tokens == 64
+    _, _, oai_body = recorded[2]
+    assert oai_body["messages"] == [
+        {"role": "system", "content": "Static instructions"},
+        {"role": "user", "content": "1| Hello\n"},
+    ]
+
+
+def test_plain_str_and_empty_static_omit_system_fields(fake_server):
+    _, recorded, queue = fake_server
+    for prompt in ("Plain user prompt", PromptParts(static="", dynamic="Plain user prompt")):
+        queue.append((
+            200,
+            {},
+            {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 2}},
+        ))
+        r_ant = call("api:anthropic:claude-sonnet-5-5", prompt)
+        assert r_ant.cached_tokens == 0
+        _, _, ant_body = recorded[-1]
+        assert "system" not in ant_body
+        assert ant_body["messages"] == [{"role": "user", "content": "Plain user prompt"}]
+
+        queue.append((
+            200,
+            {},
+            {"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2}},
+        ))
+        r_gem = call("api:gemini:gemini-3.8-flash", prompt)
+        assert r_gem.cached_tokens == 0
+        _, _, gem_body = recorded[-1]
+        assert "systemInstruction" not in gem_body
+        assert gem_body["contents"] == [{"role": "user", "parts": [{"text": "Plain user prompt"}]}]
+
+        queue.append((
+            200,
+            {},
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}},
+        ))
+        r_oai = call("api:openai:gpt-oss-120b", prompt)
+        assert r_oai.cached_tokens == 0
+        _, _, oai_body = recorded[-1]
+        assert oai_body["messages"] == [{"role": "user", "content": "Plain user prompt"}]
+def test_retry_after_numeric_http_date_and_gemini_json(fake_server):
+    _, _, queue = fake_server
+
+    # Direct _retry_after unit checks
+    assert api._retry_after({"Retry-After": "42"}) == 42.0
+    assert api._retry_after({"retry-after": "1.5"}) == 1.5
+    assert api._retry_after({"Retry-After": "-5"}) is None
+
+    future_dt = datetime.now(timezone.utc) + timedelta(seconds=120)
+    future_hdr = email.utils.format_datetime(future_dt, usegmt=True)
+    assert api._retry_after({"Retry-After": future_hdr}) == pytest.approx(120.0, abs=3.0)
+
+    past_dt = datetime.now(timezone.utc) - timedelta(seconds=60)
+    past_hdr = email.utils.format_datetime(past_dt, usegmt=True)
+    assert api._retry_after({"Retry-After": past_hdr}) == 0.0
+
+    gemini_body = json.dumps({
+        "error": {
+            "code": 429,
+            "message": "Resource has been exhausted",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "42s"},
+            ],
+        }
+    })
+    assert api._retry_after({}, gemini_body) == 42.0
+    assert api._retry_after({"Retry-After": "not-a-date"}, gemini_body) == 42.0
+    assert api._retry_after({}, json.dumps({"error": {"details": [{"retryDelay": "37.5s"}]}})) == 37.5
+    assert api._retry_after({}, json.dumps({"error": {"details": [{"retryDelay": "1m30s"}]}})) == 90.0
+    assert api._retry_after({}, json.dumps({"error": {"details": [{"retryDelay": "500ms"}]}})) == 0.5
+
+    # End-to-end HTTP 429 with HTTP-date Retry-After
+    queue.append((429, {"Retry-After": future_hdr}, {"error": {"message": "Quota exceeded"}}))
+    r_date = call("api:gemini:x", "hi")
+    assert r_date.failure == "quota"
+    assert r_date.wait == pytest.approx(120.0, abs=3.0)
+
+    # End-to-end HTTP 429 with Gemini JSON retryDelay and no Retry-After header
+    queue.append((
+        429,
+        {},
+        {
+            "error": {
+                "code": 429,
+                "message": "Quota exceeded",
+                "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "53s"}],
+            }
+        },
+    ))
+    r_json = call("api:gemini:x", "hi")
+    assert r_json.failure == "quota"
+    assert r_json.wait == 53.0
+
+
+def test_stop_interrupts_stalled_http_request(clean_env, monkeypatch):
+    received = threading.Event()
+    release = threading.Event()
+
+    class StalledHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            received.set()
+            release.wait(timeout=30.0)
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StalledHandler)
+    server.daemon_threads = True
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    monkeypatch.setenv("GEMINI_BASE_URL", f"http://127.0.0.1:{server.server_address[1]}")
+    monkeypatch.setenv("GEMINI_API_KEY", "k-gem")
+
+    stop_ev = threading.Event()
+    result: list[api.ApiReply] = []
+
+    def _run() -> None:
+        result.append(call("api:gemini:x", "hi", stop=stop_ev, timeout=60.0))
+
+    worker = threading.Thread(target=_run, daemon=True)
+    try:
+        worker.start()
+        assert received.wait(timeout=2.0), "server never received request"
+        t0 = time.monotonic()
+        stop_ev.set()
+        worker.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert not worker.is_alive(), "api.call did not abort within 2 seconds"
+        assert elapsed < 2.0
+        assert len(result) == 1
+        assert result[0].failure == "stopped"
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+
+
+def test_price_table_cached_tokens_and_unlisted_models(fake_server):
+    _, _, queue = fake_server
+    assert api.price_updated()
+
+    queue.append((
+        200,
+        {},
+        {
+            "candidates": [{"content": {"parts": [{"text": "1| Γειά"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {
+                "promptTokenCount": 1000,
+                "cachedContentTokenCount": 600,
+                "candidatesTokenCount": 200,
+            },
+        },
+    ))
+    rg = call("api:gemini:gemini-2.5-flash", "Translate")
+    assert rg.tokens_in == 400
+    assert rg.cached_in == 600
+    assert rg.tokens_out == 200
+    assert rg.cost_unknown is False
+    assert rg.cost_usd == pytest.approx((400 * 0.15 + 600 * 0.0375 + 200 * 0.60) / 1_000_000)
+
+    queue.append((
+        200,
+        {},
+        {
+            "choices": [{"message": {"content": "1| Γειά"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 2000,
+                "completion_tokens": 500,
+                "prompt_tokens_details": {"cached_tokens": 1200},
+            },
+        },
+    ))
+    ro = call("api:openai:gpt-4o-mini", "Translate")
+    assert ro.tokens_in == 800
+    assert ro.cached_in == 1200
+    assert ro.tokens_out == 500
+    assert ro.cost_unknown is False
+    assert ro.cost_usd == pytest.approx((800 * 0.15 + 1200 * 0.075 + 500 * 0.60) / 1_000_000)
+
+    # Unlisted custom model: records tokens cleanly and marks cost as unknown
+    queue.append((
+        200,
+        {},
+        {
+            "choices": [{"message": {"content": "1| Γειά"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 100,
+                "prompt_tokens_details": {"cached_tokens": 100},
+            },
+        },
+    ))
+    ru = call("api:openai:my-custom-local-llm", "Translate")
+    assert ru.failure == ""
+    assert ru.tokens_in == 400
+    assert ru.cached_in == 100
+    assert ru.tokens_out == 100
+    assert ru.cost_usd is None
+    assert ru.cost_unknown is True

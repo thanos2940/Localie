@@ -1,4 +1,4 @@
-import { api, fail, fmt, h, head, main, runJob, state, toast } from './core.js';
+import { api, confirmDialog, fail, fmt, h, head, main, runJob, state, toast } from './core.js';
 
 export async function qaPage() {
   const r = await api(`/p/${state.slug}/qa`);
@@ -38,7 +38,12 @@ export async function qaPage() {
   }
 
   async function sendBack(btn, code, label) {
-    if (!confirm(`Send the strings flagged “${label}” back to the translation queue? The agents translate them again (start them on Agents & tasks).`)) return;
+    if (!(await confirmDialog({
+      title: 'Translate flagged strings again?',
+      message: `Send the strings flagged “${label}” back to the translation queue? The agents translate them again (start them on Agents & tasks).`,
+      confirmLabel: 'Send back to queue',
+      danger: true,
+    }))) return;
     btn.disabled = true;
     try {
       const res = await api(`/p/${state.slug}/qa/send-back`, { method: 'POST', body: { codes: [code] } });

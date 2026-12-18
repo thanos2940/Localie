@@ -1,7 +1,8 @@
 // Localie GUI — zero-build ES module entry point (API & SSE requests authenticate via X-Localie-Token in ./js/core.js).
 import {
-  $, api, connectEvents, fill, fmt, h, initTheme, main, renderThemeSwitcher, select, state,
+  $, api, connectEvents, fill, fmt, h, initTheme, isBrokenProject, main, renderThemeSwitcher, select, state,
 } from './js/core.js';
+import { ensureDoctor, renderEnvironmentPill } from './js/doctor.js';
 import { home } from './js/home.js';
 import { overview } from './js/overview.js';
 import { strings } from './js/strings.js';
@@ -65,7 +66,7 @@ function updateLiveBadgeFromRunners(activeRunners) {
 
 function updateLiveBadge(projects) {
   const active = (projects || [])
-    .filter((p) => p.runner?.running)
+    .filter((p) => !isBrokenProject(p) && p.runner?.running)
     .map((p) => ({ slug: p.slug, status: p.runner.status, lanes_active: p.runner.lanes_active }));
   updateLiveBadgeFromRunners(active);
 }
@@ -73,10 +74,11 @@ function updateLiveBadge(projects) {
 async function renderSidebar(page) {
   const projects = await api('/projects');
   state.projects = projects;
-  updateLiveBadge(projects);
+  const healthy = projects.filter((p) => !isBrokenProject(p));
+  updateLiveBadge(healthy);
 
   const sw = $('#project-switch');
-  sw.replaceChildren(select([['', 'All projects…'], ...projects.map((p) => [p.slug, p.name])], state.slug || '', {
+  sw.replaceChildren(select([['', 'All projects…'], ...healthy.map((p) => [p.slug, p.name])], state.slug || '', {
     onchange: (e) => { location.hash = e.target.value ? `#/p/${e.target.value}/overview` : '#/'; },
   }));
 
@@ -102,33 +104,43 @@ async function renderSidebar(page) {
 state.onSidebarRefresh = () => renderSidebar(parseHash().parts[2] || 'overview').catch(() => {});
 
 function renderTools() {
-  const t = state.meta.tools;
-  const line = (ok, label) => h('div', {}, h('span', { class: `dot ${ok ? 'on' : 'off'}` }), label);
-  $('#tools').replaceChildren(
-    line(t.lslib, 'LSLib'),
-    line(t.claude, 'Claude Code'),
-    line(t.antigravity, 'Antigravity'),
-    line(t.gemini, 'Gemini CLI'),
-    h('div', { title: 'Extracts AES keys from Unreal Engine 4/5 executables (tools/aesdumpster/AESDumpster-Win64.exe)' },
-      h('span', { class: `dot ${t.aesdumpster ? 'on' : 'off'}` }), 'AESDumpster'),
-    h('div', { title: 'Unreal Engine 5 IoStore (.utoc/.ucas) tool (tools/retoc/retoc.exe)' },
-      h('span', { class: `dot ${t.retoc ? 'on' : 'off'}` }), 'retoc'),
-    h('div', { title: 'Total War packs and some other archives (pip install zstandard)' },
-      h('span', { class: `dot ${t.zstd ? 'on' : 'off'}` }), 'Zstandard'),
-    h('div', { title: 'Oodle-compressed Unreal paks (pip install pyooz)' },
-      h('span', { class: `dot ${t.oodle ? 'on' : 'off'}` }), 'Oodle'),
-    h('div', { class: 'small', style: { marginTop: '6px' } }, `Localie ${state.meta.version}`));
+  renderEnvironmentPill($('#tools'));
+}
+
+state.onSidebarDoctorRefresh = () => renderTools();
+
+const sidebar = $('#sidebar');
+const sidebarToggle = $('#sidebar-toggle');
+
+function setSidebarOpen(open) {
+  if (!sidebar || !sidebarToggle) return;
+  sidebar.classList.toggle('open', open);
+  sidebarToggle.setAttribute('aria-expanded', String(open));
+  sidebarToggle.textContent = open ? 'Close' : 'Menu';
+}
+
+if (sidebarToggle) {
+  sidebarToggle.addEventListener('click', () => {
+    setSidebarOpen(!sidebar.classList.contains('open'));
+  });
 }
 
 async function route() {
+  setSidebarOpen(false);
   state.timers.forEach(clearInterval);
   state.timers = [];
   state.onStateChange = null;
+  state.onDoctorRefresh = null;
 
   const { parts, params } = parseHash();
   try {
     if (!state.meta) {
-      state.meta = await api('/meta');
+      const [meta, doctor] = await Promise.all([
+        api('/meta'),
+        ensureDoctor().catch(() => null),
+      ]);
+      state.meta = meta;
+      if (doctor) state.doctor = doctor;
       renderTools();
     }
     if (parts[0] === 'p' && parts[1]) {
@@ -170,7 +182,11 @@ async function route() {
       }).catch(() => {});
     });
   } catch (e) {
-    main.replaceChildren(h('div', { class: 'card' }, h('h2', {}, 'Something went wrong'), h('p', {}, e.message)));
+    main.replaceChildren(h('div', { class: 'card' },
+      h('h2', {}, 'Something went wrong'),
+      h('p', {}, e.message),
+      h('div', { class: 'row', style: { marginTop: '10px' } },
+        h('a', { class: 'btn primary', href: '#/' }, 'Back to Projects'))));
   }
 }
 
