@@ -35,6 +35,7 @@ DEFAULT_SETTINGS = {
     "include_reference": False,  # show the old machine translation to agents as a hint
     "stage_notes": True,         # include the game's stage directions for dialogue lines (more tokens, better tone)
     "tm_examples": 18,           # similar already-translated lines shown in each brief
+    "tm_example_chars": 4000,    # max total source+target characters across those examples
     "build_fallback": "reference",  # untranslated strings in a build: reference | source
     "game_dir": "",              # the game's install folder; its files are read and written in place
     "game_source_file": "",      # override: the game's localization file (default: from the game folder)
