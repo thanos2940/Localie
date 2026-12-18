@@ -230,6 +230,10 @@ def test_http_errors(fake_server):
         (401, {}, {"error": "unauthorized"}, "auth", None),
         (503, {}, {"error": "unavailable"}, "rate", None),
         (400, {}, {"error": "blocked by safety filter"}, "blocked", None),
+        (400, {}, {"error": "PROHIBITED_CONTENT"}, "blocked", None),
+        (400, {}, {"error": "content_filter triggered"}, "blocked", None),
+        (400, {}, {"error": "policy violation"}, "blocked", None),
+        (400, {}, {"error": "violates content policy"}, "blocked", None),
         (404, {}, {"error": "not found"}, "error", None),
     ]
     for status, hdrs, body, expected_failure, expected_wait in cases:
