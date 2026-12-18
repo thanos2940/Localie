@@ -267,7 +267,7 @@ export function openEnvironmentModal() {
 }
 
 // ---- Home Readiness Checklist Card ------------------------------------------------------------
-export function createReadinessChecklist({ projectsCount = 0 } = {}) {
+export function createReadinessChecklist({ projectsCount = 0, providersHref = '#/providers' } = {}) {
   const card = h('details', { class: 'card readiness-card', 'data-testid': 'readiness-checklist' });
   const statusBadgeHost = h('span');
   const bodyHost = h('div', { class: 'readiness-body' });
@@ -375,10 +375,19 @@ export function createReadinessChecklist({ projectsCount = 0 } = {}) {
             h('span', { class: 'small muted doctor-detail', title: ext.detail }, ext.ok ? 'Installed' : ext.detail)),
           !ext.ok && ext.fix ? h('div', { class: 'readiness-cmds' }, renderCommandRow('', ext.fix)) : null))));
 
+    const providersRow = providersHref
+      ? h('div', { class: 'doctor-item' },
+          h('div', { class: 'readiness-row' },
+            h('div', { class: 'readiness-row-left' },
+              h('span', { class: 'status-dot muted', 'aria-hidden': 'true' }),
+              h('span', {}, 'API provider keys (optional fallback)')),
+            h('a', { class: 'btn small', href: providersHref, 'data-testid': 'configure-api-keys-link' }, 'Configure API keys')))
+      : null;
+
     fill(bodyHost,
       h('div', { class: 'readiness-section' },
         h('div', { class: 'readiness-section-title' }, 'Required for translation'),
-        h('div', { class: 'stack', style: { gap: '6px' } }, pyRow, storageRow, agentsRow)),
+        h('div', { class: 'stack', style: { gap: '6px' } }, pyRow, storageRow, agentsRow, providersRow)),
       optionalSection);
   };
 

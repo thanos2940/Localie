@@ -148,7 +148,7 @@ export async function home(params = {}) {
 
   renderCards(projects);
 
-  const readiness = createReadinessChecklist({ projectsCount: projects.length });
+  const readiness = createReadinessChecklist({ projectsCount: projects.length, providersHref: '#/providers' });
   main.append(readiness.el);
   if (state.doctor) {
     readiness.update(state.doctor, { initial: true });

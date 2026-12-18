@@ -12,6 +12,7 @@ import { agentsPage } from './js/agents.js';
 import { qaPage } from './js/qa.js';
 import { buildPage } from './js/build.js';
 import { settings } from './js/settings.js';
+import { providersPage } from './js/providers.js';
 
 initTheme();
 renderThemeSwitcher($('#theme-switch'));
@@ -84,7 +85,13 @@ async function renderSidebar(page) {
 
   const nav = $('#nav');
   nav.replaceChildren();
-  if (!state.slug || !state.info) return;
+  if (!state.slug || !state.info) {
+    nav.append(
+      h('a', { href: '#/', class: page === 'home' ? 'active' : '', 'aria-current': page === 'home' ? 'page' : null }, 'Projects'),
+      h('a', { href: '#/providers', class: page === 'providers' ? 'active' : '', 'aria-current': page === 'providers' ? 'page' : null }, 'Providers & Keys'),
+    );
+    return;
+  }
   const s = state.info.stats;
   const counts = {
     strings: `${s.percent}%`,
@@ -95,13 +102,23 @@ async function renderSidebar(page) {
     qa: s.flagged ? fmt(s.flagged) : '',
   };
   for (const [id, label] of NAV) {
-    nav.append(h('a', { href: `#/p/${state.slug}/${id}`, class: id === page ? 'active' : '' },
+    nav.append(h('a', { href: `#/p/${state.slug}/${id}`, class: id === page ? 'active' : '', 'aria-current': id === page ? 'page' : null },
       label,
       counts[id] ? h('span', { class: 'count' }, counts[id]) : null));
   }
+  nav.append(
+    h('div', { class: 'nav-sep', role: 'separator' }),
+    h('a', { href: '#/providers', class: page === 'providers' ? 'active' : '', 'aria-current': page === 'providers' ? 'page' : null }, 'Providers & Keys'),
+  );
 }
 
-state.onSidebarRefresh = () => renderSidebar(parseHash().parts[2] || 'overview').catch(() => {});
+state.onSidebarRefresh = () => {
+  const { parts } = parseHash();
+  const active = parts[0] === 'p' && parts[1]
+    ? (parts[2] || 'overview')
+    : (parts[0] === 'providers' ? 'providers' : 'home');
+  return renderSidebar(active).catch(() => {});
+};
 
 function renderTools() {
   renderEnvironmentPill($('#tools'));
@@ -150,10 +167,16 @@ async function route() {
       await renderSidebar(page);
       main.replaceChildren();
       await PAGES[page](params);
+    } else if (parts[0] === 'providers') {
+      state.slug = null;
+      state.info = null;
+      await renderSidebar('providers');
+      main.replaceChildren();
+      await providersPage(params);
     } else {
       state.slug = null;
       state.info = null;
-      await renderSidebar(null);
+      await renderSidebar('home');
       main.replaceChildren();
       await home(params);
     }
