@@ -17,9 +17,13 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 
 from .. import paths
 from ..core.prompts import PromptParts
+
+PRICES_PATH = Path(__file__).with_name("prices.json")
+_PRICES_CACHE: dict | None = None
 
 PREFIX = "api:"
 PROVIDERS = ("gemini", "anthropic", "openai")
@@ -114,10 +118,86 @@ class ApiReply:
     tokens_in: int = 0
     cached_tokens: int = 0
     tokens_out: int = 0
+    cached_in: int = 0
+    cost_usd: float | None = None
+    cost_unknown: bool = False
     seconds: float = 0.0
     failure: str = ""        # "", "quota", "rate", "auth", "blocked", "error", "stopped"
     message: str = ""
     wait: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.cached_in and not self.cached_tokens:
+            self.cached_tokens = self.cached_in
+        elif self.cached_tokens and not self.cached_in:
+            self.cached_in = self.cached_tokens
+
+
+def price_table() -> dict:
+    """Return the bundled token price table (cached)."""
+    global _PRICES_CACHE
+    if _PRICES_CACHE is None:
+        try:
+            _PRICES_CACHE = json.loads(PRICES_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            _PRICES_CACHE = {"updated": "", "providers": {}}
+    return _PRICES_CACHE
+
+
+def price_updated() -> str:
+    """Return the ISO date string when the bundled price table was last updated."""
+    return str(price_table().get("updated") or "")
+
+
+def price_for(provider: str, model_name: str) -> dict[str, float] | None:
+    """Look up per-million token rates (``in``, ``out``, ``cached_in``) for a provider/model, or None."""
+    providers = price_table().get("providers") or {}
+    models = providers.get((provider or "").lower())
+    if not isinstance(models, dict):
+        return None
+    target = (model_name or "").strip().lower()
+    if not target:
+        return None
+    # Exact match first (case-insensitive)
+    for k, rates in models.items():
+        if k.lower() == target and isinstance(rates, dict):
+            return {
+                "in": float(rates.get("in", 0.0)),
+                "out": float(rates.get("out", 0.0)),
+                "cached_in": float(rates.get("cached_in", rates.get("in", 0.0))),
+            }
+    # Longest hyphen-delimited prefix match (e.g. "claude-sonnet-4-5-20250929" -> "claude-sonnet-4-5")
+    best_key = ""
+    best_rates = None
+    for k, rates in models.items():
+        kl = k.lower()
+        if target.startswith(kl + "-") and len(kl) > len(best_key) and isinstance(rates, dict):
+            best_key = kl
+            best_rates = rates
+    if best_rates is not None:
+        return {
+            "in": float(best_rates.get("in", 0.0)),
+            "out": float(best_rates.get("out", 0.0)),
+            "cached_in": float(best_rates.get("cached_in", best_rates.get("in", 0.0))),
+        }
+    return None
+
+
+def calculate_cost(
+    provider: str,
+    model_name: str,
+    tokens_in: int,
+    tokens_out: int,
+    cached_in: int = 0,
+) -> float | None:
+    """Compute USD cost for one call from the bundled price table, or None when unlisted."""
+    rates = price_for(provider, model_name)
+    if rates is None:
+        return None
+    billable_in = max(0, int(tokens_in))
+    cached = max(0, int(cached_in))
+    out = max(0, int(tokens_out))
+    return (billable_in * rates["in"] + cached * rates["cached_in"] + out * rates["out"]) / 1_000_000.0
 
 
 def _scrub(text: str, key: str) -> str:
@@ -270,42 +350,42 @@ def _build_request(provider: str, model_name: str, prompt: str | PromptParts, ke
 
 def _parse_gemini(data: dict) -> ApiReply:
     usage = data.get("usageMetadata") or {}
-    tokens_in = int(usage.get("promptTokenCount") or 0)
-    cached_tokens = int(usage.get("cachedContentTokenCount") or 0)
+    cached_in = int(usage.get("cachedContentTokenCount") or 0)
+    prompt_tokens = int(usage.get("promptTokenCount") or 0)
+    tokens_in = max(0, prompt_tokens - cached_in)
     tokens_out = int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)
     block_reason = (data.get("promptFeedback") or {}).get("blockReason")
     if block_reason:
-        return ApiReply(tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
                         failure="blocked", message=str(block_reason))
     candidates = data.get("candidates") or []
     if not candidates:
-        return ApiReply(tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
                         failure="blocked", message="no candidates")
     cand = candidates[0]
     parts = (cand.get("content") or {}).get("parts") or []
     text = "".join(p.get("text") or "" for p in parts if isinstance(p, dict))
     finish = str(cand.get("finishReason") or "")
     if finish in _GEMINI_BLOCK_REASONS and not text:
-        return ApiReply(tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
                         failure="blocked", message=finish)
-    return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out)
+    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in)
 
 
 def _parse_anthropic(data: dict) -> ApiReply:
     blocks = data.get("content") or []
     text = "".join(b.get("text") or "" for b in blocks if isinstance(b, dict) and b.get("type") == "text")
     usage = data.get("usage") or {}
-    cached_tokens = int(usage.get("cache_read_input_tokens") or 0)
+    cached_in = int(usage.get("cache_read_input_tokens") or 0)
     tokens_in = (
         int(usage.get("input_tokens") or 0)
-        + cached_tokens
         + int(usage.get("cache_creation_input_tokens") or 0)
     )
     tokens_out = int(usage.get("output_tokens") or 0)
     if str(data.get("stop_reason") or "") == "refusal":
-        return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+        return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
                         failure="blocked", message="refusal")
-    return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out)
+    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in)
 
 
 def _parse_openai(data: dict) -> ApiReply:
@@ -313,16 +393,17 @@ def _parse_openai(data: dict) -> ApiReply:
     content = (choice.get("message") or {}).get("content")
     text = "" if content is None else str(content)
     usage = data.get("usage") or {}
-    tokens_in = int(usage.get("prompt_tokens") or 0)
-    prompt_details = usage.get("prompt_tokens_details")
-    cached_tokens = int(prompt_details.get("cached_tokens") or 0) if isinstance(prompt_details, dict) else 0
+    details = usage.get("prompt_tokens_details") or {}
+    cached_in = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    tokens_in = max(0, prompt_tokens - cached_in)
     tokens_out = int(usage.get("completion_tokens") or 0)
     if str(choice.get("finish_reason") or "") == "content_filter":
         return ApiReply(
-            text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+            text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
             failure="blocked", message="content_filter"
         )
-    return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out)
+    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in)
 
 
 def _parse_response(provider: str, data: object) -> ApiReply:
@@ -491,6 +572,13 @@ def call(model: str, prompt: str | PromptParts, stop: threading.Event | None = N
                 pass
 
     reply.seconds = time.monotonic() - started
+    cost = calculate_cost(provider, model_name, reply.tokens_in, reply.tokens_out, reply.cached_in)
+    if cost is None:
+        reply.cost_usd = None
+        reply.cost_unknown = True
+    else:
+        reply.cost_usd = cost
+        reply.cost_unknown = False
     if reply.message:
         reply.message = _scrub(reply.message, key)[:300]
     if stop is not None and stop.is_set() and not reply.text:

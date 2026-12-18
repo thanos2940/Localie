@@ -164,8 +164,11 @@ def test_anthropic_success_and_refusal(fake_server):
     ))
     r1 = call("api:anthropic:claude-sonnet-5-5", "Translate")
     assert r1.text == "1| Γειά"
-    assert r1.tokens_in == 150
+    assert r1.tokens_in == 100
+    assert r1.cached_in == 50
     assert r1.tokens_out == 20
+    assert r1.cost_unknown is False
+    assert r1.cost_usd == pytest.approx((100 * 3.0 + 50 * 0.30 + 20 * 15.0) / 1_000_000)
     assert r1.failure == ""
 
     path, headers, body = recorded[0]
@@ -294,6 +297,11 @@ def test_prompt_parts_native_caching_payloads(fake_server):
     ]
     assert ant_body["messages"] == [{"role": "user", "content": "1| Hello\n"}]
 
+def test_price_table_cached_tokens_and_unlisted_models(fake_server):
+    _, _, queue = fake_server
+    assert api.price_updated()
+
+    # Gemini with cachedContentTokenCount
     queue.append((
         200,
         {},
@@ -310,6 +318,21 @@ def test_prompt_parts_native_caching_payloads(fake_server):
     assert gem_body["systemInstruction"] == {"parts": [{"text": "Static instructions"}]}
     assert gem_body["contents"] == [{"role": "user", "parts": [{"text": "1| Hello\n"}]}]
 
+            "usageMetadata": {
+                "promptTokenCount": 1000,
+                "cachedContentTokenCount": 600,
+                "candidatesTokenCount": 200,
+            },
+        },
+    ))
+    rg = call("api:gemini:gemini-2.5-flash", "Translate")
+    assert rg.tokens_in == 400
+    assert rg.cached_in == 600
+    assert rg.tokens_out == 200
+    assert rg.cost_unknown is False
+    assert rg.cost_usd == pytest.approx((400 * 0.15 + 600 * 0.0375 + 200 * 0.60) / 1_000_000)
+
+    # OpenAI with prompt_tokens_details.cached_tokens
     queue.append((
         200,
         {},
@@ -468,3 +491,36 @@ def test_stop_interrupts_stalled_http_request(clean_env, monkeypatch):
         server.server_close()
         srv_thread.join(timeout=2.0)
 
+                "prompt_tokens": 2000,
+                "completion_tokens": 500,
+                "prompt_tokens_details": {"cached_tokens": 1200},
+            },
+        },
+    ))
+    ro = call("api:openai:gpt-4o-mini", "Translate")
+    assert ro.tokens_in == 800
+    assert ro.cached_in == 1200
+    assert ro.tokens_out == 500
+    assert ro.cost_unknown is False
+    assert ro.cost_usd == pytest.approx((800 * 0.15 + 1200 * 0.075 + 500 * 0.60) / 1_000_000)
+
+    # Unlisted custom model: records tokens cleanly and marks cost as unknown
+    queue.append((
+        200,
+        {},
+        {
+            "choices": [{"message": {"content": "1| Γειά"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 100,
+                "prompt_tokens_details": {"cached_tokens": 100},
+            },
+        },
+    ))
+    ru = call("api:openai:my-custom-local-llm", "Translate")
+    assert ru.failure == ""
+    assert ru.tokens_in == 400
+    assert ru.cached_in == 100
+    assert ru.tokens_out == 100
+    assert ru.cost_usd is None
+    assert ru.cost_unknown is True

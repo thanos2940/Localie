@@ -141,7 +141,7 @@ def set_meta(conn: sqlite3.Connection, key: str, value) -> None:
 
 
 def add_usage(conn: sqlite3.Connection, engine: str, model: str, **counts) -> None:
-    cols = ("calls", "tokens_in", "cached_in", "tokens_out", "saved", "failures", "quota_hits", "seconds")
+    cols = ("calls", "tokens_in", "tokens_out", "cached_in", "cost_usd", "saved", "failures", "quota_hits", "seconds")
     vals = [counts.get(c, 0) for c in cols]
     conn.execute(
         f"INSERT INTO usage(day, engine, model, {', '.join(cols)}) VALUES (date('now','localtime'), ?, ?, {', '.join('?' * len(cols))}) "
@@ -467,6 +467,11 @@ def _folded_fts(conn: sqlite3.Connection) -> None:
             _apply()
 
 
+def _usage_cost(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "usage", "cached_in", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "usage", "cost_usd", "REAL NOT NULL DEFAULT 0")
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -480,6 +485,7 @@ MIGRATIONS = [
     _indexes_and_fts_guard,
     _claim_indexes,
     _folded_fts,
+    _usage_cost,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

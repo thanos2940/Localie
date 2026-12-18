@@ -289,8 +289,11 @@ class Reply:
     tokens_in: int = 0
     cached_tokens: int = 0
     tokens_out: int = 0
+    cached_in: int = 0
+    cost_usd: float | None = None
+    cost_unknown: bool = False
     seconds: float = 0.0
-    failure: str = ""        # "", quota, rate, auth, error, stopped
+    failure: str = ""        # "", quota, rate, auth, blocked, budget, error, stopped
     message: str = ""
     wait: float | None = None
     tools_used: list = field(default_factory=list)
@@ -424,6 +427,71 @@ def _extract_usage(ev: dict) -> tuple[int, int]:
         if total_in or total_out:
             return total_in, total_out
     return _extract_token_counts(stats)
+
+
+def _seconds_until_midnight(now: datetime | None = None) -> float:
+    now = now or datetime.now()
+    next_day = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(1.0, (next_day - now).total_seconds())
+
+
+def api_spend(conn) -> dict:
+    """Daily and cumulative project spend recorded for ``engine = 'api'``."""
+    today = conn.execute(
+        "SELECT COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), COALESCE(SUM(cost_usd), 0.0) "
+        "FROM usage WHERE engine='api' AND day=date('now','localtime')"
+    ).fetchone()
+    proj = conn.execute(
+        "SELECT COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), COALESCE(SUM(cost_usd), 0.0) "
+        "FROM usage WHERE engine='api'"
+    ).fetchone()
+    return {
+        "today_tokens": int(today[0] or 0),
+        "today_cost": float(today[1] or 0.0),
+        "project_tokens": int(proj[0] or 0),
+        "project_cost": float(proj[1] or 0.0),
+    }
+
+
+def budget_status(conn, settings: dict) -> dict:
+    """Evaluate API-only daily/project token and USD caps against recorded usage."""
+    lim_day = max(0, int(settings.get("budget_tokens_day") or 0))
+    lim_proj_tok = max(0, int(settings.get("budget_tokens_project") or 0))
+    lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
+    spend = api_spend(conn)
+
+    reasons: list[str] = []
+    project_hit = False
+    day_hit = False
+    if lim_proj_cost > 0 and spend["project_cost"] >= lim_proj_cost:
+        project_hit = True
+        reasons.append(
+            f"Project API cost budget reached (${spend['project_cost']:.4f} / ${lim_proj_cost:.2f})"
+        )
+    if lim_proj_tok > 0 and spend["project_tokens"] >= lim_proj_tok:
+        project_hit = True
+        reasons.append(
+            f"Project API token budget reached ({spend['project_tokens']:,} / {lim_proj_tok:,} tokens)"
+        )
+    if lim_day > 0 and spend["today_tokens"] >= lim_day:
+        day_hit = True
+        reasons.append(
+            f"Daily API token budget reached ({spend['today_tokens']:,} / {lim_day:,} tokens)"
+        )
+
+    scope = "project" if project_hit else ("day" if day_hit else None)
+    return {
+        "blocked": bool(reasons),
+        "scope": scope,
+        "reason": reasons[0] if reasons else "",
+        "reasons": reasons,
+        "limits": {
+            "tokens_day": lim_day,
+            "tokens_project": lim_proj_tok,
+            "cost_project": lim_proj_cost,
+        },
+        "spend": spend,
+    }
 
 
 def build_command(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts,
@@ -597,7 +665,10 @@ class Runner:
         self.held: set[str] = set()
         self.log_lines: deque = deque(maxlen=1500)
         self.seq = 0
-        self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "cached_in": 0, "tokens_out": 0, "calls": 0, "quota_hits": 0}
+        self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "tokens_out": 0,
+                        "cached_in": 0, "cost_usd": 0.0, "calls": 0, "quota_hits": 0}
+        self._budget_paused: set[str] = set()
+        self._budget_logged: str | None = None
         self.consecutive_errors = 0
         state = self._load()
         self.enabled = bool(state.get("enabled"))
@@ -715,7 +786,9 @@ class Runner:
             self._wake_cond = threading.Condition()
             self._wake_seq = 0
             self._settings_cache = None         # settings saved just before Start apply at once
-            self.session = {k: 0 for k in self.session}
+            self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "tokens_out": 0,
+                            "cached_in": 0, "cost_usd": 0.0, "calls": 0, "quota_hits": 0}
+            self._budget_logged = None
             self.started = 0
             self.consecutive_errors = 0
             self.held = set()
@@ -926,12 +999,68 @@ class Runner:
             out.append(m)
         return out
 
+    def _all_api_models(self, settings: dict | None = None) -> list[str]:
+        seen: list[str] = []
+        for p in PHASES:
+            for m in self._models(p, settings):
+                if api_engine.is_api(m) and m not in seen:
+                    seen.append(m)
+        return seen
+
+    def _check_budget(self, settings: dict | None = None) -> dict:
+        """Check API-only budget caps and pause/unpause configured ``api:`` models accordingly."""
+        s = self._settings() if settings is None else settings
+        with self._conn() as conn:
+            status = budget_status(conn, s)
+        api_models = self._all_api_models(s)
+        save_needed = False
+        log_msg = ""
+        with self.lock:
+            if status["blocked"]:
+                if status["scope"] == "day":
+                    until_ts = time.time() + _seconds_until_midnight()
+                    for m in api_models:
+                        if self.pauses.get(m, 0) < until_ts - 60:
+                            save_needed = True
+                        self.pauses[m] = max(self.pauses.get(m, 0), until_ts)
+                        self.recovering[m] = None
+                        self._budget_paused.add(m)
+                else:
+                    for m in api_models:
+                        self._budget_paused.add(m)
+                if self._budget_logged != status["reason"]:
+                    self._budget_logged = status["reason"]
+                    suffix = ("API models paused until local midnight."
+                              if status["scope"] == "day"
+                              else "API models paused until you raise the cap in Settings.")
+                    log_msg = f"{status['reason']} — {suffix}"
+            else:
+                if self._budget_paused:
+                    for m in self._budget_paused:
+                        if m in self.pauses:
+                            self.pauses.pop(m, None)
+                            save_needed = True
+                        self.recovering.pop(m, None)
+                    self._budget_paused.clear()
+                self._budget_logged = None
+        if save_needed:
+            self._save()
+        if log_msg:
+            self.log(log_msg, "warn")
+        return status
+
+    def refresh_budget(self) -> dict:
+        """Reload settings from disk and re-evaluate budget caps immediately."""
+        self._settings_cache = None
+        return self._check_budget()
+
     def _pick(self, phase: str, lane: int | None = None, settings: dict | None = None) -> tuple[str | None, float]:
         """The first usable model for ``phase``. With ``lane`` (about to start a batch): after a pause,
         only one lane may test a model until that test succeeds, and the provider's quota is checked first."""
         s = self._settings() if settings is None else settings
         if lane is not None:
             self._check_quota(phase, settings=s)
+        budget = self._check_budget(s)
         now = time.time()
         with self.lock:
             models = self._models(phase, s)
@@ -939,6 +1068,10 @@ class Runner:
                 return None, 0.0
             waits = []
             for m in models:
+                if api_engine.is_api(m) and budget["blocked"]:
+                    if budget["scope"] == "day":
+                        waits.append(_seconds_until_midnight())
+                    continue
                 key = m or "default"
                 until = self.pauses.get(key, 0)
                 if until > now:
@@ -952,7 +1085,11 @@ class Runner:
                     if lane is not None:
                         self.recovering[key] = lane
                 return m, 0.0
-        return None, min(waits) if waits else 60.0
+        if waits:
+            return None, min(waits)
+        if budget["blocked"] and budget["scope"] == "project":
+            return None, 0.0
+        return None, 60.0
 
     def _pause(self, model: str, seconds: float, why: str, group: list[str] | None = None) -> None:
         """Pause ``model`` (and the other models of its quota ``group``). Several lanes reporting the
@@ -1197,8 +1334,12 @@ class Runner:
                     break
                 phase_models = [self._pick(p, settings=settings) for p in self.config["phases"]]
                 if all(m is None for m, _ in phase_models):
-                    waits = [w for _, w in phase_models if w > 0]
-                    wait = min(waits) if waits else 60.0
+                    wait = min(w for _, w in phase_models)
+                    if wait <= 0:
+                        budget = self._check_budget(settings)
+                        msg = budget["reason"] or "API budget reached and no usable models remain."
+                        self._finish("stopped", msg, "warn")
+                        break
                     with self.lock:
                         self.status = "waiting"
                         self.message = f"All models are paused (see the log). Resuming at {datetime.now() + timedelta(seconds=wait):%H:%M}."
@@ -1363,24 +1504,34 @@ class Runner:
                 msg = f"Blocked API model {model} because 'CLI only' is enabled."
                 self.log(f"Lane {lane + 1}: {msg}", "warn")
                 return Reply(failure="error", message=msg)
+            budget = self._check_budget()
+            if budget["blocked"]:
+                return Reply(failure="budget", message=budget["reason"])
             r = api_engine.call(model, prompt, self.stop_event)
-            reply = Reply(text=r.text, tokens_in=r.tokens_in, cached_tokens=r.cached_tokens,
-                          tokens_out=r.tokens_out, seconds=r.seconds,
+            cached = r.cached_in or r.cached_tokens
+            reply = Reply(text=r.text, tokens_in=r.tokens_in, tokens_out=r.tokens_out,
+                          cached_tokens=cached, cached_in=cached,
+                          cost_usd=r.cost_usd, cost_unknown=r.cost_unknown, seconds=r.seconds,
                           failure=r.failure, message=r.message, wait=r.wait)
             engine = "api"
         else:
             reply = call_model(engine, exe, model, prompt, folder, self.stop_event,
                                on_proc=lambda p: self.procs.__setitem__(lane, p))
             self.procs.pop(lane, None)
+        cost = float(reply.cost_usd or 0.0)
+        cached_val = reply.cached_in or reply.cached_tokens
         with self.lock:
             self.session["calls"] += 1
             self.session["tokens_in"] += reply.tokens_in
-            self.session["cached_in"] += reply.cached_tokens
+            self.session["cached_in"] += cached_val
             self.session["tokens_out"] += reply.tokens_out
-        self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, cached_in=reply.cached_tokens,
-                    tokens_out=reply.tokens_out, seconds=reply.seconds,
+            self.session["cost_usd"] += cost
+        self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
+                    cached_in=cached_val, cost_usd=cost, seconds=reply.seconds,
                     failures=int(bool(reply.failure) and reply.failure not in ("stopped", "blocked")),
                     quota_hits=int(reply.failure == "quota"))
+        if engine == "api":
+            self._check_budget()
         if reply.tools_used:
             self.log(f"Lane {lane + 1}: the model used tools ({', '.join(map(str, reply.tools_used[:5]))}) — answers are "
                      f"still read from its reply.", "warn")
@@ -1591,6 +1742,7 @@ class Runner:
             self.log(f"Lane {lane + 1}: the safety filter refused {len(items)} lines; retrying once.", "warn")
             return [{**ch, "tries": 1}]
         base_ctx = ch.get("ctx") if ch.get("ctx") is not None else ctx
+        budget = self._check_budget()
         if len(items) > 1 and not ch.get("isolated"):
             plain = {n: re.sub(r"<[^>]+>", " ", sources.get(n, "")) for n in items}
             risky = [n for n in items if SENSITIVE.search(plain[n])]
@@ -1615,15 +1767,16 @@ class Runner:
                     if "ctx" in ch:
                         nxt["ctx"] = ch["ctx"]
                     return [nxt]
-            for alt in models:
-                if (api_engine.is_api(alt) and alt != ch["model"] and api_engine.available(alt)
-                        and self._available(alt) and alt not in ch.get("tried", ())):
-                    self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
-                    nxt = {"items": items, "model": alt, "tries": 1, "isolated": True,
-                           "tried": (*ch.get("tried", ()), ch["model"], alt)}
-                    if "ctx" in ch:
-                        nxt["ctx"] = ch["ctx"]
-                    return [nxt]
+            if not budget["blocked"]:
+                for alt in models:
+                    if (api_engine.is_api(alt) and alt != ch["model"] and api_engine.available(alt)
+                            and self._available(alt) and alt not in ch.get("tried", ())):
+                        self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
+                        nxt = {"items": items, "model": alt, "tries": 1, "isolated": True,
+                               "tried": (*ch.get("tried", ()), ch["model"], alt)}
+                        if "ctx" in ch:
+                            nxt["ctx"] = ch["ctx"]
+                        return [nxt]
         if len(items) > 1:
             mid = len(items) // 2
             self.log(f"Lane {lane + 1}: splitting {len(items)} refused lines to find the one the filter objects to.", "warn")
@@ -1643,7 +1796,7 @@ class Runner:
 
     def _failure(self, reply: Reply, model: str, lane: int, task_id: str) -> None:
         kind = reply.failure
-        if kind == "stopped":
+        if kind in ("stopped", "budget"):
             return
         key = model or "default"
         if kind == "auth" and api_engine.is_api(model):
@@ -1795,13 +1948,48 @@ def stop_all() -> None:
 
 def usage_summary(project: Project) -> dict:
     conn = project.conn
-    today = [dict(r) for r in conn.execute("SELECT * FROM usage WHERE day=date('now','localtime') ORDER BY tokens_in DESC")]
-    week = conn.execute("SELECT sum(calls), sum(tokens_in), sum(cached_in), sum(tokens_out), sum(saved), sum(seconds), sum(quota_hits) "
-                        "FROM usage WHERE day >= date('now','localtime','-6 days')").fetchone()
-    calls, tin, cin, tout, saved, secs, qh = (week[i] or 0 for i in range(7))
-    per_line_in = tin / saved if saved else None
+    today = []
+    for row in conn.execute("SELECT * FROM usage WHERE day=date('now','localtime') ORDER BY tokens_in DESC"):
+        r = dict(row)
+        cost_unknown = False
+        if r.get("engine") == "api" and api_engine.is_api(r.get("model")):
+            try:
+                provider, model_name = api_engine.parse(r["model"])
+                cost_unknown = api_engine.price_for(provider, model_name) is None
+            except ValueError:
+                cost_unknown = True
+        r["cost_unknown"] = cost_unknown
+        today.append(r)
+    week = conn.execute(
+        "SELECT sum(calls), sum(tokens_in), sum(tokens_out), sum(cached_in), sum(cost_usd), "
+        "sum(saved), sum(seconds), sum(quota_hits) "
+        "FROM usage WHERE day >= date('now','localtime','-6 days')"
+    ).fetchone()
+    calls, tin, tout, cached, cost_w, saved, secs, qh = (week[i] or 0 for i in range(8))
+    per_line_in = (tin + cached) / saved if saved else None
     per_line_out = tout / saved if saved else None
     rate = saved / secs * 3600 if secs else None   # strings per hour of model time (one lane)
-    return {"today": today, "week": {"calls": calls, "tokens_in": tin, "cached_in": cin, "tokens_out": tout, "saved": saved,
-                                     "seconds": secs, "quota_hits": qh},
-            "per_line_in": per_line_in, "per_line_out": per_line_out, "lines_per_hour": rate}
+    budget = budget_status(conn, project.settings)
+    today_cost = sum(float(r.get("cost_usd") or 0.0) for r in today)
+    cost_per_1000 = (float(cost_w) / saved * 1000.0) if saved and cost_w else None
+    return {
+        "today": today,
+        "today_cost": today_cost,
+        "week": {
+            "calls": calls,
+            "tokens_in": tin,
+            "tokens_out": tout,
+            "cached_in": cached,
+            "cost_usd": float(cost_w),
+            "saved": saved,
+            "seconds": secs,
+            "quota_hits": qh,
+        },
+        "api": budget["spend"],
+        "budget": budget,
+        "cost_per_1000": cost_per_1000,
+        "prices_updated": api_engine.price_updated(),
+        "per_line_in": per_line_in,
+        "per_line_out": per_line_out,
+        "lines_per_hour": rate,
+    }

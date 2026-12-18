@@ -468,3 +468,68 @@ def test_runner_resume_now_wakes_sleeping_lane(tmp_path: Path, monkeypatch):
     finally:
         runner.drop(slug)
 
+def test_budget_settings_validation_and_runner_estimate(tmp_path: Path, monkeypatch):
+    slug, folder, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Budget Game")
+    try:
+        # Save valid budget settings
+        status, body = _call(
+            "PUT",
+            f"/api/p/{slug}/settings",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({
+                "api_fallbacks": "api:gemini:gemini-2.5-flash, api:openai:custom-unlisted",
+                "budget_tokens_day": 50000,
+                "budget_tokens_project": 250000,
+                "budget_cost_project": 2.5,
+            }).encode("utf-8"),
+        )
+        assert status == 200
+        saved = json.loads(body)
+        assert saved["budget_tokens_day"] == 50000
+        assert saved["budget_tokens_project"] == 250000
+        assert saved["budget_cost_project"] == 2.5
+
+        # Negative numbers are rejected with 400
+        for bad in ({"budget_tokens_day": -1}, {"budget_tokens_project": -100}, {"budget_cost_project": -0.5}):
+            status, _ = _call(
+                "PUT",
+                f"/api/p/{slug}/settings",
+                headers={**AUTH, "Content-Type": "application/json"},
+                body=json.dumps(bad).encode("utf-8"),
+            )
+            assert status == 400
+
+        # /estimate returns pre-run cost estimate
+        status, body = _call("GET", f"/api/p/{slug}/estimate", headers=AUTH)
+        assert status == 200
+        est = json.loads(body)
+        assert est["unique_left"] == 1
+        assert len(est["models"]) == 2
+        assert est["models"][0]["known"] is True
+        assert est["models"][1]["known"] is False
+
+        # /runner exposes usage.budget, usage.api, and estimate
+        status, body = _call("GET", f"/api/p/{slug}/runner", headers=AUTH)
+        assert status == 200
+        info = json.loads(body)
+        assert info["budget"]["limits"] == {
+            "tokens_day": 50000,
+            "tokens_project": 250000,
+            "cost_project": 2.5,
+        }
+        assert info["usage"]["api"]["project_cost"] == 0.0
+        assert info["estimate"]["unique_left"] == 1
+
+        # Updating settings refreshes active runner budget cache immediately
+        r = runner.get(folder)
+        assert r._settings()["budget_cost_project"] == 2.5
+        status, _ = _call(
+            "PUT",
+            f"/api/p/{slug}/settings",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"budget_cost_project": 10.0}).encode("utf-8"),
+        )
+        assert status == 200
+        assert r._settings()["budget_cost_project"] == 10.0
+    finally:
+        runner.drop(slug)
