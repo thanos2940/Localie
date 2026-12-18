@@ -277,3 +277,539 @@ def test_task_pipeline_on_a_renpy_project(projects):
         assert r["ok"], r
     finally:
         p.close()
+
+
+def test_loose_path_containment(tmp_path: Path):
+    from localie.core.gamefolder import _loose_path
+
+    real_game = tmp_path / "real_game"
+    (real_game / "game").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    ok = _loose_path(real_game, "game/archive.rpa", "sub/script.rpy")
+    assert ok == (real_game / "game" / "sub" / "script.rpy").resolve()
+
+    for bad_member in (
+        "../../outside.txt",
+        "..\\..\\outside.txt",
+        "/etc/passwd",
+        "C:/Windows/win.ini",
+        "C:\\Windows\\win.ini",
+        "script\x00.rpy",
+    ):
+        with pytest.raises(ValueError):
+            _loose_path(real_game, "game/archive.rpa", bad_member)
+
+    with pytest.raises(ValueError):
+        _loose_path(real_game, "archive.rpa", "../outside.txt")
+
+    link_inside = real_game / "game" / "escape_dir"
+    link_game = tmp_path / "symlink_game"
+    try:
+        link_inside.symlink_to(outside, target_is_directory=True)
+        link_game.symlink_to(real_game, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlinks not supported: {exc}")
+
+    with pytest.raises(ValueError):
+        _loose_path(real_game, "game/archive.rpa", "escape_dir/pwn.txt")
+
+    resolved_via_link = _loose_path(link_game, "game/archive.rpa", "sub/script.rpy")
+    assert resolved_via_link == (real_game / "game" / "sub" / "script.rpy").resolve()
+
+
+def test_loose_export_status_restore_and_containment(projects):
+    from localie.core import gamefolder
+
+    real_root = renpy_like(projects / "real_loose_game")
+    rep = scanner.scan(real_root, "en", "el")
+    chosen = [r.__dict__ | {"id": r.id} for r in rep.resources if r.selected and r.path.endswith("script.rpy")]
+    assert chosen
+
+    res = gamefolder.create_project("Loose Greek", "Greek", "el", str(real_root), chosen, rep.title, rep.engine)
+    p = Project(projects / "projects" / res["slug"])
+    try:
+        _translate_all(p)
+
+        # Configure the resource as a loose archive export inside game/
+        man = p.adapter.manifest
+        man["resources"][0]["install"] = "loose"
+        man["resources"][0]["path"] = "game/archive.rpa"
+        man["resources"][0]["member"] = "sub/script_out.rpy"
+        p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
+
+        # Verify status/export/restore work even when game_dir is a symlink
+        link_root = projects / "symlink_loose_game"
+        try:
+            link_root.symlink_to(real_root, target_is_directory=True)
+            p.settings["game_dir"] = str(link_root)
+            p.save_config()
+        except OSError:
+            pass
+
+        st = gamefolder.status(p)
+        assert st["files"][0]["writes"] == [str(Path("game/sub/script_out.rpy"))]
+        assert st["files"][0]["installed"] is False
+
+        out = gamefolder.export(p)
+        assert not out["problems"], out["problems"]
+        exported_file = real_root / "game" / "sub" / "script_out.rpy"
+        assert exported_file.is_file()
+
+        st_after = gamefolder.status(p)
+        assert st_after["files"][0]["installed"] is True
+
+        restored = gamefolder.restore(p)
+        assert "game/sub/script_out.rpy" in restored["restored"]
+        assert not exported_file.exists()
+
+        # Now tamper member path to escape game_dir and verify export refuses to write
+        man["resources"][0]["member"] = "../../escaped_file.rpy"
+        p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
+        escaped_target = projects / "escaped_file.rpy"
+        with pytest.raises(ValueError, match="escapes"):
+            gamefolder.export(p)
+        assert not escaped_target.exists()
+    finally:
+        p.close()
+
+
+def _make_manual_generic_project(tmp_path: Path, name: str, game_dir: Path, resources: list[dict],
+                                 originals: dict[str, bytes], engine: dict | None = None) -> Project:
+    """Create a generic project directly from explicit resource dicts and original bytes."""
+    p = Project.create(name, "generic", "Greek", "el", source_lang="English",
+                       extra_config={"engine": engine or {"id": "unreal5", "name": "Unreal Engine 5"}, "game_title": name})
+    try:
+        orig_dir = p.folder / "originals"
+        orig_dir.mkdir(parents=True, exist_ok=True)
+        man_resources = []
+        for r in resources:
+            data = originals[r["id"]]
+            rel_orig = f"originals/{r['id']}.bin"
+            (p.folder / rel_orig).write_bytes(data)
+            entry = dict(r)
+            entry["original"] = rel_orig
+            entry.setdefault("sha1", __import__("hashlib").sha1(data).hexdigest())
+            man_resources.append(entry)
+        manifest = {
+            "version": 1,
+            "title": name,
+            "game_dir": str(game_dir),
+            "engine": engine or {"id": "unreal5", "name": "Unreal Engine 5"},
+            "source_lang": "en",
+            "resources": man_resources,
+        }
+        man_path = p.folder / "manifest.json"
+        man_path.write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+        p.config["source_path"] = str(man_path)
+        p.settings["game_dir"] = str(game_dir)
+        p.save_config()
+    finally:
+        p.close()
+    proj = Project(p.folder)
+    proj.import_source()
+    return proj
+
+
+def test_unreal_multipak_export_merges_containers_and_fonts(projects):
+    from localie.core import fontfix, gamefolder
+
+    root = projects / "ue_multipak"
+    paks = root / "MyGame" / "Content" / "Paks"
+    (root / "Engine").mkdir(parents=True)
+    archives.write_patch_pak(paks / "pakchunk0-Windows.pak", {
+        "MyGame/Content/Localization/Game/en/Game.locres": locres_v1([
+            ("Menu", "Start", "Start the journey"),
+            ("Menu", "Quit", "Quit to desktop"),
+        ]),
+    }, version=4)
+    archives.write_patch_pak(paks / "pakchunk1-Windows.pak", {
+        "MyGame/Content/Localization/DLC/en/DLC.locres": locres_v1([
+            ("DLC", "Title", "The Frozen North"),
+            ("DLC", "Play", "Enter the tundra"),
+        ]),
+    }, version=8)
+
+    rep = scanner.scan(root, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    assert len(chosen) == 2
+
+    res = gamefolder.create_project(
+        "UE MultiPak", "Greek", "el", str(root),
+        [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine,
+    )
+    p = Project(projects / "projects" / res["slug"])
+    try:
+        # Simulate a v11 second pak to verify highest compatible version is capped at 9
+        man = p.adapter.manifest
+        for r in man["resources"]:
+            if r["path"].endswith("pakchunk1-Windows.pak"):
+                r["archive"]["pak_version"] = 11
+        p.adapter.manifest_path.write_text(json.dumps(man, indent=1), encoding="utf-8")
+
+        fontfix.save_replacements(p, {
+            "MyGame/Content/Paks/pakchunk0-Windows.pak::MyGame/Content/Fonts/Main.ufont": {
+                "font_id": "noto-sans-regular",
+                "reason": "test",
+                "path": "MyGame/Content/Paks/pakchunk0-Windows.pak",
+                "member": "MyGame/Content/Fonts/Main.ufont",
+                "container": "ue_pak",
+                "install": "patch-pak",
+                "name": "Main",
+            },
+        })
+
+        _translate_all(p)
+        out = gamefolder.export(p)
+        assert not out["problems"], out["problems"]
+        assert out["fonts_applied"] == 1
+
+        patch = paks / "~mods" / "Localie_el_P.pak"
+        assert patch.is_file()
+        greek = re.compile(r"[α-ωΑ-Ω]")
+        with archives.open_archive(patch, "ue_pak") as ar:
+            assert ar.version == 9
+            game_data = ar.read("MyGame/Content/Localization/Game/en/Game.locres")
+            dlc_data = ar.read("MyGame/Content/Localization/DLC/en/DLC.locres")
+            assert ar.read("MyGame/Content/Fonts/Main.ufont") == fontfix.font_bytes("noto-sans-regular")
+        assert all(greek.search(e.text) for e in formats.get("locres").read(game_data, {}))
+        assert all(greek.search(e.text) for e in formats.get("locres").read(dlc_data, {}))
+
+        st = gamefolder.status(p)
+        assert len(st["files"]) == 2
+        assert all(f["installed"] for f in st["files"])
+
+        gamefolder.restore(p)
+        assert not patch.is_file()
+    finally:
+        p.close()
+
+
+def test_unreal_patch_pak_conflicts_reported_without_overwriting(projects):
+    from localie.core import gamefolder
+
+    root = projects / "ue_pak_conflict"
+    paks = root / "MyGame" / "Content" / "Paks"
+    mods = paks / "~mods"
+    mods.mkdir(parents=True)
+    live_patch = mods / "Localie_el_P.pak"
+    live_patch.write_bytes(b"PRIOR_VALID_PAK")
+
+    loc_a = locres_v1([("Menu", "Start", "Start A")])
+    loc_b = locres_v1([("Menu", "Start", "Start B")])
+    member = "MyGame/Content/Localization/Game/en/Game.locres"
+
+    # Case 1: duplicate member path with different bytes
+    p = _make_manual_generic_project(
+        projects, "PakConflictPayload", root,
+        resources=[
+            {"id": "r01", "path": "MyGame/Content/Paks/pakchunk0-Windows.pak", "member": member,
+             "container": "ue_pak", "format": "locres", "options": {}, "install": "patch-pak",
+             "archive": {"mount": "../../../", "pak_version": 8}},
+            {"id": "r02", "path": "MyGame/Content/Paks/pakchunk1-Windows.pak", "member": member,
+             "container": "ue_pak", "format": "locres", "options": {}, "install": "patch-pak",
+             "archive": {"mount": "../../../", "pak_version": 8}},
+        ],
+        originals={"r01": loc_a, "r02": loc_b},
+    )
+    try:
+        out = gamefolder.export(p)
+        assert any("conflicting payload" in msg and member in msg for msg in out["problems"]), out["problems"]
+        assert live_patch.read_bytes() == b"PRIOR_VALID_PAK"
+    finally:
+        p.close()
+
+    # Case 2: duplicate member path with identical bytes succeeds
+    p_same = _make_manual_generic_project(
+        projects, "PakSamePayload", root,
+        resources=[
+            {"id": "r01", "path": "MyGame/Content/Paks/pakchunk0-Windows.pak", "member": member,
+             "container": "ue_pak", "format": "locres", "options": {}, "install": "patch-pak",
+             "archive": {"mount": "../../../", "pak_version": 8}},
+            {"id": "r02", "path": "MyGame/Content/Paks/pakchunk1-Windows.pak", "member": member,
+             "container": "ue_pak", "format": "locres", "options": {}, "install": "patch-pak",
+             "archive": {"mount": "../../../", "pak_version": 8}},
+        ],
+        originals={"r01": loc_a, "r02": loc_a},
+    )
+    try:
+        out = gamefolder.export(p_same)
+        assert not out["problems"], out["problems"]
+        with archives.open_archive(live_patch, "ue_pak") as ar:
+            assert ar.read(member) == loc_a
+    finally:
+        p_same.close()
+
+    # Case 3: conflicting mount points
+    live_patch.write_bytes(b"PRIOR_MOUNT_PAK")
+    p_mount = _make_manual_generic_project(
+        projects, "PakConflictMount", root,
+        resources=[
+            {"id": "r01", "path": "MyGame/Content/Paks/pakchunk0-Windows.pak",
+             "member": "MyGame/Content/Localization/Game/en/Game.locres",
+             "container": "ue_pak", "format": "locres", "options": {}, "install": "patch-pak",
+             "archive": {"mount": "../../../", "pak_version": 8}},
+            {"id": "r02", "path": "MyGame/Content/Paks/pakchunk1-Windows.pak",
+             "member": "MyGame/Content/Localization/DLC/en/DLC.locres",
+             "container": "ue_pak", "format": "locres", "options": {}, "install": "patch-pak",
+             "archive": {"mount": "../../", "pak_version": 8}},
+        ],
+        originals={"r01": loc_a, "r02": loc_b},
+    )
+    try:
+        out = gamefolder.export(p_mount)
+        assert any("conflicting mount" in msg for msg in out["problems"]), out["problems"]
+        assert live_patch.read_bytes() == b"PRIOR_MOUNT_PAK"
+    finally:
+        p_mount.close()
+
+
+def test_unreal_multi_iostore_export_merges_chunks_and_resolves_missing_cids(projects, monkeypatch):
+    from localie.core import gamefolder
+    from .test_uedatatable import _make_zen_datatable
+
+    root = projects / "ue_multi_iostore"
+    paks = root / "MyGame" / "Content" / "Paks"
+    paks.mkdir(parents=True)
+    src0 = paks / "pakchunk0-Windows.utoc"
+    src1 = paks / "pakchunk1-Windows.utoc"
+    src0.write_bytes(b"DUMMY0")
+    src1.write_bytes(b"DUMMY1")
+
+    dt0 = _make_zen_datatable([("Row_01", "Hello from chunk zero", 0)])
+    dt1 = _make_zen_datatable([("Row_02", "Hello from chunk one", 0)])
+    member0 = "MyGame/Content/Data/DT_Zero.uasset"
+    member1 = "MyGame/Content/Data/DT_One.uasset"
+    cid0 = "a1b2c3d4e5f6070800000001"
+    cid1 = "b1b2c3d4e5f6070800000001"
+
+    class FakeSourceIoStore:
+        def __init__(self, path: Path):
+            self.path = Path(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def chunk_id_hex(self, member: str) -> str:
+            if self.path == src1 and member == member1:
+                return cid1.upper()
+            raise AssertionError(f"unexpected lookup: {self.path} {member}")
+
+    real_open = archives.open_archive
+
+    def fake_open(path, kind=None, **kw):
+        if kind == "ue_iostore":
+            return FakeSourceIoStore(Path(path))
+        return real_open(path, kind, **kw)
+
+    write_calls: list[dict] = []
+
+    def fake_write_iostore(out_utoc, chunks, mount="../../../", toc_version="PerfectHashWithOverflow", game_dir=None):
+        out_utoc = Path(out_utoc)
+        out_utoc.parent.mkdir(parents=True, exist_ok=True)
+        out_utoc.write_bytes(b"MERGED_UTOC")
+        out_utoc.with_suffix(".ucas").write_bytes(b"MERGED_UCAS")
+        write_calls.append({
+            "out_utoc": out_utoc,
+            "chunks": dict(chunks),
+            "mount": mount,
+            "toc_version": toc_version,
+            "game_dir": game_dir,
+        })
+        return {"path": str(out_utoc), "chunks": len(chunks), "mount": mount}
+
+    monkeypatch.setattr(archives, "open_archive", fake_open)
+    monkeypatch.setattr(archives, "write_patch_iostore", fake_write_iostore)
+
+    p = _make_manual_generic_project(
+        projects, "UE MultiIoStore", root,
+        resources=[
+            {"id": "r01", "path": "MyGame/Content/Paks/pakchunk0-Windows.utoc", "member": member0,
+             "container": "ue_iostore", "format": "uedatatable", "options": {"chunk_id": cid0},
+             "install": "patch-iostore", "archive": {"mount": "../../../", "toc_version": "PerfectHashWithOverflow"}},
+            {"id": "r02", "path": "MyGame/Content/Paks/pakchunk1-Windows.utoc", "member": member1,
+             "container": "ue_iostore", "format": "uedatatable", "options": {},
+             "install": "patch-iostore", "archive": {"mount": "../../../", "toc_version": "PerfectHashWithOverflow"}},
+        ],
+        originals={"r01": dt0, "r02": dt1},
+    )
+    try:
+        _translate_all(p)
+        out = gamefolder.export(p)
+        assert not out["problems"], out["problems"]
+        assert len(write_calls) == 1
+        call = write_calls[0]
+        assert call["out_utoc"] == paks / "~mods" / "Localie_el_P.utoc"
+        assert set(call["chunks"].keys()) == {cid0, cid1}
+        assert call["chunks"][cid0][0] == member0
+        assert call["chunks"][cid1][0] == member1
+        assert (paks / "~mods" / "Localie_el_P.pak").is_file()
+    finally:
+        p.close()
+
+
+def test_unreal_mixed_patch_pak_and_iostore_preserves_pak_members(projects, monkeypatch):
+    from localie.core import gamefolder
+    from .test_uedatatable import _make_zen_datatable
+
+    root = projects / "ue_mixed"
+    paks = root / "MyGame" / "Content" / "Paks"
+    paks.mkdir(parents=True)
+
+    dt = _make_zen_datatable([("Row_01", "DataTable line", 0)])
+    loc = locres_v1([("Menu", "Start", "Start Game")])
+    loc_member = "MyGame/Content/Localization/Game/en/Game.locres"
+    dt_member = "MyGame/Content/Data/DT_Main.uasset"
+    dt_cid = "c1c2c3d4e5f6070800000001"
+
+    def fake_write_iostore(out_utoc, chunks, mount="../../../", toc_version="PerfectHashWithOverflow", game_dir=None):
+        out_utoc = Path(out_utoc)
+        out_utoc.parent.mkdir(parents=True, exist_ok=True)
+        out_utoc.write_bytes(b"IO_UTOC")
+        out_utoc.with_suffix(".ucas").write_bytes(b"IO_UCAS")
+        return {"path": str(out_utoc), "chunks": len(chunks), "mount": mount}
+
+    monkeypatch.setattr(archives, "write_patch_iostore", fake_write_iostore)
+
+    # Put patch-iostore FIRST in manifest to verify companion .pak never overwrites patch-pak members
+    p = _make_manual_generic_project(
+        projects, "UE Mixed", root,
+        resources=[
+            {"id": "r01", "path": "MyGame/Content/Paks/pakchunk0-Windows.utoc", "member": dt_member,
+             "container": "ue_iostore", "format": "uedatatable", "options": {"chunk_id": dt_cid},
+             "install": "patch-iostore", "archive": {"mount": "../../../", "toc_version": "PerfectHashWithOverflow"}},
+            {"id": "r02", "path": "MyGame/Content/Paks/pakchunk0-Windows.pak", "member": loc_member,
+             "container": "ue_pak", "format": "locres", "options": {},
+             "install": "patch-pak", "archive": {"mount": "../../../", "pak_version": 8}},
+        ],
+        originals={"r01": dt, "r02": loc},
+    )
+    try:
+        _translate_all(p)
+        out = gamefolder.export(p)
+        assert not out["problems"], out["problems"]
+        patch_pak = paks / "~mods" / "Localie_el_P.pak"
+        assert patch_pak.is_file()
+        greek = re.compile(r"[α-ωΑ-Ω]")
+        with archives.open_archive(patch_pak, "ue_pak") as ar:
+            got = ar.read(loc_member)
+        assert all(greek.search(e.text) for e in formats.get("locres").read(got, {}))
+    finally:
+        p.close()
+
+
+def test_unreal_iostore_conflicts_reported_without_writing(projects, monkeypatch):
+    from localie.core import gamefolder
+    from .test_uedatatable import _make_zen_datatable
+
+    root = projects / "ue_iostore_conflict"
+    paks = root / "MyGame" / "Content" / "Paks"
+    paks.mkdir(parents=True)
+
+    dt0 = _make_zen_datatable([("Row_01", "Line A", 0)])
+    dt1 = _make_zen_datatable([("Row_01", "Line B", 0)])
+    cid0 = "d1d2c3d4e5f6070800000001"
+    cid1 = "e1e2c3d4e5f6070800000001"
+
+    called = []
+    monkeypatch.setattr(archives, "write_patch_iostore", lambda *a, **kw: called.append((a, kw)))
+
+    # Duplicate chunk_id with different bytes
+    p_dup = _make_manual_generic_project(
+        projects, "IoStoreDupChunk", root,
+        resources=[
+            {"id": "r01", "path": "MyGame/Content/Paks/pakchunk0-Windows.utoc",
+             "member": "MyGame/Content/Data/DT_A.uasset", "container": "ue_iostore", "format": "uedatatable",
+             "options": {"chunk_id": cid0}, "install": "patch-iostore",
+             "archive": {"mount": "../../../", "toc_version": "PerfectHashWithOverflow"}},
+            {"id": "r02", "path": "MyGame/Content/Paks/pakchunk1-Windows.utoc",
+             "member": "MyGame/Content/Data/DT_A.uasset", "container": "ue_iostore", "format": "uedatatable",
+             "options": {"chunk_id": cid0.upper()}, "install": "patch-iostore",
+             "archive": {"mount": "../../../", "toc_version": "PerfectHashWithOverflow"}},
+        ],
+        originals={"r01": dt0, "r02": dt1},
+    )
+    try:
+        out = gamefolder.export(p_dup)
+        assert any("conflicting payload" in msg and cid0 in msg for msg in out["problems"]), out["problems"]
+        assert not called
+    finally:
+        p_dup.close()
+
+    # Conflicting mount and toc_version
+    p_meta = _make_manual_generic_project(
+        projects, "IoStoreConflictMeta", root,
+        resources=[
+            {"id": "r01", "path": "MyGame/Content/Paks/pakchunk0-Windows.utoc",
+             "member": "MyGame/Content/Data/DT_A.uasset", "container": "ue_iostore", "format": "uedatatable",
+             "options": {"chunk_id": cid0}, "install": "patch-iostore",
+             "archive": {"mount": "../../../", "toc_version": "PerfectHashWithOverflow"}},
+            {"id": "r02", "path": "MyGame/Content/Paks/pakchunk1-Windows.utoc",
+             "member": "MyGame/Content/Data/DT_B.uasset", "container": "ue_iostore", "format": "uedatatable",
+             "options": {"chunk_id": cid1}, "install": "patch-iostore",
+             "archive": {"mount": "../../", "toc_version": "OnDemandMetaData"}},
+        ],
+        originals={"r01": dt0, "r02": dt1},
+    )
+    try:
+        out = gamefolder.export(p_meta)
+        assert any("conflicting mount" in msg for msg in out["problems"]), out["problems"]
+        assert any("conflicting toc_version" in msg for msg in out["problems"]), out["problems"]
+        assert not called
+    finally:
+        p_meta.close()
+
+
+def test_write_patch_iostore_readback_failure_keeps_live_files_intact(tmp_path: Path, monkeypatch):
+    from localie import paths
+    from localie.archives import ArchiveError, iostore
+
+    mods = tmp_path / "MyGame" / "Content" / "Paks" / "~mods"
+    mods.mkdir(parents=True)
+    utoc_out = mods / "Localie_el_P.utoc"
+    ucas_out = mods / "Localie_el_P.ucas"
+    utoc_out.write_bytes(b"PRIOR_LIVE_UTOC")
+    ucas_out.write_bytes(b"PRIOR_LIVE_UCAS")
+
+    monkeypatch.setattr(paths, "retoc_exe", lambda: "fake-retoc")
+
+    def fake_run_retoc(retoc: str, args: list[str]) -> str:
+        cmd = args[0]
+        if cmd == "pack-raw":
+            out_path = Path(args[2])
+            out_path.write_bytes(b"NEW_TMP_UTOC")
+            out_path.with_suffix(".ucas").write_bytes(b"NEW_TMP_UCAS")
+            return ""
+        if cmd == "info":
+            return "FIoContainerId(0123456789abcdef)"
+        if cmd == "verify":
+            return "ok"
+        raise AssertionError(f"unexpected retoc command: {args}")
+
+    class CorruptReadbackIoStore:
+        def __init__(self, path, game_dir=None, key=None):
+            self.path = Path(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, name: str) -> bytes:
+            return b"CORRUPTED_BYTES"
+
+    monkeypatch.setattr(iostore, "_run_retoc", fake_run_retoc)
+    monkeypatch.setattr(iostore, "IoStoreArchive", CorruptReadbackIoStore)
+
+    cid = "b7f0e82348757be000000001"
+    member = "MyGame/Content/Data/DT_Main.uasset"
+    with pytest.raises(ArchiveError, match="did not verify"):
+        iostore.write_patch_iostore(utoc_out, {cid: (member, b"EXPECTED_BYTES")})
+
+    assert utoc_out.read_bytes() == b"PRIOR_LIVE_UTOC"
+    assert ucas_out.read_bytes() == b"PRIOR_LIVE_UCAS"

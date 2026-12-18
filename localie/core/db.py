@@ -110,6 +110,7 @@ CREATE TABLE IF NOT EXISTS usage (
     model       TEXT NOT NULL,
     calls       INTEGER NOT NULL DEFAULT 0,
     tokens_in   INTEGER NOT NULL DEFAULT 0,
+    cached_in   INTEGER NOT NULL DEFAULT 0,
     tokens_out  INTEGER NOT NULL DEFAULT 0,
     saved       INTEGER NOT NULL DEFAULT 0,   -- strings saved by batches this model worked on
     failures    INTEGER NOT NULL DEFAULT 0,
@@ -134,7 +135,7 @@ def set_meta(conn: sqlite3.Connection, key: str, value) -> None:
 
 
 def add_usage(conn: sqlite3.Connection, engine: str, model: str, **counts) -> None:
-    cols = ("calls", "tokens_in", "tokens_out", "saved", "failures", "quota_hits", "seconds")
+    cols = ("calls", "tokens_in", "cached_in", "tokens_out", "saved", "failures", "quota_hits", "seconds")
     vals = [counts.get(c, 0) for c in cols]
     conn.execute(
         f"INSERT INTO usage(day, engine, model, {', '.join(cols)}) VALUES (date('now','localtime'), ?, ?, {', '.join('?' * len(cols))}) "
@@ -173,6 +174,60 @@ def _risk(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS ix_units_risk ON units(status, risk)")
 
 
+def _unit_flags(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS unit_flags ("
+        "unit_id INTEGER NOT NULL, "
+        "code TEXT NOT NULL, "
+        "PRIMARY KEY (code, unit_id))"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_unit_flags_unit ON unit_flags(unit_id)")
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_flags_ai AFTER INSERT ON units "
+        "WHEN new.flags IS NOT NULL AND json_valid(new.flags) AND json_type(new.flags) = 'array' "
+        "BEGIN "
+        "INSERT OR IGNORE INTO unit_flags(unit_id, code) "
+        "SELECT new.id, json_extract(value, '$.code') "
+        "FROM json_each(new.flags) "
+        "WHERE type = 'object' AND json_type(value, '$.code') = 'text' AND json_extract(value, '$.code') != ''; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_flags_ad AFTER DELETE ON units "
+        "BEGIN "
+        "DELETE FROM unit_flags WHERE unit_id = old.id; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_flags_bu_del BEFORE UPDATE OF flags ON units "
+        "WHEN old.flags IS NOT NULL "
+        "BEGIN "
+        "DELETE FROM unit_flags WHERE unit_id = old.id; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_flags_au_ins AFTER UPDATE OF flags ON units "
+        "WHEN new.flags IS NOT NULL AND json_valid(new.flags) AND json_type(new.flags) = 'array' "
+        "BEGIN "
+        "INSERT OR IGNORE INTO unit_flags(unit_id, code) "
+        "SELECT new.id, json_extract(value, '$.code') "
+        "FROM json_each(new.flags) "
+        "WHERE type = 'object' AND json_type(value, '$.code') = 'text' AND json_extract(value, '$.code') != ''; "
+        "END"
+    )
+    conn.execute("DELETE FROM unit_flags")
+    conn.execute(
+        "INSERT OR IGNORE INTO unit_flags(unit_id, code) "
+        "SELECT u.id, json_extract(j.value, '$.code') "
+        "FROM units u, json_each(CASE WHEN u.flags IS NOT NULL AND json_valid(u.flags) "
+        "AND json_type(u.flags) = 'array' THEN u.flags ELSE '[]' END) j "
+        "WHERE u.flags IS NOT NULL AND u.flags != '[]' "
+        "AND json_valid(u.flags) AND json_type(u.flags) = 'array' "
+        "AND j.type = 'object' AND json_type(j.value, '$.code') = 'text' "
+        "AND json_extract(j.value, '$.code') != ''"
+    )
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -181,6 +236,8 @@ MIGRATIONS = [
     lambda conn: _add_column(conn, "units", "context", "TEXT"),
     lambda conn: _add_column(conn, "glossary", "sense", "TEXT"),   # the sense in which an ambiguous word is this term
     _risk,
+    _unit_flags,
+    lambda conn: _add_column(conn, "usage", "cached_in", "INTEGER NOT NULL DEFAULT 0"),
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -197,9 +254,10 @@ def init(conn: sqlite3.Connection) -> None:
                           f"reads up to {SCHEMA_VERSION}) — update Localie to open it")
     if have == SCHEMA_VERSION:
         return
-    for step in MIGRATIONS[have:]:
-        step(conn)
-    set_meta(conn, "schema_version", SCHEMA_VERSION)
+    with Tx(conn):
+        for step in MIGRATIONS[have:]:
+            step(conn)
+        set_meta(conn, "schema_version", SCHEMA_VERSION)
 
 
 class Tx:
@@ -213,5 +271,9 @@ class Tx:
         return self.conn
 
     def __exit__(self, exc_type, *_):
-        self.conn.execute("ROLLBACK" if exc_type else "COMMIT")
+        if exc_type:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+        elif self.conn.in_transaction:
+            self.conn.execute("COMMIT")
         return False

@@ -12,6 +12,7 @@ import urllib.request
 from dataclasses import dataclass
 
 from .. import paths
+from ..core.prompts import PromptParts
 
 PREFIX = "api:"
 PROVIDERS = ("gemini", "anthropic", "openai")
@@ -104,6 +105,7 @@ class ApiReply:
 
     text: str = ""
     tokens_in: int = 0
+    cached_tokens: int = 0
     tokens_out: int = 0
     seconds: float = 0.0
     failure: str = ""        # "", "quota", "rate", "auth", "blocked", "error", "stopped"
@@ -141,17 +143,24 @@ def _retry_after(headers) -> float | None:
     return val if math.isfinite(val) and val >= 0 else None
 
 
-def _build_request(provider: str, model_name: str, prompt: str, key: str) -> urllib.request.Request:
+def _build_request(provider: str, model_name: str, prompt: str | PromptParts, key: str) -> urllib.request.Request:
     base = base_url(provider)
     headers = {"Content-Type": "application/json"}
+    if isinstance(prompt, PromptParts):
+        static = prompt.static if prompt.static and prompt.static.strip() else ""
+        dynamic = prompt.dynamic
+    else:
+        static = ""
+        dynamic = prompt
     if provider == "gemini":
         url = f"{base}/v1beta/models/{model_name}:generateContent"
         headers["x-goog-api-key"] = key
-        payload = {
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "safetySettings": [{"category": c, "threshold": "BLOCK_NONE"} for c in _SAFETY_CATEGORIES],
-            "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS},
-        }
+        payload: dict = {}
+        if static:
+            payload["systemInstruction"] = {"parts": [{"text": static}]}
+        payload["contents"] = [{"role": "user", "parts": [{"text": dynamic}]}]
+        payload["safetySettings"] = [{"category": c, "threshold": "BLOCK_NONE"} for c in _SAFETY_CATEGORIES]
+        payload["generationConfig"] = {"maxOutputTokens": MAX_OUTPUT_TOKENS}
     elif provider == "anthropic":
         url = f"{base}/v1/messages"
         headers["x-api-key"] = key
@@ -159,15 +168,21 @@ def _build_request(provider: str, model_name: str, prompt: str, key: str) -> url
         payload = {
             "model": model_name,
             "max_tokens": MAX_OUTPUT_TOKENS,
-            "messages": [{"role": "user", "content": prompt}],
         }
+        if static:
+            payload["system"] = [{"type": "text", "text": static, "cache_control": {"type": "ephemeral"}}]
+        payload["messages"] = [{"role": "user", "content": dynamic}]
     else:
         url = f"{base}/chat/completions"
         if key:
             headers["Authorization"] = f"Bearer {key}"
+        messages: list[dict] = []
+        if static:
+            messages.append({"role": "system", "content": static})
+        messages.append({"role": "user", "content": dynamic})
         payload = {
             "model": model_name,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
             "max_tokens": MAX_OUTPUT_TOKENS,
         }
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -177,35 +192,41 @@ def _build_request(provider: str, model_name: str, prompt: str, key: str) -> url
 def _parse_gemini(data: dict) -> ApiReply:
     usage = data.get("usageMetadata") or {}
     tokens_in = int(usage.get("promptTokenCount") or 0)
+    cached_tokens = int(usage.get("cachedContentTokenCount") or 0)
     tokens_out = int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)
     block_reason = (data.get("promptFeedback") or {}).get("blockReason")
     if block_reason:
-        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message=str(block_reason))
+        return ApiReply(tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+                        failure="blocked", message=str(block_reason))
     candidates = data.get("candidates") or []
     if not candidates:
-        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message="no candidates")
+        return ApiReply(tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+                        failure="blocked", message="no candidates")
     cand = candidates[0]
     parts = (cand.get("content") or {}).get("parts") or []
     text = "".join(p.get("text") or "" for p in parts if isinstance(p, dict))
     finish = str(cand.get("finishReason") or "")
     if finish in _GEMINI_BLOCK_REASONS and not text:
-        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message=finish)
-    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out)
+        return ApiReply(tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+                        failure="blocked", message=finish)
+    return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out)
 
 
 def _parse_anthropic(data: dict) -> ApiReply:
     blocks = data.get("content") or []
     text = "".join(b.get("text") or "" for b in blocks if isinstance(b, dict) and b.get("type") == "text")
     usage = data.get("usage") or {}
+    cached_tokens = int(usage.get("cache_read_input_tokens") or 0)
     tokens_in = (
         int(usage.get("input_tokens") or 0)
-        + int(usage.get("cache_read_input_tokens") or 0)
+        + cached_tokens
         + int(usage.get("cache_creation_input_tokens") or 0)
     )
     tokens_out = int(usage.get("output_tokens") or 0)
     if str(data.get("stop_reason") or "") == "refusal":
-        return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message="refusal")
-    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out)
+        return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+                        failure="blocked", message="refusal")
+    return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out)
 
 
 def _parse_openai(data: dict) -> ApiReply:
@@ -214,12 +235,15 @@ def _parse_openai(data: dict) -> ApiReply:
     text = "" if content is None else str(content)
     usage = data.get("usage") or {}
     tokens_in = int(usage.get("prompt_tokens") or 0)
+    prompt_details = usage.get("prompt_tokens_details")
+    cached_tokens = int(prompt_details.get("cached_tokens") or 0) if isinstance(prompt_details, dict) else 0
     tokens_out = int(usage.get("completion_tokens") or 0)
     if str(choice.get("finish_reason") or "") == "content_filter":
         return ApiReply(
-            text=text, tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message="content_filter"
+            text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+            failure="blocked", message="content_filter"
         )
-    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out)
+    return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out)
 
 
 def _parse_response(provider: str, data: object) -> ApiReply:
@@ -232,7 +256,7 @@ def _parse_response(provider: str, data: object) -> ApiReply:
     return _parse_openai(data)
 
 
-def call(model: str, prompt: str, stop: threading.Event | None = None, timeout: float = 600.0) -> ApiReply:
+def call(model: str, prompt: str | PromptParts, stop: threading.Event | None = None, timeout: float = 600.0) -> ApiReply:
     """Call an API model once and return an ``ApiReply``; never raises."""
     try:
         provider, model_name = parse(model)

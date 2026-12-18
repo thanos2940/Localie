@@ -17,12 +17,12 @@ def call(method: str, path: str, headers: dict | None = None, body: bytes = b"")
 
     async def _run():
         done = False
-        disconnect = asyncio.Event()
+        finished = asyncio.Event()
 
         async def receive():
             nonlocal done
             if done:
-                await disconnect.wait()
+                await finished.wait()
                 return {"type": "http.disconnect"}
             done = True
             return {"type": "http.request", "body": body, "more_body": False}
@@ -30,7 +30,7 @@ def call(method: str, path: str, headers: dict | None = None, body: bytes = b"")
         async def send(message):
             sent.append(message)
             if message["type"] == "http.response.body" and not message.get("more_body", False):
-                disconnect.set()
+                finished.set()
 
         await server.app(scope, receive, send)
 

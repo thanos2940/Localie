@@ -12,6 +12,7 @@ import struct
 import threading
 import time
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -72,6 +73,7 @@ DEFAULT_SETTINGS = {
     "batch_units": 300,          # max strings per translation batch (bigger = less fixed overhead per string)
     "batch_chars": 20000,        # max source characters per batch
     "review_units": 300,
+    "review_chars": 50000,       # max source+target characters per review batch
     "review_share": 20,          # the review phase takes this percent of the translations, riskiest first (100 = all)
     "keep_work_days": 30,        # finished batch folders older than this are packed into a monthly zip
     "keep_history": 3,           # earlier model translations kept per string (your own edits are always kept)
@@ -80,6 +82,7 @@ DEFAULT_SETTINGS = {
     "include_reference": False,  # show the old machine translation to agents as a hint
     "stage_notes": True,         # include the game's stage directions for dialogue lines (more tokens, better tone)
     "tm_examples": 18,           # similar already-translated lines shown in each brief
+    "tm_example_chars": 4000,    # max total source+target characters across those examples
     "build_fallback": "reference",  # untranslated strings in a build: reference | source
     "game_dir": "",              # the game's install folder; its files are read and written in place
     "game_source_file": "",      # override: the game's localization file (default: from the game folder)
@@ -89,8 +92,8 @@ DEFAULT_SETTINGS = {
     "export_min_gap": 3,         # minutes between automatic exports in 'batch' mode
     "export_interval": 15,       # minutes between exports in 'interval' mode
     "claude_model": "",
-    "antigravity_model": "gemini-4-hydrogen-low",
-    "antigravity_fallbacks": "claude-sonnet-5-5-low",  # used while the main model's quota group is used up
+    "antigravity_model": "",
+    "antigravity_fallbacks": "",  # used while the main model's quota group is used up
     "api_fallbacks": "",         # api:<provider>:<model>, comma-separated: used when the CLI models are out of
                                  # quota or their safety filter refuses lines (keys: environment or localie.json)
     "cli_only": False,           # never use an API model, even if one is listed
@@ -157,6 +160,110 @@ def text_hash(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
 
+@dataclass
+class ProjectLoadError:
+    """Structured error descriptor for a project folder that could not be opened."""
+
+    folder: Path
+    slug: str
+    name: str
+    error_type: str
+    error: str
+    hint: str
+
+    def to_dict(self) -> dict:
+        return {
+            "slug": self.slug,
+            "name": self.name,
+            "status": "error",
+            "error_type": self.error_type,
+            "error": self.error,
+            "error_hint": self.hint,
+            "folder": str(self.folder),
+        }
+
+
+def _best_effort_name(folder: Path, config: dict | None = None) -> str:
+    if isinstance(config, dict) and isinstance(config.get("name"), str) and config["name"].strip():
+        return config["name"].strip()
+    cfg = folder / "project.json"
+    if cfg.is_file():
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("name"), str) and data["name"].strip():
+                return data["name"].strip()
+        except Exception:
+            pass
+    return folder.name
+
+
+def classify_project_error(folder: Path, exc: Exception, config: dict | None = None) -> ProjectLoadError:
+    """Translate a project load/open exception into a plain-language, actionable descriptor."""
+    folder = Path(folder)
+    slug = folder.name
+    name = _best_effort_name(folder, config)
+    detail = str(exc).strip() or exc.__class__.__name__
+
+    if isinstance(exc, db.SchemaError):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="schema_version",
+            error=f"Project folder '{slug}' uses a newer database version: {detail}",
+            hint="Update Localie to a newer version to open this project.",
+        )
+
+    if isinstance(exc, sqlite3.OperationalError) and ("locked" in detail.lower() or "busy" in detail.lower()):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="database_locked",
+            error=f"Project folder '{slug}' could not open localie.db because the database is locked ({detail}).",
+            hint="Close any other Localie window or tool accessing localie.db, then retry.",
+        )
+
+    if isinstance(exc, sqlite3.DatabaseError):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="database_corrupt",
+            error=f"Project folder '{slug}' has a damaged or unreadable localie.db ({detail}).",
+            hint="Restore localie.db from a backup, or delete this broken project folder if you no longer need it.",
+        )
+
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError, AttributeError)):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="config_invalid",
+            error=f"Project folder '{slug}' has an invalid or incomplete project.json ({detail}).",
+            hint="Check or restore project.json in this folder, or delete the broken project.",
+        )
+
+    if isinstance(exc, (FileNotFoundError, ValueError, LookupError)):
+        return ProjectLoadError(
+            folder=folder,
+            slug=slug,
+            name=name,
+            error_type="adapter_error",
+            error=f"Project folder '{slug}' could not be loaded ({detail}).",
+            hint="Check the project folder's configuration and source manifest, or delete the broken project.",
+        )
+
+    return ProjectLoadError(
+        folder=folder,
+        slug=slug,
+        name=name,
+        error_type="unknown",
+        error=f"Project folder '{slug}' could not be opened ({detail}).",
+        hint="Inspect the project folder on disk and retry, or delete the broken project.",
+    )
+
+
 class Project:
     def __init__(self, folder: Path):
         self.folder = Path(folder)
@@ -185,8 +292,13 @@ class Project:
     @property
     def conn(self) -> sqlite3.Connection:
         if self._conn is None:
-            self._conn = db.connect(self.folder / "localie.db")
-            db.init(self._conn)
+            conn = db.connect(self.folder / "localie.db")
+            try:
+                db.init(conn)
+            except Exception:
+                conn.close()
+                raise
+            self._conn = conn
         return self._conn
 
     def close(self) -> None:
@@ -274,6 +386,21 @@ class Project:
         if not PROJECTS_DIR.is_dir():
             return []
         return [Project(d) for d in sorted(PROJECTS_DIR.iterdir()) if (d / "project.json").is_file()]
+
+    @staticmethod
+    def all_safe() -> list["Project | ProjectLoadError"]:
+        """Enumerate project folders without letting one invalid project abort the scan."""
+        if not PROJECTS_DIR.is_dir():
+            return []
+        items: list[Project | ProjectLoadError] = []
+        for d in sorted(PROJECTS_DIR.iterdir()):
+            if not d.is_dir() or not (d / "project.json").is_file():
+                continue
+            try:
+                items.append(Project(d))
+            except Exception as exc:
+                items.append(classify_project_error(d, exc))
+        return items
 
     @staticmethod
     def find(query: str | None) -> "Project":
@@ -455,13 +582,11 @@ class Project:
         by_status: dict[str, int] = {}
         by_kind: dict[str, dict] = {}
         words = 0
-        flagged = 0
         stuck = 0
-        for kind, status, n, chars, w, fl, st in conn.execute(
+        for kind, status, n, chars, w, st in conn.execute(
             "SELECT kind, status, count(*), sum(length(source)), "
             "sum(CASE WHEN status NOT IN ('skip','obsolete') "
             "THEN length(source) - length(replace(source, ' ', '')) + 1 ELSE 0 END), "
-            "sum(CASE WHEN flags IS NOT NULL AND flags != '[]' THEN 1 ELSE 0 END), "
             "sum(CASE WHEN status = 'new' AND attempts >= ? THEN 1 ELSE 0 END) "
             "FROM units GROUP BY kind, status",
             (STUCK_AFTER,),
@@ -472,7 +597,6 @@ class Project:
             k["total"] += n
             k["chars"] += chars or 0
             words += w or 0
-            flagged += fl or 0
             stuck += st or 0
         total = sum(v for k, v in by_status.items() if k != "obsolete")
         active = total - by_status.get("skip", 0)
@@ -481,6 +605,7 @@ class Project:
             "SELECT count(DISTINCT source_hash) FROM units WHERE status IN ('new','claimed')").fetchone()[0]
         gloss = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
         tasks = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
+        flagged = conn.execute("SELECT count(DISTINCT unit_id) FROM unit_flags").fetchone()[0]
         return {"total": total, "active": active, "done": done, "by_status": by_status, "by_kind": by_kind,
                 "words": words, "unique_left": unique_left, "glossary": gloss, "tasks": tasks, "flagged": flagged,
                 "stuck": stuck, "percent": round(100 * done / active, 2) if active else 0.0}
