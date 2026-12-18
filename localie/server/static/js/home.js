@@ -1,6 +1,7 @@
 import {
   api, bar, fail, field, fill, fmt, h, head, isBrokenProject, langName, main, openDeleteProjectModal, pathInput, runJob, select, state, toast,
 } from './core.js';
+import { createAgentSetupDrawer, createReadinessChecklist, ensureDoctor } from './doctor.js';
 
 const ERROR_LABELS = {
   schema_version: 'Update required',
@@ -147,9 +148,24 @@ export async function home(params = {}) {
 
   renderCards(projects);
 
+  const readiness = createReadinessChecklist({ projectsCount: projects.length });
+  main.append(readiness.el);
+  if (state.doctor) {
+    readiness.update(state.doctor, { initial: true });
+  } else {
+    readiness.update(null);
+    ensureDoctor().then((doc) => readiness.update(doc, { initial: true })).catch(() => {});
+  }
+
+  const activeDrawers = new Set();
+  state.onDoctorRefresh = (doc) => {
+    readiness.update(doc, { autoCollapse: true });
+    for (const d of activeDrawers) d.sync();
+  };
+
   const prefillFolder = params.rescan || '';
   const prefillLang = params.lang || 'el';
-  main.append(newProjectCard(projects.length === 0 || Boolean(prefillFolder), { folder: prefillFolder, lang: prefillLang }));
+  main.append(newProjectCard(projects.length === 0 || Boolean(prefillFolder), { folder: prefillFolder, lang: prefillLang, activeDrawers }));
 
   state.onStateChange = (ev) => {
     if (Array.isArray(ev?.active_runners)) {
@@ -214,7 +230,7 @@ function newProjectCard(open, prefill = {}) {
       class: id === mode ? 'active' : '',
       onclick: () => { mode = id; show(); },
     }, label)));
-    fill(body, mode === 'folder' ? folderProjectForm(prefill) : fileProjectForm());
+    fill(body, mode === 'folder' ? folderProjectForm(prefill) : fileProjectForm(prefill));
   };
   show();
   return h('details', { class: 'card', open, style: { marginTop: '14px' } },
@@ -237,7 +253,7 @@ function folderProjectForm(prefill = {}) {
         const r = await api('/scan', { method: 'POST', body: { folder: dir.input.value, target_code: lang.code() } });
         const rep = await runJob(r.job, status);
         status.textContent = '';
-        fill(result, scanResult(rep, lang));
+        fill(result, scanResult(rep, lang, prefill.activeDrawers));
       } catch (e) {
         fail(e);
         status.textContent = '';
@@ -255,7 +271,7 @@ function folderProjectForm(prefill = {}) {
     result);
 }
 
-function scanResult(rep, lang) {
+function scanResult(rep, lang, activeDrawers = null) {
   const e = rep.engine || {};
   const head1 = h('div', {},
     h('h2', { style: { marginBottom: '2px' } }, rep.title),
@@ -367,11 +383,19 @@ function scanResult(rep, lang) {
       create.disabled = createStart.disabled = !rows.length;
     }
   };
+  const setupDrawer = createAgentSetupDrawer();
+  if (activeDrawers) activeDrawers.add(setupDrawer);
   const create = h('button', { disabled: !rows.length, onclick: () => make(false) }, 'Create project & import');
   const createStart = h('button', {
     class: 'primary',
     disabled: !rows.length,
-    onclick: () => make(true),
+    onclick: () => {
+      if (!state.meta?.agents_ready) {
+        setupDrawer.open();
+        return;
+      }
+      make(true);
+    },
     title: 'Creates the project, collects glossary terms, writes the context guide and starts continuous translation with your default agent',
   }, 'Create & start translating');
   const fontList = (f.fonts || []).length
@@ -388,6 +412,7 @@ function scanResult(rep, lang) {
     fontList,
     h('div', { class: 'row', style: { marginTop: '6px' } }, field('Project name', name), h('div', { class: 'small muted' }, 'Selected: ', total, ' strings')),
     h('div', { class: 'row' }, createStart, create, status),
+    setupDrawer.el,
   ];
 }
 
@@ -424,7 +449,7 @@ function bg3FromScan(rep, lang) {
   return h('div', { class: 'stack' }, h('div', { class: 'small mono' }, rep.suggested?.source_path), field('Project name', name), h('div', { class: 'row' }, btn, status));
 }
 
-function fileProjectForm() {
+function fileProjectForm(prefill = {}) {
   const m = state.meta;
   const name = h('input', { placeholder: "e.g. Baldur's Gate 3 — Greek" });
   const game = select(m.games.map((g) => [g.id, g.id === 'generic' ? 'Another game (CSV, JSON, XML, PO, YML, INI, locres, STRINGS…)' : g.name]), 'bg3');
@@ -452,7 +477,7 @@ function fileProjectForm() {
           const rep = await runJob(r.job, status);
           status.textContent = '';
           if (name.value) rep.suggested = { ...(rep.suggested || {}), name: name.value };
-          fill(result, scanResult(rep, { code: () => code, name: () => lname }));
+          fill(result, scanResult(rep, { code: () => code, name: () => lname }, prefill.activeDrawers));
           return;
         }
         status.textContent = 'Checking the source file…';

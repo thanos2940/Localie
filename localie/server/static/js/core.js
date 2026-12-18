@@ -4,6 +4,7 @@ export const main = $('#main');
 
 export const state = {
   meta: null,
+  doctor: null,
   slug: null,
   info: null,
   projects: [],
@@ -11,6 +12,8 @@ export const state = {
   sseAbort: null,
   sseConnected: false,
   onStateChange: null,
+  onDoctorRefresh: null,
+  onSidebarDoctorRefresh: null,
 };
 
 export const isBrokenProject = (p) => Boolean(p && (p.status === 'error' || p.error));
