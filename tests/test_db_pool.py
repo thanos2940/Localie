@@ -306,3 +306,19 @@ def test_pool_thread_safety(tmp_path: Path):
     assert errors == []
     key = str(db_path.resolve())
     assert len(db._POOLS.get(key, ())) <= db.POOL_MAX_IDLE
+
+
+def test_set_meta_schema_version_invalidates_initialized_cache(tmp_path: Path):
+    db_path = tmp_path / "future.db"
+    conn = db.connect(db_path)
+    try:
+        db.init(conn)
+        assert str(db_path.resolve()) in db._INITIALIZED
+        db.set_meta(conn, "schema_version", db.SCHEMA_VERSION + 5)
+        assert str(db_path.resolve()) not in db._INITIALIZED
+    finally:
+        conn.close()
+
+    with pytest.raises(db.SchemaError):
+        with db.pooled(db_path):
+            pass
