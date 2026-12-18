@@ -702,8 +702,9 @@ def test_gemini_minimal_harness_isolation_and_nested_stats(tmp_path, monkeypatch
     reply = runner_mod.call_model("gemini", exe, "gemini-2.5-flash", parts, work_dir, threading.Event())
     assert reply.failure == ""
     assert reply.text == "1| Κόσμε\n"
-    assert reply.tokens_in == (1000 + 200) + (80 + 20)
+    assert reply.tokens_in == 1000 + 80
     assert reply.tokens_out == (150 + 30) + (40 + 10)
+    assert reply.cached_in == 200 + 20
 
     seen = json.loads(record.read_text(encoding="utf-8"))
     assert seen["trust_env"] is None
@@ -713,7 +714,7 @@ def test_gemini_minimal_harness_isolation_and_nested_stats(tmp_path, monkeypatch
 
 
 def test_extract_usage_nested_gemini_and_flat_claude():
-    # Claude Code flat usage preserved
+    # Claude Code flat usage keeps cache_read_input_tokens in cached_in
     claude_ev = {
         "type": "result",
         "usage": {
@@ -723,7 +724,7 @@ def test_extract_usage_nested_gemini_and_flat_claude():
             "output_tokens": 90,
         },
     }
-    assert runner_mod._extract_usage(claude_ev) == (1650, 90)
+    assert runner_mod._extract_usage(claude_ev) == (650, 90, 1000)
 
     # Gemini nested stats.models with mixed counter names and zero uncached input
     gemini_ev = {
@@ -737,11 +738,44 @@ def test_extract_usage_nested_gemini_and_flat_claude():
             }
         },
     }
-    assert runner_mod._extract_usage(gemini_ev) == (1000, 280)
+    assert runner_mod._extract_usage(gemini_ev) == (500, 280, 500)
 
     # Flat stats fallback when models is absent
     flat_stats_ev = {"type": "result", "stats": {"input_tokens": 700, "output_tokens": 140}}
-    assert runner_mod._extract_usage(flat_stats_ev) == (700, 140)
+    assert runner_mod._extract_usage(flat_stats_ev) == (700, 140, 0)
+
+    # Cached-only Gemini stats should still be returned from models
+    cached_only_ev = {
+        "type": "result",
+        "stats": {"models": {"m1": {"tokens": {"input": 0, "cached": 350, "output": 0}}}},
+    }
+    assert runner_mod._extract_usage(cached_only_ev) == (0, 0, 350)
+
+
+def test_claude_cli_call_model_populates_cached_in(tmp_path):
+    import threading
+
+    fake_claude = tmp_path / "fake_claude.py"
+    fake_claude.write_text(
+        "import json, sys\n"
+        "_ = sys.stdin.read()\n"
+        "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '1| Γειά'}]}}))\n"
+        "print(json.dumps({'type': 'result', 'result': '1| Γειά', 'usage': {\n"
+        "    'input_tokens': 400,\n"
+        "    'cache_read_input_tokens': 1200,\n"
+        "    'cache_creation_input_tokens': 150,\n"
+        "    'output_tokens': 80,\n"
+        "}}))\n",
+        encoding="utf-8",
+    )
+    exe = [sys.executable, str(fake_claude)]
+    parts = prompts.PromptParts(static="Static guide", batch="1| Hello")
+    reply = runner_mod.call_model("claude", exe, "claude-sonnet-4-5", parts, tmp_path, threading.Event())
+    assert reply.failure == ""
+    assert reply.text == "1| Γειά"
+    assert reply.tokens_in == 550
+    assert reply.tokens_out == 80
+    assert reply.cached_in == 1200
 
 
 def test_runner_models_live_validation_and_retired_fallback(project, monkeypatch):

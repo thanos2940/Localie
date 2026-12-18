@@ -544,10 +544,10 @@ def _split_prompt(prompt: str | prompts.PromptParts, system_prompt: str = "") ->
     return static, batch, combined
 
 
-def _extract_token_counts(tokens: dict) -> tuple[int, int]:
-    """Extract ``(tokens_in, tokens_out)`` from a Gemini CLI token counter dict."""
+def _extract_token_counts(tokens: dict) -> tuple[int, int, int]:
+    """Extract ``(tokens_in, tokens_out, cached_in)`` from a Gemini CLI token counter dict."""
     if not isinstance(tokens, dict):
-        return 0, 0
+        return 0, 0, 0
     if tokens.get("input") is not None:
         base_in = int(tokens["input"] or 0)
     elif tokens.get("input_tokens") is not None:
@@ -556,7 +556,8 @@ def _extract_token_counts(tokens: dict) -> tuple[int, int]:
         base_in = int(tokens["prompt"] or 0)
     else:
         base_in = 0
-    tokens_in = base_in + int(tokens.get("cached") or 0)
+    tokens_in = base_in
+    cached_in = int(tokens.get("cached") or 0)
 
     if tokens.get("output") is not None:
         base_out = int(tokens["output"] or 0)
@@ -567,39 +568,42 @@ def _extract_token_counts(tokens: dict) -> tuple[int, int]:
     else:
         base_out = 0
     tokens_out = base_out + int(tokens.get("thoughts") or 0)
-    return tokens_in, tokens_out
+    return tokens_in, tokens_out, cached_in
 
 
-def _extract_usage(ev: dict) -> tuple[int, int]:
-    """Extract ``(tokens_in, tokens_out)`` from Claude Code flat ``usage`` or Gemini CLI nested ``stats.models``."""
+def _extract_usage(ev: dict) -> tuple[int, int, int]:
+    """Extract ``(tokens_in, tokens_out, cached_in)`` from Claude Code flat ``usage`` or Gemini CLI nested ``stats.models``."""
     u = ev.get("usage")
     if isinstance(u, dict) and u:
         tokens_in = (int(u.get("input_tokens") or 0)
-                     + int(u.get("cache_read_input_tokens") or 0)
                      + int(u.get("cache_creation_input_tokens") or 0))
+        cached_in = int(u.get("cache_read_input_tokens") or 0)
         tokens_out = int(u.get("output_tokens") or 0)
-        return tokens_in, tokens_out
+        return tokens_in, tokens_out, cached_in
     stats = ev.get("stats")
     if not isinstance(stats, dict):
-        return 0, 0
+        return 0, 0, 0
     models = stats.get("models")
     if isinstance(models, dict) and models:
         total_in = 0
         total_out = 0
+        total_cached = 0
         for model_data in models.values():
             if not isinstance(model_data, dict):
                 continue
             tok = model_data.get("tokens")
             if isinstance(tok, dict):
-                ti, to = _extract_token_counts(tok)
+                ti, to, tc = _extract_token_counts(tok)
                 total_in += ti
                 total_out += to
+                total_cached += tc
             else:
-                ti, to = _extract_token_counts(model_data)
+                ti, to, tc = _extract_token_counts(model_data)
                 total_in += ti
                 total_out += to
-        if total_in or total_out:
-            return total_in, total_out
+                total_cached += tc
+        if total_in or total_out or total_cached:
+            return total_in, total_out, total_cached
     return _extract_token_counts(stats)
 
 
@@ -766,9 +770,10 @@ def _run_cli_once(engine: str, exe: list[str], model: str, prompt: str | prompts
                         reply.text = ev["result"]
                     elif not reply.text:
                         reply.text = "".join(deltas)
-                    tok_in, tok_out = _extract_usage(ev)
+                    tok_in, tok_out, cached_in = _extract_usage(ev)
                     reply.tokens_in += tok_in
                     reply.tokens_out += tok_out
+                    reply.cached_in += cached_in
                     if ev.get("is_error") or ev.get("status") == "error":
                         status_error = str(ev.get("result") or ev.get("error") or "error")
                 elif ev.get("type") == "message" and ev.get("role") == "assistant":   # Gemini CLI

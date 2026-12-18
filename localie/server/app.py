@@ -1686,7 +1686,7 @@ def runner_info(slug: str, since: int = 0, quota: bool = False):
         default_models = {e: p.settings.get(f"{e}_model", "") for e in runner.ENGINES}
         if not default_models.get("antigravity"):
             default_models["antigravity"] = _default_antigravity_model()
-        info.update(usage=use, budget=use["budget"], estimate=estimate.estimate_project(p),
+        info.update(usage=use, budget=use["budget"],
                     unique_left=left, stuck=s["stuck"],
                     eta_hours=round(left / (rate * lanes), 1) if rate else None,
                     default_models=default_models)

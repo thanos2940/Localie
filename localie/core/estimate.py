@@ -29,7 +29,7 @@ def _parse_api_models(raw: str | list[str] | None) -> list[str]:
 def _historical_rates(project: Project) -> tuple[float, float, float] | None:
     """Return ``(total_in_per_saved, out_per_saved, cache_ratio)`` from historical usage, or None."""
     conn = project.conn
-    for where in ("WHERE engine='api'", ""):
+    for where in ("WHERE engine='api'", "WHERE cached_in > 0"):
         row = conn.execute(
             f"SELECT COALESCE(SUM(tokens_in), 0), COALESCE(SUM(cached_in), 0), "
             f"COALESCE(SUM(tokens_out), 0), COALESCE(SUM(saved), 0) FROM usage {where}"
@@ -86,12 +86,14 @@ def estimate_project(project: Project, models: list[str] | str | None = None) ->
             tokens_out = round(unique_left * out_per_str)
             basis = "history"
         else:
+            cached_in = max(0, requests - 1) * static_tokens
+            uncached_static = static_tokens if requests > 0 else 0
             tokens_in = (
-                requests * (static_tokens + DYNAMIC_BATCH_OVERHEAD_TOKENS)
+                uncached_static
+                + requests * DYNAMIC_BATCH_OVERHEAD_TOKENS
                 + round(chars_left / CHARS_PER_TOKEN_IN)
                 + unique_left * LINE_OVERHEAD_TOKENS
             )
-            cached_in = 0
             tokens_out = round(chars_left / CHARS_PER_TOKEN_OUT) + unique_left * LINE_OVERHEAD_TOKENS
             basis = "heuristic"
 

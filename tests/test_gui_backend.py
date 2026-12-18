@@ -518,7 +518,11 @@ def test_budget_settings_validation_and_runner_estimate(tmp_path: Path, monkeypa
         assert est["models"][0]["known"] is True
         assert est["models"][1]["known"] is False
 
-        # /runner exposes usage.budget, usage.api, and estimate
+        # /runner exposes usage.budget and usage.api without invoking estimate_project
+        def _boom(*_args, **_kwargs):
+            raise AssertionError("runner_info should not invoke estimate_project")
+
+        monkeypatch.setattr("localie.server.app.estimate.estimate_project", _boom)
         status, body = _call("GET", f"/api/p/{slug}/runner", headers=AUTH)
         assert status == 200
         info = json.loads(body)
@@ -528,7 +532,7 @@ def test_budget_settings_validation_and_runner_estimate(tmp_path: Path, monkeypa
             "cost_project": 2.5,
         }
         assert info["usage"]["api"]["project_cost"] == 0.0
-        assert info["estimate"]["unique_left"] == 1
+        assert "estimate" not in info
 
         # Updating settings refreshes active runner budget cache immediately
         r = runner.get(folder)
