@@ -2,6 +2,82 @@ import {
   api, fail, field, fill, fmt, h, head, main, pill, rich, select, state, toast,
 } from './core.js';
 
+const DIFF_TOKEN = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]|\{[^{}\s]+\}|%(?:\d+\$)?[sdif]|[\p{L}\p{N}_'-]+|\s+|./gu;
+
+function tokenizeForDiff(text) {
+  return (text || '').match(DIFF_TOKEN) || [];
+}
+
+function diffTokens(oldText, newText) {
+  const a = tokenizeForDiff(oldText);
+  const b = tokenizeForDiff(newText);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  const midA = a.slice(start, endA);
+  const midB = b.slice(start, endB);
+  const ops = [];
+  if (start > 0) ops.push({ type: 'eq', text: a.slice(0, start).join('') });
+
+  if (!midA.length && !midB.length) {
+    // identical
+  } else if (midA.length * midB.length > 250000) {
+    if (midA.length) ops.push({ type: 'del', text: midA.join('') });
+    if (midB.length) ops.push({ type: 'add', text: midB.join('') });
+  } else {
+    const m = midA.length;
+    const n = midB.length;
+    const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i][j] = midA[i] === midB[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0, j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        ops.push({ type: 'eq', text: midA[i] });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ type: 'del', text: midA[i] });
+        i++;
+      } else {
+        ops.push({ type: 'add', text: midB[j] });
+        j++;
+      }
+    }
+    while (i < m) ops.push({ type: 'del', text: midA[i++] });
+    while (j < n) ops.push({ type: 'add', text: midB[j++] });
+  }
+
+  if (endA < a.length) ops.push({ type: 'eq', text: a.slice(endA).join('') });
+
+  const merged = [];
+  for (const op of ops) {
+    if (!op.text) continue;
+    const last = merged[merged.length - 1];
+    if (last && last.type === op.type) last.text += op.text;
+    else merged.push({ ...op });
+  }
+  return merged;
+}
+
+function renderDiff(oldText, newText) {
+  const frag = document.createDocumentFragment();
+  for (const seg of diffTokens(oldText, newText)) {
+    if (seg.type === 'del') frag.append(h('span', { class: 'diff-del' }, seg.text));
+    else if (seg.type === 'add') frag.append(h('span', { class: 'diff-add' }, seg.text));
+    else frag.append(document.createTextNode(seg.text));
+  }
+  return frag;
+}
+
 export async function strings(params = {}) {
   const i = state.info;
   const f = {
@@ -15,7 +91,7 @@ export async function strings(params = {}) {
     offset: 0,
     limit: 50,
   };
-  let rows = [], total = 0, selected = null;
+  let rows = [], total = 0, selected = null, historyOpen = false, showDiff = false;
   const q = h('input', { placeholder: 'Search text or handle…', value: f.q, style: { flex: 1, minWidth: '200px' } });
   const fieldSel = select([['both', 'Source + translation'], ['source', 'Source'], ['target', 'Translation'], ['ref', 'Reference'], ['uid', 'Handle']], f.field);
   const statusSel = select([
@@ -172,7 +248,24 @@ export async function strings(params = {}) {
           if (confirm('This translation has errors (see the list). Save it anyway?')) return save(approve, true);
           return;
         }
-        toast(`Saved${r.propagated ? ` (+${r.propagated} identical strings)` : ''}.`, 'ok');
+        const savedId = u.id;
+        const msg = `Saved${r.propagated ? ` (+${r.propagated} identical strings)` : ''}.`;
+        const toastOpts = r.history_id
+          ? {
+              action: {
+                label: 'Undo',
+                onClick: async () => {
+                  try {
+                    await api(`/p/${state.slug}/units/${savedId}/history/${r.history_id}/restore`, { method: 'POST' });
+                    toast('Restored previous version.', 'ok');
+                    await load();
+                    await open(savedId);
+                  } catch (e) { fail(e); }
+                },
+              },
+            }
+          : null;
+        toast(msg, 'ok', toastOpts);
         await load();
         move(1);
       } catch (e) { fail(e); }
@@ -192,6 +285,76 @@ export async function strings(params = {}) {
       else if (e.altKey && e.key === 'ArrowDown') { e.preventDefault(); move(1); }
       else if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
     });
+
+    function buildHistory() {
+      if (!u.history.length) return null;
+      const listEl = h('div', { class: 'history-list' });
+      const arrow = h('span', { class: 'history-arrow' }, historyOpen ? '▼' : '▶');
+      const toggleBtn = h('button', {
+        type: 'button',
+        class: 'history-toggle-btn',
+        'aria-expanded': String(historyOpen),
+        onclick: () => {
+          historyOpen = !historyOpen;
+          arrow.textContent = historyOpen ? '▼' : '▶';
+          toggleBtn.setAttribute('aria-expanded', String(historyOpen));
+          listEl.style.display = historyOpen ? '' : 'none';
+        },
+      }, arrow, h('span', {}, `History (${u.history.length})`));
+      const diffInput = h('input', {
+        type: 'checkbox',
+        checked: showDiff,
+        onchange: () => {
+          showDiff = diffInput.checked;
+          if (showDiff && !historyOpen) {
+            historyOpen = true;
+            arrow.textContent = '▼';
+            toggleBtn.setAttribute('aria-expanded', 'true');
+            listEl.style.display = '';
+          }
+          renderHistoryRows();
+        },
+      });
+
+      function renderHistoryRows() {
+        fill(listEl, u.history.map((x) => {
+          const restoreBtn = h('button', {
+            type: 'button',
+            class: 'small history-restore',
+            onclick: async () => {
+              restoreBtn.disabled = true;
+              try {
+                await api(`/p/${state.slug}/units/${u.id}/history/${x.id}/restore`, { method: 'POST' });
+                toast('Restored.', 'ok');
+                await load();
+                await open(u.id);
+              } catch (e) {
+                fail(e);
+                restoreBtn.disabled = false;
+              }
+            },
+          }, 'Restore');
+          return h('div', { class: 'history-row' },
+            h('div', { class: 'history-row-head' },
+              h('span', { class: 'small muted' }, `${x.at} · ${x.origin || 'unknown'}`),
+              restoreBtn),
+            h('div', { class: 'history-text' },
+              showDiff ? renderDiff(x.target || '', u.target || '') : (x.target || '')));
+        }));
+      }
+
+      listEl.style.display = historyOpen ? '' : 'none';
+      renderHistoryRows();
+
+      return h('section', { class: 'history-section' },
+        h('div', { class: 'history-head' },
+          toggleBtn,
+          h('label', { class: 'diff-switch' },
+            h('span', { class: 'small muted' }, 'Show diff'),
+            diffInput,
+            h('span', { class: 'diff-switch-track', 'aria-hidden': 'true' }))),
+        listEl);
+    }
 
     fill(editor,
       h('div', { class: 'row between' },
@@ -257,11 +420,7 @@ export async function strings(params = {}) {
             h('h3', {}, 'Similar translated lines'),
             u.similar.map((s) => h('div', { class: 'small', style: { marginBottom: '6px' } }, h('div', { class: 'muted' }, s.source), h('div', {}, s.target))))
         : null,
-      u.history.length
-        ? h('details', {},
-            h('summary', { class: 'small muted', style: { cursor: 'pointer', marginTop: '10px' } }, `History (${u.history.length})`),
-            u.history.map((x) => h('div', { class: 'small', style: { marginTop: '4px' } }, h('span', { class: 'muted' }, `${x.at} · ${x.origin}: `), x.target)))
-        : null);
+      buildHistory());
     ta.focus();
   }
 

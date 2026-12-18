@@ -188,3 +188,95 @@ def test_release_returns_units(project):
     assert n == info["unit_count"]
     tasks.release(project, info["id"])
     assert project.conn.execute("SELECT count(*) FROM units WHERE status='claimed'").fetchone()[0] == 0
+
+
+def test_batch_submit_glossary_reject_keep_propose(project):
+    glossary.bootstrap(project.conn, min_freq=2)
+    info = tasks.claim(project, kind="glossary", agent="test")
+    work = Path(info["path"]) / tasks.GLOSSARY_WORK
+    nums = {term: int(n) for n, term in re.findall(r"^(\d+)\| (.+)$", work.read_text(encoding="utf-8"), re.M)}
+    assert {"Shadowheart", "Disadvantage", "Gauntlet of Shar"} <= set(nums)
+    answers = {
+        "Shadowheart": "=",
+        "Disadvantage": "Μειονέκτημα | mechanic | neuter | κανόνας D&D | dice rule",
+        "Gauntlet of Shar": "-",
+    }
+    _fill(work, {n: answers.get(t, "-") for t, n in nums.items()})
+    res = tasks.submit(project, info["id"])
+    assert res["ok"] and res["saved"] == len(nums) and res["released"] == 0
+    g = {r["term"]: dict(r) for r in project.conn.execute("SELECT * FROM glossary")}
+    assert g["Shadowheart"]["translation"] == "Shadowheart" and g["Shadowheart"]["keep_original"] == 1
+    assert g["Shadowheart"]["status"] == "proposed"
+    assert g["Disadvantage"]["translation"] == "Μειονέκτημα" and g["Disadvantage"]["sense"] == "dice rule"
+    assert g["Gauntlet of Shar"]["status"] == "rejected"
+
+
+def test_batch_submit_partial_and_duplicate_source_hash(project):
+    # Insert 3 units sharing one source_hash: 2 will be placed in the same batch, 1 stays unclaimed as a twin.
+    project.conn.executemany(
+        "INSERT INTO units(uid, source, source_hash, kind, status) VALUES (?,?,?,?,?)",
+        [
+            ("dup1", "Strike true.", "dup_hash_1", "dialogue", "new"),
+            ("dup2", "Strike true.", "dup_hash_1", "dialogue", "new"),
+            ("dup3", "Strike true.", "dup_hash_1", "dialogue", "new"),
+            ("bad1", "Hit [1] target.", "bad_hash_1", "dialogue", "new"),
+        ],
+    )
+    ids = {r["uid"]: r["id"] for r in project.conn.execute("SELECT id, uid FROM units WHERE uid IN ('dup1','dup2','dup3','bad1')")}
+    task_id = "manual-dup-translate"
+    folder = project.path("work", task_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    project.conn.execute(
+        "INSERT INTO tasks(id, kind, status, agent, unit_count, path, created_at) VALUES (?,?,?,?,?,?,?)",
+        (task_id, "translate", "open", "test", 3, str(folder), "2026-01-01T00:00:00+00:00"),
+    )
+    project.conn.executemany(
+        "UPDATE units SET status='claimed', task_id=? WHERE id=?",
+        [(task_id, ids["dup1"]), (task_id, ids["dup2"]), (task_id, ids["bad1"])],
+    )
+    (folder / tasks.MANIFEST).write_text(json.dumps({
+        "task_id": task_id,
+        "kind": "translate",
+        "items": {"1": ids["dup1"], "2": ids["dup2"], "3": ids["bad1"]},
+        "sources": {"1": "Strike true.", "2": "Strike true.", "3": "Hit [1] target."},
+    }), encoding="utf-8")
+    (folder / tasks.WORK).write_text(
+        "1| Χτύπα σωστά.\n2| Χτύπα δυνατά.\n3| Χτύπα στόχο.\n", encoding="utf-8"
+    )
+
+    res = tasks.submit(project, task_id, partial=True)
+    assert res["ok"] and res["saved"] == 2 and res["released"] == 1
+    rows = {r["uid"]: dict(r) for r in project.conn.execute("SELECT * FROM units WHERE uid IN ('dup1','dup2','dup3','bad1')")}
+    assert rows["dup1"]["target"] == "Χτύπα σωστά." and rows["dup1"]["status"] == "translated"
+    assert rows["dup2"]["target"] == "Χτύπα δυνατά." and rows["dup2"]["status"] == "translated"
+    # In a translate batch, sequential execution propagates the FIRST saved unit to 'new' twins.
+    assert rows["dup3"]["target"] == "Χτύπα σωστά." and rows["dup3"]["origin"] == "propagated"
+    assert rows["bad1"]["status"] == "new" and rows["bad1"]["attempts"] == 1 and rows["bad1"]["flags"]
+
+    # Now review both dup1 and dup2 in one review batch: sequential execution propagates the LAST changed unit.
+    rev_id = "manual-dup-review"
+    rev_folder = project.path("work", rev_id)
+    rev_folder.mkdir(parents=True, exist_ok=True)
+    project.conn.execute(
+        "INSERT INTO tasks(id, kind, status, agent, unit_count, path, created_at) VALUES (?,?,?,?,?,?,?)",
+        (rev_id, "review", "open", "test", 2, str(rev_folder), "2026-01-01T00:00:00+00:00"),
+    )
+    project.conn.executemany(
+        "UPDATE units SET task_id=? WHERE id=?",
+        [(rev_id, ids["dup1"]), (rev_id, ids["dup2"])],
+    )
+    (rev_folder / tasks.MANIFEST).write_text(json.dumps({
+        "task_id": rev_id,
+        "kind": "review",
+        "items": {"1": ids["dup1"], "2": ids["dup2"]},
+        "sources": {"1": "Strike true.", "2": "Strike true."},
+        "before": {"1": "Χτύπα σωστά.", "2": "Χτύπα δυνατά."},
+    }), encoding="utf-8")
+    (rev_folder / tasks.WORK).write_text("1| Πρώτη εκδοχή.\n2| Δεύτερη εκδοχή.\n", encoding="utf-8")
+
+    rev_res = tasks.submit(project, rev_id)
+    assert rev_res["ok"] and rev_res["saved"] == 2
+    rows = {r["uid"]: dict(r) for r in project.conn.execute("SELECT * FROM units WHERE uid IN ('dup1','dup2','dup3')")}
+    assert rows["dup1"]["status"] == "checked" and rows["dup1"]["target"] == "Πρώτη εκδοχή."
+    assert rows["dup2"]["status"] == "checked" and rows["dup2"]["target"] == "Δεύτερη εκδοχή."
+    assert rows["dup3"]["target"] == "Δεύτερη εκδοχή." and rows["dup3"]["origin"] == "propagated"

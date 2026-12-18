@@ -181,7 +181,17 @@ def _write_pak_atomic(out: Path, pak_files: dict[str, bytes], mount: str, versio
 
 
 def _loose_path(game_dir: Path, archive_rel: str, member: str) -> Path:
-    return game_dir / Path(archive_rel).parent / member
+    if "\x00" in archive_rel or "\x00" in member:
+        raise ValueError(f"invalid loose path: {member!r}")
+    root = game_dir.resolve()
+    rel_archive = archive_rel.replace("\\", "/")
+    rel_member = member.replace("\\", "/")
+    if len(rel_member) >= 2 and rel_member[0].isascii() and rel_member[0].isalpha() and rel_member[1] == ":":
+        raise ValueError(f"loose path escapes game folder: {member!r}")
+    target = (root / Path(rel_archive).parent / rel_member).resolve()
+    if target == root or not target.is_relative_to(root):
+        raise ValueError(f"loose path escapes game folder: {member!r}")
+    return target
 
 
 def status(p: Project) -> dict:
@@ -204,8 +214,10 @@ def status(p: Project) -> dict:
             info["writes"] = str(utoc_out.relative_to(game_dir))
             info["installed"] = utoc_out.is_file() and ucas_out.is_file() and pak_out.is_file()
         if install == "loose":
-            info["writes"] = [str(_loose_path(game_dir, rel, r["member"]).relative_to(game_dir)) for r in res]
-            info["installed"] = all(_loose_path(game_dir, rel, r["member"]).is_file() for r in res)
+            resolved_game_dir = game_dir.resolve()
+            loose_paths = [_loose_path(game_dir, rel, r["member"]) for r in res]
+            info["writes"] = [str(p_out.relative_to(resolved_game_dir)) for p_out in loose_paths]
+            info["installed"] = all(p_out.is_file() for p_out in loose_paths)
         info["exported"] = any(k.startswith(rel) for k in last.get("files", {}))
         files.append(info)
     return {"generic": True, "game_dir": str(game_dir), "game_exists": game_dir.is_dir(), "files": files,
@@ -253,16 +265,24 @@ def _write_resource(p: Project, r: dict, base: Path, texts: dict[str, str]) -> t
 
 def _flag_not_stored(p: Project, not_stored: dict[str, str | None]) -> None:
     """Record a ``format`` QA issue on every unit whose translation could not be stored on export."""
+    if not not_stored:
+        return
+    uids = list(not_stored)
     with db.Tx(p.conn):
-        for uid, stored in not_stored.items():
-            row = p.conn.execute("SELECT flags FROM units WHERE uid=?", (uid,)).fetchone()
-            if row is None:
-                continue
-            flags = json.loads(row["flags"]) if row["flags"] else []
-            if any(f.get("code") == "format" for f in flags):
-                continue
-            flags.append(markup.format_issue(stored))
-            p.conn.execute("UPDATE units SET flags=? WHERE uid=?", (json.dumps(flags, ensure_ascii=False), uid))
+        updates: list[tuple[str, int]] = []
+        for i in range(0, len(uids), 500):
+            chunk = uids[i:i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            for row in p.conn.execute(
+                f"SELECT id, uid, flags FROM units WHERE uid IN ({placeholders})", chunk
+            ):
+                flags = json.loads(row["flags"]) if row["flags"] else []
+                if any(f.get("code") == "format" for f in flags):
+                    continue
+                flags.append(markup.format_issue(not_stored[row["uid"]]))
+                updates.append((json.dumps(flags, ensure_ascii=False), row["id"]))
+        if updates:
+            p.conn.executemany("UPDATE units SET flags=? WHERE id=?", updates)
 
 
 def export(p: Project, fallback: str | None = None, reason: str = "manual",
@@ -282,6 +302,8 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
     unity_fonts = _unity_font_patches(font_map, problems)
     fonts_applied = 0
     wrote_patch_pak: set[Path] = set()
+    patch_pak_batches: dict[Path, dict] = {}
+    patch_iostore_batches: dict[Path, dict] = {}
     for (install, rel), res in _targets(p).items():
         progress(f"Writing {rel}…")
         new = {}
@@ -343,19 +365,81 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             elif install == "patch-pak":
                 facts = res[0].get("archive") or {}
                 out = _patch_pak_path(game_dir, rel, code)
-                pak_files = {r["member"]: new[r["id"]] for r in res}
-                extra_fonts, n_fonts = _patch_pak_fonts(font_map, rel, problems)
-                pak_files.update(extra_fonts)
-                fonts_applied += n_fonts
-                _write_pak_atomic(out, pak_files, facts.get("mount", "../../../"),
-                                  min(int(facts.get("pak_version") or 8), 9))
-                wrote_patch_pak.add(out)
-                written[str(out.relative_to(game_dir)).replace("\\", "/")] = _sha1_file(out)
+                out_rel = str(out.relative_to(game_dir)).replace("\\", "/")
+                mount = facts.get("mount", "../../../")
+                pak_version = min(int(facts.get("pak_version") or 8), 9)
+                batch = patch_pak_batches.get(out)
+                if batch is None:
+                    batch = {
+                        "out": out,
+                        "out_rel": out_rel,
+                        "mount": mount,
+                        "mount_src": rel,
+                        "version": pak_version,
+                        "files": {},
+                        "sources": {},
+                        "rels": [],
+                        "conflict": False,
+                    }
+                    patch_pak_batches[out] = batch
+                else:
+                    if batch["mount"] != mount:
+                        problems.append(
+                            f"{out_rel}: conflicting mount points ({batch['mount']!r} from {batch['mount_src']} "
+                            f"vs {mount!r} from {rel})"
+                        )
+                        batch["conflict"] = True
+                    batch["version"] = max(batch["version"], pak_version)
+                batch["rels"].append(rel)
+                for r in res:
+                    member = archives.base.norm(r["member"])
+                    data = new[r["id"]]
+                    if member in batch["files"]:
+                        if batch["files"][member] != data:
+                            problems.append(
+                                f"{out_rel}: conflicting payload for {member} from {batch['sources'][member]} and {rel}"
+                            )
+                            batch["conflict"] = True
+                    else:
+                        batch["files"][member] = data
+                        batch["sources"][member] = rel
             elif install == "patch-iostore":
                 facts = res[0].get("archive") or {}
                 utoc_out, ucas_out, pak_out = _patch_iostore_paths(game_dir, rel, code)
+                utoc_rel = str(utoc_out.relative_to(game_dir)).replace("\\", "/")
                 mount = facts.get("mount", "../../../")
-                chunks: dict[str, tuple[str, bytes]] = {}
+                toc_version = facts.get("toc_version", "PerfectHashWithOverflow")
+                batch = patch_iostore_batches.get(utoc_out)
+                if batch is None:
+                    batch = {
+                        "utoc_out": utoc_out,
+                        "ucas_out": ucas_out,
+                        "pak_out": pak_out,
+                        "utoc_rel": utoc_rel,
+                        "mount": mount,
+                        "mount_src": rel,
+                        "toc_version": toc_version,
+                        "toc_version_src": rel,
+                        "chunks": {},
+                        "sources": {},
+                        "rels": [],
+                        "conflict": False,
+                    }
+                    patch_iostore_batches[utoc_out] = batch
+                else:
+                    if batch["mount"] != mount:
+                        problems.append(
+                            f"{utoc_rel}: conflicting mount points ({batch['mount']!r} from {batch['mount_src']} "
+                            f"vs {mount!r} from {rel})"
+                        )
+                        batch["conflict"] = True
+                    if batch["toc_version"] != toc_version:
+                        problems.append(
+                            f"{utoc_rel}: conflicting toc_version ({batch['toc_version']!r} from "
+                            f"{batch['toc_version_src']} vs {toc_version!r} from {rel})"
+                        )
+                        batch["conflict"] = True
+                batch["rels"].append(rel)
                 missing_cid = [r for r in res if not (r.get("options") or {}).get("chunk_id")]
                 live_cids: dict[str, str] = {}
                 if missing_cid and live.is_file():
@@ -366,34 +450,23 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                     cid = (r.get("options") or {}).get("chunk_id") or live_cids.get(r["id"])
                     if not cid:
                         raise RuntimeError(f"{r['member']}: missing IoStore chunk_id")
-                    chunks[cid] = (r["member"], new[r["id"]])
-                try:
-                    archives.write_patch_iostore(
-                        utoc_out,
-                        chunks,
-                        mount=mount,
-                        toc_version=facts.get("toc_version", "PerfectHashWithOverflow"),
-                    )
-                except PermissionError:
-                    raise GameLocked(f"{utoc_out.name} is in use — is the game running?") from None
-                with archives.open_archive(utoc_out, "ue_iostore", game_dir=game_dir) as check:
-                    for r in res:
-                        if check.read(r["member"]) != new[r["id"]]:
-                            utoc_out.unlink(missing_ok=True)
-                            ucas_out.unlink(missing_ok=True)
-                            raise RuntimeError("the IoStore patch container did not verify")
-                written[str(utoc_out.relative_to(game_dir)).replace("\\", "/")] = _sha1_file(utoc_out)
-                written[str(ucas_out.relative_to(game_dir)).replace("\\", "/")] = _sha1_file(ucas_out)
-                if pak_out not in wrote_patch_pak:
-                    extra_fonts, n_fonts = _patch_pak_fonts(font_map, rel, problems)
-                    fonts_applied += n_fonts
-                    _write_pak_atomic(pak_out, extra_fonts, mount, 8)
-                    wrote_patch_pak.add(pak_out)
-                    written[str(pak_out.relative_to(game_dir)).replace("\\", "/")] = _sha1_file(pak_out)
+                    cid_key = cid.lower()
+                    data = new[r["id"]]
+                    if cid_key in batch["chunks"]:
+                        if batch["chunks"][cid_key][1] != data:
+                            problems.append(
+                                f"{utoc_rel}: conflicting payload for chunk {cid_key} ({r['member']}) "
+                                f"from {batch['sources'][cid_key]} and {rel}"
+                            )
+                            batch["conflict"] = True
+                    else:
+                        batch["chunks"][cid_key] = (r["member"], data)
+                        batch["sources"][cid_key] = rel
             elif install == "loose":
+                resolved_game_dir = game_dir.resolve()
                 for r in res:
                     out = _loose_path(game_dir, rel, r["member"])
-                    key = str(out.relative_to(game_dir)).replace("\\", "/")
+                    key = str(out.relative_to(resolved_game_dir)).replace("\\", "/")
                     if out.is_file() and _sha1_file(out) != written.get(key):
                         problems.append(f"{key}: a file Localie did not write is already there — not overwritten")
                         continue
@@ -403,6 +476,39 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                 problems.append(f"{rel}: unknown install method {install}")
         except GameLocked:
             raise
+    for out, batch in patch_pak_batches.items():
+        if batch["conflict"]:
+            continue
+        pak_files = dict(batch["files"])
+        extra_fonts, n_fonts = _patch_pak_fonts(font_map, batch["rels"][0], problems)
+        pak_files.update(extra_fonts)
+        fonts_applied += n_fonts
+        _write_pak_atomic(out, pak_files, batch["mount"], batch["version"])
+        wrote_patch_pak.add(out)
+        written[batch["out_rel"]] = _sha1_file(out)
+    for utoc_out, batch in patch_iostore_batches.items():
+        if batch["conflict"]:
+            continue
+        ucas_out = batch["ucas_out"]
+        pak_out = batch["pak_out"]
+        try:
+            archives.write_patch_iostore(
+                utoc_out,
+                batch["chunks"],
+                mount=batch["mount"],
+                toc_version=batch["toc_version"],
+                game_dir=game_dir,
+            )
+        except PermissionError:
+            raise GameLocked(f"{utoc_out.name} is in use — is the game running?") from None
+        written[batch["utoc_rel"]] = _sha1_file(utoc_out)
+        written[str(ucas_out.relative_to(game_dir)).replace("\\", "/")] = _sha1_file(ucas_out)
+        if pak_out not in wrote_patch_pak and pak_out not in patch_pak_batches:
+            extra_fonts, n_fonts = _patch_pak_fonts(font_map, batch["rels"][0], problems)
+            fonts_applied += n_fonts
+            _write_pak_atomic(pak_out, extra_fonts, batch["mount"], 8)
+            wrote_patch_pak.add(pak_out)
+            written[str(pak_out.relative_to(game_dir)).replace("\\", "/")] = _sha1_file(pak_out)
     for frel, fpatches in unity_fonts.items():
         flive = game_dir / frel
         if not flive.is_file():
@@ -434,6 +540,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             frel = fentry["path"]
             flive = game_dir / frel
             if not flive.is_file():
+                problems.append(f"font {frel}: not found in the game folder — is the game folder right?")
                 continue
             try:
                 fdata = fontfix.font_bytes(fentry["font_id"])
@@ -512,9 +619,10 @@ def restore(p: Project) -> dict:
                         p_out.unlink()
                         done.append(str(p_out.relative_to(game_dir)))
             elif install == "loose":
+                resolved_game_dir = game_dir.resolve()
                 for r in res:
                     out = _loose_path(game_dir, rel, r["member"])
-                    key = str(out.relative_to(game_dir)).replace("\\", "/")
+                    key = str(out.relative_to(resolved_game_dir)).replace("\\", "/")
                     if out.is_file():
                         if _sha1_file(out) == last.get("files", {}).get(key):
                             out.unlink()

@@ -49,27 +49,62 @@ def test_a_slip_halves_and_clean_batches_grow_back(project):
     r = runner(project)
     r._adapt_batch_size("m1", 300, 300, slipped=True)
     assert r._batch_size("m1") == 150
-    r._adapt_batch_size("m1", 150, 140, slipped=False)     # 93% answered: short
+    r._adapt_batch_size("m1", 150, 110, slipped=False)     # 73% answered (< 80%): severe shortfall halves
     assert r._batch_size("m1") == 75
     r._adapt_batch_size("m1", 75, 75, slipped=True)
     assert r._batch_size("m1") == BATCH_MIN                # never below the floor
     r._adapt_batch_size("m1", BATCH_MIN, BATCH_MIN, slipped=True)
     assert r._batch_size("m1") == BATCH_MIN
-    for _ in range(2):
-        r._adapt_batch_size("m1", BATCH_MIN, BATCH_MIN, slipped=False)
-    assert r._batch_size("m1") == BATCH_MIN                # two clean batches are not enough
     r._adapt_batch_size("m1", BATCH_MIN, BATCH_MIN, slipped=False)
-    assert r._batch_size("m1") == 50                       # the third: a quarter more
+    assert r._batch_size("m1") == BATCH_MIN                # one clean batch is not enough
+    r._adapt_batch_size("m1", BATCH_MIN, BATCH_MIN, slipped=False)
+    assert r._batch_size("m1") == 50                       # two clean batches: a quarter more
     assert r._batch_size("other-model") == 300             # each model has its own size
     texts = " ".join(e["text"] for e in r.log_lines)
     assert "300 → 150" in texts and "40 → 50" in texts
 
 
+def test_minor_shortfalls_use_damped_two_strike_shrink(project):
+    r = runner(project)
+    # Two 94.7% replies (284/300) without a slip keep batch size above 200 instead of dropping to 75
+    r._adapt_batch_size("m1", 300, 284, slipped=False)
+    assert r._batch_size("m1") == 300                      # first minor shortfall: warning strike only
+    assert Runner(project.folder, exe_override={"antigravity": FAKE}).batch_sizes["m1"].get("strikes") == 1
+    r._adapt_batch_size("m1", 300, 284, slipped=False)
+    assert r._batch_size("m1") == 225                      # second consecutive minor shortfall: 0.75x shrink
+    assert r._batch_size("m1") > 200
+    assert "strikes" not in r.batch_sizes["m1"]
+
+    # A clean batch after a single minor shortfall clears the strike without shrinking
+    r._adapt_batch_size("m1", 225, 210, slipped=False)     # 93.3%: strike 1
+    assert r._batch_size("m1") == 225
+    r._adapt_batch_size("m1", 225, 225, slipped=False)     # clean: clears strike, clean=1
+    assert r._batch_size("m1") == 225
+    assert "strikes" not in r.batch_sizes["m1"]
+    r._adapt_batch_size("m1", 225, 225, slipped=False)     # second clean: grows 25% (225 -> 282)
+    assert r._batch_size("m1") == 282
+
+
+def test_severe_shortfall_and_slip_still_halve_immediately(project):
+    r = runner(project)
+    # 79% coverage (< 80%) halves immediately without waiting for a second strike
+    r._adapt_batch_size("m1", 300, 237, slipped=False)
+    assert r._batch_size("m1") == 150
+    # 80% exact is in the minor band, not severe
+    r._adapt_batch_size("m1", 150, 120, slipped=False)
+    assert r._batch_size("m1") == 150
+    # Alignment slip halves immediately even with 100% line count
+    r._adapt_batch_size("m1", 150, 150, slipped=True)
+    assert r._batch_size("m1") == 75
+    r._adapt_batch_size("m1", 75, 50, slipped=False)       # 66.7%: halves to floor
+    assert r._batch_size("m1") == BATCH_MIN
+
+
 def test_growth_stops_at_the_setting_and_small_batches_do_not_count(project):
     r = runner(project)
-    r.batch_sizes["m1"] = {"size": 280, "clean": 2}
+    r.batch_sizes["m1"] = {"size": 280, "clean": 1}        # legacy persisted format without 'strikes'
     r._adapt_batch_size("m1", 20, 20, slipped=False)       # a short last batch says nothing
-    assert r.batch_sizes["m1"] == {"size": 280, "clean": 2}
+    assert r.batch_sizes["m1"] == {"size": 280, "clean": 1}
     r._adapt_batch_size("m1", 280, 280, slipped=False)
     assert r._batch_size("m1") == 300
     r._adapt_batch_size("m1", 10, 9, slipped=False)        # one line missing of ten is not a pattern

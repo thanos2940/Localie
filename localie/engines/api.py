@@ -1,17 +1,25 @@
 """Direct API calls (Gemini, Anthropic, OpenAI-compatible) used as a fallback from CLI agents."""
 from __future__ import annotations
 
+import base64
+import email.utils
 import http.client
 import json
 import math
 import os
+import re
+import socket
+import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from .. import paths
+from ..core.prompts import PromptParts
 
 PREFIX = "api:"
 PROVIDERS = ("gemini", "anthropic", "openai")
@@ -104,6 +112,7 @@ class ApiReply:
 
     text: str = ""
     tokens_in: int = 0
+    cached_tokens: int = 0
     tokens_out: int = 0
     seconds: float = 0.0
     failure: str = ""        # "", "quota", "rate", "auth", "blocked", "error", "stopped"
@@ -128,30 +137,109 @@ def _classify(status: int, body: str) -> str:
     return "error"
 
 
-def _retry_after(headers) -> float | None:
-    if not headers:
+_DURATION_RE = re.compile(r"(?:\d+(?:\.\d+)?\s*(?:ms|h|m|s)\s*)+", re.I)
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|h|m|s)", re.I)
+_DURATION_SCALE = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+_RETRY_KEYS = ("retryDelay", "retry_delay", "retryAfter", "retry_after")
+
+
+def _parse_duration(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
         return None
-    raw = headers.get("Retry-After")
+    if isinstance(value, (int, float)):
+        val = float(value)
+        return val if math.isfinite(val) and val >= 0 else None
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
     if not raw:
         return None
     try:
-        val = float(str(raw).strip())
+        val = float(raw)
+        return val if math.isfinite(val) and val >= 0 else None
     except ValueError:
+        pass
+    if not _DURATION_RE.fullmatch(raw):
         return None
-    return val if math.isfinite(val) and val >= 0 else None
+    total = 0.0
+    for num, unit in _DURATION_PART_RE.findall(raw):
+        total += float(num) * _DURATION_SCALE[unit.lower()]
+    return total if math.isfinite(total) and total >= 0 else None
 
 
-def _build_request(provider: str, model_name: str, prompt: str, key: str) -> urllib.request.Request:
+def _retry_from_body(body: str) -> float | None:
+    if not body:
+        return None
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        data = data[0]
+    if not isinstance(data, dict):
+        return None
+    containers: list[dict] = [data]
+    err = data.get("error")
+    if isinstance(err, dict):
+        containers.append(err)
+        details = err.get("details")
+        if isinstance(details, list):
+            containers.extend(item for item in details if isinstance(item, dict))
+    for obj in containers:
+        for key in _RETRY_KEYS:
+            if key in obj:
+                parsed = _parse_duration(obj.get(key))
+                if parsed is not None:
+                    return parsed
+    return None
+
+
+def _retry_after(headers, body: str = "") -> float | None:
+    raw = None
+    if headers:
+        raw = headers.get("Retry-After")
+        if raw is None and isinstance(headers, dict):
+            for k, v in headers.items():
+                if str(k).lower() == "retry-after":
+                    raw = v
+                    break
+    if raw is not None:
+        text = str(raw).strip()
+        if text:
+            try:
+                val = float(text)
+                if math.isfinite(val) and val >= 0:
+                    return val
+            except ValueError:
+                try:
+                    dt = email.utils.parsedate_to_datetime(text)
+                except (TypeError, ValueError, IndexError, OverflowError):
+                    dt = None
+                if dt is not None:
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+    return _retry_from_body(body)
+
+
+def _build_request(provider: str, model_name: str, prompt: str | PromptParts, key: str) -> urllib.request.Request:
     base = base_url(provider)
     headers = {"Content-Type": "application/json"}
+    if isinstance(prompt, PromptParts):
+        static = prompt.static if prompt.static and prompt.static.strip() else ""
+        dynamic = prompt.dynamic
+    else:
+        static = ""
+        dynamic = prompt
     if provider == "gemini":
         url = f"{base}/v1beta/models/{model_name}:generateContent"
         headers["x-goog-api-key"] = key
-        payload = {
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "safetySettings": [{"category": c, "threshold": "BLOCK_NONE"} for c in _SAFETY_CATEGORIES],
-            "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS},
-        }
+        payload: dict = {}
+        if static:
+            payload["systemInstruction"] = {"parts": [{"text": static}]}
+        payload["contents"] = [{"role": "user", "parts": [{"text": dynamic}]}]
+        payload["safetySettings"] = [{"category": c, "threshold": "BLOCK_NONE"} for c in _SAFETY_CATEGORIES]
+        payload["generationConfig"] = {"maxOutputTokens": MAX_OUTPUT_TOKENS}
     elif provider == "anthropic":
         url = f"{base}/v1/messages"
         headers["x-api-key"] = key
@@ -159,15 +247,21 @@ def _build_request(provider: str, model_name: str, prompt: str, key: str) -> url
         payload = {
             "model": model_name,
             "max_tokens": MAX_OUTPUT_TOKENS,
-            "messages": [{"role": "user", "content": prompt}],
         }
+        if static:
+            payload["system"] = [{"type": "text", "text": static, "cache_control": {"type": "ephemeral"}}]
+        payload["messages"] = [{"role": "user", "content": dynamic}]
     else:
         url = f"{base}/chat/completions"
         if key:
             headers["Authorization"] = f"Bearer {key}"
+        messages: list[dict] = []
+        if static:
+            messages.append({"role": "system", "content": static})
+        messages.append({"role": "user", "content": dynamic})
         payload = {
             "model": model_name,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
             "max_tokens": MAX_OUTPUT_TOKENS,
         }
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -177,35 +271,41 @@ def _build_request(provider: str, model_name: str, prompt: str, key: str) -> url
 def _parse_gemini(data: dict) -> ApiReply:
     usage = data.get("usageMetadata") or {}
     tokens_in = int(usage.get("promptTokenCount") or 0)
+    cached_tokens = int(usage.get("cachedContentTokenCount") or 0)
     tokens_out = int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)
     block_reason = (data.get("promptFeedback") or {}).get("blockReason")
     if block_reason:
-        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message=str(block_reason))
+        return ApiReply(tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+                        failure="blocked", message=str(block_reason))
     candidates = data.get("candidates") or []
     if not candidates:
-        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message="no candidates")
+        return ApiReply(tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+                        failure="blocked", message="no candidates")
     cand = candidates[0]
     parts = (cand.get("content") or {}).get("parts") or []
     text = "".join(p.get("text") or "" for p in parts if isinstance(p, dict))
     finish = str(cand.get("finishReason") or "")
     if finish in _GEMINI_BLOCK_REASONS and not text:
-        return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message=finish)
-    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out)
+        return ApiReply(tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+                        failure="blocked", message=finish)
+    return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out)
 
 
 def _parse_anthropic(data: dict) -> ApiReply:
     blocks = data.get("content") or []
     text = "".join(b.get("text") or "" for b in blocks if isinstance(b, dict) and b.get("type") == "text")
     usage = data.get("usage") or {}
+    cached_tokens = int(usage.get("cache_read_input_tokens") or 0)
     tokens_in = (
         int(usage.get("input_tokens") or 0)
-        + int(usage.get("cache_read_input_tokens") or 0)
+        + cached_tokens
         + int(usage.get("cache_creation_input_tokens") or 0)
     )
     tokens_out = int(usage.get("output_tokens") or 0)
     if str(data.get("stop_reason") or "") == "refusal":
-        return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message="refusal")
-    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out)
+        return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+                        failure="blocked", message="refusal")
+    return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out)
 
 
 def _parse_openai(data: dict) -> ApiReply:
@@ -214,12 +314,15 @@ def _parse_openai(data: dict) -> ApiReply:
     text = "" if content is None else str(content)
     usage = data.get("usage") or {}
     tokens_in = int(usage.get("prompt_tokens") or 0)
+    prompt_details = usage.get("prompt_tokens_details")
+    cached_tokens = int(prompt_details.get("cached_tokens") or 0) if isinstance(prompt_details, dict) else 0
     tokens_out = int(usage.get("completion_tokens") or 0)
     if str(choice.get("finish_reason") or "") == "content_filter":
         return ApiReply(
-            text=text, tokens_in=tokens_in, tokens_out=tokens_out, failure="blocked", message="content_filter"
+            text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out,
+            failure="blocked", message="content_filter"
         )
-    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out)
+    return ApiReply(text=text, tokens_in=tokens_in, cached_tokens=cached_tokens, tokens_out=tokens_out)
 
 
 def _parse_response(provider: str, data: object) -> ApiReply:
@@ -232,7 +335,73 @@ def _parse_response(provider: str, data: object) -> ApiReply:
     return _parse_openai(data)
 
 
-def call(model: str, prompt: str, stop: threading.Event | None = None, timeout: float = 600.0) -> ApiReply:
+def _open_connection(url: str, timeout: float) -> tuple[http.client.HTTPConnection, str, dict[str, str]]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"unsupported API URL: {url!r}")
+    host = parsed.hostname
+    port = parsed.port
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+
+    extra_headers: dict[str, str] = {}
+    proxies = urllib.request.getproxies()
+    proxy_raw = proxies.get(scheme) if not urllib.request.proxy_bypass(host) else None
+    if proxy_raw:
+        proxy_url = urllib.parse.urlsplit(proxy_raw if "://" in proxy_raw else f"{scheme}://{proxy_raw}")
+        proxy_host = proxy_url.hostname
+        if not proxy_host:
+            raise ValueError(f"invalid proxy URL: {proxy_raw!r}")
+        proxy_port = proxy_url.port or (443 if proxy_url.scheme.lower() == "https" else 80)
+        proxy_headers: dict[str, str] = {}
+        if proxy_url.username is not None:
+            user = urllib.parse.unquote(proxy_url.username)
+            pwd = urllib.parse.unquote(proxy_url.password or "")
+            token = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+            proxy_headers["Proxy-Authorization"] = f"Basic {token}"
+        if scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                proxy_host, proxy_port, timeout=timeout, context=ssl.create_default_context()
+            )
+            conn.set_tunnel(host, port or 443, headers=proxy_headers or None)
+            return conn, target, extra_headers
+        conn = http.client.HTTPConnection(proxy_host, proxy_port, timeout=timeout)
+        extra_headers.update(proxy_headers)
+        return conn, url, extra_headers
+
+    if scheme == "https":
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    return conn, target, extra_headers
+
+
+def _abort_connection(conn: http.client.HTTPConnection) -> None:
+    sock = conn.sock
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            # On Windows, sock.close() only decrements _io_refs while HTTPResponse's
+            # makefile() holds a reference, leaving Winsock recv() blocked.
+            super(socket.socket, sock).close()
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+def call(model: str, prompt: str | PromptParts, stop: threading.Event | None = None, timeout: float = 600.0) -> ApiReply:
     """Call an API model once and return an ``ApiReply``; never raises."""
     try:
         provider, model_name = parse(model)
@@ -251,37 +420,75 @@ def call(model: str, prompt: str, stop: threading.Event | None = None, timeout: 
     key = key_for(provider)
     req = _build_request(provider, model_name, prompt, key)
     started = time.monotonic()
+    conn: http.client.HTTPConnection | None = None
+    done = threading.Event()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        conn, target, extra_headers = _open_connection(req.full_url, timeout)
+        if stop is not None:
+            active_conn = conn
+
+            def _watch() -> None:
+                while not done.is_set():
+                    if stop.wait(0.05):
+                        while not done.is_set():
+                            _abort_connection(active_conn)
+                            done.wait(0.05)
+                        return
+
+            threading.Thread(target=_watch, name="api-stop-watcher", daemon=True).start()
+
+        headers = dict(req.header_items())
+        headers.update(extra_headers)
+        conn.request(req.get_method(), target, body=req.data, headers=headers)
+        resp = conn.getresponse()
+        if resp.status < 200 or resp.status >= 300:
+            try:
+                body = resp.read(65536).decode("utf-8", errors="replace")
+            except OSError:
+                body = ""
+            if stop is not None and stop.is_set():
+                return ApiReply(seconds=time.monotonic() - started, failure="stopped")
+            safe_body = _scrub(body, key)
+            return ApiReply(
+                seconds=time.monotonic() - started,
+                failure=_classify(resp.status, body),
+                message=f"HTTP {resp.status}: {safe_body[:300]}",
+                wait=_retry_after(resp.headers, body),
+            )
+        raw = resp.read().decode("utf-8", errors="replace")
+        if stop is not None and stop.is_set() and not raw:
+            return ApiReply(seconds=time.monotonic() - started, failure="stopped")
         reply = _parse_response(provider, json.loads(raw))
-    except urllib.error.HTTPError as exc:
-        try:
-            body = exc.read(16384).decode("utf-8", errors="replace")[:4000]
-        except OSError:
-            body = ""
-        safe_body = _scrub(body, key)
-        return ApiReply(
-            seconds=time.monotonic() - started,
-            failure=_classify(exc.code, body),
-            message=f"HTTP {exc.code}: {safe_body[:300]}",
-            wait=_retry_after(exc.headers),
-        )
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        OSError,
-        http.client.HTTPException,
-        json.JSONDecodeError,
-        KeyError,
-        IndexError,
-        TypeError,
-    ) as exc:
+    except Exception as exc:
+        if stop is not None and stop.is_set():
+            return ApiReply(seconds=time.monotonic() - started, failure="stopped")
+        if not isinstance(
+            exc,
+            (
+                urllib.error.URLError,
+                TimeoutError,
+                OSError,
+                http.client.HTTPException,
+                json.JSONDecodeError,
+                KeyError,
+                IndexError,
+                TypeError,
+                ValueError,
+            ),
+        ):
+            raise
         return ApiReply(
             seconds=time.monotonic() - started,
             failure="error",
             message=_scrub(str(exc), key)[:300],
         )
+    finally:
+        done.set()
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     reply.seconds = time.monotonic() - started
     if reply.message:

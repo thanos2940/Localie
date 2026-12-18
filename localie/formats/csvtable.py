@@ -108,7 +108,7 @@ class CsvFormat(Format):
         ext = name.lower().rsplit(".", 1)[-1] if "." in name else ""
         if ext not in ("csv", "tsv", "txt", "tab"):
             return 0.0
-        text = decode(head).text
+        text = decode(head, lenient=True).text
         lines = [l for l in text.splitlines()[:20] if l.strip()]
         if len(lines) < 2:
             return 0.1

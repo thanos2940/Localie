@@ -28,6 +28,16 @@ _UNITY_MAIN_RE = re.compile(
 _UNITY_BUNDLE_RE = re.compile(r"\.(bundle|unity3d|assetbundle|ab)$", re.I)
 
 
+def _diag(diagnostics: list[dict] | None, code: str, message: str, **extra) -> None:
+    if diagnostics is None:
+        return
+    entry = {"code": code, "message": message}
+    for k, v in extra.items():
+        if v is not None:
+            entry[k] = v
+    diagnostics.append(entry)
+
+
 def fonts_dir() -> Path:
     return paths.ROOT / "tools" / "fonts"
 
@@ -54,8 +64,11 @@ def library(script: str | None = None) -> list[dict]:
             if script:
                 cov = item.get(f"{script}_coverage")
                 if cov is None:
-                    cov = fontscan.coverage(fpath.read_bytes(), script)
-                if cov is not None and cov < COVERAGE_OK:
+                    try:
+                        cov = fontscan.coverage(fpath.read_bytes(), script)
+                    except OSError:
+                        cov = None
+                if cov is None or cov < COVERAGE_OK:
                     continue
             out.append({
                 "id": item.get("id") or fpath.stem.lower(),
@@ -71,7 +84,10 @@ def library(script: str | None = None) -> list[dict]:
             continue
         if fpath.name.lower() in seen_files:
             continue
-        data = fpath.read_bytes()
+        try:
+            data = fpath.read_bytes()
+        except OSError:
+            continue
         if script:
             cov = fontscan.coverage(data, script)
             if cov is None or cov < COVERAGE_OK:
@@ -95,7 +111,11 @@ def font_bytes(font_id: str) -> bytes:
     raise KeyError(f"unknown font id: {font_id}")
 
 
-def scan_project_fonts(p: Project, progress: Callable[[str], None] = lambda m: None) -> list[dict]:
+def scan_project_fonts(
+    p: Project,
+    progress: Callable[[str], None] = lambda m: None,
+    diagnostics: list[dict] | None = None,
+) -> list[dict]:
     """Find fonts in the project's game folder that lack glyphs for the target language."""
     game_dir = Path(p.settings.get("game_dir") or getattr(p.adapter, "manifest", {}).get("game_dir") or "")
     if not game_dir.is_dir():
@@ -132,10 +152,14 @@ def scan_project_fonts(p: Project, progress: Callable[[str], None] = lambda m: N
                         continue
                     try:
                         data = ar.read(m.name)
-                    except Exception:
+                    except Exception as exc:
+                        _diag(diagnostics, "archive_read_error", f"Could not read font {m.name} from {rel}: {exc}", path=rel, member=m.name)
                         continue
                     cov = fontscan.coverage(data, script)
-                    if cov is None or cov >= COVERAGE_OK:
+                    if cov is None:
+                        _diag(diagnostics, "unreadable_font", f"Could not parse font cmap for {m.name} in {rel}", path=rel, member=m.name)
+                        continue
+                    if cov >= COVERAGE_OK:
                         continue
                     key = f"{rel}::{m.name}"
                     if key in seen:
@@ -153,17 +177,20 @@ def scan_project_fonts(p: Project, progress: Callable[[str], None] = lambda m: N
                         "size": len(data),
                         "engine_fallback": is_fallback,
                     })
-        except Exception:
+        except Exception as exc:
+            _diag(diagnostics, "archive_read_error", f"Could not read archive {rel}: {exc}", path=rel)
             continue
 
     # 2. Loose font files in the game folder (skip backups and SKIP_DIRS)
     stack = [(str(game_dir), "")]
+    loose_truncated = False
     while stack and len(found) < 80:
         folder, rel_dir = stack.pop()
         try:
             with os.scandir(folder) as it:
                 entries = sorted(it, key=lambda e: e.name.lower())
-        except OSError:
+        except OSError as exc:
+            _diag(diagnostics, "read_error", f"Could not scan directory {rel_dir or '.'}: {exc}", path=rel_dir or ".")
             continue
         subdirs = []
         for e in entries:
@@ -181,6 +208,9 @@ def scan_project_fonts(p: Project, progress: Callable[[str], None] = lambda m: N
                     rel = rel_dir + e.name
                     if rel in seen or ENGINE_TEXT.search(rel):
                         continue
+                    if len(found) >= 80:
+                        loose_truncated = True
+                        break
                     st = e.stat(follow_symlinks=False)
                     if st.st_size >= 40 * 1024 * 1024:
                         continue
@@ -188,7 +218,10 @@ def scan_project_fonts(p: Project, progress: Callable[[str], None] = lambda m: N
                     bak = Path(e.path).with_name(e.name + ".localie-original")
                     data = bak.read_bytes() if bak.is_file() else Path(e.path).read_bytes()
                     cov = fontscan.coverage(data, script)
-                    if cov is None or cov >= COVERAGE_OK:
+                    if cov is None:
+                        _diag(diagnostics, "unreadable_font", f"Could not parse font cmap for {rel}", path=rel)
+                        continue
+                    if cov >= COVERAGE_OK:
                         continue
                     seen.add(rel)
                     found.append({
@@ -202,13 +235,22 @@ def scan_project_fonts(p: Project, progress: Callable[[str], None] = lambda m: N
                         "size": len(data),
                         "engine_fallback": False,
                     })
-            except OSError:
+            except OSError as exc:
+                _diag(diagnostics, "read_error", f"Could not read font {rel_dir + e.name}: {exc}", path=rel_dir + e.name)
                 continue
         stack.extend(reversed(subdirs))
+    if loose_truncated or (stack and len(found) >= 80):
+        _diag(
+            diagnostics,
+            "truncated",
+            "Loose font scan truncated at 80 fonts; additional fonts were not scanned",
+            scope="loose",
+            limit=80,
+        )
 
     # 3. Unity assets (Fonts lacking target-script glyphs, full dynamic TMP atlases, static TMP global fallback)
     if _should_scan_unity(p, game_dir, man):
-        _scan_unity_fonts(game_dir, man, script, found, seen, progress)
+        _scan_unity_fonts(game_dir, man, script, found, seen, progress, diagnostics=diagnostics)
 
     found.sort(key=lambda x: (bool(x.get("engine_fallback")), x["coverage"], x["name"].lower()))
     return found
@@ -225,7 +267,7 @@ def _should_scan_unity(p: Project, game_dir: Path, man: dict) -> bool:
         return False
 
 
-def _unity_font_candidates(game_dir: Path, man: dict) -> list[str]:
+def _unity_font_candidates(game_dir: Path, man: dict, diagnostics: list[dict] | None = None) -> list[str]:
     """Candidate Unity asset files / bundles, prioritizing main resources and sharedassets."""
     rels: list[str] = []
     seen: set[str] = set()
@@ -271,16 +313,26 @@ def _unity_font_candidates(game_dir: Path, man: dict) -> list[str]:
     found_bundle.sort(key=lambda t: t[0])
     rels.extend(rel for _, _, rel in found_main)
     rels.extend(rel for _, rel in found_bundle)
+    if len(rels) > 100:
+        _diag(
+            diagnostics,
+            "truncated",
+            f"Unity font scan truncated at 100 asset files ({len(rels)} found)",
+            scope="unity",
+            limit=100,
+            total=len(rels),
+        )
     return rels[:100]
 
 
 def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict], seen: set[str],
-                      progress: Callable[[str], None]) -> None:
+                      progress: Callable[[str], None], diagnostics: list[dict] | None = None) -> None:
     from ..archives import unity
     if not unity.have_unitypy():
+        _diag(diagnostics, "missing_unitypy", "UnityPy is not installed; Unity asset fonts were not scanned")
         return
     sample = fontscan.SAMPLES[script]
-    candidates = _unity_font_candidates(game_dir, man)
+    candidates = _unity_font_candidates(game_dir, man, diagnostics=diagnostics)
     if not candidates:
         return
 
@@ -299,12 +351,14 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
             progress(f"Checking Unity fonts ({i + 1}/{len(candidates)})…")
         try:
             ar = unity.UnityAssets(source)
-        except Exception:
+        except Exception as exc:
+            _diag(diagnostics, "archive_read_error", f"Could not open Unity asset {rel}: {exc}", path=rel)
             continue
         ar.collect_on_close = False
         try:
             inv = ar.font_inventory()
-        except Exception:
+        except Exception as exc:
+            _diag(diagnostics, "archive_read_error", f"Could not read fonts from Unity asset {rel}: {exc}", path=rel)
             inv = {"fonts": [], "tmp_fonts": [], "tmp_settings": None}
         finally:
             ar.close()
@@ -313,6 +367,13 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
         for f in inv["fonts"]:
             cov = fontscan.coverage(f["data"], script)
             if cov is None:
+                _diag(
+                    diagnostics,
+                    "unreadable_font",
+                    f"Could not parse Unity font {f.get('name') or f['path_id']} in {rel}",
+                    path=rel,
+                    path_id=f["path_id"],
+                )
                 continue
             cov_map[f["path_id"]] = cov
             if cov < COVERAGE_OK:
@@ -442,7 +503,8 @@ def saved_replacements(p: Project) -> dict[str, dict]:
 
 def save_replacements(p: Project, mapping: dict[str, dict]) -> dict[str, dict]:
     """Save font replacements (font_key -> {font_id, reason, path, member, container, install, name, ...})."""
-    valid_ids = {f["id"] for f in library()}
+    script = fontscan.script_for(p.config.get("target_code") or "el")
+    valid_ids = {f["id"] for f in library(script)}
     clean: dict[str, dict] = {}
     for key, val in (mapping or {}).items():
         if not isinstance(val, dict):
