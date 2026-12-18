@@ -81,7 +81,9 @@ _EMPTY_STYLE = re.compile(r"<(i|b|hl|I|B)>(\s*)</\1>")
 
 def _drop_empty_style(text: str) -> str:
     """'<i> </i>' carries nothing; translators may drop it."""
-    return _EMPTY_STYLE.sub(r"\2", text or "")
+    if not text or "<" not in text:
+        return text or ""
+    return _EMPTY_STYLE.sub(r"\2", text)
 
 
 def _style_pairs(toks: list[str], adapter) -> int:
@@ -125,8 +127,12 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
     if not t:
         return [issue(ERROR, "empty", "translation is empty")]
     protected = adapter.PROTECTED
-    src_plain = strip_markup(source, protected)
-    tgt_plain = strip_markup(target, protected)
+    src_raw = source or ""
+    tgt_raw = target or ""
+    src_all = tokens(_drop_empty_style(src_raw), protected)
+    tgt_all = tokens(_drop_empty_style(tgt_raw), protected)
+    src_plain = src_raw if not src_all and "<" not in src_raw else strip_markup(src_raw, protected)
+    tgt_plain = tgt_raw if not tgt_all and "<" not in tgt_raw else strip_markup(tgt_raw, protected)
 
     if ctx is not None:
         style = ctx.style
@@ -137,29 +143,28 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
         vocab_use = vocab
         known_set = None
 
-    src_all = tokens(_drop_empty_style(source), protected)
-    tgt_all = tokens(_drop_empty_style(target), protected)
-    # tooltips, placeholders, variables and line breaks must match exactly
-    src_toks = Counter(x for x in src_all if x not in style)
-    tgt_toks = Counter(x for x in tgt_all if x not in style)
-    if src_toks != tgt_toks:
-        missing = list((src_toks - tgt_toks).elements())
-        extra = list((tgt_toks - src_toks).elements())
-        parts = []
-        if missing:
-            parts.append("missing " + ", ".join(missing[:6]))
-        if extra:
-            parts.append("unexpected " + ", ".join(extra[:6]))
-        out.append(issue(ERROR, "markup", "tags/placeholders differ from the source: " + "; ".join(parts)))
-    elif _balanced(src_all, adapter.OPENERS, adapter.CLOSERS) and not _balanced(tgt_all, adapter.OPENERS, adapter.CLOSERS):
-        out.append(issue(ERROR, "markup", "tags are in the wrong order (opened/closed incorrectly)"))
-    # emphasis (<i>, <b>) may move or merge in another language; dropping all of it is an error
-    src_style = Counter(x for x in src_all if x in style)
-    tgt_style = Counter(x for x in tgt_all if x in style)
-    if _style_pairs(src_all, adapter) and not tgt_style:
-        out.append(issue(ERROR, "markup", "the original uses emphasis (" + ", ".join(sorted(set(src_style))) + "); keep it"))
-    elif src_style != tgt_style and src_style:
-        out.append(issue(WARNING, "emphasis", "emphasis (<i>/<b>) differs from the original — check it reads right"))
+    if src_all != tgt_all:
+        # tooltips, placeholders, variables and line breaks must match exactly
+        src_toks = Counter(x for x in src_all if x not in style)
+        tgt_toks = Counter(x for x in tgt_all if x not in style)
+        if src_toks != tgt_toks:
+            missing = list((src_toks - tgt_toks).elements())
+            extra = list((tgt_toks - src_toks).elements())
+            parts = []
+            if missing:
+                parts.append("missing " + ", ".join(missing[:6]))
+            if extra:
+                parts.append("unexpected " + ", ".join(extra[:6]))
+            out.append(issue(ERROR, "markup", "tags/placeholders differ from the source: " + "; ".join(parts)))
+        elif _balanced(src_all, adapter.OPENERS, adapter.CLOSERS) and not _balanced(tgt_all, adapter.OPENERS, adapter.CLOSERS):
+            out.append(issue(ERROR, "markup", "tags are in the wrong order (opened/closed incorrectly)"))
+        # emphasis (<i>, <b>) may move or merge in another language; dropping all of it is an error
+        src_style = Counter(x for x in src_all if x in style)
+        tgt_style = Counter(x for x in tgt_all if x in style)
+        if _style_pairs(src_all, adapter) and not tgt_style:
+            out.append(issue(ERROR, "markup", "the original uses emphasis (" + ", ".join(sorted(set(src_style))) + "); keep it"))
+        elif src_style != tgt_style and src_style:
+            out.append(issue(WARNING, "emphasis", "emphasis (<i>/<b>) differs from the original — check it reads right"))
 
     if "<LSTag" in target:
         for inner in _LSTAG_INNER.findall(target):
@@ -187,25 +192,26 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
             else:
                 allowed = {w.lower() for a in (allow_latin or ()) for w in langs.LATIN_WORD.findall(a)}
             leftovers = {w for w in langs.LATIN_WORD.findall(tgt_plain) if not w.isupper() and w.lower() not in allowed}
-            src_words = {w.lower() for w in langs.LATIN_WORD.findall(src_plain)}
-            # words the original sets in italics are foreign on purpose (incantations, other languages)
-            if "<i" in source or "<I" in source:
-                italic = {w.lower() for seg in _ITALIC.findall(source)
-                          for w in langs.LATIN_WORD.findall(seg)}
-            else:
-                italic = ()
-            copied = sorted(w for w in leftovers if w.lower() in src_words and w.lower() not in italic)
-            # ordinary English words left in are untranslated; names, brands, keys and rare foreign words
-            # (passwords, invented languages) are usually kept on purpose
-            hard = [w for w in copied if w[:1].islower() and langs.is_english_word(w, vocab_use)]
-            soft = [w for w in copied if w not in hard]
-            other = sorted(w for w in leftovers if w.lower() not in src_words)
-            if hard:
-                out.append(issue(ERROR, "untranslated", "source words left untranslated: " + ", ".join(hard[:6])))
-            if soft:
-                out.append(issue(WARNING, "latin", "kept in Latin letters (check this is intended): " + ", ".join(soft[:6])))
-            if other:
-                out.append(issue(WARNING, "latin", "Latin-script words in the translation: " + ", ".join(other[:6])))
+            if leftovers:
+                src_words = {w.lower() for w in langs.LATIN_WORD.findall(src_plain)}
+                # words the original sets in italics are foreign on purpose (incantations, other languages)
+                if "<i" in source or "<I" in source:
+                    italic = {w.lower() for seg in _ITALIC.findall(source)
+                              for w in langs.LATIN_WORD.findall(seg)}
+                else:
+                    italic = ()
+                copied = sorted(w for w in leftovers if w.lower() in src_words and w.lower() not in italic)
+                # ordinary English words left in are untranslated; names, brands, keys and rare foreign words
+                # (passwords, invented languages) are usually kept on purpose
+                hard = [w for w in copied if w[:1].islower() and langs.is_english_word(w, vocab_use)]
+                soft = [w for w in copied if w not in hard]
+                other = sorted(w for w in leftovers if w.lower() not in src_words)
+                if hard:
+                    out.append(issue(ERROR, "untranslated", "source words left untranslated: " + ", ".join(hard[:6])))
+                if soft:
+                    out.append(issue(WARNING, "latin", "kept in Latin letters (check this is intended): " + ", ".join(soft[:6])))
+                if other:
+                    out.append(issue(WARNING, "latin", "Latin-script words in the translation: " + ", ".join(other[:6])))
     elif src_has_letters and lang.script is None and not kept_as_is and lang.code != "en":
         tgt_words = langs.words(tgt_plain)
         if len(tgt_words) > 2:

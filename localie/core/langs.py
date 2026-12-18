@@ -14,20 +14,52 @@ _ASCII_WORD = re.compile(r"[A-Za-z']+")
 GREEK_SUFFIXES = get("el").suffixes
 
 
+def _build_fold_table() -> dict[int, str]:
+    table: dict[int, str] = {}
+    for cp in range(0x0400):
+        ch = chr(cp)
+        nfd = unicodedata.normalize("NFD", ch.lower())
+        folded = "".join(c for c in nfd if unicodedata.category(c) != "Mn").replace("ς", "σ")
+        if folded != ch:
+            table[cp] = folded
+    return table
+
+
+_FOLD_TABLE = _build_fold_table()
+_NON_FAST_FOLD = re.compile(r"[^\x00-\u03ff\u2002-\u206f]")
+
+
 def fold(text: str) -> str:
     """Lowercase and strip accents (ά -> α), final sigma -> σ."""
+    if text.isascii():
+        return text.lower()
+    if not _NON_FAST_FOLD.search(text):
+        return text.translate(_FOLD_TABLE)
     nfd = unicodedata.normalize("NFD", text.lower())
     return "".join(c for c in nfd if unicodedata.category(c) != "Mn").replace("ς", "σ")
 
 
-def stem(word: str, lang: Language) -> str:
-    w = fold(word)
+def _stem_folded(w: str, suffixes: tuple[str, ...]) -> str:
     if len(w) <= 3:
         return w
-    for suf in lang.suffixes:
+    for suf in suffixes:
         if w.endswith(suf) and len(w) - len(suf) >= 3:
             return w[: -len(suf)]
     return w
+
+
+def stem(word: str, lang: Language) -> str:
+    return _stem_folded(fold(word), lang.suffixes)
+
+
+@lru_cache(maxsize=64)
+def _folded_stopwords(stopwords: frozenset[str]) -> frozenset[str]:
+    return frozenset(fold(w) for w in stopwords)
+
+
+def folded_stopwords(lang: Language) -> frozenset[str]:
+    """Cached accent-folded stopwords for ``lang``."""
+    return _folded_stopwords(lang.stopwords)
 
 
 def words(text: str) -> list[str]:

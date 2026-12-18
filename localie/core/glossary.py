@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from functools import lru_cache
 from typing import Callable, Iterable
 
 from . import db, langs, risk
@@ -32,13 +33,20 @@ Sir Madam Mister Lord Lady Master Mistress""".split()) - {"Lord", "Lady", "Maste
 _CONNECTORS = {"of", "the", "de", "du", "la", "le", "von", "van"}
 
 
+_PLAIN_RE = re.compile(r"<[^>]+>|\[\d+\]|\[[A-Za-z0-9]+_[\w-]+\]|\[[0-9a-fA-F-]{36}\]")
+
+
 def _plain(text: str) -> str:
     """Text without tags, number slots and game variables ([1], [CAMP_Jergal_…], [<id>])."""
-    return re.sub(r"<[^>]+>|\[\d+\]|\[[A-Za-z0-9]+_[\w-]+\]|\[[0-9a-fA-F-]{36}\]", " ", text)
+    if "<" not in text and "[" not in text:
+        return text
+    return _PLAIN_RE.sub(" ", text)
 
 
 def _singulars(word: str) -> list[str]:
     w = word.lower()
+    if not w.endswith("s"):
+        return []
     out = []
     for poss in ("'s", "’s"):
         if w.endswith(poss):
@@ -51,6 +59,24 @@ def _singulars(word: str) -> list[str]:
     elif w.endswith("s") and not w.endswith("ss") and len(w) > 3:
         out.append(w[:-1])
     return out
+
+
+def _singulars_norm(w: str) -> tuple[str, ...]:
+    """Singular/non-possessive forms for an already-lowercased, apostrophe-normalized token."""
+    if not w.endswith("s"):
+        return ()
+    out: list[str] = []
+    if w.endswith("'s"):
+        w = w[:-2]
+        out.append(w)
+    if w.endswith("ies") and len(w) > 4:
+        out.append(w[:-3] + "y")
+    elif w.endswith("es") and len(w) > 4:
+        out.append(w[:-2])
+        out.append(w[:-1])
+    elif w.endswith("s") and not w.endswith("ss") and len(w) > 3:
+        out.append(w[:-1])
+    return tuple(out)
 
 
 def _key(words: Iterable[str]) -> str:
@@ -88,18 +114,34 @@ class Matcher:
         self.max_n = 1
         self.ordinary = ordinary or set()
         self.ambiguous: dict[int, bool] = {}
+        self._compiled: dict[str, list[tuple[dict, tuple[str, ...] | None, bool]]] = defaultdict(list)
+        prefix_lens: dict[str, set[int]] = defaultdict(set)
         for r in rows:
             toks = _TOKEN.findall(r["term"])
             if not toks:
                 continue
-            self.index[_key(toks)].append(r)
-            self.ambiguous[r["id"]] = is_ambiguous(r, self.ordinary)
-            self.max_n = max(self.max_n, min(len(toks), 8))
+            norm = [w.lower().replace("’", "'") for w in toks]
+            key = " ".join(norm)
+            amb = is_ambiguous(r, self.ordinary)
+            case_firsts = tuple(a[:1] for a in toks) if r.get("case_sensitive") else None
+            self.index[key].append(r)
+            self._compiled[key].append((r, case_firsts, amb))
+            self.ambiguous[r["id"]] = amb
+            n = len(norm)
+            if n <= 8:
+                prefix_lens[norm[0]].add(n)
+                if n > self.max_n:
+                    self.max_n = n
+            else:
+                self.max_n = 8
+        self._prefix_lens: dict[str, tuple[int, ...]] = {
+            tok: tuple(sorted(lens, reverse=True)) for tok, lens in prefix_lens.items()
+        }
 
     def _as_term(self, word: str, start: int, plain: str, tagged: set[str]) -> bool:
         """Is this one-word hit used as a term rather than as an everyday word?"""
         w = word.lower().replace("’", "'")
-        if w not in self.ordinary and not any(s in self.ordinary for s in _singulars(w)):
+        if w not in self.ordinary and not any(s in self.ordinary for s in _singulars_norm(w)):
             return True
         if w in tagged:
             return True
@@ -109,29 +151,109 @@ class Matcher:
     def find(self, text: str) -> list[dict]:
         """The terms used in ``text``. Each hit also says whether the term is ``ambiguous`` and whether
         it stood inside a game tag (``in_tag``), where it is the game term for sure."""
+        if not self._compiled:
+            return []
         plain = _plain(text)
-        spans = [(m.group(0), m.start()) for m in _TOKEN.finditer(plain)]
-        toks = [t for t, _ in spans]
+        ordinary = self.ordinary
+        if ordinary:
+            toks: list[str] = []
+            starts: list[int] = []
+            for m in _TOKEN.finditer(plain):
+                toks.append(m.group(0))
+                starts.append(m.start())
+        else:
+            toks = _TOKEN.findall(plain)
+            starts = []
+        num_toks = len(toks)
+        if not num_toks:
+            return []
+        norm_toks = [t.lower().replace("’", "'") for t in toks]
         tagged = ({w.lower() for seg in _LSTAG.findall(text) for w in _TOKEN.findall(seg[1])}
                   if "<LSTag" in text else set())
+        prefix_lens = self._prefix_lens
+        compiled = self._compiled
         found: dict[int, dict] = {}
         i = 0
-        while i < len(toks):
+        while i < num_toks:
+            w0 = norm_toks[i]
+            w0_lens = prefix_lens.get(w0)
+            sings0 = _singulars_norm(w0) if w0.endswith("s") else ()
+            if not sings0:
+                if w0_lens is None:
+                    i += 1
+                    continue
+                cand_lens = w0_lens
+                sing_lens = ()
+            else:
+                sing_lens = tuple((s, prefix_lens.get(s)) for s in sings0)
+                if w0_lens is None and not any(sl for _, sl in sing_lens):
+                    i += 1
+                    continue
+                # Fast path when only one prefix contributes lengths
+                active = ([w0_lens] if w0_lens is not None else []) + [sl for _, sl in sing_lens if sl is not None]
+                if len(active) == 1:
+                    cand_lens = active[0]
+                else:
+                    merged: set[int] = set()
+                    for al in active:
+                        merged.update(al)
+                    cand_lens = tuple(sorted(merged, reverse=True))
+
+            rem = num_toks - i
             matched = 0
-            for n in range(min(self.max_n, len(toks) - i), 0, -1):
-                span = toks[i:i + n]
-                keys = [_key(span)] + [_key(span[:-1] + [s]) for s in _singulars(span[-1])]
-                if n > 1:  # "Gauntlets of Shar": the head noun comes first
-                    keys += [_key([s] + span[1:]) for s in _singulars(span[0])]
+            as_term_ok: bool | None = None
+            for n in cand_lens:
+                if n > rem:
+                    continue
+                if n == 1:
+                    keys: list[str] = []
+                    if w0_lens is not None and 1 in w0_lens:
+                        keys.append(w0)
+                    for s, sl in sing_lens:
+                        if sl is not None and 1 in sl:
+                            keys.append(s)
+                else:
+                    keys = []
+                    if w0_lens is not None and n in w0_lens:
+                        if n == 2:
+                            keys.append(w0 + " " + norm_toks[i + 1])
+                            t_end = norm_toks[i + 1]
+                            if t_end.endswith("s"):
+                                for s in _singulars_norm(t_end):
+                                    keys.append(w0 + " " + s)
+                        else:
+                            head = " ".join(norm_toks[i:i + n - 1])
+                            t_end = norm_toks[i + n - 1]
+                            keys.append(head + " " + t_end)
+                            if t_end.endswith("s"):
+                                for s in _singulars_norm(t_end):
+                                    keys.append(head + " " + s)
+                    if sing_lens:
+                        rest: str | None = None
+                        for s, sl in sing_lens:
+                            if sl is not None and n in sl:
+                                if rest is None:
+                                    rest = " " + " ".join(norm_toks[i + 1:i + n])
+                                keys.append(s + rest)
                 for k in keys:
-                    for row in self.index.get(k, ()):
-                        if row.get("case_sensitive") and not _case_ok(row["term"], span):
+                    entries = compiled.get(k)
+                    if not entries:
+                        continue
+                    for row, case_firsts, amb in entries:
+                        if case_firsts is not None and not all(a == toks[i + idx][:1] for idx, a in enumerate(case_firsts)):
                             continue
-                        if n == 1 and self.ordinary and not self._as_term(span[0], spans[i][1], plain, tagged):
-                            continue
-                        prev = found.get(row["id"])
-                        in_tag = all(w.lower() in tagged for w in span) or bool(prev and prev["in_tag"])
-                        found[row["id"]] = dict(row, in_tag=in_tag, ambiguous=self.ambiguous.get(row["id"], False))
+                        if n == 1 and ordinary:
+                            if as_term_ok is None:
+                                as_term_ok = self._as_term(toks[i], starts[i], plain, tagged)
+                            if not as_term_ok:
+                                continue
+                        rid = row["id"]
+                        prev = found.get(rid)
+                        if tagged:
+                            in_tag = all(toks[j].lower() in tagged for j in range(i, i + n)) or bool(prev and prev["in_tag"])
+                        else:
+                            in_tag = bool(prev and prev["in_tag"])
+                        found[rid] = dict(row, in_tag=in_tag, ambiguous=amb)
                         matched = n
                 if matched:
                     break
@@ -154,37 +276,62 @@ def matcher(conn: sqlite3.Connection, ordinary: set[str] | None = None) -> Match
     return Matcher(usable_rows(conn), ordinary)
 
 
+@lru_cache(maxsize=8192)
+def _term_probes(
+    tr: str,
+    suffixes: tuple[str, ...],
+    stopwords: frozenset[str],
+) -> tuple[tuple[tuple[str, str, str], ...], int]:
+    """Precompute (stem, probe, folded_word) tuples and match threshold for a glossary translation."""
+    stop = langs._folded_stopwords(stopwords)
+    probes: list[tuple[str, str, str]] = []
+    for w in langs.words(tr):
+        fw = langs.fold(w)
+        if len(fw) >= 3 and fw not in stop:
+            s = langs._stem_folded(fw, suffixes)
+            probes.append((s, s[:max(3, len(s) - 1)], fw))
+    n = len(probes)
+    need = n if n <= 3 else round(n * 0.75)
+    return tuple(probes), need
+
+
 def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[dict]:
     """Warnings for glossary terms whose agreed translation does not appear in ``target``.
 
     Greek nouns decline, so words are compared by stem (accent-folded). An ambiguous term (an everyday
     word, or one with a written-down sense) is only checked where a game tag marks it as the term:
     elsewhere the translator decides from the sentence whether the word is meant that way."""
-    out = []
-    tgt_words = langs.words(target or "")
-    tgt_stems = {langs.stem(w, lang) for w in tgt_words}
-    tgt_fold = langs.fold(target or "")
-    stop = {langs.fold(w) for w in lang.stopwords}
+    if not matches:
+        return []
+    out: list[dict] = []
+    tgt = target or ""
+    tgt_lower: str | None = None
+    tgt_stems: set[str] | None = None
+    tgt_fold: str | None = None
+    suffixes = lang.suffixes
+    stopwords = lang.stopwords
     for m in matches:
         if m.get("ambiguous") and not m.get("in_tag"):
             continue
         if m.get("keep_original"):
-            if m["term"].lower() not in (target or "").lower():
+            if tgt_lower is None:
+                tgt_lower = tgt.lower()
+            if m["term"].lower() not in tgt_lower:
                 out.append(issue(WARNING, "glossary", f"glossary: keep \"{m['term']}\" as is"))
             continue
         tr = (m.get("translation") or "").strip()
         if not tr:
             continue
-        sig = [w for w in langs.words(tr) if len(langs.fold(w)) >= 3 and langs.fold(w) not in stop]
-        if not sig:
+        probes, need = _term_probes(tr, suffixes, stopwords)
+        if not probes:
             continue
+        if tgt_stems is None:
+            tgt_stems = {langs.stem(w, lang) for w in langs.words(tgt)}
+            tgt_fold = langs.fold(tgt)
         hits = 0
-        for w in sig:
-            s = langs.stem(w, lang)
-            probe = s[:max(3, len(s) - 1)]
-            if any(ts.startswith(probe) or (len(ts) >= 4 and s.startswith(ts)) for ts in tgt_stems) or langs.fold(w) in tgt_fold:
+        for s, probe, fw in probes:
+            if fw in tgt_fold or any(ts.startswith(probe) or (len(ts) >= 4 and s.startswith(ts)) for ts in tgt_stems):
                 hits += 1
-        need = len(sig) if len(sig) <= 3 else round(len(sig) * 0.75)
         if hits < need:
             out.append(issue(WARNING, "glossary", f"glossary: \"{m['term']}\" should be \"{tr}\" (declined as needed)"))
     return out
