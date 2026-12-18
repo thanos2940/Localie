@@ -817,12 +817,34 @@ def glossary_list(slug: str, status: str = "", q: str = "", type: str = "", offs
         rows = p.conn.execute(f"SELECT * FROM glossary WHERE {w} ORDER BY {order} LIMIT ? OFFSET ?",
                               (*params, min(limit, 500), offset)).fetchall()
         counts = {r[0]: r[1] for r in p.conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
+        stale_counts = glossary.get_stale_counts(p.conn)
         out = []
         for r in rows:
             d = dict(r)
             d["examples"] = json.loads(d["examples"] or "[]")
+            d["stale_count"] = stale_counts.get(str(d["id"]), 0)
             out.append(d)
-        return {"total": total, "rows": out, "counts": counts, "types": glossary.TYPES, "genders": glossary.GENDERS}
+        return {
+            "total": total, "rows": out, "counts": counts, "types": glossary.TYPES, "genders": glossary.GENDERS,
+            "propagation_job": jobs.active_job(f"glossary_propagate:{slug}"),
+        }
+
+
+_PROPAGATE_FIELDS = ("term", "translation", "status", "keep_original", "case_sensitive", "sense")
+
+
+def _schedule_glossary_propagation(slug: str, terms) -> str | None:
+    clean = [str(t or "").strip() for t in terms if str(t or "").strip()]
+    if not clean:
+        return None
+
+    def work(batch: list[str], progress):
+        if not (PROJECTS_DIR / slug / "project.json").is_file():
+            return {"terms": 0, "checked": 0, "updated": 0, "flagged": 0, "cleared": 0, "stale": {}}
+        with opened(slug) as p:
+            return glossary.propagate(p.conn, p.lang, ordinary=p.vocab(), terms=batch, progress=progress)
+
+    return jobs.coalesce(f"glossary_propagate:{slug}", "glossary-propagate", clean, work)
 
 
 @app.post("/api/p/{slug}/glossary")
@@ -831,14 +853,20 @@ def glossary_add(slug: str, body: dict = Body(...)):
     if not term:
         raise ValueError("term is empty")
     ctype = body.get("type") or ""
+    translation = body.get("translation") or ""
+    status = body.get("status") or "approved"
+    keep_original = int(bool(body.get("keep_original")))
     with opened(slug) as p:
         p.conn.execute(
             "INSERT INTO glossary(term, translation, type, gender, note, sense, status, case_sensitive, keep_original, origin, "
             "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (term, body.get("translation") or "", ctype, body.get("gender") or "", body.get("note") or "", body.get("sense") or "",
-             body.get("status") or "approved", int(body.get("case_sensitive", ctype in glossary.CASE_SENSITIVE_TYPES)),
-             int(bool(body.get("keep_original"))), "human", db.now()))
-        return {"ok": True}
+            (term, translation, ctype, body.get("gender") or "", body.get("note") or "", body.get("sense") or "",
+             status, int(body.get("case_sensitive", ctype in glossary.CASE_SENSITIVE_TYPES)),
+             keep_original, "human", db.now()))
+    job_id = None
+    if status in glossary.USABLE and (translation.strip() or keep_original):
+        job_id = _schedule_glossary_propagation(slug, [term])
+    return {"ok": True, **({"propagation_job": job_id} if job_id else {})}
 
 
 @app.put("/api/p/{slug}/glossary/{gid}")
@@ -850,29 +878,55 @@ def glossary_edit(slug: str, gid: int, body: dict = Body(...)):
     for k in ("case_sensitive", "keep_original"):
         if k in sets:
             sets[k] = int(bool(sets[k]))
+    affected: list[str] = []
     with opened(slug) as p:
+        before = _glossary_row(p, gid)
         p.conn.execute(f"UPDATE glossary SET {', '.join(k + '=?' for k in sets)}, origin='human', updated_at=? WHERE id=?",
                        (*sets.values(), db.now(), gid))
-        return dict(p.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone())
+        after = dict(p.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone())
+        if any(before.get(k) != after.get(k) for k in _PROPAGATE_FIELDS if k in sets):
+            affected = [before["term"], after["term"]]
+    job_id = _schedule_glossary_propagation(slug, affected) if affected else None
+    if job_id:
+        after["propagation_job"] = job_id
+    return after
 
 
 @app.post("/api/p/{slug}/glossary/bulk")
 def glossary_bulk(slug: str, body: dict = Body(...)):
     ids = [int(i) for i in body.get("ids", [])]
     action = body.get("action")
+    affected: list[str] = []
+    count = 0
     with opened(slug) as p:
         if action == "delete":
-            p.conn.executemany("DELETE FROM glossary WHERE id=?", [(i,) for i in ids])
+            if ids:
+                placeholders = ",".join("?" * len(ids))
+                affected = [r[0] for r in p.conn.execute(
+                    f"SELECT term FROM glossary WHERE id IN ({placeholders})", ids)]
+                with db.Tx(p.conn):
+                    p.conn.executemany("DELETE FROM glossary WHERE id=?", [(i,) for i in ids])
+                    glossary.clear_stale_counts(p.conn, ids)
+            count = len(ids)
         elif action in ("approved", "rejected", "candidate", "proposed"):
-            p.conn.executemany("UPDATE glossary SET status=?, updated_at=? WHERE id=?",
-                               [(action, db.now(), i) for i in ids])
+            if ids:
+                placeholders = ",".join("?" * len(ids))
+                affected = [r[0] for r in p.conn.execute(
+                    f"SELECT term FROM glossary WHERE id IN ({placeholders}) AND status != ?", (*ids, action))]
+                stamp = db.now()
+                with db.Tx(p.conn):
+                    p.conn.executemany("UPDATE glossary SET status=?, updated_at=? WHERE id=?",
+                                       [(action, stamp, i) for i in ids])
+            count = len(ids)
         elif action == "approve_all_proposed":
-            n = p.conn.execute("UPDATE glossary SET status='approved', updated_at=? WHERE status='proposed'",
-                               (db.now(),)).rowcount
-            return {"ok": True, "count": n}
+            affected = [r[0] for r in p.conn.execute("SELECT term FROM glossary WHERE status='proposed'")]
+            with db.Tx(p.conn):
+                count = p.conn.execute("UPDATE glossary SET status='approved', updated_at=? WHERE status='proposed'",
+                                       (db.now(),)).rowcount
         else:
             raise ValueError(f"unknown action {action}")
-        return {"ok": True, "count": len(ids)}
+    job_id = _schedule_glossary_propagation(slug, affected) if affected else None
+    return {"ok": True, "count": count, **({"propagation_job": job_id} if job_id else {})}
 
 
 @app.post("/api/p/{slug}/glossary/bootstrap")
@@ -892,9 +946,11 @@ def glossary_requeue(slug: str, gid: int):
     """Lines whose translation does not use the term's rendering go back to the translation queue."""
     with opened(slug) as p:
         row = _glossary_row(p, gid)
-        ids = [r["id"] for r, used in _term_usage(p, row) if used is False]
+        ids = [r["id"] for r, used in glossary.term_usage(p.conn, row, p.lang, p.vocab()) if used is False]
         with db.Tx(p.conn):
-            return {"count": qa.requeue(p.conn, ids)}
+            count = qa.requeue(p.conn, ids)
+            glossary.set_stale_count(p.conn, gid, max(0, len(ids) - count))
+            return {"count": count}
 
 
 def _glossary_row(p: Project, gid: int) -> dict:
@@ -904,36 +960,6 @@ def _glossary_row(p: Project, gid: int) -> dict:
     return dict(g)
 
 
-def _term_usage(p: Project, row: dict):
-    """Every string whose original has this term, with how its translation treats it: True (uses the
-    rendering), False (does not), 'context' (an everyday word there: the translator decides), None (not
-    translated yet). The search index narrows the strings by all the term's words; the glossary matcher decides."""
-    pieces = [x for w in glossary._TOKEN.findall(row["term"]) for x in re.findall(r"\w+", w) if len(x) >= 2]
-    if not pieces:
-        return
-    # the matcher also accepts plurals ("ladies" for "Lady"), so search by each word's beginning
-    stems = [re.sub(r"(ies|es|s|y)$", "", x.lower()) if len(x) > 3 else x for x in pieces]
-    query = "source : (" + " AND ".join(f'"{x}" *' for x in stems if len(x) >= 2) + ")"
-    m = glossary.Matcher([row], p.vocab())
-    try:
-        candidates = p.conn.execute(
-            "SELECT u.id, u.uid, u.source, u.target, u.status FROM units_fts f JOIN units u ON u.id=f.rowid "
-            "WHERE units_fts MATCH ? AND u.status != 'obsolete' ORDER BY u.id", (query,)).fetchall()
-    except sqlite3.OperationalError:
-        return
-    for r in candidates:
-        hits = m.find(r["source"])
-        if not hits:
-            continue
-        used = None
-        if r["target"]:
-            if hits[0]["ambiguous"] and not hits[0]["in_tag"]:
-                used = "context"
-            else:
-                used = not glossary.check_terms(r["target"], hits, p.lang)
-        yield r, used
-
-
 @app.get("/api/p/{slug}/glossary/{gid}/usage")
 def glossary_usage(slug: str, gid: int, limit: int = 200):
     """All uses are counted; the rows shown are the first ``limit``, those that miss the rendering first."""
@@ -941,11 +967,15 @@ def glossary_usage(slug: str, gid: int, limit: int = 200):
         row = _glossary_row(p, gid)
         counts = {"used": 0, "missing": 0, "context": 0, "untranslated": 0}
         missing, others = [], []
-        for r, used in _term_usage(p, row):
+        for r, used in glossary.term_usage(p.conn, row, p.lang, p.vocab()):
             counts["missing" if used is False else "context" if used == "context" else "used" if used else "untranslated"] += 1
             bucket = missing if used is False else others
             if len(bucket) < limit:
                 bucket.append({**dict(r), "uses_term": used})
+        if row["status"] in glossary.USABLE and ((row.get("translation") or "").strip() or row.get("keep_original")):
+            glossary.set_stale_count(p.conn, gid, counts["missing"])
+        else:
+            glossary.set_stale_count(p.conn, gid, 0)
         return {"term": row, "rows": (missing + others)[:limit], "total": sum(counts.values()), "counts": counts}
 
 
