@@ -6,6 +6,7 @@ import io
 import json
 import re
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 from xml.sax.saxutils import escape as xml_escape
 from xml.sax.saxutils import quoteattr as xml_quoteattr
 
@@ -19,8 +20,10 @@ STRING_EXPORT_FORMATS = ("csv", "xliff", "po")
 STRING_EXPORT_SCOPES = ("active", "untranslated", "translated", "flagged")
 CONFLICT_MODES = ("fill_empty", "overwrite_unapproved", "overwrite_all")
 GLOSSARY_FORMATS = ("csv", "tsv", "tbx")
+GLOSSARY_STATUSES = ("candidate", "proposed", "approved", "rejected")
 GLOSSARY_IMPORT_STATUSES = ("proposed", "approved")
 
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _UID_HEADERS = {"uid", "id", "key", "string_id", "stringid", "handle", "contentuid"}
 _SOURCE_HEADERS = {"source", "original", "english", "en", "msgid"}
@@ -51,6 +54,57 @@ def _local_tag(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
+def _csv_safe(value: str | None) -> str:
+    text = value or ""
+    if text and text[0] in _FORMULA_PREFIXES:
+        return "'" + text
+    return text
+
+
+def _reject_dtd(*_args, **_kwargs) -> None:
+    raise ValueError("XML DTD and entity declarations are not allowed")
+
+
+def _safe_xml_fromstring(text: str) -> ET.Element:
+    """Parse XML with stdlib Expat while rejecting all DTD and entity declarations."""
+    tb = ET.TreeBuilder()
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.buffer_text = True
+    parser.StartDoctypeDeclHandler = _reject_dtd
+    parser.EntityDeclHandler = _reject_dtd
+    parser.UnparsedEntityDeclHandler = _reject_dtd
+    parser.ExternalEntityRefHandler = _reject_dtd
+
+    def _start(tag: str, attrib: dict[str, str]) -> None:
+        if "}" in tag:
+            uri, local = tag.rsplit("}", 1)
+            tag = "{" + uri + "}" + local
+        if attrib:
+            normalized: dict[str, str] = {}
+            for k, v in attrib.items():
+                if "}" in k:
+                    uri, local = k.rsplit("}", 1)
+                    k = "{" + uri + "}" + local
+                normalized[k] = v
+            attrib = normalized
+        tb.start(tag, attrib)
+
+    def _end(tag: str) -> None:
+        if "}" in tag:
+            uri, local = tag.rsplit("}", 1)
+            tag = "{" + uri + "}" + local
+        tb.end(tag)
+
+    parser.StartElementHandler = _start
+    parser.EndElementHandler = _end
+    parser.CharacterDataHandler = tb.data
+    try:
+        parser.Parse(text, True)
+    except expat.ExpatError as exc:
+        raise ET.ParseError(str(exc)) from None
+    return tb.close()
+
+
 # ---------------------------------------------------------------------------
 # String Export (CSV, XLIFF 1.2, PO)
 # ---------------------------------------------------------------------------
@@ -78,11 +132,11 @@ def _export_strings_csv(rows: list[dict]) -> bytes:
     writer.writerow(["uid", "source", "target", "status", "note"])
     for r in rows:
         writer.writerow([
-            r["uid"],
-            r["source"] or "",
-            r["target"] or "",
-            r["status"] or "",
-            r["note"] or "",
+            _csv_safe(r["uid"]),
+            _csv_safe(r["source"]),
+            _csv_safe(r["target"]),
+            _csv_safe(r["status"]),
+            _csv_safe(r["note"]),
         ])
     return buf.getvalue().encode("utf-8")
 
@@ -132,15 +186,16 @@ def _export_strings_xliff(project: Project, rows: list[dict]) -> bytes:
 
 
 def _export_strings_po(project: Project, rows: list[dict]) -> bytes:
-    tgt_lang = project.config.get("target_code") or "el"
+    proj_name = re.sub(r"[\r\n]+", "", project.name or "")
+    tgt_lang = re.sub(r"[\r\n]+", "", project.config.get("target_code") or "el")
     header = (
-        f"Project-Id-Version: {project.name}\\n"
-        f"Language: {tgt_lang}\\n"
-        "MIME-Version: 1.0\\n"
-        "Content-Type: text/plain; charset=UTF-8\\n"
-        "Content-Transfer-Encoding: 8bit\\n"
+        f"Project-Id-Version: {proj_name}\n"
+        f"Language: {tgt_lang}\n"
+        "MIME-Version: 1.0\n"
+        "Content-Type: text/plain; charset=UTF-8\n"
+        "Content-Transfer-Encoding: 8bit\n"
     )
-    chunks = [f'msgid ""\nmsgstr "{header}"\n']
+    chunks = [f'msgid ""\nmsgstr {po_fmt._q(header)}\n']
     for r in rows:
         uid = r["uid"]
         source = r["source"] or ""
@@ -246,6 +301,11 @@ def _parse_csv_import(data: bytes, filename: str, target_code: str, target_lang:
 
 
 def _parse_xliff_import(data: bytes) -> list[dict]:
+    doc = decode(data)
+    try:
+        _safe_xml_fromstring(doc.text)
+    except ET.ParseError as exc:
+        raise ValueError(f"malformed XLIFF XML: {exc}") from None
     xml_format = formats.get("xml_table")
     try:
         doc, root = xml_format._parse(data)
@@ -254,11 +314,6 @@ def _parse_xliff_import(data: bytes) -> list[dict]:
     top = root.children[0] if root.children else None
     if top is None or top.local != "xliff":
         raise ValueError("not a valid XLIFF document (missing <xliff> root element)")
-    # Also verify strict XML well-formedness via ElementTree
-    try:
-        ET.fromstring(doc.text)
-    except ET.ParseError as exc:
-        raise ValueError(f"malformed XLIFF XML: {exc}") from None
 
     items = xml_format._items(doc.text, root, {"layout": "xliff"})
     records = []
@@ -556,13 +611,13 @@ def _export_glossary_delimited(rows: list[dict], delim: str) -> bytes:
     writer.writerow(["term", "translation", "type", "gender", "status", "sense", "note", "keep_original", "case_sensitive"])
     for r in rows:
         writer.writerow([
-            r["term"] or "",
-            r["translation"] or "",
-            r["type"] or "",
-            r["gender"] or "",
-            r["status"] or "",
-            r["sense"] or "",
-            r["note"] or "",
+            _csv_safe(r["term"]),
+            _csv_safe(r["translation"]),
+            _csv_safe(r["type"]),
+            _csv_safe(r["gender"]),
+            _csv_safe(r["status"]),
+            _csv_safe(r["sense"]),
+            _csv_safe(r["note"]),
             "1" if r["keep_original"] else "0",
             "1" if r["case_sensitive"] else "0",
         ])
@@ -619,8 +674,13 @@ def export_glossary(project: Project, fmt: str = "csv", status: str = "") -> tup
     norm_fmt = (fmt or "csv").strip().lower()
     if norm_fmt not in GLOSSARY_FORMATS:
         raise ValueError(f"unsupported glossary format: {fmt!r} (expected csv, tsv, or tbx)")
-    rows = _query_glossary_for_export(project, (status or "").strip().lower())
-    suffix = f"-{status}" if status else ""
+    norm_status = (status or "").strip().lower()
+    if norm_status and norm_status not in GLOSSARY_STATUSES:
+        raise ValueError(
+            f"unsupported glossary status: {status!r} (expected one of {', '.join(GLOSSARY_STATUSES)})"
+        )
+    rows = _query_glossary_for_export(project, norm_status)
+    suffix = f"-{norm_status}" if norm_status else ""
     if norm_fmt == "csv":
         return _export_glossary_delimited(rows, ","), f"{project.slug}-glossary{suffix}.csv", "text/csv; charset=utf-8", len(rows)
     if norm_fmt == "tsv":
@@ -646,9 +706,14 @@ def _detect_glossary_format(filename: str, data: bytes, fmt_hint: str | None = N
     if low.endswith(".csv"):
         return "csv"
     head = decode(data[:2048]).text.lstrip()
+    if not head:
+        head = decode(data).text.lstrip()[:2048]
     if head.startswith("<") and ("<martif" in head or "<tbx" in head or "<termEntry" in head or "<conceptEntry" in head):
         return "tbx"
-    return "tsv" if "\t" in head.splitlines()[0] else "csv"
+    lines = head.splitlines()
+    if not lines:
+        return "csv"
+    return "tsv" if "\t" in lines[0] else "csv"
 
 
 def _parse_bool(val: str) -> bool:
@@ -715,7 +780,7 @@ def _xml_lang_of(el: ET.Element) -> str:
 def _parse_glossary_tbx(data: bytes, source_code: str, target_code: str) -> list[dict]:
     doc = decode(data)
     try:
-        root = ET.fromstring(doc.text)
+        root = _safe_xml_fromstring(doc.text)
     except ET.ParseError as exc:
         raise ValueError(f"malformed TBX XML: {exc}") from None
     top = _local_tag(root.tag).lower()
