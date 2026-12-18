@@ -66,11 +66,22 @@ function interchangeCard(slug, getFallback, onApplied) {
       h('td', { class: 'small mono' }, r.uid),
       h('td', { class: 'small' }, h('div', { class: 'cell-text' }, r.source || '—')),
       h('td', { class: 'small' },
-        r.old_target ? h('div', { class: 'muted cell-text' }, r.old_target) : null,
-        r.new_target ? h('div', { class: 'cell-text' }, r.new_target) : null),
+        r.old_target ? h('div', { class: `muted cell-text${r.action === 'skipped' ? '' : ' preview-old'}` }, r.old_target) : null,
+        r.new_target ? h('div', { class: 'cell-text preview-new' }, r.new_target) : null),
       h('td', {},
         h('span', { class: `pill ${r.action === 'update' ? 'approved' : r.action === 'invalid' ? 'error' : r.action === 'unknown' ? 'proposed' : ''}` }, r.action),
-        r.reason ? h('div', { class: 'small muted', style: { marginTop: '2px' } }, r.reason) : null)));
+        r.reason ? h('div', { class: `small ${r.action === 'invalid' ? 'preview-err' : 'muted'}`, style: { marginTop: '2px' } }, r.reason) : null)));
+
+    const notices = [];
+    if (res.preview_truncated) {
+      notices.push(`Showing first ${fmt(previewRows.length)} of ${fmt(res.preview_total ?? previewRows.length)} previewable rows.`);
+    }
+    if (res.errors_truncated) {
+      notices.push(`Showing first ${fmt((res.errors || []).length)} of ${fmt(res.invalid)} validation errors.`);
+    }
+    if (res.invalid) {
+      notices.push(`${fmt(res.invalid)} row(s) failed placeholder or markup validation and will be skipped.`);
+    }
 
     const table = previewRows.length
       ? h('table', { class: 'fixed' },
@@ -81,7 +92,12 @@ function interchangeCard(slug, getFallback, onApplied) {
           h('tbody', {}, previewRows))
       : h('div', { class: 'empty' }, 'No changes to preview.');
 
-    let close;
+    let close = () => {};
+    const cancelBtn = h('button', {
+      type: 'button',
+      onclick: () => close(),
+    }, 'Cancel');
+
     const applyBtn = h('button', {
       type: 'button',
       class: 'primary',
@@ -106,9 +122,14 @@ function interchangeCard(slug, getFallback, onApplied) {
 
     close = modal(`Import preview — ${file.name}`, h('div', { class: 'stack' },
       stats,
-      res.invalid ? h('div', { class: 'issue warning' }, `${fmt(res.invalid)} row(s) failed placeholder or markup validation and will be skipped.`) : null,
+      notices.length ? h('div', { class: 'issue warning preview-banner' }, notices.join(' ')) : null,
       h('div', { style: { overflowX: 'auto' } }, table)),
-    [applyBtn]);
+    [], {
+      footer: [
+        h('span', { class: 'small muted' }, 'Dry-run preview. No changes have been saved yet.'),
+        h('div', { class: 'row' }, cancelBtn, applyBtn),
+      ],
+    });
   }
 
   fileInput.addEventListener('change', async () => {
@@ -134,32 +155,58 @@ function interchangeCard(slug, getFallback, onApplied) {
 
   // Right column: Standalone builds
   const buildsBody = h('tbody', {}, h('tr', {}, h('td', { colspan: '3', class: 'small muted' }, 'Loading builds…')));
+  const buildsFooter = h('div', { class: 'builds-footer small muted' });
   const buildStatus = h('span', { class: 'progress-msgs' });
+  let buildsList = [];
+  let showAllBuilds = false;
+
+  function renderBuilds() {
+    if (!buildsList.length) {
+      fill(buildsBody, h('tr', {}, h('td', { colspan: '3', class: 'small muted' }, 'No standalone builds yet.')));
+      fill(buildsFooter);
+      return;
+    }
+    const visible = showAllBuilds ? buildsList : buildsList.slice(0, 5);
+    fill(buildsBody, visible.map((b) => h('tr', {},
+      h('td', { class: 'small mono' }, b.file_name || b.name),
+      h('td', { class: 'small muted' }, formatBuildDate(b.at)),
+      h('td', { class: 'num' }, h('button', {
+        type: 'button',
+        class: 'small',
+        onclick: async (e) => {
+          const btn = e.target;
+          btn.disabled = true;
+          try {
+            const name = await apiDownload(`/p/${slug}/builds/${encodeURIComponent(b.name)}/download`, b.file_name || b.name);
+            toast(`Downloaded ${name}.`, 'ok');
+          } catch (err) { fail(err); } finally { btn.disabled = false; }
+        },
+      }, 'Download')))));
+    if (buildsList.length > 5) {
+      fill(buildsFooter,
+        showAllBuilds
+          ? `Showing all ${fmt(buildsList.length)} builds — `
+          : `Showing 5 of ${fmt(buildsList.length)} builds — `,
+        h('button', {
+          type: 'button',
+          class: 'link-btn',
+          onclick: () => {
+            showAllBuilds = !showAllBuilds;
+            renderBuilds();
+          },
+        }, showAllBuilds ? 'Show fewer' : `Show all ${fmt(buildsList.length)} builds`));
+    } else {
+      fill(buildsFooter);
+    }
+  }
 
   async function loadBuilds() {
     try {
-      const list = await api(`/p/${slug}/builds`);
-      if (!list.length) {
-        fill(buildsBody, h('tr', {}, h('td', { colspan: '3', class: 'small muted' }, 'No standalone builds yet.')));
-        return;
-      }
-      fill(buildsBody, list.slice(0, 5).map((b) => h('tr', {},
-        h('td', { class: 'small mono' }, b.file_name || b.name),
-        h('td', { class: 'small muted' }, formatBuildDate(b.at)),
-        h('td', { class: 'num' }, h('button', {
-          type: 'button',
-          class: 'small',
-          onclick: async (e) => {
-            const btn = e.target;
-            btn.disabled = true;
-            try {
-              const name = await apiDownload(`/p/${slug}/builds/${encodeURIComponent(b.name)}/download`, b.file_name || b.name);
-              toast(`Downloaded ${name}.`, 'ok');
-            } catch (err) { fail(err); } finally { btn.disabled = false; }
-          },
-        }, 'Download')))));
+      buildsList = await api(`/p/${slug}/builds`);
+      renderBuilds();
     } catch (e) {
       fill(buildsBody, h('tr', {}, h('td', { colspan: '3', class: 'small muted' }, `Could not load builds: ${e.message}`)));
+      fill(buildsFooter);
     }
   }
   loadBuilds();
@@ -205,7 +252,8 @@ function interchangeCard(slug, getFallback, onApplied) {
           h('div', { class: 'builds-table-wrap' },
             h('table', {},
               h('thead', {}, h('tr', {}, h('th', {}, 'Build file'), h('th', {}, 'Date'), h('th', { class: 'num' }, ''))),
-              buildsBody))),
+              buildsBody)),
+          buildsFooter),
         h('div', {},
           h('div', { class: 'row' }, createBuildBtn, buildStatus),
           h('p', { class: 'small muted', style: { marginTop: '8px', marginBottom: 0 } },

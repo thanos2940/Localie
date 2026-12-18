@@ -1,5 +1,5 @@
 import {
-  api, apiDownload, apiUpload, confirmDialog, fail, field, fmt, h, head, main, modal, pill, rich, runJob, select, sleep, state, toast,
+  api, apiDownload, apiUpload, confirmDialog, fail, field, fill, fmt, h, head, main, modal, pill, rich, runJob, select, sleep, state, toast,
 } from './core.js';
 
 export async function glossaryPage(params = {}) {
@@ -302,35 +302,195 @@ export async function glossaryPage(params = {}) {
       }, 'Download'))), [], { narrow: true });
   }
 
+  function openGlossaryPreviewModal(file, initialRes) {
+    let curRes = initialRes;
+    const statusSel = select([
+      ['proposed', 'Proposed (review before approving)'],
+      ['approved', 'Approved'],
+    ], curRes.target_status || 'proposed');
+    const conflictSel = select([
+      ['preserve_approved', 'Preserve approved status (default)'],
+      ['add_only', 'Add new terms only (skip existing)'],
+      ['overwrite_all', 'Overwrite all (including approved status)'],
+    ], curRes.conflict_mode || 'preserve_approved');
+
+    const bodyWrap = h('div', { class: 'stack' });
+    let close = () => {};
+    const cancelBtn = h('button', { type: 'button', onclick: () => close() }, 'Cancel');
+    const applyBtn = h('button', { type: 'button', class: 'primary' }, 'Apply');
+
+    async function refreshPreview() {
+      statusSel.disabled = true;
+      conflictSel.disabled = true;
+      applyBtn.disabled = true;
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        fd.append('target_status', statusSel.value);
+        fd.append('conflict_mode', conflictSel.value);
+        fd.append('dry_run', 'true');
+        curRes = await apiUpload(`/p/${state.slug}/glossary/import`, fd);
+        renderPreview();
+      } catch (err) {
+        fail(err);
+      } finally {
+        statusSel.disabled = false;
+        conflictSel.disabled = false;
+        const changes = (curRes.created || 0) + (curRes.updated || 0);
+        applyBtn.disabled = !changes;
+      }
+    }
+
+    statusSel.addEventListener('change', refreshPreview);
+    conflictSel.addEventListener('change', refreshPreview);
+
+    function renderPreview() {
+      const res = curRes;
+      const changes = (res.created || 0) + (res.updated || 0);
+      applyBtn.textContent = `Apply ${fmt(changes)} change${changes === 1 ? '' : 's'}`;
+      applyBtn.disabled = !changes;
+
+      const stats = h('div', { class: 'preview-stats' },
+        h('span', { class: 'pill' }, `Format: ${(res.format || '').toUpperCase()}`),
+        h('span', { class: 'pill' }, `Total: ${fmt(res.total)}`),
+        h('span', { class: 'pill approved' }, `Will create: ${fmt(res.created)}`),
+        h('span', { class: 'pill checked' }, `Will update: ${fmt(res.updated)}`),
+        h('span', { class: 'pill' }, `Skipped: ${fmt(res.skipped)}`));
+
+      const preview = res.preview || [];
+      const downgrades = preview.filter((r) => r.old_status === 'approved' && r.new_status && r.new_status !== 'approved').length;
+      const notices = [];
+      if (res.preview_truncated) {
+        notices.push(`Showing first ${fmt(preview.length)} of ${fmt(res.preview_total ?? preview.length)} previewable terms.`);
+      }
+      if (downgrades > 0) {
+        notices.push(`Overwrite all will downgrade ${fmt(downgrades)} shown approved term(s) to ${res.target_status}.`);
+      }
+
+      const rows = preview.map((r) => {
+        const statusChanged = r.old_status && r.new_status && r.old_status !== r.new_status;
+        const downgraded = r.old_status === 'approved' && r.new_status && r.new_status !== 'approved';
+        const trChanged = r.old_translation && r.new_translation && r.old_translation !== r.new_translation;
+        return h('tr', {},
+          h('td', { class: 'small' }, h('b', {}, r.term)),
+          h('td', { class: 'small' },
+            trChanged
+              ? [
+                  h('div', { class: `muted cell-text${r.action === 'skipped' ? '' : ' preview-old'}` }, r.old_translation),
+                  h('div', { class: 'cell-text preview-new' }, r.new_translation),
+                ]
+              : h('div', { class: 'cell-text' }, r.new_translation || r.old_translation || '—')),
+          h('td', {},
+            statusChanged
+              ? h('div', { class: 'row', style: { gap: '4px' } },
+                  pill(r.old_status),
+                  h('span', { class: 'small muted' }, '→'),
+                  pill(r.new_status))
+              : pill(r.new_status || r.old_status || 'proposed')),
+          h('td', {},
+            h('span', { class: `pill ${r.action === 'create' ? 'approved' : r.action === 'update' ? (downgraded ? 'proposed' : 'checked') : ''}` }, r.action),
+            r.reason ? h('div', { class: `small ${downgraded ? 'preview-err' : 'muted'}`, style: { marginTop: '2px' } }, r.reason) : null));
+      });
+
+      const table = rows.length
+        ? h('table', { class: 'fixed' },
+            h('colgroup', {},
+              h('col', { style: { width: '24%' } }), h('col', { style: { width: '32%' } }),
+              h('col', { style: { width: '22%' } }), h('col', { style: { width: '22%' } })),
+            h('thead', {}, h('tr', {}, h('th', {}, 'Term'), h('th', {}, 'Translation'), h('th', {}, 'Status'), h('th', {}, 'Action'))),
+            h('tbody', {}, rows))
+        : h('div', { class: 'empty' }, 'No glossary terms to preview.');
+
+      fill(bodyWrap,
+        h('div', { class: 'grid g2' },
+          field('Conflict policy', conflictSel),
+          field('Imported term status', statusSel)),
+        stats,
+        notices.length ? h('div', { class: 'issue warning preview-banner' }, notices.join(' ')) : null,
+        h('div', { style: { overflowX: 'auto' } }, table));
+    }
+
+    applyBtn.onclick = async () => {
+      applyBtn.disabled = true;
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        fd.append('target_status', statusSel.value);
+        fd.append('conflict_mode', conflictSel.value);
+        fd.append('dry_run', 'false');
+        const applied = await apiUpload(`/p/${state.slug}/glossary/import`, fd);
+        close();
+        toast(
+          `Glossary imported (${applied.format.toUpperCase()}): ${fmt(applied.created)} created, ${fmt(applied.updated)} updated, ${fmt(applied.skipped)} skipped.`,
+          'ok',
+        );
+        if (applied?.propagation_job) watchPropagation(applied.propagation_job);
+        g.status = statusSel.value;
+        resetNav();
+        load(true);
+      } catch (err) {
+        fail(err);
+        applyBtn.disabled = false;
+      }
+    };
+
+    renderPreview();
+    close = modal(`Glossary import preview — ${file.name}`, bodyWrap, [], {
+      footer: [
+        h('span', { class: 'small muted' }, 'Dry-run preview. No changes have been saved yet.'),
+        h('div', { class: 'row' }, cancelBtn, applyBtn),
+      ],
+    });
+  }
+
   function importGlossaryModal() {
     const fileInput = h('input', { type: 'file', accept: '.csv,.tsv,.tbx,.xml' });
-    const statusSel = select([['proposed', 'Proposed (review before approving)'], ['approved', 'Approved']], 'proposed');
-    const close = modal('Import glossary', h('div', { class: 'stack' },
-      field('Glossary file (CSV, TSV, or TBX)', fileInput, 'Existing source terms are updated in place without creating duplicates.'),
-      field('Imported term status', statusSel),
-      h('div', { class: 'row' }, h('button', {
-        class: 'primary',
-        onclick: async (e) => {
-          const file = fileInput.files?.[0];
-          if (!file) return toast('Choose a CSV, TSV, or TBX file first.');
-          const btn = e.target;
-          btn.disabled = true;
-          try {
-            const fd = new FormData();
-            fd.append('file', file);
-            fd.append('target_status', statusSel.value);
-            const res = await apiUpload(`/p/${state.slug}/glossary/import`, fd);
-            close();
-            toast(`Glossary imported (${res.format.toUpperCase()}): ${fmt(res.created)} created, ${fmt(res.updated)} updated.`, 'ok');
-            g.status = statusSel.value;
-            resetNav();
-            load(true);
-          } catch (err) {
-            fail(err);
-            btn.disabled = false;
-          }
-        },
-      }, 'Import glossary'))), [], { narrow: true });
+    const statusSel = select([
+      ['proposed', 'Proposed (review before approving)'],
+      ['approved', 'Approved'],
+    ], 'proposed');
+    const conflictSel = select([
+      ['preserve_approved', 'Preserve approved status (default)'],
+      ['add_only', 'Add new terms only (skip existing)'],
+      ['overwrite_all', 'Overwrite all (including approved status)'],
+    ], 'preserve_approved');
+
+    let close = () => {};
+    const cancelBtn = h('button', { type: 'button', onclick: () => close() }, 'Cancel');
+    const previewBtn = h('button', {
+      type: 'button',
+      class: 'primary',
+      onclick: async () => {
+        const file = fileInput.files?.[0];
+        if (!file) return toast('Choose a CSV, TSV, or TBX file first.');
+        previewBtn.disabled = true;
+        try {
+          const fd = new FormData();
+          fd.append('file', file);
+          fd.append('target_status', statusSel.value);
+          fd.append('conflict_mode', conflictSel.value);
+          fd.append('dry_run', 'true');
+          const res = await apiUpload(`/p/${state.slug}/glossary/import`, fd);
+          close();
+          openGlossaryPreviewModal(file, res);
+        } catch (err) {
+          fail(err);
+          previewBtn.disabled = false;
+        }
+      },
+    }, 'Preview import');
+
+    close = modal('Import glossary', h('div', { class: 'stack' },
+      field('Glossary file (CSV, TSV, or TBX)', fileInput, 'Existing source terms are matched case-insensitively without creating duplicates.'),
+      field('Conflict policy', conflictSel, 'By default, already approved terms keep their approved status.'),
+      field('Imported term status', statusSel)),
+    [], {
+      narrow: true,
+      footer: [
+        h('span', { class: 'small muted' }, 'Runs a dry-run preview first.'),
+        h('div', { class: 'row' }, cancelBtn, previewBtn),
+      ],
+    });
   }
 
   q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { resetNav(); load(true).catch(fail); } });

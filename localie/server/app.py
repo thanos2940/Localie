@@ -1564,17 +1564,26 @@ async def glossary_import(
     slug: str,
     file: UploadFile = File(...),
     target_status: str = Form("proposed"),
+    conflict_mode: str = Form("preserve_approved"),
+    dry_run: bool = Form(True),
     format: str = Form(""),
 ):
     data = await file.read()
     with opened(slug) as p:
-        return interchange.import_glossary(
+        res = interchange.import_glossary(
             p,
             data,
             filename=file.filename or "",
             fmt=format or None,
             target_status=target_status,
+            conflict_mode=conflict_mode,
+            dry_run=dry_run,
         )
+    if not dry_run:
+        job_id = _schedule_glossary_propagation(slug, res.get("affected_terms") or [])
+        if job_id:
+            res["propagation_job"] = job_id
+    return res
 
 
 @app.post("/api/p/{slug}/glossary/{gid}/requeue")
