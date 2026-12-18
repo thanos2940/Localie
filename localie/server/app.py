@@ -600,11 +600,11 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
     if kind:
         where.append("kind = ?")
         params.append(kind)
-    if flagged:
-        where.append("flags IS NOT NULL AND flags != '[]'")
     if code:
-        where.append("flags LIKE ?")
-        params.append(f'%"code": "{code}"%')
+        where.append("id IN (SELECT unit_id FROM unit_flags WHERE code = ?)")
+        params.append(code)
+    elif flagged:
+        where.append("id IN (SELECT unit_id FROM unit_flags)")
     q = q.strip()
     if q:
         if field == "uid":

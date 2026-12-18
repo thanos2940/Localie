@@ -173,6 +173,60 @@ def _risk(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS ix_units_risk ON units(status, risk)")
 
 
+def _unit_flags(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS unit_flags ("
+        "unit_id INTEGER NOT NULL, "
+        "code TEXT NOT NULL, "
+        "PRIMARY KEY (code, unit_id))"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_unit_flags_unit ON unit_flags(unit_id)")
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_flags_ai AFTER INSERT ON units "
+        "WHEN new.flags IS NOT NULL AND json_valid(new.flags) AND json_type(new.flags) = 'array' "
+        "BEGIN "
+        "INSERT OR IGNORE INTO unit_flags(unit_id, code) "
+        "SELECT new.id, json_extract(value, '$.code') "
+        "FROM json_each(new.flags) "
+        "WHERE type = 'object' AND json_type(value, '$.code') = 'text' AND json_extract(value, '$.code') != ''; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_flags_ad AFTER DELETE ON units "
+        "BEGIN "
+        "DELETE FROM unit_flags WHERE unit_id = old.id; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_flags_bu_del BEFORE UPDATE OF flags ON units "
+        "WHEN old.flags IS NOT NULL "
+        "BEGIN "
+        "DELETE FROM unit_flags WHERE unit_id = old.id; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_flags_au_ins AFTER UPDATE OF flags ON units "
+        "WHEN new.flags IS NOT NULL AND json_valid(new.flags) AND json_type(new.flags) = 'array' "
+        "BEGIN "
+        "INSERT OR IGNORE INTO unit_flags(unit_id, code) "
+        "SELECT new.id, json_extract(value, '$.code') "
+        "FROM json_each(new.flags) "
+        "WHERE type = 'object' AND json_type(value, '$.code') = 'text' AND json_extract(value, '$.code') != ''; "
+        "END"
+    )
+    conn.execute("DELETE FROM unit_flags")
+    conn.execute(
+        "INSERT OR IGNORE INTO unit_flags(unit_id, code) "
+        "SELECT u.id, json_extract(j.value, '$.code') "
+        "FROM units u, json_each(CASE WHEN u.flags IS NOT NULL AND json_valid(u.flags) "
+        "AND json_type(u.flags) = 'array' THEN u.flags ELSE '[]' END) j "
+        "WHERE u.flags IS NOT NULL AND u.flags != '[]' "
+        "AND json_valid(u.flags) AND json_type(u.flags) = 'array' "
+        "AND j.type = 'object' AND json_type(j.value, '$.code') = 'text' "
+        "AND json_extract(j.value, '$.code') != ''"
+    )
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -181,6 +235,7 @@ MIGRATIONS = [
     lambda conn: _add_column(conn, "units", "context", "TEXT"),
     lambda conn: _add_column(conn, "glossary", "sense", "TEXT"),   # the sense in which an ambiguous word is this term
     _risk,
+    _unit_flags,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

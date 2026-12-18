@@ -516,7 +516,7 @@ class Project:
             "SELECT count(DISTINCT source_hash) FROM units WHERE status IN ('new','claimed')").fetchone()[0]
         gloss = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
         tasks = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
-        flagged = conn.execute("SELECT count(*) FROM units WHERE flags IS NOT NULL AND flags != '[]'").fetchone()[0]
+        flagged = conn.execute("SELECT count(DISTINCT unit_id) FROM unit_flags").fetchone()[0]
         stuck = conn.execute(f"SELECT count(*) FROM units WHERE status='new' AND attempts >= {STUCK_AFTER}").fetchone()[0]
         return {"total": total, "active": active, "done": done, "by_status": by_status, "by_kind": by_kind,
                 "words": words, "unique_left": unique_left, "glossary": gloss, "tasks": tasks, "flagged": flagged,
