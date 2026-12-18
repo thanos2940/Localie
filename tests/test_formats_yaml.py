@@ -47,7 +47,7 @@ def test_yaml_read_sample():
     assert by_key["en.menu.start"].text == "Start game"
     assert by_key["en.menu.quit"].text == 'Quit to "desktop"'
     assert by_key["en.menu.hint"].text == "It's dangerous"
-    assert by_key["en.intro"].text == "First line.\nSecond line."
+    assert by_key["en.intro"].text == "First line.\nSecond line.\n"
     assert by_key["en.tips.0"].text == "Press {key} to jump"
     assert by_key["en.tips.1"].text == "Hold %s to run"
 
@@ -139,6 +139,7 @@ def test_yaml_empty_dict_returns_input_bytes():
 
 
 def test_yaml_folded_block_scalar():
+    yaml = pytest.importorskip("yaml")
     fmt = YamlFormat()
     src = (
         "en:\n"
@@ -150,14 +151,16 @@ def test_yaml_folded_block_scalar():
 
     entries = fmt.read(src)
     by_key = {e.key: e.text for e in entries}
-    assert by_key["en.folded"] == "First line of folded. Second line of folded."
+    assert by_key["en.folded"] == "First line of folded. Second line of folded.\n"
+    assert by_key["en.folded"] == yaml.safe_load(src)["en"]["folded"]
 
-    # Write multi-line translation back into folded block scalar
-    trans = {"en.folded": "Greek line 1\nGreek line 2"}
+    # Write multi-paragraph translation back into folded block scalar
+    trans = {"en.folded": "Greek line 1\nGreek line 2\n"}
     out = fmt.write(src, trans).decode("utf-8")
-    assert "folded: >\n    Greek line 1\n    Greek line 2" in out
+    assert "folded: >\n    Greek line 1\n\n    Greek line 2" in out
+    assert yaml.safe_load(out)["en"]["folded"] == "Greek line 1\nGreek line 2\n"
     back = {e.key: e.text for e in fmt.read(out.encode("utf-8"))}
-    assert back["en.folded"] == "Greek line 1 Greek line 2"
+    assert back["en.folded"] == "Greek line 1\nGreek line 2\n"
 
 
 def test_yaml_sniff():
@@ -256,4 +259,128 @@ def test_yaml_placeholders_and_markup():
     assert len(fmt.placeholders) == 4
     assert r"%\{[A-Za-z0-9_]+\}" in fmt.placeholders
     assert fmt.markup_help
+
+
+def test_yaml_plain_scalar_trailing_colon_and_tabs():
+    yaml = pytest.importorskip("yaml")
+    fmt = YamlFormat()
+    src = (
+        "en:\n"
+        "  warn: Warning\n"
+        "  cols: Column one\n"
+    ).encode("utf-8")
+
+    trans = {
+        "en.warn": "Warning:",
+        "en.cols": "Col1\tCol2",
+    }
+    out = fmt.write(src, trans)
+    out_text = out.decode("utf-8")
+    assert 'warn: "Warning:"' in out_text
+    assert 'cols: "Col1\\tCol2"' in out_text
+
+    parsed = yaml.safe_load(out)
+    assert parsed == {"en": {"warn": "Warning:", "cols": "Col1\tCol2"}}
+    back = {e.key: e.text for e in fmt.read(out)}
+    assert back == trans
+
+
+def test_yaml_bare_dash_or_plus_not_block_indicator():
+    yaml = pytest.importorskip("yaml")
+    fmt = YamlFormat()
+    src = (
+        "en:\n"
+        "  plus: +\n"
+        "  next: Hello\n"
+    ).encode("utf-8")
+
+    parsed = yaml.safe_load(src)
+    entries = {e.key: e.text for e in fmt.read(src)}
+    assert entries["en.plus"] == parsed["en"]["plus"] == "+"
+    assert entries["en.next"] == parsed["en"]["next"] == "Hello"
+
+    # Bare '-' must not be mistaken for a block scalar indicator consuming indented lines
+    dash_src = (
+        "en:\n"
+        "  dash: -\n"
+        "    not_a_block\n"
+    ).encode("utf-8")
+    dash_entries = {e.key: e.text for e in fmt.read(dash_src)}
+    assert dash_entries["en.dash"] == "-"
+
+
+def test_yaml_block_chomping_indentation_and_fallbacks():
+    yaml = pytest.importorskip("yaml")
+    fmt = YamlFormat()
+    src = (
+        "en:\n"
+        "  lit_clip: |\n"
+        "    Line 1\n"
+        "    Line 2\n"
+        "  lit_strip: |-\n"
+        "    Line 1\n"
+        "    Line 2\n"
+        "  lit_keep: |+\n"
+        "    Line 1\n"
+        "    Line 2\n"
+        "\n"
+        "  fold_clip: >\n"
+        "    Para 1\n"
+        "\n"
+        "    Para 2\n"
+        "  fold_strip: >-\n"
+        "    Para 1\n"
+        "\n"
+        "    Para 2\n"
+        "  fold_keep: >+\n"
+        "    Para 1\n"
+        "\n"
+        "    Para 2\n"
+        "\n"
+        "  after: Done\n"
+    ).encode("utf-8")
+
+    # Reading must match PyYAML across all chomping modes
+    parsed_src = yaml.safe_load(src)["en"]
+    read_src = {e.key.split(".", 1)[1]: e.text for e in fmt.read(src)}
+    assert read_src == parsed_src
+
+    # Rewrite with leading spaces in literal blocks, paragraph breaks in folded blocks, and chomping preserved
+    trans = {
+        "en.lit_clip": "  Indented first\nNormal second\n",
+        "en.lit_strip": "  Indented strip\nSecond line",
+        "en.lit_keep": "Keep 1\nKeep 2\n\n",
+        "en.fold_clip": "New para 1\nNew para 2\n\nNew para 3\n",
+        "en.fold_strip": "Strip para 1\nStrip para 2",
+        "en.fold_keep": "Keep para 1\nKeep para 2\n\n",
+    }
+    out = fmt.write(src, trans)
+    out_text = out.decode("utf-8")
+    assert "lit_clip: |2\n      Indented first\n    Normal second" in out_text
+    assert "lit_strip: |-2\n      Indented strip\n    Second line" in out_text
+    assert "fold_clip: >\n    New para 1\n\n    New para 2\n\n\n    New para 3" in out_text
+    assert "fold_strip: >-\n    Strip para 1\n\n    Strip para 2" in out_text
+
+    parsed_out = yaml.safe_load(out)["en"]
+    read_out = {e.key.split(".", 1)[1]: e.text for e in fmt.read(out)}
+    assert parsed_out == read_out
+    for full_key, expected in trans.items():
+        short_key = full_key.split(".", 1)[1]
+        assert parsed_out[short_key] == expected
+    assert parsed_out["after"] == "Done"
+
+    # Fallbacks to double-quoted when trailing-newline pattern or control chars cannot be represented
+    fallback_trans = {
+        "en.lit_clip": "No trailing newline\nLine 2",
+        "en.lit_strip": "Has trailing newline\n",
+        "en.lit_keep": "Control \x07 char\nLine 2\n",
+        "en.fold_clip": "  More indented\nSecond\n",
+    }
+    out_fb = fmt.write(src, fallback_trans)
+    parsed_fb = yaml.safe_load(out_fb)["en"]
+    read_fb = {e.key.split(".", 1)[1]: e.text for e in fmt.read(out_fb)}
+    assert parsed_fb == read_fb
+    for full_key, expected in fallback_trans.items():
+        short_key = full_key.split(".", 1)[1]
+        assert parsed_fb[short_key] == expected
 

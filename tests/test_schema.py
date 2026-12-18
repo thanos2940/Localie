@@ -59,3 +59,47 @@ def test_a_newer_database_is_refused(tmp_path):
     db.set_meta(conn, "schema_version", db.SCHEMA_VERSION + 1)
     with pytest.raises(db.SchemaError, match="newer Localie"):
         db.init(conn)
+
+
+def test_failed_migration_rolls_back_atomically(tmp_path, monkeypatch):
+    conn = db.connect(tmp_path / "fail.db")
+    try:
+        conn.executescript(db.SCHEMA)
+        assert db.schema_version(conn) == 0
+
+        def step_one(c):
+            db._add_column(c, "units", "temp_mig_col", "TEXT")
+
+        def step_two(_c):
+            raise RuntimeError("simulated disk full during migration")
+
+        monkeypatch.setattr(db, "MIGRATIONS", [step_one, step_two])
+        monkeypatch.setattr(db, "SCHEMA_VERSION", 2)
+
+        with pytest.raises(RuntimeError, match="simulated disk full"):
+            db.init(conn)
+
+        assert db.schema_version(conn) == 0
+        assert "temp_mig_col" not in columns(conn, "units")
+        assert not conn.in_transaction
+    finally:
+        conn.close()
+
+
+def test_tx_exit_does_not_mask_sqlite_auto_abort(tmp_path):
+    import sqlite3
+
+    conn = db.connect(tmp_path / "abort.db")
+    try:
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT UNIQUE ON CONFLICT ROLLBACK)")
+        conn.execute("INSERT INTO t(k) VALUES ('dup')")
+
+        with pytest.raises(sqlite3.IntegrityError):
+            with db.Tx(conn):
+                conn.execute("INSERT INTO t(k) VALUES ('ok')")
+                conn.execute("INSERT INTO t(k) VALUES ('dup')")  # SQLite auto-aborts the transaction
+
+        assert not conn.in_transaction
+        assert conn.execute("SELECT count(*) FROM t").fetchone()[0] == 1
+    finally:
+        conn.close()

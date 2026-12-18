@@ -22,6 +22,7 @@ export async function settings() {
     review_units: h('input', { type: 'number', min: 10, value: s.review_units }),
     glossary_units: h('input', { type: 'number', min: 10, value: s.glossary_units }),
     tm_examples: h('input', { type: 'number', min: 0, value: s.tm_examples }),
+    tm_example_chars: h('input', { type: 'number', min: 0, value: s.tm_example_chars ?? 4000 }),
     include_reference: h('input', { type: 'checkbox', checked: s.include_reference }),
     stage_notes: h('input', { type: 'checkbox', checked: s.stage_notes }),
     claude_model: h('input', { value: s.claude_model || '', placeholder: 'e.g. opus, sonnet' }),
@@ -228,7 +229,8 @@ export async function settings() {
         field('Share to review (%)', h('div', { class: 'row' }, reviewRange, inputs.review_share),
           'The review agent reads this share of the translations, the riskiest first. 100 reviews everything.'),
         field('Terms per glossary batch', inputs.glossary_units),
-        field('Similar translated lines shown per batch', inputs.tm_examples, 'Translation memory: keeps wording consistent with earlier batches.')),
+        field('Similar translated lines shown per batch', inputs.tm_examples, 'Translation memory: keeps wording consistent with earlier batches.'),
+        field('Max characters for similar lines', inputs.tm_example_chars, 'Caps total source + target characters across translation-memory examples.')),
       h('label', { class: 'check' }, inputs.include_reference, 'Show the reference (old) translation to agents as a hint'),
       h('label', { class: 'check' }, inputs.stage_notes, 'Include the game’s stage notes for dialogue lines (better tone, ~25% more tokens)')),
 

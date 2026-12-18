@@ -175,6 +175,49 @@ def test_vdf_sniff_and_placeholders():
     assert "%d" in matches
 
 
+def test_vdf_unquoted_unsafe_replacements_preserve_neighbors():
+    sample = (
+        '"lang"\n'
+        '{\n'
+        '"Tokens"\n'
+        '{\n'
+        'Key1 Word1\n'
+        'Key2 Word2\n'
+        'Key3 Word3\n'
+        'Key4 Word4\n'
+        'Key5 Word5\n'
+        'Neighbor KeepMe\n'
+        '}\n'
+        '}\n'
+    )
+    data = sample.encode("utf-8")
+    fmt = formats.get("vdf")
+    out = fmt.write(data, {
+        "Key1": "Two Words",
+        "Key2": "",
+        "Key3": 'Say "hi" {0}',
+        "Key4": "a // b",
+        "Key5": "SafeWord",
+    })
+    decoded = out.decode("utf-8")
+    assert 'Key1 "Two Words"\n' in decoded
+    assert 'Key2 ""\n' in decoded
+    assert 'Key3 "Say \\"hi\\" {0}"\n' in decoded
+    assert 'Key4 "a // b"\n' in decoded
+    assert 'Key5 SafeWord\n' in decoded
+    assert 'Neighbor KeepMe\n' in decoded
+
+    back = {e.key: e.text for e in fmt.read(out)}
+    assert back == {
+        "Key1": "Two Words",
+        "Key2": "",
+        "Key3": 'Say "hi" {0}',
+        "Key4": "a // b",
+        "Key5": "SafeWord",
+        "Neighbor": "KeepMe",
+    }
+
+
 # ---- Subtitles: SRT -----------------------------------------------------------------------------
 
 SRT_SAMPLE = (
@@ -347,3 +390,37 @@ def test_subtitles_sniff_and_placeholders():
     assert "{\\pos(100,200)}" in matches
     assert "{0}" in matches
     assert "{player_name}" in matches
+
+
+def test_srt_vtt_blank_lines_empty_cue_and_ass_bare_cr():
+    fmt = formats.get("subtitles")
+
+    # SRT: blank lines collapsed, empty replacement skipped, neighbor c0002 preserved
+    srt_data = SRT_SAMPLE.encode("utf-8")
+    srt_opts = fmt.detect(srt_data, "subs.srt")
+    out_srt = fmt.write(srt_data, {"c0001": "Line 1\n\n   \nLine 2\rLine 3"}, srt_opts)
+    back_srt = {e.key: e.text for e in fmt.read(out_srt, srt_opts)}
+    assert back_srt["c0001"] == "Line 1\nLine 2\nLine 3"
+    assert back_srt["c0002"] == "Second cue line 1\nSecond cue line 2"
+    assert fmt.write(srt_data, {"c0001": ""}, srt_opts) == srt_data
+    assert fmt.write(srt_data, {"c0001": "   \n  "}, srt_opts) == srt_data
+
+    # VTT: blank lines collapsed, empty replacement skipped, neighbor c0002 preserved
+    vtt_data = VTT_SAMPLE.encode("utf-8")
+    vtt_opts = fmt.detect(vtt_data, "movie.vtt")
+    out_vtt = fmt.write(vtt_data, {"c0001": "Top\n\nBottom"}, vtt_opts)
+    back_vtt = {e.key: e.text for e in fmt.read(out_vtt, vtt_opts)}
+    assert back_vtt["c0001"] == "Top\nBottom"
+    assert back_vtt["c0002"] == "Second WebVTT\nline 2"
+    assert fmt.write(vtt_data, {"c0001": ""}, vtt_opts) == vtt_data
+
+    # ASS: bare CR normalized to \N without splitting dialogue line, neighbor d0002 preserved
+    ass_data = ASS_SAMPLE.encode("utf-8")
+    ass_opts = fmt.detect(ass_data, "dialogue.ass")
+    out_ass = fmt.write(ass_data, {"d0001": "Part 1\rPart 2"}, ass_opts)
+    assert b"\r" not in out_ass
+    assert b"Part 1\\NPart 2" in out_ass
+    back_ass = {e.key: e.text for e in fmt.read(out_ass, ass_opts)}
+    assert back_ass["d0001"] == "Part 1\nPart 2"
+    assert back_ass["d0002"] == "Dialogue with lower\nbreak"
+

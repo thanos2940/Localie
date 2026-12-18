@@ -65,16 +65,162 @@ def test_api_models_come_last_and_cli_only_removes_them(project):
 
 def test_refused_lines_go_to_the_api_model(project, monkeypatch, api):
     monkeypatch.setenv("FAKE_MODE", "block_line")
+    project.conn.execute(
+        "UPDATE units SET source=? WHERE kind='rules' AND source LIKE '%Blinded%'",
+        ("The Blinded child waits until the end of the turn.",),
+    )
     project.update_settings({"antigravity_fallbacks": "", "api_fallbacks": API})
     r = Runner(project.folder, exe_override={"antigravity": FAKE})
     r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "unit_kind": "rules", "max_batches": 1})
     wait_done(r)
     rows = project.conn.execute("SELECT source, status FROM units WHERE kind='rules'").fetchall()
     assert rows and all(x["status"] == "translated" for x in rows), [dict(x) for x in rows]
-    assert api == [API]                           # one call, with the refused lines as they were
+    assert api == [API]                           # one API call, only for the isolated sensitive line
     texts = " ".join(e["text"] for e in r.log_lines)
+    assert "setting aside 1 line(s)" in texts
     assert "refused line(s) to " + API in texts and "splitting" not in texts
-    assert project.conn.execute("SELECT sum(calls) FROM usage WHERE engine='api'").fetchone()[0] == 1
+    usage = {
+        (row["engine"], row["model"]): (row["calls"], row["saved"])
+        for row in project.conn.execute("SELECT engine, model, sum(calls) AS calls, sum(saved) AS saved FROM usage GROUP BY engine, model")
+    }
+    assert usage[("antigravity", "fake-1")][1] == len(rows) - 1
+    assert usage[("api", API)] == (1, 1)
+
+
+def _make_batch_project(tmp_path, monkeypatch, strings: list[tuple[str, str]], name: str) -> Project:
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setenv("FAKE_STATE", str(tmp_path / f"{name}_calls.txt"))
+    pak = make_english_pak(tmp_path / f"{name}.pak", strings=strings)
+    p = Project.create(name, "bg3", "Greek", "el", source_path=str(pak))
+    p.import_source()
+    p.conn.execute("UPDATE units SET kind='dialogue'")
+    return p
+
+
+def test_sensitive_100_line_batch_keeps_clean_lines_on_cli(tmp_path, monkeypatch):
+    strings = [(f"h{i:04d}", f"We travel north to camp {i} before nightfall.") for i in range(1, 101)]
+    strings[12] = ("h0013", "The Blinded child hid behind the wall.")
+    strings[74] = ("h0075", "The Blinded orphan asked for shelter.")
+    p = _make_batch_project(tmp_path, monkeypatch, strings, "Sensitive100")
+    try:
+        api_sizes: list[int] = []
+
+        def fake_api_call(model, prompt, stop=None, timeout=600.0):
+            matched = list(re.finditer(r"^(\d+)\| (.*)$", prompt.split("## Lines to", 1)[-1], re.M))
+            api_sizes.append(len(matched))
+            lines = [f"{m.group(1)}| {greekify(m.group(2))}" for m in matched]
+            return ApiReply(text="\n".join(lines) + "\n", tokens_in=100, tokens_out=50, seconds=0.01)
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda model: True)
+        monkeypatch.setenv("FAKE_MODE", "block_line")
+        p.update_settings({"antigravity_fallbacks": "", "api_fallbacks": API})
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "batch_units": 100, "max_batches": 1})
+        wait_done(r)
+
+        rows = p.conn.execute("SELECT status FROM units").fetchall()
+        assert len(rows) == 100 and all(x["status"] == "translated" for x in rows)
+        assert api_sizes == [2]                   # only the 2 SENSITIVE lines went to the paid API
+        usage = {
+            (row["engine"], row["model"]): row["saved"]
+            for row in p.conn.execute("SELECT engine, model, sum(saved) AS saved FROM usage GROUP BY engine, model")
+        }
+        assert usage[("antigravity", "fake-1")] == 98
+        assert usage[("api", API)] == 2
+    finally:
+        p.close()
+
+
+def test_non_sensitive_large_refusal_splits_before_api_fallback(tmp_path, monkeypatch):
+    strings = [(f"h{i:04d}", f"We march toward the eastern ridge {i}.") for i in range(1, 51)]
+    strings[39] = ("h0040", "A Blinded sentinel watches the stone gate.")
+    p = _make_batch_project(tmp_path, monkeypatch, strings, "Split50")
+    try:
+        api_sizes: list[int] = []
+
+        def fake_api_call(model, prompt, stop=None, timeout=600.0):
+            matched = list(re.finditer(r"^(\d+)\| (.*)$", prompt.split("## Lines to", 1)[-1], re.M))
+            api_sizes.append(len(matched))
+            lines = [f"{m.group(1)}| {greekify(m.group(2))}" for m in matched]
+            return ApiReply(text="\n".join(lines) + "\n", tokens_in=100, tokens_out=50, seconds=0.01)
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda model: True)
+        monkeypatch.setenv("FAKE_MODE", "block_line")
+        p.update_settings({"antigravity_fallbacks": "", "api_fallbacks": API})
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "batch_units": 50, "max_batches": 1})
+        wait_done(r)
+
+        rows = p.conn.execute("SELECT status FROM units").fetchall()
+        assert len(rows) == 50 and all(x["status"] == "translated" for x in rows)
+        assert api_sizes and all(sz <= runner_mod.SMALL_BLOCK for sz in api_sizes)
+        usage = {
+            (row["engine"], row["model"]): row["saved"]
+            for row in p.conn.execute("SELECT engine, model, sum(saved) AS saved FROM usage GROUP BY engine, model")
+        }
+        assert usage[("api", API)] == sum(api_sizes)
+        assert usage[("antigravity", "fake-1")] == 50 - sum(api_sizes)
+        assert usage[("antigravity", "fake-1")] > 0
+    finally:
+        p.close()
+
+
+def test_after_block_prefers_cli_other_family_before_api_and_splits_large_chunks(project, api):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    project.update_settings({"api_fallbacks": API})
+    models = r._models("translate")
+    assert models == ["gemini-3.7-flash-low", "claude-sonnet-4-6", API]
+
+    sources = {n: f"Clean line {n}." for n in range(1, 41)}
+    sources[7] = "Get that kid out of here!"
+    sources[31] = "Save the orphan now!"
+
+    # 1. Large chunk retries once on CLI
+    big = {"items": list(range(1, 41)), "model": models[0], "tries": 0}
+    assert r._after_block(big, models, 0, sources) == [{**big, "tries": 1}]
+
+    # 2. SENSITIVE isolation runs on CLI before any API fallback
+    parts = r._after_block({**big, "tries": 1}, models, 0, sources)
+    assert [p["items"] for p in parts] == [[n for n in range(1, 41) if n not in (7, 31)], [7, 31]]
+    assert all(p["model"] == "gemini-3.7-flash-low" for p in parts)
+
+    # 3. Small refused chunk tries CLI other-family first, then API fallback
+    cli_alt = r._after_block(parts[1], models, 0, sources)
+    assert len(cli_alt) == 1 and cli_alt[0]["model"] == "claude-sonnet-4-6"
+    api_alt = r._after_block(cli_alt[0], models, 0, sources)
+    assert len(api_alt) == 1 and api_alt[0]["model"] == API
+
+    # 4. If API also refuses, splits back on CLI; single refused line with all models tried returns []
+    halves = r._after_block(api_alt[0], models, 0, sources)
+    assert [h["items"] for h in halves] == [[7], [31]] and halves[0]["model"] == "gemini-3.7-flash-low"
+    assert r._after_block(halves[0], models, 0, sources) == []
+
+    # 5. Large chunk without SENSITIVE matches splits on CLI rather than going to API
+    clean_sources = {n: f"Plain tactical note {n}." for n in range(1, 41)}
+    split = r._after_block({"items": list(range(1, 41)), "model": models[0], "tries": 1}, models, 0, clean_sources)
+    assert [len(s["items"]) for s in split] == [20, 20]
+    assert all(s["model"] == "gemini-3.7-flash-low" for s in split)
+
+
+def test_single_line_refusal_without_fallback_marks_blocked(tmp_path, monkeypatch):
+    p = _make_batch_project(tmp_path, monkeypatch, [("h0001", "You are Blinded until the end of your turn.")], "BlockedSingle")
+    try:
+        monkeypatch.setenv("FAKE_MODE", "block_line")
+        p.update_settings({"antigravity_fallbacks": "", "api_fallbacks": ""})
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "max_batches": 1})
+        wait_done(r)
+
+        row = p.conn.execute("SELECT status, flags, attempts FROM units").fetchone()
+        assert row["status"] == "new"
+        assert '"blocked"' in (row["flags"] or "")
+        assert row["attempts"] == runner_mod.MAX_ATTEMPTS
+    finally:
+        p.close()
 
 
 def test_cli_only_never_calls_the_api(project, monkeypatch, api):
@@ -204,3 +350,93 @@ def test_project_cost_budget_blocks_api_and_stops_cleanly_when_only_api(project,
     wait_done(r2)
     assert api == []
     assert project.conn.execute("SELECT count(*) FROM units WHERE kind='rules' AND status='translated'").fetchone()[0] > 0
+
+
+def test_cli_only_filters_api_primary_models_and_keeps_cli_fallbacks(project):
+    project.update_settings({"cli_only": True, "antigravity_fallbacks": "", "api_fallbacks": API})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+
+    # api: in config.model with and without CLI fallback (including whitespace)
+    r.config.update(engine="antigravity", model=f"  {API}  ", review_model="", fallback_models=["fake-2", API])
+    assert r._models("translate") == ["fake-2"]
+    r.config.update(fallback_models=[API])
+    assert r._models("translate") == []
+
+    # api: in config.review_model with and without CLI fallback
+    r.config.update(model="fake-1", review_model=API, fallback_models=["fake-2"])
+    assert r._models("translate") == ["fake-1", "fake-2"]
+    assert r._models("review") == ["fake-2"]
+    r.config.update(fallback_models=[])
+    assert r._models("review") == []
+
+    # api: in <engine>_model setting with and without CLI fallback
+    project.update_settings({"antigravity_model": API, "antigravity_fallbacks": "fake-3, " + API})
+    r._settings_cache = None
+    r.config.update(model="", review_model="", fallback_models=[])
+    assert r._models("translate") == ["fake-3"]
+    project.update_settings({"antigravity_fallbacks": ""})
+    r._settings_cache = None
+    assert r._models("translate") == []
+
+    # Empty string main model is preserved as the CLI engine default
+    project.update_settings({"antigravity_model": ""})
+    r._settings_cache = None
+    assert r._models("translate") == [""]
+
+    # When cli_only is False, api: primary model is kept
+    project.update_settings({"cli_only": False, "antigravity_model": API})
+    r._settings_cache = None
+    assert r._models("translate") == [API]
+
+
+def test_cli_only_start_errors_when_no_usable_models_remain(project, api):
+    project.update_settings({"cli_only": True, "antigravity_model": "", "antigravity_fallbacks": "", "api_fallbacks": API})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    info = r.start({"engine": "antigravity", "model": API, "fallback_models": [], "phases": ["translate"]})
+    assert info["status"] == "error"
+    assert info["enabled"] is False
+    assert info["running"] is False
+    assert "CLI only" in info["message"]
+    assert api == []
+    assert not any("Started:" in e["text"] for e in r.log_lines)
+    assert any(e["level"] == "error" and "CLI only" in e["text"] for e in r.log_lines)
+
+
+def test_cli_only_mid_run_finishes_lane_with_error_instead_of_pausing(project, api):
+    project.update_settings({"cli_only": True, "antigravity_fallbacks": "", "api_fallbacks": ""})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=API, fallback_models=[], phases=["translate"],
+                    auto_guides=False, auto_fonts=False)
+    r.status = "running"
+    r.enabled = True
+    r.stop_event.clear()
+    r.draining.clear()
+    r._lane(0)
+    assert r.status == "error"
+    assert r.enabled is False
+    assert "CLI only" in r.message
+    assert api == []
+
+
+def test_cli_only_primary_api_model_uses_cli_fallback_without_calling_api(project, api):
+    project.update_settings({"cli_only": True, "antigravity_fallbacks": "", "api_fallbacks": API})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.start({"engine": "antigravity", "model": API, "fallback_models": ["fake-1"],
+             "phases": ["translate"], "unit_kind": "rules", "max_batches": 1})
+    wait_done(r)
+    assert api == []
+    rows = project.conn.execute("SELECT status FROM units WHERE kind='rules'").fetchall()
+    assert rows and any(x["status"] == "translated" for x in rows)
+    assert project.conn.execute("SELECT count(*) FROM usage WHERE engine='api'").fetchone()[0] == 0
+
+
+def test_call_guard_blocks_api_when_cli_only_enabled(project, api):
+    project.update_settings({"cli_only": True})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    reply = r._call(0, "antigravity", FAKE, API, "prompt", project.folder)
+    assert reply.failure == "error"
+    assert "CLI only" in reply.message
+    assert api == []
+    assert r.session["calls"] == 0
+    assert project.conn.execute("SELECT count(*) FROM usage WHERE engine='api'").fetchone()[0] == 0
+    assert any(e["level"] == "warn" and API in e["text"] for e in r.log_lines)

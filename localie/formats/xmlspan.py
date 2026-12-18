@@ -60,7 +60,9 @@ def unescape(raw: str) -> str:
 
 def escape(text: str, quote: bool = False) -> str:
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    return text.replace('"', "&quot;") if quote else text
+    if quote:
+        text = text.replace('"', "&quot;").replace("'", "&apos;")
+    return text
 
 
 def parse(text: str) -> Node:

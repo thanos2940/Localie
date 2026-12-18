@@ -95,10 +95,7 @@ def _static(project: Project, kind: str) -> str:
 def _glossary_section(matches: list[dict]) -> str:
     if not matches:
         return ""
-    return ("## Glossary terms in these lines\n"
-            "Use these renderings where a line uses the word as this game term, declined as the sentence needs; "
-            "where it means something else, translate it by context.\n"
-            + "\n".join(glossary.brief_lines(matches)))
+    return "## Glossary terms in these lines\n" + "\n".join(glossary.brief_lines(matches))
 
 
 def translate_prompt(project: Project, ctx: dict, items: list[int], sources: dict[int, str]) -> str:
@@ -109,6 +106,9 @@ def translate_prompt(project: Project, ctx: dict, items: list[int], sources: dic
         if k and k not in present:
             present.append(k)
     parts = [_static(project, "translate")]
+    groups = ctx.get("groups") or []
+    if any(groups[n - 1] for n in items if n - 1 < len(groups)):
+        parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
     if present:
         parts.append("## Kinds of text in this batch\n" + "\n".join(
             f"- {KIND_LABEL.get(k, k)}: {getattr(project.adapter, 'KIND_NOTES', KIND_NOTES).get(k, KIND_NOTES.get(k, ''))}"
@@ -120,9 +120,6 @@ def translate_prompt(project: Project, ctx: dict, items: list[int], sources: dic
     if ex:
         parts.append("## Lines translated earlier (stay consistent with their wording)\n" + "\n".join(
             f"- {escape(e['source'])} → {escape(e['target'])}" for e in ex))
-    groups = ctx.get("groups") or []
-    if any(groups[n - 1] for n in items if n - 1 < len(groups)):
-        parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
     parts.append("\n".join([f"## Lines to translate ({len(items)})", *_line_block(ctx, items, sources)]))
     return "\n\n".join(parts) + "\n"
 
@@ -130,8 +127,9 @@ def translate_prompt(project: Project, ctx: dict, items: list[int], sources: dic
 CONVERSATION_NOTES = (
     "## Conversations\n"
     "Lines from the same conversation are grouped under `# === Conversation ===`, in the order they are spoken "
-    "(branches follow each other), with what the scene is about. `# Name:` says who speaks the next line and, "
-    "when known, their gender — use it for first-person adjectives and participles. `Player (choice)` lines are "
+    "(branches follow each other), with what the scene is about. `# Name:` says who speaks the following lines "
+    "(until the next `# Name:` header or section boundary) and, when known, their gender — use it for first-person "
+    "adjectives and participles. `Player (choice)` lines are "
     "the player's dialogue options; `Player` lines are spoken by the player character — the player's gender is "
     "unknown (see the answer format). `Narrator` lines are the narrator. Stage notes describe what happens on "
     "screen; they help with tone and are not translated. `(already translated)` lines are neighbouring lines of the "
@@ -143,7 +141,8 @@ SECTION_NOTES = (
     "file. Read a section as one passage before translating it — a conversation, a scene, the pages of a note, "
     "the steps of a tutorial — so that its lines fit together: who speaks to whom, the same form of address, "
     "the same words for the same things, sentences that continue from one line to the next. `# Name:` says who "
-    "speaks the next line and, when known, their gender. `(already translated)` lines are neighbouring lines of "
+    "speaks the following lines (until the next `# Name:` header or section boundary) and, when known, their gender. "
+    "`(already translated)` lines are neighbouring lines of "
     "the same section, shown for context only — do not answer them.")
 
 _GENDER_TAG = {"masculine": "m", "feminine": "f", "neuter": "n", "plural": "pl"}
@@ -164,11 +163,12 @@ def _line_block(ctx: dict, items: list[int], sources: dict[int, str], current: d
 
     out: list[str] = []
     cur_kind = cur_group = None
+    cur_speaker: tuple[str, str] | None = None
     for n in items:
         g = at(groups, n)
         if g:
             if g != cur_group:
-                cur_group, cur_kind = g, None
+                cur_group, cur_kind, cur_speaker = g, None, None
                 title = (ctx.get("group_titles") or {}).get(g) or g
                 out.append(f"# === {ctx.get('group_label') or 'Conversation'}: {title} ===")
                 info = dialogs.get(g) or {}
@@ -177,14 +177,22 @@ def _line_block(ctx: dict, items: list[int], sources: dict[int, str], current: d
         else:
             k = at(kinds, n) or ""
             if k != cur_kind or cur_group:
-                cur_kind, cur_group = k, None
+                cur_kind, cur_group, cur_speaker = k, None, None
                 out.append(f"# {KIND_LABEL.get(k, k)}")
         near = around.get(str(n)) or {}
-        out += around_lines(near.get("before", []))
+        before = around_lines(near.get("before", []))
+        if before:
+            out += before
+            cur_speaker = None
         sp = at(speakers, n)
         if sp:
             tag = _GENDER_TAG.get(genders.get(sp, ""), "")
-            out.append(f"# {sp}{f' ({tag})' if tag else ''}:")
+            speaker_key = (sp, tag)
+            if speaker_key != cur_speaker:
+                out.append(f"# {sp}{f' ({tag})' if tag else ''}:")
+                cur_speaker = speaker_key
+        else:
+            cur_speaker = None
         note = at(notes, n)
         if note:
             out.append(f"#   {ctx.get('note_label') or 'stage note'}: {escape(note)[:300]}")
@@ -196,7 +204,10 @@ def _line_block(ctx: dict, items: list[int], sources: dict[int, str], current: d
             out.append(f"{n} TR: {escape(current.get(n, ''))}")
         else:
             out.append(f"{n}| {escape(sources[n])}")
-        out += around_lines(near.get("after", []))
+        after = around_lines(near.get("after", []))
+        if after:
+            out += after
+            cur_speaker = None
     return out
 
 
@@ -225,12 +236,12 @@ def fix_prompt(project: Project, kind: str, ctx: dict, report: dict, sources: di
 def review_prompt(project: Project, ctx: dict, items: list[int], sources: dict[int, str],
                   current: dict[int, str], flags: dict[int, list]) -> str:
     parts = [_static(project, "review")]
-    g = _glossary_section(ctx.get("glossary") or [])
-    if g:
-        parts.append(g)
     groups = ctx.get("groups") or []
     if any(groups[n - 1] for n in items if n - 1 < len(groups)):
         parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
+    g = _glossary_section(ctx.get("glossary") or [])
+    if g:
+        parts.append(g)
     block = _line_block(ctx, items, sources, current)
     lines = [f"## Items to review ({len(items)})"]
     for line in block:  # add the automatic-check notes after each item's TR line
