@@ -13,6 +13,8 @@ export const state = {
   onStateChange: null,
 };
 
+export const isBrokenProject = (p) => Boolean(p && (p.status === 'error' || p.error));
+
 export const fmt = (n) => (n ?? 0).toLocaleString();
 export const mb = (n) => `${((n ?? 0) / 1048576).toFixed((n ?? 0) > 10485760 ? 0 : 1)} MB`;
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -390,8 +392,9 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
 export function openDeleteProjectModal(project, onDeleted) {
   const slug = project.slug;
   const name = project.name || slug;
-  const totalStrings = project.total ?? project.stats?.total ?? project.active ?? 0;
-  const hasGameDir = Boolean(project.game_dir || project.settings?.game_dir);
+  const broken = isBrokenProject(project);
+  const totalStrings = broken ? 0 : (project.total ?? project.stats?.total ?? project.active ?? 0);
+  const hasGameDir = !broken && Boolean(project.game_dir || project.settings?.game_dir);
 
   const restoreBox = h('input', { type: 'checkbox', checked: hasGameDir });
   const statusEl = h('span', { class: 'progress-msgs' });
@@ -403,7 +406,7 @@ export function openDeleteProjectModal(project, onDeleted) {
       delBtn.disabled = true;
       statusEl.textContent = 'Deleting project…';
       try {
-        const restore = restoreBox.checked;
+        const restore = !broken && restoreBox.checked;
         const res = await api(`/p/${encodeURIComponent(slug)}?restore=${restore ? '1' : '0'}`, {
           method: 'DELETE',
           body: { restore },
@@ -422,12 +425,12 @@ export function openDeleteProjectModal(project, onDeleted) {
 
   const body = h('div', { class: 'stack' },
     h('div', { class: 'danger-box' },
-      h('b', {}, 'This permanently deletes the project folder '),
+      h('b', {}, broken ? 'This permanently deletes the broken project folder ' : 'This permanently deletes the project folder '),
       h('code', {}, slug),
       totalStrings > 0
         ? ` including its database (${fmt(totalStrings)} strings), translations, glossary, batch logs, and builds.`
         : ' and all of its local data.'),
-    h('label', { class: 'check' }, restoreBox, 'Put original game files back into the game first (if exported/backed up)'),
+    broken ? null : h('label', { class: 'check' }, restoreBox, 'Put original game files back into the game first (if exported/backed up)'),
     h('div', { class: 'row', style: { marginTop: '6px' } }, delBtn, statusEl));
 
   closeFn = modal(`Delete "${name}"?`, body, [], { narrow: true });

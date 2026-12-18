@@ -1,6 +1,6 @@
 // Localie GUI — zero-build ES module entry point (API & SSE requests authenticate via X-Localie-Token in ./js/core.js).
 import {
-  $, api, connectEvents, fill, fmt, h, initTheme, main, renderThemeSwitcher, select, state,
+  $, api, connectEvents, fill, fmt, h, initTheme, isBrokenProject, main, renderThemeSwitcher, select, state,
 } from './js/core.js';
 import { home } from './js/home.js';
 import { overview } from './js/overview.js';
@@ -65,7 +65,7 @@ function updateLiveBadgeFromRunners(activeRunners) {
 
 function updateLiveBadge(projects) {
   const active = (projects || [])
-    .filter((p) => p.runner?.running)
+    .filter((p) => !isBrokenProject(p) && p.runner?.running)
     .map((p) => ({ slug: p.slug, status: p.runner.status, lanes_active: p.runner.lanes_active }));
   updateLiveBadgeFromRunners(active);
 }
@@ -73,10 +73,11 @@ function updateLiveBadge(projects) {
 async function renderSidebar(page) {
   const projects = await api('/projects');
   state.projects = projects;
-  updateLiveBadge(projects);
+  const healthy = projects.filter((p) => !isBrokenProject(p));
+  updateLiveBadge(healthy);
 
   const sw = $('#project-switch');
-  sw.replaceChildren(select([['', 'All projects…'], ...projects.map((p) => [p.slug, p.name])], state.slug || '', {
+  sw.replaceChildren(select([['', 'All projects…'], ...healthy.map((p) => [p.slug, p.name])], state.slug || '', {
     onchange: (e) => { location.hash = e.target.value ? `#/p/${e.target.value}/overview` : '#/'; },
   }));
 
@@ -170,7 +171,11 @@ async function route() {
       }).catch(() => {});
     });
   } catch (e) {
-    main.replaceChildren(h('div', { class: 'card' }, h('h2', {}, 'Something went wrong'), h('p', {}, e.message)));
+    main.replaceChildren(h('div', { class: 'card' },
+      h('h2', {}, 'Something went wrong'),
+      h('p', {}, e.message),
+      h('div', { class: 'row', style: { marginTop: '10px' } },
+        h('a', { class: 'btn primary', href: '#/' }, 'Back to Projects'))));
   }
 }
 

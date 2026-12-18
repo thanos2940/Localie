@@ -14,6 +14,7 @@ when Localie starts, an enabled runner resumes where it stopped.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shlex
@@ -30,6 +31,8 @@ from ..core.project import STUCK_AFTER as MAX_ATTEMPTS  # failed batches before 
 from ..core.project import Project
 from ..engines import api as api_engine
 from ..paths import PROJECTS_DIR, antigravity_cli, claude_cli, gemini_cli
+
+log = logging.getLogger(__name__)
 
 ENGINES = {"antigravity": "Antigravity", "claude": "Claude Code", "gemini": "Gemini CLI"}
 LOCATORS = {"antigravity": antigravity_cli, "claude": claude_cli, "gemini": gemini_cli}
@@ -427,7 +430,11 @@ class Runner:
     # ---- persistence ------------------------------------------------------------------------
     def _conn(self):
         conn = db.connect(self.folder / "localie.db")
-        db.init(conn)
+        try:
+            db.init(conn)
+        except Exception:
+            conn.close()
+            raise
         return conn
 
     def _load(self) -> dict:
@@ -1340,10 +1347,14 @@ def autostart() -> list[str]:
     started = []
     if not PROJECTS_DIR.is_dir():
         return started
-    for d in PROJECTS_DIR.iterdir():
-        if not (d / "localie.db").is_file():
+    for d in sorted(PROJECTS_DIR.iterdir()):
+        if not d.is_dir() or not (d / "localie.db").is_file():
             continue
-        r = get(d)
+        try:
+            r = get(d)
+        except Exception as exc:
+            log.warning("Skipping project '%s' during autostart: %s", d.name, exc)
+            continue
         if r.enabled and not r.running():
             try:
                 r.start(resumed=True)
