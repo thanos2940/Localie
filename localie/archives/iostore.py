@@ -7,12 +7,13 @@ import shutil
 import struct
 import subprocess
 import tempfile
-import zlib
 from pathlib import Path
 
 from .. import paths
 from . import oodle, ueaes
-from .base import Archive, ArchiveError, Member, norm
+from .base import (LZ4_INSTALL_HINT, ZSTD_INSTALL_HINT, Archive, ArchiveCorruptError, ArchiveError,
+                   ArchiveMissingCompanionError, ArchiveUnsupportedVersionError, BoundedReader, Member,
+                   has_lz4, has_zstd, inflate, norm)
 
 MAGIC = b"-==--==--==--==-"
 PACKAGE = 1               # chunk kind: export bundle data (UE 5.0+)
@@ -33,55 +34,79 @@ class IoStore:
         self.path = Path(utoc)
         self.game_dir = Path(game_dir) if game_dir else None
         self.key = key or ueaes.known_key(self.game_dir, self.path)
-        if _file is not None:
-            _file.seek(0)
-            d = _file.read()
-        else:
-            d = self.path.read_bytes()
-        if d[:16] != MAGIC or len(d) < 144:
-            raise ArchiveError(f"{self.path.name}: not an Unreal container index")
+        try:
+            if _file is not None:
+                _file.seek(0)
+                d = _file.read()
+            else:
+                d = self.path.read_bytes()
+        except OSError as exc:
+            raise ArchiveCorruptError(f"{self.path.name}: cannot read container index ({exc})") from None
+        if len(d) < 144 or d[:16] != MAGIC:
+            raise ArchiveCorruptError(f"{self.path.name}: not an Unreal container index")
+        r = BoundedReader(d, name=self.path.name)
         (self.version, header, count, blocks, block_entry, methods, method_len, self.block_size, dir_size,
-         self.partitions) = struct.unpack_from("<B3xIIIIIIIII", d, 16)
+         self.partitions) = r.unpack_at(16, "<B3xIIIIIIIII", "TOC header")
         flags = d[80]
-        seeds, self.partition_size, no_hash = struct.unpack_from("<IQI", d, 84)
+        seeds, self.partition_size, no_hash = r.unpack_at(84, "<IQI", "TOC partition header")
         if self.version < 4:
-            raise ArchiveError(f"{self.path.name}: Unreal Engine 4 containers are not supported")
+            raise ArchiveUnsupportedVersionError(
+                f"{self.path.name}: Unreal Engine 4 containers are not supported"
+            )
+        if self.version not in _TOC_VERSIONS:
+            raise ArchiveUnsupportedVersionError(
+                f"{self.path.name}: unsupported IoStore TOC version {self.version}"
+            )
         self.encrypted = bool(flags & _ENCRYPTED)
         if block_entry != 12 or not self.block_size:
-            raise ArchiveError(f"{self.path.name}: unknown container layout")
-        pos = header
-        self.chunk_ids = [d[pos + 12 * i:pos + 12 * i + 12] for i in range(count)]
+            raise ArchiveCorruptError(f"{self.path.name}: unknown container layout")
+        r.seek(header)
+        chunk_raw = r.read_exact(12 * count, "chunk IDs")
+        self.chunk_ids = [chunk_raw[12 * i:12 * i + 12] for i in range(count)]
         self.kinds = [cid[11] for cid in self.chunk_ids]
-        pos += 12 * count
-        self.places = []
-        for i in range(count):
-            raw = d[pos + 10 * i:pos + 10 * i + 10]
-            self.places.append((int.from_bytes(raw[:5], "big"), int.from_bytes(raw[5:], "big")))
-        pos += 10 * count + 4 * seeds + 4 * no_hash
-        self._blocks = d[pos:pos + 12 * blocks]
-        pos += 12 * blocks
-        self.methods = [d[pos + i * method_len:pos + (i + 1) * method_len].split(b"\0")[0].decode("ascii", "replace")
-                        for i in range(methods)]
-        pos += methods * method_len
+        places_raw = r.read_exact(10 * count, "chunk offset/lengths")
+        self.places = [
+            (int.from_bytes(places_raw[10 * i:10 * i + 5], "big"),
+             int.from_bytes(places_raw[10 * i + 5:10 * i + 10], "big"))
+            for i in range(count)
+        ]
+        r.skip(4 * seeds + 4 * no_hash, "perfect hash tables")
+        self._blocks = r.read_exact(12 * blocks, "compression blocks")
+        self._num_blocks = blocks
+        if methods > 0 and method_len == 0:
+            raise ArchiveCorruptError(f"{self.path.name}: invalid compression method length")
+        methods_raw = r.read_exact(methods * method_len, "compression methods")
+        self.methods = [
+            methods_raw[i * method_len:(i + 1) * method_len].split(b"\0")[0].decode("ascii", "replace")
+            for i in range(methods)
+        ]
         self.mount = ""
         self.names: dict[int, str] = {}
         self.paths: dict[int, str] = {}
         if self.encrypted:
             if flags & _INDEXED and dir_size >= 16:
-                first_block = d[pos:pos + 16]
+                pos = r.tell()
+                first_block = r.read_at(pos, 16, "encrypted directory header")
                 if self.key is None and self.game_dir is not None:
                     self.key = ueaes.find_key(self.game_dir, first_block, budget=budget)
                 if not self.key or not ueaes.key_fits(self.key, first_block):
                     raise ArchiveError(f"{self.path.name}: the container is encrypted")
                 dir_pad = (dir_size + 15) & ~15
-                dir_bytes = ueaes.decrypt(d[pos:pos + dir_pad], self.key)[:dir_size]
+                enc_dir = r.read_at(pos, dir_pad, "encrypted directory index")
+                dir_bytes = ueaes.decrypt(enc_dir, self.key)[:dir_size]
                 self.mount, self.names, self.paths = self._directory_full(dir_bytes)
             else:
                 if not self.key:
                     raise ArchiveError(f"{self.path.name}: the container is encrypted")
         else:
             if flags & _INDEXED and dir_size:
-                self.mount, self.names, self.paths = self._directory_full(d[pos:pos + dir_size])
+                dir_bytes = r.read_exact(dir_size, "directory index")
+                self.mount, self.names, self.paths = self._directory_full(dir_bytes)
+        for chunk in self.paths:
+            if chunk < 0 or chunk >= len(self.places):
+                raise ArchiveCorruptError(
+                    f"{self.path.name}: directory references out-of-bounds chunk {chunk}"
+                )
         self.path_to_chunk = {norm(p): chunk for chunk, p in self.paths.items()}
         self._lower_path_to_chunk = {k.lower(): v for k, v in self.path_to_chunk.items()}
         self._files: dict[int, object] = {}
@@ -89,74 +114,63 @@ class IoStore:
     @staticmethod
     def _directory_full(d: bytes) -> tuple[str, dict[int, str], dict[int, str]]:
         """``(mount_point, chunk -> file name, chunk -> full relative path)`` from the directory index."""
-        try:
-            (n,) = struct.unpack_from("<i", d, 0)
-            pos = 4
-            if n > 0:
-                mount = d[pos:pos + n - 1].decode("utf-8", "replace")
-                pos += n
-            elif n < 0:
-                mount = d[pos:pos - 2 * n - 2].decode("utf-16-le", "replace")
-                pos -= 2 * n
+        r = BoundedReader(d, name="IoStore directory index")
+        (n,) = r.unpack("<i", "mount point length")
+        if n > 0:
+            mount = r.read_exact(n, "mount point")[:-1].decode("utf-8", "replace")
+        elif n < 0:
+            mount = r.read_exact(-2 * n, "mount point")[:-2].decode("utf-16-le", "replace")
+        else:
+            mount = ""
+        (num_dirs,) = r.unpack("<I", "directory count")
+        dirs_raw = r.read_exact(16 * num_dirs, "directory entries")
+        dirs = [struct.unpack_from("<IIII", dirs_raw, 16 * i) for i in range(num_dirs)]
+        (num_files,) = r.unpack("<I", "file count")
+        files_raw = r.read_exact(12 * num_files, "file entries")
+        files = [struct.unpack_from("<III", files_raw, 12 * i) for i in range(num_files)]
+        (count,) = r.unpack("<I", "string count")
+        strings = []
+        for _ in range(count):
+            (sn,) = r.unpack("<i", "string length")
+            if sn > 0:
+                strings.append(r.read_exact(sn, "string")[:-1].decode("utf-8", "replace"))
+            elif sn < 0:
+                strings.append(r.read_exact(-2 * sn, "string")[:-2].decode("utf-16-le", "replace"))
             else:
-                mount = ""
-            (num_dirs,) = struct.unpack_from("<I", d, pos)
-            pos += 4
-            dirs = [struct.unpack_from("<IIII", d, pos + 16 * i) for i in range(num_dirs)]
-            pos += 16 * num_dirs
-            (num_files,) = struct.unpack_from("<I", d, pos)
-            pos += 4
-            files = [struct.unpack_from("<III", d, pos + 12 * i) for i in range(num_files)]
-            pos += 12 * num_files
-            (count,) = struct.unpack_from("<I", d, pos)
-            pos += 4
-            strings = []
-            for _ in range(count):
-                (sn,) = struct.unpack_from("<i", d, pos)
-                pos += 4
-                if sn > 0:
-                    strings.append(d[pos:pos + sn - 1].decode("utf-8", "replace"))
-                    pos += sn
-                elif sn < 0:
-                    strings.append(d[pos:pos - 2 * sn - 2].decode("utf-16-le", "replace"))
-                    pos -= 2 * sn
-                else:
-                    strings.append("")
-            names: dict[int, str] = {}
-            paths: dict[int, str] = {}
-            none = 0xFFFFFFFF
-            seen_dirs: set[int] = set()
+                strings.append("")
+        names: dict[int, str] = {}
+        paths: dict[int, str] = {}
+        none = 0xFFFFFFFF
+        seen_dirs: set[int] = set()
 
-            def walk(dir_idx: int, prefix: str) -> None:
-                while dir_idx != none and dir_idx < num_dirs and dir_idx not in seen_dirs:
-                    seen_dirs.add(dir_idx)
-                    name_idx, first_child, next_sib, first_file = dirs[dir_idx]
-                    dname = strings[name_idx].strip("/") if name_idx != none and name_idx < len(strings) else ""
-                    full_dir = f"{prefix}/{dname}" if prefix and dname else (dname or prefix)
-                    fidx = first_file
-                    seen_files: set[int] = set()
-                    while fidx != none and fidx < num_files and fidx not in seen_files:
-                        seen_files.add(fidx)
-                        fn_idx, next_file, chunk = files[fidx]
-                        if fn_idx < len(strings):
-                            fname = strings[fn_idx]
-                            names[chunk] = fname
-                            paths[chunk] = f"{full_dir}/{fname}" if full_dir else fname
-                        fidx = next_file
-                    if first_child != none:
-                        walk(first_child, full_dir)
-                    dir_idx = next_sib
+        def walk(dir_idx: int, prefix: str) -> None:
+            while dir_idx != none and dir_idx < num_dirs and dir_idx not in seen_dirs:
+                seen_dirs.add(dir_idx)
+                name_idx, first_child, next_sib, first_file = dirs[dir_idx]
+                dname = strings[name_idx].strip("/") if name_idx != none and name_idx < len(strings) else ""
+                full_dir = f"{prefix}/{dname}" if prefix and dname else (dname or prefix)
+                fidx = first_file
+                seen_files: set[int] = set()
+                while fidx != none and fidx < num_files and fidx not in seen_files:
+                    seen_files.add(fidx)
+                    fn_idx, next_file, chunk = files[fidx]
+                    if fn_idx < len(strings):
+                        fname = strings[fn_idx]
+                        names[chunk] = fname
+                        paths[chunk] = f"{full_dir}/{fname}" if full_dir else fname
+                    fidx = next_file
+                if first_child != none:
+                    walk(first_child, full_dir)
+                dir_idx = next_sib
 
-            if num_dirs:
-                walk(0, "")
-            for fn_idx, _, chunk in files:
-                if chunk not in names and fn_idx < len(strings):
-                    fname = strings[fn_idx]
-                    names[chunk] = fname
-                    paths[chunk] = fname
-            return mount, names, paths
-        except (struct.error, IndexError):
-            return "", {}, {}
+        if num_dirs:
+            walk(0, "")
+        for fn_idx, _, chunk in files:
+            if chunk not in names and fn_idx < len(strings):
+                fname = strings[fn_idx]
+                names[chunk] = fname
+                paths[chunk] = fname
+        return mount, names, paths
 
     @staticmethod
     def _directory(d: bytes) -> dict[int, str]:
@@ -174,7 +188,11 @@ class IoStore:
         return self.chunk_ids[chunk].hex()
 
     def toc_version_name(self) -> str:
-        return _TOC_VERSIONS.get(self.version, "PerfectHashWithOverflow")
+        if self.version not in _TOC_VERSIONS:
+            raise ArchiveUnsupportedVersionError(
+                f"{self.path.name}: unsupported IoStore TOC version {self.version}"
+            )
+        return _TOC_VERSIONS[self.version]
 
     def close(self) -> None:
         for f in self._files.values():
@@ -195,10 +213,21 @@ class IoStore:
         if partition not in self._files:
             name = self.path.with_suffix(".ucas") if partition == 0 else \
                 self.path.with_name(f"{self.path.stem}_s{partition}.ucas")
-            self._files[partition] = open(name, "rb")
+            try:
+                self._files[partition] = open(name, "rb")
+            except FileNotFoundError:
+                raise ArchiveMissingCompanionError(
+                    f"{self.path.name}: missing companion file {name.name}"
+                ) from None
+            except OSError as exc:
+                raise ArchiveCorruptError(
+                    f"{self.path.name}: cannot open {name.name} ({exc})"
+                ) from None
         return self._files[partition]
 
     def _block(self, n: int) -> bytes:
+        if n < 0 or n >= self._num_blocks:
+            raise ArchiveCorruptError(f"{self.path.name}: compression block {n} is out of bounds")
         raw = self._blocks[12 * n:12 * n + 12]
         offset = int.from_bytes(raw[:5], "little")
         stored = int.from_bytes(raw[5:8], "little")
@@ -206,29 +235,39 @@ class IoStore:
         method = raw[11]
         partition = offset // self.partition_size if self.partition_size else 0
         f = self._file(partition)
-        f.seek(offset % self.partition_size if self.partition_size else offset)
+        br = BoundedReader(f, name=f"{self.path.stem}.ucas")
+        part_off = offset % self.partition_size if self.partition_size else offset
         if self.encrypted:
             read_len = (stored + 15) & ~15
-            data = ueaes.decrypt(f.read(read_len), self.key)[:stored]
+            enc_data = br.read_at(part_off, read_len, f"encrypted block {n}")
+            data = ueaes.decrypt(enc_data, self.key)[:stored]
         else:
-            data = f.read(stored)
+            data = br.read_at(part_off, stored, f"block {n}")
         if method == 0:
+            if len(data) < size:
+                raise ArchiveCorruptError(f"{self.path.name}: truncated uncompressed block {n}")
             return data[:size]
-        name = self.methods[method - 1].lower() if method <= len(self.methods) else ""
+        name = self.methods[method - 1].lower() if 0 < method <= len(self.methods) else ""
         if name == "oodle":
             return oodle.decompress(data, size, [self.game_dir] if self.game_dir else None)
         if name == "zlib":
-            return zlib.decompress(data)
+            return inflate(data)
         raise ArchiveError(f"{self.path.name}: {name or 'unknown'} compression is not supported")
 
     def read(self, chunk: int, limit: int | None = None) -> bytes:
         """A chunk's bytes; with ``limit`` only its beginning (whole blocks are read, so a little more comes back)."""
+        if chunk < 0 or chunk >= len(self.places):
+            raise ArchiveCorruptError(f"{self.path.name}: chunk index {chunk} is out of bounds")
         offset, length = self.places[chunk]
         if limit is not None:
             length = min(length, limit)
-        first, last = offset // self.block_size, (offset + max(length, 1) - 1) // self.block_size
+        if length == 0:
+            return b""
+        first, last = offset // self.block_size, (offset + length - 1) // self.block_size
         data = b"".join(self._block(n) for n in range(first, last + 1))
         start = offset % self.block_size
+        if start + length > len(data):
+            raise ArchiveCorruptError(f"{self.path.name}: truncated chunk {chunk}")
         return data[start:start + length]
 
 
@@ -252,11 +291,53 @@ class IoStoreArchive(Archive):
     def chunk_id_hex(self, member: str) -> str:
         return self.io.chunk_id_hex(member)
 
+    def _method_why_table(self) -> list[str]:
+        extra = [self.io.game_dir] if self.io.game_dir else None
+        oodle_ok = oodle.available(extra)
+        lz4_ok = has_lz4()
+        zstd_ok = has_zstd()
+        table = [""]
+        for raw_name in self.io.methods:
+            name = raw_name.lower()
+            if name == "zlib":
+                table.append("")
+            elif name == "oodle":
+                table.append("" if oodle_ok else oodle.INSTALL_HINT)
+            elif name == "lz4":
+                table.append(LZ4_INSTALL_HINT if not lz4_ok else "lz4 compression is not supported")
+            elif name in ("zstd", "zstandard"):
+                table.append(ZSTD_INSTALL_HINT if not zstd_ok else f"{name} compression is not supported")
+            else:
+                table.append(f"{name or 'unknown'} compression is not supported")
+        return table
+
+    def _chunk_why(self, chunk: int, method_why: list[str]) -> str:
+        offset, length = self.io.places[chunk]
+        if length == 0:
+            return ""
+        first = offset // self.io.block_size
+        last = (offset + length - 1) // self.io.block_size
+        if last >= self.io._num_blocks:
+            return "corrupt container block table"
+        blocks = self.io._blocks
+        for n in range(first, last + 1):
+            m = blocks[12 * n + 11]
+            if m == 0:
+                continue
+            if m >= len(method_why):
+                return "unknown compression is not supported"
+            if method_why[m]:
+                return method_why[m]
+        return ""
+
     def members(self) -> list[Member]:
-        return [
-            Member(path, self.io.places[chunk][1], self.io.places[chunk][1], True, "")
-            for chunk, path in self.io.paths.items()
-        ]
+        method_why = self._method_why_table()
+        out = []
+        for chunk, path in self.io.paths.items():
+            length = self.io.places[chunk][1]
+            why = self._chunk_why(chunk, method_why)
+            out.append(Member(path, length, length, not why, why))
+        return out
 
     def read(self, name: str) -> bytes:
         key = norm(name)
@@ -285,6 +366,7 @@ def write_patch_iostore(
     chunks: dict[str, tuple[str, bytes]],
     mount: str = "../../../",
     toc_version: str = "PerfectHashWithOverflow",
+    game_dir: str | Path | None = None,
 ) -> dict:
     """Build a UE5 IoStore patch container (``.utoc`` + ``.ucas``) using ``retoc.exe``.
 
@@ -338,6 +420,10 @@ def write_patch_iostore(
         # Pass 2: pack container with ContainerHeader and verify integrity.
         _run_retoc(retoc, ["pack-raw", str(staging), str(tmp_utoc)])
         _run_retoc(retoc, ["verify", str(tmp_utoc)])
+        with IoStoreArchive(tmp_utoc, game_dir=game_dir) as check:
+            for _, (member, expected_data) in chunks.items():
+                if check.read(member) != expected_data:
+                    raise ArchiveError("the IoStore patch container did not verify")
 
         out_utoc.parent.mkdir(parents=True, exist_ok=True)
         stage_utoc = out_utoc.with_name(out_utoc.name + ".localie-tmp")

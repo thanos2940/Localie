@@ -16,7 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import oodle, ueaes
-from .base import Archive, ArchiveError, Member, norm
+from .base import (LZ4_INSTALL_HINT, Archive, ArchiveCorruptError, ArchiveError, BoundedReader,
+                   Member, has_lz4, inflate, lz4_block_decompress, norm)
 
 MAGIC = 0x5A6F12E1
 # footer size -> versions it can hold
@@ -36,14 +37,20 @@ class PakEntry:
     header_size: int = 0
 
 
-def _fstring(b: bytes, pos: int) -> tuple[str, int]:
-    (n,) = struct.unpack_from("<i", b, pos)
-    pos += 4
+def _read_fstring(r: BoundedReader, what: str = "string") -> str:
+    (n,) = r.unpack("<i", what)
     if n == 0:
-        return "", pos
+        return ""
     if n < 0:
-        return b[pos:pos - 2 * n - 2].decode("utf-16-le", "replace"), pos - 2 * n
-    return b[pos:pos + n - 1].decode("utf-8", "replace"), pos + n
+        return r.read_exact(-2 * n, what)[:-2].decode("utf-16-le", "replace")
+    return r.read_exact(n, what)[:-1].decode("utf-8", "replace")
+
+
+def _fstring(b: bytes, pos: int) -> tuple[str, int]:
+    r = BoundedReader(b, name="pak index")
+    r.seek(pos)
+    s = _read_fstring(r)
+    return s, r.tell()
 
 
 def _pack_fstring(s: str) -> bytes:
@@ -76,20 +83,20 @@ class UnrealPak(Archive):
         self.game_dir = Path(game_dir) if game_dir else None
         self.key = key or ueaes.known_key(self.game_dir, self.path)
         self._asset_text: tuple[str, bytes] | None = None
-        size = self.path.stat().st_size
         if _file is not None:
-            self._init_from_file(_file, size, budget)
+            self._init_from_reader(BoundedReader(_file, name=self.path.name), budget)
         else:
-            with open(self.path, "rb") as f:
-                self._init_from_file(f, size, budget)
+            with BoundedReader.open(self.path) as r:
+                self._init_from_reader(r, budget)
 
-    def _init_from_file(self, f, size: int, budget) -> None:
-        f.seek(max(0, size - 400))
-        tail = f.read()
+    def _init_from_reader(self, r: BoundedReader, budget) -> None:
+        tail_off = max(0, r.size - 400)
+        tail = r.read_at(tail_off, r.size - tail_off, "pak footer")
         self._footer(tail)
+        if self.index_offset < 0 or self.index_size < 0:
+            raise ArchiveCorruptError(f"{self.path.name}: invalid index offset or size")
         if self.encrypted_index:
-            f.seek(self.index_offset)
-            first_block = f.read(16)
+            first_block = r.read_at(self.index_offset, 16, "encrypted index header")
             use_key = self.key
             if use_key is None and self.game_dir is not None:
                 use_key = ueaes.find_key(self.game_dir, first_block, budget=budget)
@@ -101,13 +108,12 @@ class UnrealPak(Archive):
                 )
             self.key = use_key
             read_size = (self.index_size + 15) & ~15
-            f.seek(self.index_offset)
-            index = ueaes.decrypt(f.read(read_size), self.key)[:self.index_size]
+            raw_index = r.read_at(self.index_offset, read_size, "encrypted index")
+            index = ueaes.decrypt(raw_index, self.key)[:self.index_size]
         else:
-            f.seek(self.index_offset)
-            index = f.read(self.index_size)
+            index = r.read_at(self.index_offset, self.index_size, "index")
         if self.version >= 10:
-            self._index_v10(f, index)
+            self._index_v10(r, index)
         else:
             self._index_legacy(index)
 
@@ -145,113 +151,121 @@ class UnrealPak(Archive):
             return None
         return self.methods[value - 1] if 0 < value <= len(self.methods) and self.methods[value - 1] else f"method {value}"
 
-    def _read_entry(self, b: bytes, pos: int) -> tuple[PakEntry, int]:
-        offset, size, usize = struct.unpack_from("<qqq", b, pos)
-        pos += 24
+    def _read_entry_reader(self, r: BoundedReader) -> PakEntry:
+        offset, size, usize = r.unpack("<qqq", "entry header")
+        if offset < 0 or size < 0 or usize < 0:
+            raise ArchiveCorruptError(f"{self.path.name}: negative entry offset or size")
         if self.version >= 8 and self.uint8_method:
-            raw_method = b[pos]
-            pos += 1
+            raw_method = r.read_exact(1, "entry method")[0]
         else:
-            (raw_method,) = struct.unpack_from("<I", b, pos)
-            pos += 4
+            (raw_method,) = r.unpack("<I", "entry method")
         if self.version < 2:
-            pos += 8
-        pos += 20
+            r.skip(8, "entry timestamp")
+        r.skip(20, "entry hash")
         method = self._method_name(raw_method)
         blocks, enc, block_size = [], False, 0
         if self.version >= 3:
             if method:
-                (n,) = struct.unpack_from("<i", b, pos)
-                pos += 4
+                (n,) = r.unpack("<i", "compression block count")
+                if n < 0:
+                    raise ArchiveCorruptError(f"{self.path.name}: negative compression block count")
                 for _ in range(n):
-                    blocks.append(struct.unpack_from("<qq", b, pos))
-                    pos += 16
-            enc = bool(b[pos] & 1)
-            pos += 1
-            (block_size,) = struct.unpack_from("<I", b, pos)
-            pos += 4
+                    b_start, b_end = r.unpack("<qq", "compression block")
+                    if b_start < 0 or b_end < b_start:
+                        raise ArchiveCorruptError(f"{self.path.name}: invalid compression block range")
+                    blocks.append((b_start, b_end))
+            enc = bool(r.read_exact(1, "entry flags")[0] & 1)
+            (block_size,) = r.unpack("<I", "compression block size")
         e = PakEntry(offset, size, usize, method, blocks, enc, block_size)
         e.header_size = _serialized_size(self.version, self.uint8_method, len(blocks), bool(method))
-        return e, pos
+        return e
+
+    def _read_entry(self, b: bytes, pos: int) -> tuple[PakEntry, int]:
+        r = BoundedReader(b, name=f"{self.path.name} index")
+        r.seek(pos)
+        e = self._read_entry_reader(r)
+        return e, r.tell()
 
     def _index_legacy(self, idx: bytes) -> None:
-        self.mount, pos = _fstring(idx, 0)
-        (count,) = struct.unpack_from("<i", idx, pos)
-        pos += 4
+        ir = BoundedReader(idx, name=f"{self.path.name} index")
+        self.mount = _read_fstring(ir, "mount point")
+        (count,) = ir.unpack("<i", "entry count")
+        if count < 0:
+            raise ArchiveCorruptError(f"{self.path.name}: negative entry count ({count})")
         self.entries: dict[str, PakEntry] = {}
         for _ in range(count):
-            name, pos = _fstring(idx, pos)
-            e, pos = self._read_entry(idx, pos)
+            name = _read_fstring(ir, "entry path")
+            e = self._read_entry_reader(ir)
             self.entries[norm(name)] = e
 
-    def _index_v10(self, f, idx: bytes) -> None:
-        self.mount, pos = _fstring(idx, 0)
-        count, _seed = struct.unpack_from("<iQ", idx, pos)
-        pos += 12
-        (has_phi,) = struct.unpack_from("<i", idx, pos)
-        pos += 4
+    def _index_v10(self, fr: BoundedReader, idx: bytes) -> None:
+        ir = BoundedReader(idx, name=f"{self.path.name} index")
+        self.mount = _read_fstring(ir, "mount point")
+        count, _seed = ir.unpack("<iQ", "v10 index header")
+        (has_phi,) = ir.unpack("<i", "path hash index flag")
         if has_phi:
-            pos += 16 + 20
-        (has_fdi,) = struct.unpack_from("<i", idx, pos)
-        pos += 4
+            ir.skip(16 + 20, "path hash index metadata")
+        (has_fdi,) = ir.unpack("<i", "full directory index flag")
         fdi_off = fdi_size = 0
         if has_fdi:
-            fdi_off, fdi_size = struct.unpack_from("<qq", idx, pos)
-            pos += 16 + 20
-        (enc_size,) = struct.unpack_from("<i", idx, pos)
-        pos += 4
-        encoded = idx[pos:pos + enc_size]
-        pos += enc_size
-        (n_plain,) = struct.unpack_from("<i", idx, pos)
-        pos += 4
-        plain = []
-        for _ in range(n_plain):
-            e, pos = self._read_entry(idx, pos)
-            plain.append(e)
+            fdi_off, fdi_size = ir.unpack("<qq", "full directory index location")
+            ir.skip(20, "full directory index hash")
+        (enc_size,) = ir.unpack("<i", "encoded entries size")
+        encoded = ir.read_exact(enc_size, "encoded entries")
+        (n_plain,) = ir.unpack("<i", "plain entry count")
+        if n_plain < 0:
+            raise ArchiveCorruptError(f"{self.path.name}: negative plain entry count ({n_plain})")
+        plain = [self._read_entry_reader(ir) for _ in range(n_plain)]
         if not has_fdi:
             raise ArchiveError(f"{self.path.name}: the pak has no directory index (file names are not stored)")
-        f.seek(fdi_off)
+        if fdi_off < 0 or fdi_size < 0:
+            raise ArchiveCorruptError(f"{self.path.name}: invalid directory index offset or size")
         if self.encrypted_index:
             read_size = (fdi_size + 15) & ~15
-            fdi = ueaes.decrypt(f.read(read_size), self.key)[:fdi_size]
+            raw_fdi = fr.read_at(fdi_off, read_size, "encrypted directory index")
+            fdi = ueaes.decrypt(raw_fdi, self.key)[:fdi_size]
         else:
-            fdi = f.read(fdi_size)
+            fdi = fr.read_at(fdi_off, fdi_size, "directory index")
+        dr = BoundedReader(fdi, name=f"{self.path.name} directory index")
         self.entries = {}
-        (ndirs,) = struct.unpack_from("<i", fdi, 0)
-        p = 4
+        (ndirs,) = dr.unpack("<i", "directory count")
+        if ndirs < 0:
+            raise ArchiveCorruptError(f"{self.path.name}: negative directory count ({ndirs})")
         for _ in range(ndirs):
-            dname, p = _fstring(fdi, p)
-            (nfiles,) = struct.unpack_from("<i", fdi, p)
-            p += 4
+            dname = _read_fstring(dr, "directory name")
+            (nfiles,) = dr.unpack("<i", "directory file count")
+            if nfiles < 0:
+                raise ArchiveCorruptError(f"{self.path.name}: negative file count ({nfiles})")
             for _ in range(nfiles):
-                fname, p = _fstring(fdi, p)
-                (loc,) = struct.unpack_from("<i", fdi, p)
-                p += 4
-                e = self._decode(encoded, loc) if loc >= 0 else plain[-loc - 1]
+                fname = _read_fstring(dr, "file name")
+                (loc,) = dr.unpack("<i", "entry location")
+                if loc >= 0:
+                    e = self._decode(encoded, loc)
+                else:
+                    plain_idx = -loc - 1
+                    if plain_idx < 0 or plain_idx >= len(plain):
+                        raise ArchiveCorruptError(
+                            f"{self.path.name}: plain entry index {plain_idx} out of bounds"
+                        )
+                    e = plain[plain_idx]
                 self.entries[norm((dname if dname != "/" else "") + fname)] = e
 
     def _decode(self, b: bytes, pos: int) -> PakEntry:
-        (v,) = struct.unpack_from("<I", b, pos)
-        pos += 4
+        er = BoundedReader(b, name=f"{self.path.name} encoded entry")
+        er.seek(pos)
+        (v,) = er.unpack("<I", "encoded entry flags")
         method_index = (v >> 23) & 0x3F
         enc = bool(v & (1 << 22))
         nblocks = (v >> 6) & 0xFFFF
         bs = v & 0x3F
         if bs == 0x3F:
-            (block_size,) = struct.unpack_from("<I", b, pos)
-            pos += 4
+            (block_size,) = er.unpack("<I", "encoded block size")
         else:
             block_size = bs << 11
 
         def num(flag):
-            nonlocal pos
-            if v & flag:
-                (x,) = struct.unpack_from("<I", b, pos)
-                pos += 4
-            else:
-                (x,) = struct.unpack_from("<Q", b, pos)
-                pos += 8
-            return x
+            return er.unpack("<I", "encoded value")[0] if (v & flag) else er.unpack("<Q", "encoded value")[0]
+
         offset = num(1 << 31)
         usize = num(1 << 30)
         size = num(1 << 29) if method_index else usize
@@ -262,7 +276,7 @@ class UnrealPak(Archive):
             if nblocks == 1 and not enc:
                 sizes = [size]
             else:
-                sizes = list(struct.unpack_from(f"<{nblocks}I", b, pos))
+                sizes = list(er.unpack(f"<{nblocks}I", "encoded block sizes"))
             start = e.header_size
             for s in sizes:
                 e.blocks.append((start, start + s))
@@ -273,8 +287,10 @@ class UnrealPak(Archive):
     def _why(self, e: PakEntry) -> str:
         if e.encrypted and not self.key:
             return "encrypted (an AES key would be needed)"
-        if e.method in (None, "Zlib", "Gzip", "LZ4"):
+        if e.method in (None, "Zlib", "Gzip"):
             return ""
+        if e.method == "LZ4":
+            return "" if has_lz4() else LZ4_INSTALL_HINT
         if e.method == "Oodle":
             return "" if oodle.available([self.game_dir] if self.game_dir else None) else oodle.INSTALL_HINT
         return f"{e.method} compression is not supported"
@@ -326,36 +342,44 @@ class UnrealPak(Archive):
         why = self._why(e)
         if why:
             raise ArchiveError(f"{name}: {why}")
-        with open(self.path, "rb") as f:
+        with BoundedReader.open(self.path) as r:
             if not e.method:
-                f.seek(e.offset + e.header_size)
                 if e.encrypted:
                     read_size = (e.size + 15) & ~15
-                    return ueaes.decrypt(f.read(read_size), self.key)[:e.size]
-                return f.read(e.size)
+                    raw = r.read_at(e.offset + e.header_size, read_size, f"member {name}")
+                    return ueaes.decrypt(raw, self.key)[:e.size]
+                return r.read_at(e.offset + e.header_size, e.size, f"member {name}")
             out = bytearray()
             left = e.usize
             for start, end in e.blocks:
+                if end < start:
+                    raise ArchiveCorruptError(f"{self.path.name}: invalid block range for {name}")
                 base = e.offset if self.version >= 5 else 0
-                f.seek(base + start)
                 block_len = end - start
                 if e.encrypted:
                     read_len = (block_len + 15) & ~15
-                    raw = ueaes.decrypt(f.read(read_len), self.key)[:block_len]
+                    enc_raw = r.read_at(base + start, read_len, f"member {name} block")
+                    raw = ueaes.decrypt(enc_raw, self.key)[:block_len]
                 else:
-                    raw = f.read(block_len)
+                    raw = r.read_at(base + start, block_len, f"member {name} block")
                 want = min(e.block_size or left, left)
                 if e.method == "Zlib":
-                    chunk = zlib.decompress(raw)
+                    chunk = inflate(raw)
                 elif e.method == "Gzip":
-                    chunk = gzip.decompress(raw)
+                    try:
+                        chunk = gzip.decompress(raw)
+                    except (OSError, EOFError, zlib.error) as exc:
+                        raise ArchiveCorruptError(f"gzip decompression failed: {exc}") from None
                 elif e.method == "LZ4":
-                    import lz4.block
-                    chunk = lz4.block.decompress(raw, uncompressed_size=want)
+                    chunk = lz4_block_decompress(raw, want)
                 else:
                     chunk = oodle.decompress(raw, want, [self.game_dir] if self.game_dir else None)
                 out += chunk
                 left -= len(chunk)
+            if len(out) < e.usize:
+                raise ArchiveCorruptError(
+                    f"{self.path.name}: {name} decompressed to {len(out)} bytes, expected {e.usize}"
+                )
             return bytes(out[:e.usize])
 
 

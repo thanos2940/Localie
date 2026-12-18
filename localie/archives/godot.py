@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import struct
 
-from .base import Archive, ArchiveError, Member, norm
+from .base import (Archive, ArchiveCorruptError, ArchiveError, ArchiveUnsupportedVersionError,
+                   BoundedReader, Member, norm)
 
 
 class GodotPack(Archive):
@@ -19,43 +20,51 @@ class GodotPack(Archive):
     def __init__(self, path, *, _file=None):
         super().__init__(path)
         if _file is not None:
-            _file.seek(0)
-            self._read_index(_file)
+            r = BoundedReader(_file, name=self.path.name)
+            r.seek(0)
+            self._read_index(r)
         else:
-            with open(self.path, "rb") as f:
-                self._read_index(f)
+            with BoundedReader.open(self.path) as r:
+                self._read_index(r)
 
-    def _read_index(self, f) -> None:
-        data = f.read(4)
+    def _read_index(self, r: BoundedReader) -> None:
+        if r.size < 4:
+            raise ArchiveCorruptError(f"{self.path.name}: not a Godot package")
+        data = r.read_exact(4, "magic")
         start = 0
         if data != b"GDPC":            # an executable with the pck appended: footer "GDPC" + offset
-            f.seek(-12, 2)
-            tail = f.read(12)
+            if r.size < 12:
+                raise ArchiveCorruptError(f"{self.path.name}: not a Godot package")
+            tail = r.read_at(r.size - 12, 12, "embedded footer")
             if tail[-4:] != b"GDPC":
-                raise ArchiveError(f"{self.path.name}: not a Godot package")
-            size = struct.unpack("<Q", tail[:8])[0]
-            f.seek(-12 - size, 2)
-            start = f.tell()
-            if f.read(4) != b"GDPC":
-                raise ArchiveError(f"{self.path.name}: embedded package not found")
-        fmt, _, _, _ = struct.unpack("<4I", f.read(16))
+                raise ArchiveCorruptError(f"{self.path.name}: not a Godot package")
+            pck_size = struct.unpack("<Q", tail[:8])[0]
+            if pck_size > r.size - 12:
+                raise ArchiveCorruptError(f"{self.path.name}: embedded package size out of bounds")
+            start = r.seek(r.size - 12 - pck_size)
+            if r.read_exact(4, "embedded magic") != b"GDPC":
+                raise ArchiveCorruptError(f"{self.path.name}: embedded package not found")
+        fmt, _, _, _ = r.unpack("<4I", "header")
+        if fmt not in (1, 2):
+            raise ArchiveUnsupportedVersionError(
+                f"{self.path.name}: Godot package format {fmt} is not supported"
+            )
         base = start
-        flags = 0
-        if fmt >= 2:
-            flags, files_base = struct.unpack("<IQ", f.read(12))
+        if fmt == 2:
+            flags, files_base = r.unpack("<IQ", "format 2 header")
             base = start + files_base
             if flags & 1:
                 raise ArchiveError(f"{self.path.name}: encrypted package")
-        f.read(64)
-        (count,) = struct.unpack("<I", f.read(4))
+        r.skip(64, "reserved header")
+        (count,) = r.unpack("<I", "file count")
         self.files = {}
         for _ in range(count):
-            (n,) = struct.unpack("<I", f.read(4))
-            name = f.read(n).rstrip(b"\0").decode("utf-8", "replace")
-            off, size = struct.unpack("<QQ", f.read(16))
-            f.read(16)
-            fflags = struct.unpack("<I", f.read(4))[0] if fmt >= 2 else 0
-            self.files[norm(name.replace("res://", ""))] = (base + off if fmt >= 2 else off, size, fflags)
+            (n,) = r.unpack("<I", "path length")
+            name = r.read_exact(n, "path").rstrip(b"\0").decode("utf-8", "replace")
+            off, size = r.unpack("<QQ", "entry offset/size")
+            r.skip(16, "entry md5")
+            fflags = r.unpack("<I", "entry flags")[0] if fmt == 2 else 0
+            self.files[norm(name.replace("res://", ""))] = (base + off, size, fflags)
 
     def members(self) -> list[Member]:
         return [Member(n, s, s, not (fl & 1), "encrypted" if fl & 1 else "") for n, (_, s, fl) in self.files.items()]
@@ -67,6 +76,5 @@ class GodotPack(Archive):
         off, size, fl = hit
         if fl & 1:
             raise ArchiveError(f"{name} is encrypted")
-        with open(self.path, "rb") as f:
-            f.seek(off)
-            return f.read(size)
+        with BoundedReader.open(self.path) as r:
+            return r.read_at(off, size, f"member {name}")

@@ -16,7 +16,8 @@ import struct
 import tempfile
 from pathlib import Path
 
-from .base import (Archive, ArchiveError, Member, has_zstd, lz4_frame_decompress, lzma1_decompress, norm,
+from .base import (Archive, ArchiveCorruptError, ArchiveError, ArchiveUnsupportedVersionError,
+                   BoundedReader, Member, has_zstd, lz4_frame_decompress, lzma1_decompress, norm,
                    zstd_decompress)
 
 F_TIMESTAMPS, F_ENC_INDEX, F_ENC_DATA, F_BIG_HEADER = 0x40, 0x80, 0x10, 0x100
@@ -36,61 +37,46 @@ class TotalWarPack(Archive):
         self._load(_file=_file)
 
     def _load(self, _file=None) -> None:
-        try:
-            def _read_header(f):
-                head = f.read(48)
-                self.magic = head[:4]
-                if self.magic not in (b"PFH4", b"PFH5"):
-                    raise ArchiveError(f"{self.path.name}: unsupported pack version {self.magic!r}")
-                (self.flags, pf_count, pf_size, count, index_size, self.timestamp) = struct.unpack_from("<6I", head, 4)
-                if self.flags & (F_ENC_INDEX | F_ENC_DATA):
-                    raise ArchiveError(f"{self.path.name} is encrypted")
-                self.header_size = 28 + (20 if self.flags & F_BIG_HEADER else 0)
-                f.seek(0)
-                self.header = f.read(self.header_size)
-                if len(self.header) != self.header_size:
-                    raise ArchiveError(f"{self.path.name}: truncated pack header")
-                self.pack_index = f.read(pf_size)
-                if len(self.pack_index) != pf_size:
-                    raise ArchiveError(f"{self.path.name}: truncated pack dependency index")
-                index = f.read(index_size)
-                if len(index) != index_size:
-                    raise ArchiveError(f"{self.path.name}: truncated file index")
-                return index, pf_size, index_size, count
+        def _read_header(r: BoundedReader):
+            self.magic = r.read_exact(4, "pack magic")
+            if self.magic not in (b"PFH4", b"PFH5"):
+                raise ArchiveUnsupportedVersionError(
+                    f"{self.path.name}: unsupported pack version {self.magic!r}"
+                )
+            (self.flags, pf_count, pf_size, count, index_size, self.timestamp) = r.unpack("<6I", "pack header")
+            if self.flags & (F_ENC_INDEX | F_ENC_DATA):
+                raise ArchiveError(f"{self.path.name} is encrypted")
+            self.header_size = 28 + (20 if self.flags & F_BIG_HEADER else 0)
+            self.header = r.read_at(0, self.header_size, "pack header")
+            self.pack_index = r.read_exact(pf_size, "pack dependency index")
+            index = r.read_exact(index_size, "file index")
+            return pf_size, count, index_size, index
 
-            if _file is not None:
-                _file.seek(0)
-                index, pf_size, index_size, count = _read_header(_file)
-            else:
-                with open(self.path, "rb") as f:
-                    index, pf_size, index_size, count = _read_header(f)
-            self.entries: list[_Entry] = []
-            pos = 0
-            offset = self.header_size + pf_size + index_size
-            for _ in range(count):
-                e = _Entry()
-                (e.size,) = struct.unpack_from("<I", index, pos)
-                pos += 4
-                e.timestamp = None
-                if self.flags & F_TIMESTAMPS:
-                    (e.timestamp,) = struct.unpack_from("<I", index, pos)
-                    pos += 4
-                e.compressed = 0
-                if self.magic == b"PFH5":
-                    e.compressed = index[pos]
-                    pos += 1
-                end = index.index(b"\0", pos)
-                e.raw_name = index[pos:end]
-                e.name = norm(e.raw_name.decode("utf-8", "replace"))
-                pos = end + 1
-                e.offset = offset
-                offset += e.size
-                self.entries.append(e)
-            self._by = {e.name.lower(): e for e in self.entries}
-        except ArchiveError:
-            raise
-        except (struct.error, ValueError, IndexError, ModuleNotFoundError, OSError) as exc:
-            raise ArchiveError(f"{self.path.name}: {exc}") from None
+        if _file is not None:
+            r = BoundedReader(_file, name=self.path.name)
+            r.seek(0)
+            pf_size, count, index_size, index = _read_header(r)
+        else:
+            with BoundedReader.open(self.path) as r:
+                pf_size, count, index_size, index = _read_header(r)
+        ir = BoundedReader(index, name=f"{self.path.name} file index")
+        self.entries: list[_Entry] = []
+        offset = self.header_size + pf_size + index_size
+        for _ in range(count):
+            e = _Entry()
+            (e.size,) = ir.unpack("<I", "entry size")
+            e.timestamp = None
+            if self.flags & F_TIMESTAMPS:
+                (e.timestamp,) = ir.unpack("<I", "entry timestamp")
+            e.compressed = 0
+            if self.magic == b"PFH5":
+                e.compressed = ir.read_exact(1, "compression flag")[0]
+            e.raw_name = ir.read_cstr("entry path")
+            e.name = norm(e.raw_name.decode("utf-8", "replace"))
+            e.offset = offset
+            offset += e.size
+            self.entries.append(e)
+        self._by = {e.name.lower(): e for e in self.entries}
 
     def members(self) -> list[Member]:
         zstd = has_zstd()
@@ -106,14 +92,13 @@ class TotalWarPack(Archive):
         e = self._by.get(norm(name).lower())
         if e is None:
             raise ArchiveError(f"{name} is not in {self.path.name}")
+        with BoundedReader.open(self.path) as r:
+            data = r.read_at(e.offset, e.size, f"member {name}")
+        if not e.compressed:
+            return data
+        if len(data) < 4:
+            raise ArchiveCorruptError(f"{self.path.name}: {name} compressed payload is truncated")
         try:
-            with open(self.path, "rb") as f:
-                f.seek(e.offset)
-                data = f.read(e.size)
-            if len(data) != e.size:
-                raise ArchiveError(f"{self.path.name}: {name} is truncated ({len(data)} of {e.size} bytes)")
-            if not e.compressed:
-                return data
             (usize,) = struct.unpack_from("<I", data)
             body = data[4:]
             if body[:4] == b"\x28\xb5\x2f\xfd":
@@ -124,7 +109,7 @@ class TotalWarPack(Archive):
         except ArchiveError:
             raise
         except (struct.error, ValueError, IndexError, ModuleNotFoundError, OSError, lzma.LZMAError) as exc:
-            raise ArchiveError(f"{self.path.name}: {name}: {exc}") from None
+            raise ArchiveCorruptError(f"{self.path.name}: {name}: {exc}") from None
 
     def rebuild(self, out_path, replace: dict[str, bytes]) -> dict:
         repl = {norm(k).lower(): v for k, v in replace.items()}

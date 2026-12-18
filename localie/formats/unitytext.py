@@ -17,7 +17,7 @@ import re
 
 from . import base as fbase
 from . import language
-from .base import Entry, Format, FormatError
+from .base import Entry, Format, FormatError, parse_json_object, require_field, validate_schema
 
 _IDENT = re.compile(r"^[A-Za-z0-9_./\\:#@$\-\[\]]+$")
 _TEXT_FIELD = re.compile(r"text|message|dialog|subtitle|caption|descri|title|tooltip|label|sentence|story|lore|hint"
@@ -61,12 +61,17 @@ class UnityTextFormat(Format):
 
     @staticmethod
     def _load(data: bytes) -> dict:
-        try:
-            doc = json.loads(data)
-        except ValueError as exc:
-            raise FormatError(f"not a Unity text document: {exc}") from None
-        if not isinstance(doc, dict) or doc.get("unity") != 1 or not isinstance(doc.get("rows"), list):
-            raise FormatError("not a Unity text document")
+        doc = parse_json_object(data, "unitytext")
+        if require_field(doc, "unity", int, "unitytext") != 1:
+            raise FormatError("unitytext: unsupported document version")
+        validate_schema(doc, {"type": str, "rows": list}, "unitytext",
+                        optional={"lang": str, "languages": list})
+        for idx, lang_item in enumerate(doc.get("languages", [])):
+            validate_schema(lang_item, {}, "unitytext", optional={"code": str, "name": str},
+                            context=f"languages[{idx}]")
+        for idx, row in enumerate(doc["rows"]):
+            validate_schema(row, {"o": int, "p": str, "v": str}, "unitytext",
+                            optional={"l": str, "n": str}, context=f"rows[{idx}]")
         return doc
 
     def detect(self, data: bytes, name: str, source_lang: str = "en") -> dict:

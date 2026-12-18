@@ -6,7 +6,9 @@ import struct
 from pathlib import Path
 
 from .asar import AsarArchive, looks_like_asar
-from .base import Archive, ArchiveError, Member, has_zstd  # noqa: F401
+from .base import (Archive, ArchiveCorruptError, ArchiveError, ArchiveMissingCodecError,  # noqa: F401
+                   ArchiveMissingCompanionError, ArchiveUnsupportedVersionError, BoundedReader, Member,
+                   has_lz4, has_zstd)
 from .bethesda import Ba2Archive, BsaArchive
 from .godot import GodotPack
 from .iostore import MAGIC as IOSTORE_MAGIC  # noqa: F401
