@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import struct
 
-from .base import PH_TAGS, BinaryReader, Entry, Format, FormatError
+from .base import PH_TAGS, BinaryReader, Entry, Format, FormatError, require_codec
 
 KIND_BY_EXT = {"strings": "name", "dlstrings": "description", "ilstrings": "dialogue"}
 
@@ -56,10 +56,13 @@ class BethesdaStringsFormat(Format):
 
     @staticmethod
     def _encoding(raws) -> str:
+        has_non_ascii = False
         try:
             for _, raw in raws:
                 raw.decode("utf-8")
-            if any(b > 127 for _, raw in raws for b in raw[:200]):
+                if not has_non_ascii and not raw.isascii():
+                    has_non_ascii = True
+            if has_non_ascii:
                 return "utf-8"
         except UnicodeDecodeError:
             pass
@@ -74,7 +77,8 @@ class BethesdaStringsFormat(Format):
         variant = opts.get("variant") or "strings"
         raws, _ = self._parse(data, "x." + variant)
         # a written file may have changed encoding (UTF-8 for Greek): judge it from its own bytes
-        enc = (opts.get("encoding") if opts.get("view") != "written" else None) or self._encoding(raws)
+        opt_enc = opts.get("encoding") if opts.get("view") != "written" else None
+        enc = require_codec(opt_enc, "bethesda_strings") if opt_enc is not None else self._encoding(raws)
         kind = KIND_BY_EXT.get(variant, "")
         out = []
         for sid, raw in raws:
@@ -87,7 +91,10 @@ class BethesdaStringsFormat(Format):
         opts = opts or {}
         variant = opts.get("variant") or "strings"
         raws, lengthed = self._parse(data, "x." + variant)
-        enc = opts.get("encoding") or self._encoding(raws)
+        opt_enc = opts.get("encoding")
+        enc = require_codec(opt_enc, "bethesda_strings") if opt_enc is not None else self._encoding(raws)
+        opt_write_enc = opts.get("write_encoding")
+        out_enc = require_codec(opt_write_enc, "bethesda_strings") if opt_write_enc is not None else enc
         strings = [(sid, raw.decode(enc, "replace"), texts.get(f"{sid:08X}")) for sid, raw in raws]
         for sid, _, new in strings:
             if new is not None and "\x00" in new:
@@ -95,7 +102,6 @@ class BethesdaStringsFormat(Format):
         if not any(new is not None and new != old for _, old, new in strings):
             return data
         # one encoding for the whole file: the old one if every text fits, else UTF-8
-        out_enc = opts.get("write_encoding") or enc
         try:
             for _, old, new in strings:
                 (new if new is not None else old).encode(out_enc)

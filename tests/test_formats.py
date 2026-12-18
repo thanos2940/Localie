@@ -597,3 +597,131 @@ def test_base_decode_strict_and_utf16_detection():
     assert with_newlines("a\rb\r\nc", "\r\n") == "a\r\nb\r\nc"
     assert with_newlines("a\rb\r\nc", "\n") == "a\nb\nc"
 
+
+def test_base_decode_utf16_preserves_bom_and_endianness():
+    from localie.formats.base import decode, encode
+
+    for bom, expected_enc in ((codecs.BOM_UTF16_BE, "utf-16-be"), (codecs.BOM_UTF16_LE, "utf-16-le")):
+        sample = "Hello Γεια!"
+        raw = bom + sample.encode(expected_enc)
+        doc = decode(raw, encoding="utf-16")
+        assert doc.bom == bom
+        assert doc.encoding == expected_enc
+        assert doc.text == sample
+        out, used = encode(doc, "World Κόσμε!")
+        assert used == expected_enc
+        assert out == bom + "World Κόσμε!".encode(expected_enc)
+
+
+def test_paradox_inner_quotes_before_hash_formatting_tags():
+    src = (
+        "\ufeffl_english:\n"
+        ' TAG_ONLY:0 "He said "hello" #bold world#!"\n'
+        ' TAG_AND_COMMENT:0 "He said "hello" #bold world#!" # trailing comment\n'
+        ' TAG_AND_QUOTED_COMMENT:0 "He said "hello" #bold "quoted"#!" # note "ok"\n'
+        ' NEIGHBOR:0 "Untouched"\n'
+    ).encode("utf-8")
+    entries, out, opts = roundtrip("paradox_yml", "tags_l_english.yml", src)
+    assert opts["language"] == "en"
+    assert out.startswith(codecs.BOM_UTF8)
+    by = {e.key: e.text for e in entries}
+    assert by["TAG_ONLY"] == 'He said "hello" #bold world#!'
+    assert by["TAG_AND_COMMENT"] == 'He said "hello" #bold world#!'
+    assert by["TAG_AND_QUOTED_COMMENT"] == 'He said "hello" #bold "quoted"#!'
+    assert by["NEIGHBOR"] == "Untouched"
+    decoded = out.decode("utf-8-sig")
+    assert ' TAG_AND_COMMENT:0 "Ελ He said "hello" #bold world#!" # trailing comment\n' in decoded
+    assert ' TAG_AND_QUOTED_COMMENT:0 "Ελ He said "hello" #bold "quoted"#!" # note "ok"\n' in decoded
+
+
+def test_bethesda_utf8_past_offset_200():
+    def _utf8_strings(entries, lengthed):
+        body, directory = b"", []
+        for sid, text in entries:
+            raw = text.encode("utf-8")
+            directory.append((sid, len(body)))
+            body += (struct.pack("<I", len(raw) + 1) if lengthed else b"") + raw + b"\x00"
+        return struct.pack("<2I", len(entries), len(body)) + b"".join(struct.pack("<2I", *d) for d in directory) + body
+
+    long_utf8 = ("A" * 250) + " — Café — Ελληνικά"
+    for ext, lengthed in (("Skyrim_English.STRINGS", False), ("Skyrim_English.DLSTRINGS", True)):
+        data = _utf8_strings([(1, "Short ASCII"), (2, long_utf8)], lengthed=lengthed)
+        entries, _, opts = roundtrip("bethesda_strings", ext, data)
+        assert opts["encoding"] == "utf-8"
+        assert {e.key: e.text for e in entries}["00000002"] == long_utf8
+
+
+def test_po_write_updates_charset_header_on_utf8_fallback():
+    po_src = (
+        'msgid ""\n'
+        'msgstr ""\n'
+        '"Language: fr\\n"\n'
+        '"Content-Type: text/plain; charset=ISO-8859-1\\n"\n\n'
+        'msgid "Café"\n'
+        'msgstr ""\n\n'
+        'msgid "Start"\n'
+        'msgstr ""\n'
+    ).encode("cp1252")
+    fmt = formats.get("po")
+
+    # No-op returns exact bytes
+    assert fmt.write(po_src, {}) == po_src
+
+    # Legacy-compatible translation stays cp1252 and keeps ISO-8859-1 header
+    out_legacy = fmt.write(po_src, {"Start": "Début"})
+    assert b"charset=ISO-8859-1" in out_legacy
+    assert "Début".encode("cp1252") in out_legacy
+
+    # Translation requiring UTF-8 fallback updates header charset to UTF-8
+    out_utf8 = fmt.write(po_src, {"Start": "Έναρξη"})
+    decoded = out_utf8.decode("utf-8")
+    assert "charset=UTF-8" in decoded
+    assert "charset=ISO-8859-1" not in decoded
+    back = {e.key: e.text for e in fmt.read(out_utf8, {"view": "written"})}
+    assert back["Start"] == "Έναρξη"
+    assert back["Café"] == "Café"
+
+
+def test_ini_roundtrips_quoted_inner_quotes_and_plain_outer_quotes():
+    src = (
+        "[Menu]\n"
+        'Title="Main \\"Menu\\" \\\\ Home"\n'
+        "Plain=Start game\n"
+        "Neighbor=Keep untouched\n"
+    ).encode("utf-8")
+    fmt = formats.get("ini")
+    opts = fmt.detect(src, "Core.int")
+    assert fmt.write(src, {}, opts) == src
+
+    entries = {e.key: e.text for e in fmt.read(src, opts)}
+    assert entries["Menu/Title"] == 'Main "Menu" \\ Home'
+    assert entries["Menu/Plain"] == "Start game"
+
+    wanted_title = 'Κάτι "πήγε" \\ καλά\\'
+    wanted_plain = '"Ελ Start game"'
+    out = fmt.write(src, {"Menu/Title": wanted_title, "Menu/Plain": wanted_plain}, opts)
+    back = {e.key: e.text for e in fmt.read(out, opts)}
+    assert back["Menu/Title"] == wanted_title
+    assert back["Menu/Plain"] == wanted_plain
+    assert back["Menu/Neighbor"] == "Keep untouched"
+
+
+def test_csv_unquoted_tsv_rejects_raw_delimiters_and_newlines():
+    from localie.formats.base import FormatError
+
+    tsv = 'id\ttext\nl1\t"Hello," he said.\nl2\tFine\n'.encode("utf-8")
+    fmt = formats.get("csv")
+    opts = fmt.detect(tsv, "dialog.tsv")
+    assert opts["quoting"] is False
+    assert fmt.write(tsv, {}, opts) == tsv
+
+    # Unquoted dialogue with quotes still round-trips cleanly
+    out = fmt.write(tsv, {"l1": '"Γεια," είπε.'}, opts)
+    assert {e.key: e.text for e in fmt.read(out, opts)}["l1"] == '"Γεια," είπε.'
+
+    # Raw tab, LF, or CR in unquoted TSV must raise FormatError instead of substituting spaces
+    for bad in ("Col1\tCol2", "Line 1\nLine 2", "Line 1\rLine 2"):
+        with pytest.raises(FormatError):
+            fmt.write(tsv, {"l1": bad}, opts)
+
+
