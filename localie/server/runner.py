@@ -1648,7 +1648,7 @@ class Runner:
             if round_no == 0:
                 flags = {n: json.loads(r["flags"] or "[]") for n, r in self._unit_rows(project, manifest).items()}
                 return prompts.review_prompt_parts(project, ctx, chunk, sources, self._current_targets(folder), flags)
-            return prompts.fix_prompt_parts(project, "translate", ctx, sub, sources, current)
+            return prompts.fix_prompt_parts(project, "review", ctx, sub, sources, current)
         if all(n in report["remaining"] for n in chunk):
             return prompts.glossary_prompt_parts(project, self._glossary_rows(project, manifest), chunk)
         return prompts.fix_prompt_parts(project, "glossary", ctx, sub, sources, {})

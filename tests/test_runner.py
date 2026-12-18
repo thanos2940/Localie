@@ -595,6 +595,39 @@ def test_prompt_parts_splitting_preserves_combined_prompt(project):
     tasks.release(project, g_info["id"])
 
 
+def test_runner_prompt_review_fix_round_keeps_review_static_prefix(project):
+    project.conn.execute("UPDATE units SET status='translated', target='Δοκιμή.' WHERE status='new'")
+    project.conn.commit()
+    info = tasks.claim(project, kind="review", agent="test", max_units=3, commands=False)
+    assert info is not None
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    folder = Path(task["path"])
+    manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
+    sources = {int(k): v for k, v in manifest["sources"].items()}
+    items = sorted(sources)
+    ctx = tasks.batch_context(task)
+
+    r = Runner(project.folder, exe_override={"claude": FAKE})
+    report = {
+        "remaining": [],
+        "errors": {items[0]: [{"msg": "missing tag"}]},
+        "lines": {items[0]: {"text": "Σπασμένη."}},
+    }
+    p0 = r._prompt(project, "review", 0, items, ctx, sources, report, manifest, folder)
+    p1 = r._prompt(project, "review", 1, [items[0]], ctx, sources, report, manifest, folder)
+
+    assert p0.static == p1.static == prompts._static(project, "review")
+    assert p0.static.encode("utf-8") == p1.static.encode("utf-8")
+    assert "## Items to review" in p0.batch
+    assert "## Lines to fix" in p1.batch
+    assert "N| corrected translation" in p1.batch
+    assert "`OK`" in p1.batch
+    assert prompts.CONVERSATION_NOTES in p0.static
+    assert prompts.CONVERSATION_NOTES not in p0.batch
+    assert prompts.CONVERSATION_NOTES not in p1.batch
+    tasks.release(project, info["id"])
+
+
 def test_build_command_claude_system_prompt_and_length_fallback():
     parts = prompts.PromptParts(static="Static guide and style rules.", batch="## Lines to translate (1)\n1| Hello")
     cmd, stdin, _ = runner_mod.build_command("claude", ["claude"], "claude-sonnet-4-6", parts)
