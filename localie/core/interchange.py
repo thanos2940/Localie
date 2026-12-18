@@ -324,10 +324,10 @@ def parse_string_import(project: Project, data: bytes, filename: str = "", fmt: 
     return detected, _parse_po_import(data)
 
 
-def _validate_candidate(project: Project, uid: str, source: str, target: str, kind: str,
-                        keep_original: set[str], vocab: set[str]) -> list[dict]:
+def _validate_candidate_markup(project: Project, uid: str, source: str, target: str, kind: str,
+                               keep_original: set[str], vocab: set[str]) -> list[dict]:
     free = getattr(project.adapter, "free_line_breaks", None)
-    issues = markup.validate(
+    return markup.validate(
         source,
         target,
         project.adapter,
@@ -337,6 +337,11 @@ def _validate_candidate(project: Project, uid: str, source: str, target: str, ki
         vocab=vocab,
         strict_breaks=not (free and free(uid)),
     )
+
+
+def _validate_candidate(project: Project, uid: str, source: str, target: str, kind: str,
+                        keep_original: set[str], vocab: set[str]) -> list[dict]:
+    issues = _validate_candidate_markup(project, uid, source, target, kind, keep_original, vocab)
     stored_as = getattr(project.adapter, "stored_as", None)
     if stored_as and target.strip() and target.strip() != source.strip():
         issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
@@ -365,16 +370,31 @@ def import_strings(
     detected_fmt, records = parse_string_import(project, data, filename, fmt)
 
     conn = project.conn
-    rows = conn.execute(
-        "SELECT id, uid, source, target, status, kind, task_id, note FROM units WHERE status != 'obsolete'"
-    ).fetchall()
-    by_uid = {r["uid"]: r for r in rows}
+    needs_source_lookup = any(not rec["uid"] and rec.get("source") for rec in records)
+    by_uid: dict[str, object] = {}
     by_source: dict[str, list] = {}
-    for r in rows:
-        by_source.setdefault(r["source"], []).append(r)
+    if needs_source_lookup:
+        rows = conn.execute(
+            "SELECT id, uid, source, target, status, kind, task_id, note FROM units WHERE status != 'obsolete'"
+        ).fetchall()
+        by_uid = {r["uid"]: r for r in rows}
+        for r in rows:
+            by_source.setdefault(r["source"], []).append(r)
+    else:
+        wanted_uids = list(dict.fromkeys(rec["uid"] for rec in records if rec["uid"]))
+        for i in range(0, len(wanted_uids), 500):
+            chunk = wanted_uids[i:i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                f"SELECT id, uid, source, target, status, kind, task_id, note FROM units "
+                f"WHERE status != 'obsolete' AND uid IN ({placeholders})",
+                chunk,
+            ):
+                by_uid[r["uid"]] = r
 
     keep_original = {g["term"] for g in glossary.usable_rows(conn) if g["keep_original"]}
     vocab = project.vocab()
+    stored_as = getattr(project.adapter, "stored_as", None)
 
     matched = 0
     updated = 0
@@ -386,6 +406,8 @@ def import_strings(
     errors: list[dict] = []
     to_apply: list[tuple] = []  # (unit_row, target, note, warns)
     seen_uids: set[str] = set()
+    events: list[tuple] = []
+    stored_batch: dict[str, str] = {}
 
     for rec in records:
         uid = rec["uid"]
@@ -397,15 +419,14 @@ def import_strings(
                 uid = unit["uid"]
         if unit is None:
             unknown_uids += 1
-            if len(preview) < preview_limit:
-                preview.append({
-                    "uid": uid or "(missing)",
-                    "source": rec.get("source", ""),
-                    "old_target": "",
-                    "new_target": rec.get("target", ""),
-                    "action": "unknown",
-                    "reason": "UID not found in project",
-                })
+            events.append(("preview", {
+                "uid": uid or "(missing)",
+                "source": rec.get("source", ""),
+                "old_target": "",
+                "new_target": rec.get("target", ""),
+                "action": "unknown",
+                "reason": "UID not found in project",
+            }))
             continue
 
         if uid in seen_uids:
@@ -427,46 +448,58 @@ def import_strings(
 
         if unit["task_id"]:
             skipped += 1
-            if len(preview) < preview_limit:
-                preview.append({
-                    "uid": uid,
-                    "source": unit["source"],
-                    "old_target": old_target,
-                    "new_target": new_target,
-                    "action": "skipped",
-                    "reason": f"Locked by open task {unit['task_id']}",
-                })
+            events.append(("preview", {
+                "uid": uid,
+                "source": unit["source"],
+                "old_target": old_target,
+                "new_target": new_target,
+                "action": "skipped",
+                "reason": f"Locked by open task {unit['task_id']}",
+            }))
             continue
 
         status = unit["status"]
         if conflict_mode == "fill_empty":
             if old_target.strip() or status == "reviewed":
                 skipped += 1
-                if len(preview) < preview_limit:
-                    preview.append({
-                        "uid": uid,
-                        "source": unit["source"],
-                        "old_target": old_target,
-                        "new_target": new_target,
-                        "action": "skipped",
-                        "reason": "Already has a translation (fill empty only)",
-                    })
+                events.append(("preview", {
+                    "uid": uid,
+                    "source": unit["source"],
+                    "old_target": old_target,
+                    "new_target": new_target,
+                    "action": "skipped",
+                    "reason": "Already has a translation (fill empty only)",
+                }))
                 continue
         elif conflict_mode == "overwrite_unapproved":
             if status == "reviewed":
                 skipped += 1
-                if len(preview) < preview_limit:
-                    preview.append({
-                        "uid": uid,
-                        "source": unit["source"],
-                        "old_target": old_target,
-                        "new_target": new_target,
-                        "action": "skipped",
-                        "reason": "Approved translation protected",
-                    })
+                events.append(("preview", {
+                    "uid": uid,
+                    "source": unit["source"],
+                    "old_target": old_target,
+                    "new_target": new_target,
+                    "action": "skipped",
+                    "reason": "Approved translation protected",
+                }))
                 continue
 
-        issues = _validate_candidate(project, uid, unit["source"], new_target, unit["kind"], keep_original, vocab)
+        issues = _validate_candidate_markup(project, uid, unit["source"], new_target, unit["kind"], keep_original, vocab)
+        if stored_as and new_target.strip() and new_target.strip() != unit["source"].strip():
+            stored_batch[uid] = new_target
+        events.append(("candidate", unit, old_target, new_target, rec, issues))
+
+    bad_stored = stored_as(stored_batch) if (stored_as and stored_batch) else {}
+
+    for ev in events:
+        if ev[0] == "preview":
+            if len(preview) < preview_limit:
+                preview.append(ev[1])
+            continue
+        _, unit, old_target, new_target, rec, issues = ev
+        uid = unit["uid"]
+        if uid in bad_stored:
+            issues = issues + [markup.format_issue(bad_stored[uid])]
         err_msgs = [i["msg"] for i in issues if i["level"] == markup.ERROR]
         if err_msgs:
             invalid += 1

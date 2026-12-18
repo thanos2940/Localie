@@ -260,6 +260,26 @@ class GenericAdapter:
     def _norm(text: str) -> str:
         return text.replace("\r\n", "\n")
 
+    @staticmethod
+    def _group_texts_by_resource(texts: dict[str, str], resources: list[dict] | None = None) -> dict[str, dict[str, str]]:
+        """Partition ``{rid:key -> text}`` into ``{rid -> {key -> text}}`` in a single O(N) pass."""
+        if not texts:
+            return {}
+        if resources and any(":" in r["id"] for r in resources):
+            grouped: dict[str, dict[str, str]] = {}
+            for r in resources:
+                prefix = r["id"] + ":"
+                own = {uid[len(prefix):]: t for uid, t in texts.items() if uid.startswith(prefix)}
+                if own:
+                    grouped[r["id"]] = own
+            return grouped
+        grouped = {}
+        for uid, text in texts.items():
+            rid, sep, key = uid.partition(":")
+            if sep:
+                grouped.setdefault(rid, {})[key] = text
+        return grouped
+
     def _check_resource_roundtrip(
         self,
         fmt,
@@ -270,14 +290,14 @@ class GenericAdapter:
         baseline_has_dups: bool,
         baseline_valid: bool,
         subset: dict[str, str],
-    ) -> tuple[bool, dict[str, str | None]]:
+    ) -> tuple[bool, dict[str, str | None], bytes | None, list[tuple[str, str]] | None]:
         if not subset:
-            return True, {}
+            return True, {}, orig_data, baseline
         try:
             new = fmt.write(orig_data, subset, opts)
             back_entries = list(fmt.read(new, read_opts))
         except Exception:
-            return False, {}
+            return False, {}, None, None
 
         back_list = [(e.key, self._norm(e.text)) for e in back_entries]
         expected = [(k, self._norm(subset[k]) if k in subset else t) for k, t in baseline]
@@ -313,7 +333,117 @@ class GenericAdapter:
             and back_list == expected
             and all(k in baseline_keys for k in subset)
         )
-        return ok, direct_bad
+        return ok, direct_bad, (new if ok else None), (back_list if ok else None)
+
+    def _verify_resource(
+        self,
+        r: dict,
+        base: Path,
+        own: dict[str, str],
+        *,
+        keep_fallback: bool = True,
+        catch_read_errors: bool = False,
+    ) -> tuple[bytes | None, dict[str, str], dict[str, str | None], list[tuple[str, str]] | None, list[tuple[str, str]] | None]:
+        """Verify and render one resource with its unprefixed translations ``own``.
+
+        Returns ``(verified_bytes, kept_own, lost_prefixed, baseline, back_list)``.
+        Clean resources are written and parsed once, returning the verified bytes directly.
+        """
+        prefix = r["id"] + ":"
+        if catch_read_errors:
+            try:
+                orig_data = self._resource_data(base, r)
+            except Exception:
+                return None, {}, {prefix + k: None for k in own}, None, None
+        else:
+            orig_data = self._resource_data(base, r)
+
+        if not own:
+            return orig_data, {}, {}, None, None
+
+        fmt = formats.get(r["format"])
+        opts = dict(r.get("options") or {})
+        read_opts = {**opts, "view": "written"}
+        try:
+            baseline = [(e.key, self._norm(e.text)) for e in fmt.read(orig_data, read_opts)]
+        except Exception:
+            return orig_data, {}, {prefix + k: None for k in own}, None, None
+
+        baseline_has_dups = len({k for k, _ in baseline}) != len(baseline)
+        try:
+            fmt.validate(orig_data, opts)
+            baseline_valid = True
+        except Exception:
+            baseline_valid = False
+
+        ok, direct_bad, verified_bytes, back_list = self._check_resource_roundtrip(
+            fmt, orig_data, opts, read_opts, baseline, baseline_has_dups, baseline_valid, own
+        )
+        if ok:
+            return verified_bytes, own, {}, baseline, back_list
+
+        if direct_bad:
+            remaining = {k: v for k, v in own.items() if k not in direct_bad}
+            lost_prefixed = {prefix + k: got for k, got in direct_bad.items()}
+            if not remaining:
+                return orig_data, {}, lost_prefixed, baseline, baseline
+            rem_ok, _, rem_bytes, rem_back = self._check_resource_roundtrip(
+                fmt, orig_data, opts, read_opts, baseline, baseline_has_dups, baseline_valid, remaining
+            )
+            if rem_ok:
+                return rem_bytes, remaining, lost_prefixed, baseline, rem_back
+
+        lost_keys: dict[str, str | None] = {}
+        budget = [128]
+
+        def isolate(suspects: list[str]) -> None:
+            if not suspects:
+                return
+            if len(suspects) == 1:
+                k = suspects[0]
+                _, dbad, _, _ = self._check_resource_roundtrip(
+                    fmt, orig_data, opts, read_opts, baseline, baseline_has_dups, baseline_valid, {k: own[k]}
+                )
+                lost_keys[k] = dbad.get(k, None)
+                return
+            if budget[0] <= 0:
+                for k in suspects:
+                    lost_keys[k] = None
+                return
+            mid = len(suspects) // 2
+            left, right = suspects[:mid], suspects[mid:]
+            budget[0] -= 2
+            left_ok, _, _, _ = self._check_resource_roundtrip(
+                fmt, orig_data, opts, read_opts, baseline, baseline_has_dups, baseline_valid,
+                {k: own[k] for k in left},
+            )
+            right_ok, _, _, _ = self._check_resource_roundtrip(
+                fmt, orig_data, opts, read_opts, baseline, baseline_has_dups, baseline_valid,
+                {k: own[k] for k in right},
+            )
+            if left_ok and right_ok:
+                for k in suspects:
+                    lost_keys[k] = None
+                return
+            if not left_ok:
+                isolate(left)
+            if not right_ok:
+                isolate(right)
+
+        isolate(list(own))
+        lost_prefixed = {prefix + k: got for k, got in lost_keys.items()}
+        if not keep_fallback:
+            return orig_data, {}, lost_prefixed, baseline, None
+
+        keep = {k: v for k, v in own.items() if k not in lost_keys}
+        if not keep:
+            return orig_data, {}, lost_prefixed, baseline, baseline
+        keep_ok, _, keep_bytes, keep_back = self._check_resource_roundtrip(
+            fmt, orig_data, opts, read_opts, baseline, baseline_has_dups, baseline_valid, keep
+        )
+        if keep_ok:
+            return keep_bytes, keep, lost_prefixed, baseline, keep_back
+        return orig_data, {}, {prefix + k: None for k in own}, baseline, baseline
 
     def stored_as(self, texts: dict[str, str]) -> dict[str, str | None]:
         """What the game's file would hold for these translations, for the ones it cannot hold exactly.
@@ -325,86 +455,17 @@ class GenericAdapter:
         ``None`` when the entry is lost, breaks syntax, or corrupts sibling entries. An empty dict means
         every text can be stored as written."""
         base = self.manifest_path.parent
+        resources = self.manifest.get("resources", [])
+        by_res = self._group_texts_by_resource(texts, resources)
         out: dict[str, str | None] = {}
-        for r in self.manifest.get("resources", []):
-            prefix = r["id"] + ":"
-            own = {uid[len(prefix):]: t for uid, t in texts.items() if uid.startswith(prefix)}
+        for r in resources:
+            own = by_res.get(r["id"])
             if not own:
                 continue
-            fmt = formats.get(r["format"])
-            opts = dict(r.get("options") or {})
-            read_opts = {**opts, "view": "written"}
-            try:
-                orig_data = self._resource_data(base, r)
-                baseline = [(e.key, self._norm(e.text)) for e in fmt.read(orig_data, read_opts)]
-            except Exception:
-                for key in own:
-                    out[prefix + key] = None
-                continue
-            baseline_has_dups = len({k for k, _ in baseline}) != len(baseline)
-            try:
-                fmt.validate(orig_data, opts)
-                baseline_valid = True
-            except Exception:
-                baseline_valid = False
-
-            ok, direct_bad = self._check_resource_roundtrip(
-                fmt, orig_data, opts, read_opts, baseline, baseline_has_dups, baseline_valid, own
+            _, _, lost, _, _ = self._verify_resource(
+                r, base, own, keep_fallback=False, catch_read_errors=True
             )
-            if ok:
-                continue
-
-            if direct_bad:
-                remaining = {k: v for k, v in own.items() if k not in direct_bad}
-                if not remaining:
-                    for key, got in direct_bad.items():
-                        out[prefix + key] = got
-                    continue
-                rem_ok, _ = self._check_resource_roundtrip(
-                    fmt, orig_data, opts, read_opts, baseline, baseline_has_dups, baseline_valid, remaining
-                )
-                if rem_ok:
-                    for key, got in direct_bad.items():
-                        out[prefix + key] = got
-                    continue
-
-            budget = [128]
-
-            def isolate(suspects: list[str]) -> None:
-                if not suspects:
-                    return
-                if len(suspects) == 1:
-                    k = suspects[0]
-                    _, dbad = self._check_resource_roundtrip(
-                        fmt, orig_data, opts, read_opts, baseline, baseline_has_dups, baseline_valid, {k: own[k]}
-                    )
-                    out[prefix + k] = dbad.get(k, None)
-                    return
-                if budget[0] <= 0:
-                    for k in suspects:
-                        out[prefix + k] = None
-                    return
-                mid = len(suspects) // 2
-                left, right = suspects[:mid], suspects[mid:]
-                budget[0] -= 2
-                left_ok, _ = self._check_resource_roundtrip(
-                    fmt, orig_data, opts, read_opts, baseline, baseline_has_dups, baseline_valid,
-                    {k: own[k] for k in left},
-                )
-                right_ok, _ = self._check_resource_roundtrip(
-                    fmt, orig_data, opts, read_opts, baseline, baseline_has_dups, baseline_valid,
-                    {k: own[k] for k in right},
-                )
-                if left_ok and right_ok:
-                    for k in suspects:
-                        out[prefix + k] = None
-                    return
-                if not left_ok:
-                    isolate(left)
-                if not right_ok:
-                    isolate(right)
-
-            isolate(list(own))
+            out.update(lost)
         return out
 
     def write_resource(self, r: dict, base: Path, texts: dict[str, str]) -> tuple[bytes, dict[str, str | None]]:
@@ -412,44 +473,42 @@ class GenericAdapter:
         (uid -> what it would have stored, or None). Unstorable strings keep their original text; if the
         remaining translations still do not verify cleanly, the whole resource stays in its original language."""
         prefix = r["id"] + ":"
-        own = {u: t for u, t in texts.items() if u.startswith(prefix)}
+        own = {uid[len(prefix):]: t for uid, t in texts.items() if uid.startswith(prefix)}
         if not own:
-            return self.translated_bytes(r, base, {}), {}
-        lost = self.stored_as(own)
-        if not lost:
-            return self.translated_bytes(r, base, own), {}
-        keep = {u: t for u, t in own.items() if u not in lost}
-        if keep and self.stored_as(keep):
-            return self.translated_bytes(r, base, {}), {u: None for u in own}
-        return self.translated_bytes(r, base, keep), lost
+            return self._resource_data(base, r), {}
+        verified_bytes, _, lost, _, _ = self._verify_resource(r, base, own, keep_fallback=True)
+        assert verified_bytes is not None
+        return verified_bytes, lost
 
     def filter_texts(self, texts: dict[str, str]) -> tuple[dict[str, str], dict[str, str | None]]:
         """Filter ``texts`` across all manifest resources using the same round-trip rules as export.
 
         Returns ``(kept_texts, not_stored)``.
         """
+        base = self.manifest_path.parent
+        resources = self.manifest.get("resources", [])
+        by_res = self._group_texts_by_resource(texts, resources)
         kept: dict[str, str] = {}
         not_stored: dict[str, str | None] = {}
-        for r in self.manifest.get("resources", []):
-            prefix = r["id"] + ":"
-            own = {u: t for u, t in texts.items() if u.startswith(prefix)}
+        for r in resources:
+            own = by_res.get(r["id"])
             if not own:
                 continue
-            lost = self.stored_as(own)
-            if not lost:
-                kept.update(own)
-                continue
-            keep = {u: t for u, t in own.items() if u not in lost}
-            if keep and self.stored_as(keep):
-                not_stored.update({u: None for u in own})
-            else:
-                kept.update(keep)
-                not_stored.update(lost)
+            prefix = r["id"] + ":"
+            _, kept_own, lost, _, _ = self._verify_resource(
+                r, base, own, keep_fallback=True, catch_read_errors=True
+            )
+            for k, v in kept_own.items():
+                kept[prefix + k] = v
+            not_stored.update(lost)
         return kept, not_stored
 
-    def translated_bytes(self, r: dict, base: Path, texts: dict[str, str]) -> bytes:
-        prefix = r["id"] + ":"
-        own = {uid[len(prefix):]: t for uid, t in texts.items() if uid.startswith(prefix)}
+    def translated_bytes(self, r: dict, base: Path, texts: dict[str, str], *, _own: dict[str, str] | None = None) -> bytes:
+        if _own is None:
+            prefix = r["id"] + ":"
+            own = {uid[len(prefix):]: t for uid, t in texts.items() if uid.startswith(prefix)}
+        else:
+            own = _own
         data = self._resource_data(base, r)
         return formats.get(r["format"]).write(data, own, r.get("options") or {}) if own else data
 
@@ -462,20 +521,84 @@ class GenericAdapter:
         out_path = Path(out_path)
         files = out_path.parent / "files"
         files.mkdir(parents=True, exist_ok=True)
+        resources = man["resources"]
+        by_res = self._group_texts_by_resource(texts, resources)
         new_resources = []
         replaced = entries = 0
-        for r in man["resources"]:
-            data = self.translated_bytes(r, base, texts)
+        for r in resources:
+            own = by_res.get(r["id"], {})
+            data = self.translated_bytes(r, base, texts, _own=own)
             name = Path(r["original"]).name
             (files / name).write_bytes(data)
-            n = sum(1 for uid in texts if uid.startswith(r["id"] + ":"))
-            replaced += n
+            replaced += len(own)
             entries += r.get("strings", 0)
             new_resources.append({**r, "original": f"files/{name}"})
         out_path.write_text(json.dumps({**man, "view": "written", "resources": new_resources}, indent=1,
                                        ensure_ascii=False), encoding="utf-8")
         return {"entries": entries, "replaced": replaced, "main": f"{len(new_resources)} files",
                 "files": len(new_resources)}
+
+    def build_verified(
+        self,
+        source_path,
+        out_path,
+        texts: dict[str, str],
+        progress=lambda m: None,
+    ) -> tuple[dict, dict[str, str | None], int]:
+        """Single-pass verified build: filters, writes, and verifies each resource once without
+        running ``sequence.assign()`` or ``classify()``."""
+        from ...core.build import verify_entries
+
+        class _Pair:
+            __slots__ = ("uid", "text")
+
+            def __init__(self, uid: str, text: str):
+                self.uid = uid
+                self.text = text
+
+        man_path = Path(source_path)
+        man = self._load(man_path)
+        base = man_path.parent
+        out_path = Path(out_path)
+        files = out_path.parent / "files"
+        files.mkdir(parents=True, exist_ok=True)
+        resources = man["resources"]
+        by_res = self._group_texts_by_resource(texts, resources)
+
+        new_resources = []
+        not_stored: dict[str, str | None] = {}
+        replaced = entries = mismatches = 0
+        for r in resources:
+            own = by_res.get(r["id"], {})
+            verified_bytes, kept_own, lost, baseline, back_list = self._verify_resource(
+                r, base, own, keep_fallback=True
+            )
+            assert verified_bytes is not None
+            name = Path(r["original"]).name
+            (files / name).write_bytes(verified_bytes)
+            replaced += len(kept_own)
+            entries += r.get("strings", 0)
+            not_stored.update(lost)
+            if baseline is not None and back_list is not None:
+                prefix = r["id"] + ":"
+                orig_pairs = [_Pair(prefix + k, t) for k, t in baseline]
+                back_pairs = [_Pair(prefix + k, t) for k, t in back_list]
+                kept_prefixed = {prefix + k: v for k, v in kept_own.items()}
+                mismatches += verify_entries(orig_pairs, back_pairs, kept_prefixed)
+            new_resources.append({**r, "original": f"files/{name}"})
+
+        progress("Verifying the new file…")
+        out_path.write_text(
+            json.dumps({**man, "view": "written", "resources": new_resources}, indent=1, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        report = {
+            "entries": entries,
+            "replaced": replaced,
+            "main": f"{len(new_resources)} files",
+            "files": len(new_resources),
+        }
+        return report, not_stored, mismatches
 
     def install(self, project, built: str, game_dir: str) -> dict:
         """Export all translated files into the game folder."""

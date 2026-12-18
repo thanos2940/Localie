@@ -1190,9 +1190,13 @@ def units_bulk(slug: str, body: dict = Body(...)):
             exclude_ids = {int(i) for i in (body.get("exclude_ids") or [])}
 
             keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
-            matcher = glossary.matcher(p.conn, p.vocab())
+            vocab = p.vocab()
+            matcher = glossary.matcher(p.conn, vocab)
+            free = getattr(p.adapter, "free_line_breaks", None)
+            stored_as = getattr(p.adapter, "stored_as", None)
 
-            candidates = []
+            raw_candidates = []
+            stored_batch: dict[str, str] = {}
             for r in unlocked:
                 if r["id"] in exclude_ids:
                     continue
@@ -1206,7 +1210,30 @@ def units_bulk(slug: str, body: dict = Body(...)):
                 new_target = _trim_breaks(replaced, r["source"])
                 if new_target == old_target:
                     continue
-                issues = _validate(p, r["source"], new_target, r["kind"], uid=r["uid"], keep=keep, matcher=matcher)
+                uid = r["uid"]
+                markup_issues = markup.validate(
+                    r["source"],
+                    new_target,
+                    p.adapter,
+                    p.lang,
+                    r["kind"],
+                    allow_latin=keep,
+                    vocab=vocab,
+                    strict_breaks=not (uid and free and free(uid)),
+                )
+                glossary_issues = glossary.check_terms(new_target, matcher.find(r["source"]), p.lang)
+                if uid and stored_as and new_target.strip() and new_target.strip() != r["source"].strip():
+                    stored_batch[uid] = new_target
+                raw_candidates.append((r, old_target, new_target, markup_issues, glossary_issues))
+
+            bad_stored = stored_as(stored_batch) if (stored_as and stored_batch) else {}
+
+            candidates = []
+            for r, old_target, new_target, markup_issues, glossary_issues in raw_candidates:
+                issues = list(markup_issues)
+                if r["uid"] in bad_stored:
+                    issues.append(markup.format_issue(bad_stored[r["uid"]]))
+                issues.extend(glossary_issues)
                 has_err = markup.has_errors(issues)
                 candidates.append((r, old_target, new_target, issues, has_err))
 

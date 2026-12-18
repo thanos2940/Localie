@@ -127,11 +127,109 @@ CREATE TABLE IF NOT EXISTS usage (
 """
 
 
+def get_export_file_state(conn: sqlite3.Connection) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ``(written_files, pending_files)`` from the normalized ``export_file_state`` table."""
+    files: dict[str, str] = {}
+    pending: dict[str, str] = {}
+    try:
+        for row in conn.execute("SELECT path, written_sha1, pending_sha1 FROM export_file_state"):
+            if row["written_sha1"]:
+                files[row["path"]] = row["written_sha1"]
+            if row["pending_sha1"]:
+                pending[row["path"]] = row["pending_sha1"]
+    except sqlite3.OperationalError:
+        pass
+    return files, pending
+
+
+def seed_export_file_state(conn: sqlite3.Connection, files: dict[str, str], pending: dict[str, str]) -> None:
+    """Replace ``export_file_state`` contents with the given written and pending maps."""
+    stamp = now()
+    rows = [
+        (path, files.get(path), pending.get(path), stamp)
+        for path in dict.fromkeys((*files, *pending))
+    ]
+    def _apply() -> None:
+        conn.execute("DELETE FROM export_file_state")
+        if rows:
+            conn.executemany(
+                "INSERT INTO export_file_state(path, written_sha1, pending_sha1, updated_at) VALUES (?,?,?,?)",
+                rows,
+            )
+    if conn.in_transaction:
+        _apply()
+    else:
+        with Tx(conn):
+            _apply()
+
+
+def set_export_file_pending(conn: sqlite3.Connection, path: str, sha1: str) -> None:
+    """Record a write-ahead pending SHA-1 for ``path`` in O(1), preserving any prior ``written_sha1``."""
+    conn.execute(
+        "INSERT INTO export_file_state(path, written_sha1, pending_sha1, updated_at) "
+        "VALUES (?, NULL, ?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET pending_sha1=excluded.pending_sha1, updated_at=excluded.updated_at",
+        (path, sha1, now()),
+    )
+
+
+def clear_export_file_pending(conn: sqlite3.Connection, path: str) -> None:
+    """Clear only the pending SHA-1 for ``path`` in O(1), deleting the row if it has no written SHA-1."""
+    stamp = now()
+    def _apply() -> None:
+        conn.execute(
+            "UPDATE export_file_state SET pending_sha1=NULL, updated_at=? WHERE path=?",
+            (stamp, path),
+        )
+        conn.execute(
+            "DELETE FROM export_file_state WHERE path=? AND written_sha1 IS NULL AND pending_sha1 IS NULL",
+            (path,),
+        )
+    if conn.in_transaction:
+        _apply()
+    else:
+        with Tx(conn):
+            _apply()
+
+
+def commit_export_file(conn: sqlite3.Connection, path: str, sha1: str) -> None:
+    """Commit ``written_sha1`` and clear ``pending_sha1`` for ``path`` in O(1)."""
+    conn.execute(
+        "INSERT INTO export_file_state(path, written_sha1, pending_sha1, updated_at) "
+        "VALUES (?, ?, NULL, ?) "
+        "ON CONFLICT(path) DO UPDATE SET written_sha1=excluded.written_sha1, pending_sha1=NULL, updated_at=excluded.updated_at",
+        (path, sha1, now()),
+    )
+
+
+def delete_export_file(conn: sqlite3.Connection, path: str) -> None:
+    """Delete one file's checkpoint row from ``export_file_state``."""
+    try:
+        conn.execute("DELETE FROM export_file_state WHERE path=?", (path,))
+    except sqlite3.OperationalError:
+        pass
+
+
+def clear_export_file_state(conn: sqlite3.Connection) -> None:
+    """Remove all rows from ``export_file_state``."""
+    try:
+        conn.execute("DELETE FROM export_file_state")
+    except sqlite3.OperationalError:
+        pass
+
+
 def get_meta(conn: sqlite3.Connection, key: str, default=None):
     import json
 
     row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-    return json.loads(row[0]) if row else default
+    val = json.loads(row[0]) if row else default
+    if key == "game_export" and isinstance(val, dict) and val.get("in_progress"):
+        files, pending = get_export_file_state(conn)
+        if files or pending or (not val.get("files") and not val.get("pending")):
+            val = dict(val)
+            val["files"] = files
+            val["pending"] = pending
+    return val
 
 
 def set_meta(conn: sqlite3.Connection, key: str, value) -> None:
@@ -477,6 +575,16 @@ def _usage_cost(conn: sqlite3.Connection) -> None:
     _add_column(conn, "usage", "cost_usd", "REAL NOT NULL DEFAULT 0")
 
 
+def _export_file_state(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS export_file_state ("
+        "path         TEXT PRIMARY KEY, "
+        "written_sha1 TEXT, "
+        "pending_sha1 TEXT, "
+        "updated_at   TEXT NOT NULL)"
+    )
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -491,6 +599,7 @@ MIGRATIONS = [
     _claim_indexes,
     _folded_fts,
     _usage_cost,
+    _export_file_state,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
