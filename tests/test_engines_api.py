@@ -536,3 +536,111 @@ def test_price_table_cached_tokens_and_unlisted_models(fake_server):
     assert ru.tokens_out == 100
     assert ru.cost_usd is None
     assert ru.cost_unknown is True
+
+
+def test_validate_base_url_and_rejection_in_call_and_test_connection(monkeypatch):
+    for good in (
+        "https://api.openai.com/v1",
+        "https://api.openai.com/v1/",
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:8080/v1",
+        "http://127.0.0.2:8080/v1",
+        "http://[::1]:11434/v1",
+    ):
+        assert api.validate_base_url(good) == good.rstrip("/")
+
+    bad_urls = (
+        "file:///etc/passwd",
+        "http://api.openai.com/v1",
+        "http://192.168.1.10:8080/v1",
+        "http://",
+        "https://",
+        "https:///v1",
+        "http://user:pass@127.0.0.1:8080/v1",
+        "https://user:pass@api.openai.com/v1",
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "k-oai")
+    for bad in bad_urls:
+        with pytest.raises(ValueError):
+            api.validate_base_url(bad)
+        monkeypatch.setenv("OPENAI_BASE_URL", bad)
+        reply = call("api:openai:gpt-4o-mini", "hi")
+        assert reply.failure == "error", f"call() should reject {bad!r}"
+        res = api.test_connection("openai")
+        assert res["ok"] is False, f"test_connection() should reject {bad!r}"
+        assert res["status"] == "unreachable"
+
+
+def test_gemini_model_name_is_url_encoded(fake_server):
+    _, recorded, queue = fake_server
+    queue.append((
+        200,
+        {},
+        {
+            "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2},
+        },
+    ))
+    reply = call("api:gemini:models/foo?bar=1#frag", "Translate")
+    assert reply.failure == ""
+    path, _, _ = recorded[0]
+    assert path == "/v1beta/models/models%2Ffoo%3Fbar%3D1%23frag:generateContent"
+
+
+def test_call_rejects_oversized_2xx_response_without_reading_full_stream(clean_env, monkeypatch):
+    bytes_sent = 0
+    total_payload_size = 512 * 1024  # 512 KiB
+    cap = 1024
+
+    class OversizedHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal bytes_sent
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(total_payload_size))
+            self.end_headers()
+            chunk = b"a" * 4096
+            sent = 0
+            try:
+                while sent < total_payload_size:
+                    to_send = chunk[: min(len(chunk), total_payload_size - sent)]
+                    self.wfile.write(to_send)
+                    self.wfile.flush()
+                    sent += len(to_send)
+            except OSError:
+                pass
+            bytes_sent = sent
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OversizedHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_address[1]}")
+    monkeypatch.setenv("OPENAI_API_KEY", "k-oai")
+    monkeypatch.setenv("LOCALIE_API_MAX_RESPONSE_BYTES", str(cap))
+
+    read_sizes: list[int | None] = []
+    orig_read = api.http.client.HTTPResponse.read
+
+    def spy_read(self, amt=None):
+        read_sizes.append(amt)
+        return orig_read(self, amt)
+
+    monkeypatch.setattr(api.http.client.HTTPResponse, "read", spy_read)
+
+    try:
+        reply = call("api:openai:gpt-4o-mini", "hi")
+        assert reply.failure == "error"
+        assert str(cap) in reply.message
+        assert "exceeded" in reply.message.lower()
+        assert read_sizes == [cap + 1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
