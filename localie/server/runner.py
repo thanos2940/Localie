@@ -1969,7 +1969,7 @@ def usage_summary(project: Project) -> dict:
     per_line_in = (tin + cached) / saved if saved else None
     per_line_out = tout / saved if saved else None
     rate = saved / secs * 3600 if secs else None   # strings per hour of model time (one lane)
-    budget = budget_status(conn, project.settings)
+    budget = budget_status(conn, getattr(project, "settings", {}))
     today_cost = sum(float(r.get("cost_usd") or 0.0) for r in today)
     cost_per_1000 = (float(cost_w) / saved * 1000.0) if saved and cost_w else None
     return {

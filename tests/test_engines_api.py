@@ -289,17 +289,13 @@ def test_prompt_parts_native_caching_payloads(fake_server):
     ))
     r_ant = call("api:anthropic:claude-sonnet-5-5", parts)
     assert r_ant.failure == ""
-    assert r_ant.tokens_in == 100
+    assert r_ant.tokens_in == 20
     assert r_ant.cached_tokens == 80
     _, _, ant_body = recorded[0]
     assert ant_body["system"] == [
         {"type": "text", "text": "Static instructions", "cache_control": {"type": "ephemeral"}}
     ]
     assert ant_body["messages"] == [{"role": "user", "content": "1| Hello\n"}]
-
-def test_price_table_cached_tokens_and_unlisted_models(fake_server):
-    _, _, queue = fake_server
-    assert api.price_updated()
 
     # Gemini with cachedContentTokenCount
     queue.append((
@@ -312,25 +308,11 @@ def test_price_table_cached_tokens_and_unlisted_models(fake_server):
     ))
     r_gem = call("api:gemini:gemini-3.8-flash", parts)
     assert r_gem.failure == ""
-    assert r_gem.tokens_in == 120
+    assert r_gem.tokens_in == 45
     assert r_gem.cached_tokens == 75
     _, _, gem_body = recorded[1]
     assert gem_body["systemInstruction"] == {"parts": [{"text": "Static instructions"}]}
     assert gem_body["contents"] == [{"role": "user", "parts": [{"text": "1| Hello\n"}]}]
-
-            "usageMetadata": {
-                "promptTokenCount": 1000,
-                "cachedContentTokenCount": 600,
-                "candidatesTokenCount": 200,
-            },
-        },
-    ))
-    rg = call("api:gemini:gemini-2.5-flash", "Translate")
-    assert rg.tokens_in == 400
-    assert rg.cached_in == 600
-    assert rg.tokens_out == 200
-    assert rg.cost_unknown is False
-    assert rg.cost_usd == pytest.approx((400 * 0.15 + 600 * 0.0375 + 200 * 0.60) / 1_000_000)
 
     # OpenAI with prompt_tokens_details.cached_tokens
     queue.append((
@@ -347,7 +329,7 @@ def test_price_table_cached_tokens_and_unlisted_models(fake_server):
     ))
     r_oai = call("api:openai:gpt-oss-120b", parts)
     assert r_oai.failure == ""
-    assert r_oai.tokens_in == 110
+    assert r_oai.tokens_in == 46
     assert r_oai.cached_tokens == 64
     _, _, oai_body = recorded[2]
     assert oai_body["messages"] == [
@@ -491,6 +473,36 @@ def test_stop_interrupts_stalled_http_request(clean_env, monkeypatch):
         server.server_close()
         srv_thread.join(timeout=2.0)
 
+
+def test_price_table_cached_tokens_and_unlisted_models(fake_server):
+    _, _, queue = fake_server
+    assert api.price_updated()
+
+    queue.append((
+        200,
+        {},
+        {
+            "candidates": [{"content": {"parts": [{"text": "1| Γειά"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {
+                "promptTokenCount": 1000,
+                "cachedContentTokenCount": 600,
+                "candidatesTokenCount": 200,
+            },
+        },
+    ))
+    rg = call("api:gemini:gemini-2.5-flash", "Translate")
+    assert rg.tokens_in == 400
+    assert rg.cached_in == 600
+    assert rg.tokens_out == 200
+    assert rg.cost_unknown is False
+    assert rg.cost_usd == pytest.approx((400 * 0.15 + 600 * 0.0375 + 200 * 0.60) / 1_000_000)
+
+    queue.append((
+        200,
+        {},
+        {
+            "choices": [{"message": {"content": "1| Γειά"}, "finish_reason": "stop"}],
+            "usage": {
                 "prompt_tokens": 2000,
                 "completion_tokens": 500,
                 "prompt_tokens_details": {"cached_tokens": 1200},
