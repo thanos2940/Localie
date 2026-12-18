@@ -165,14 +165,27 @@ class AsarArchive(Archive):
             else:
                 self._files[norm(path)] = entry
 
+    def _resolve_unpacked(self, norm_name: str) -> Path:
+        try:
+            unpacked_root = Path(f"{self.path}.unpacked").resolve()
+            target = (unpacked_root / norm_name).resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ArchiveError(f"{norm_name}: invalid unpacked path ({exc})") from None
+        if target == unpacked_root or not target.is_relative_to(unpacked_root):
+            raise ArchiveError(f"{norm_name}: unpacked path escapes {self.path.name}.unpacked")
+        return target
+
     def members(self) -> list[Member]:
-        unpacked_base = Path(f"{self.path}.unpacked")
         out: list[Member] = []
         for name, entry in self._files.items():
             raw_size = entry.get("size")
             size = int(raw_size) if raw_size is not None else 0
             if entry.get("unpacked"):
-                unpacked_path = unpacked_base / name
+                try:
+                    unpacked_path = self._resolve_unpacked(name)
+                except ArchiveError as exc:
+                    out.append(Member(name, size, size, False, str(exc)))
+                    continue
                 if unpacked_path.is_file():
                     actual_size = size or unpacked_path.stat().st_size
                     out.append(Member(name, actual_size, actual_size, True, ""))
@@ -195,7 +208,7 @@ class AsarArchive(Archive):
             raise ArchiveError(f"{name} is not in {self.path.name}")
 
         if entry.get("unpacked"):
-            unpacked_path = Path(f"{self.path}.unpacked") / norm_name
+            unpacked_path = self._resolve_unpacked(norm_name)
             if not unpacked_path.is_file():
                 raise ArchiveError(f"{name}: stored outside the archive (…asar.unpacked) and not found")
             try:

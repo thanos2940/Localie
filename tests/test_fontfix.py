@@ -361,3 +361,277 @@ def test_unity_export_and_restore_with_font_patches(tmp_path: Path, monkeypatch)
         assert "Game_Data/sharedassets0.assets" in restored["restored"]
     finally:
         p.close()
+
+
+def _build_sfnt(cmap_table: bytes) -> bytes:
+    """Build a minimal single-table SFNT binary containing only a 'cmap' table."""
+    header = struct.pack(">IHHHH", 0x00010000, 1, 16, 0, 0)
+    offset = 12 + 16
+    record = struct.pack(">4sIII", b"cmap", 0, offset, len(cmap_table))
+    return header + record + cmap_table
+
+
+def _cmap_fmt12(groups: list[tuple[int, int, int]]) -> bytes:
+    """Build a cmap format-12 subtable from (startCharCode, endCharCode, startGlyphID) tuples."""
+    length = 16 + 12 * len(groups)
+    body = b"".join(struct.pack(">III", s, e, g) for s, e, g in groups)
+    return struct.pack(">HHIII", 12, 0, length, 0, len(groups)) + body
+
+
+def _cmap_fmt4(ranges: list[tuple[int, int, int]]) -> bytes:
+    """Build a cmap format-4 subtable from (start, end, idDelta) tuples (idRangeOffset=0)."""
+    segs_list = list(ranges) + [(0xFFFF, 0xFFFF, 1)]
+    seg_count = len(segs_list)
+    seg2 = seg_count * 2
+    ends = b"".join(struct.pack(">H", e) for _, e, _ in segs_list)
+    starts = b"".join(struct.pack(">H", s) for s, _, _ in segs_list)
+    deltas = b"".join(struct.pack(">h", d) for _, _, d in segs_list)
+    ro = b"\x00\x00" * seg_count
+    length = 16 + 4 * seg2
+    header = struct.pack(">HHHHHHH", 4, length, 0, seg2, 2, 0, 0)
+    return header + ends + struct.pack(">H", 0) + starts + deltas + ro
+
+
+def _cmap_table(records: list[tuple[int, int, bytes | int]]) -> bytes:
+    """Build a cmap table from (platformID, encodingID, subtable_bytes_or_raw_offset) entries."""
+    n = len(records)
+    header = struct.pack(">HH", 0, n)
+    cur_off = 4 + 8 * n
+    rec_bytes = []
+    blobs = []
+    for pid, eid, payload in records:
+        if isinstance(payload, int):
+            rec_bytes.append(struct.pack(">HHI", pid, eid, payload))
+        else:
+            rec_bytes.append(struct.pack(">HHI", pid, eid, cur_off))
+            blobs.append(payload)
+            cur_off += len(payload)
+    return header + b"".join(rec_bytes) + b"".join(blobs)
+
+
+def test_cmap_format12_rejects_notdef():
+    greek_cps = fontscan.SAMPLES["greek"]
+    notdef_groups = [(cp, cp, 0) for cp in greek_cps]
+    font_notdef = _build_sfnt(_cmap_table([(3, 10, _cmap_fmt12(notdef_groups))]))
+    assert fontscan.coverage(font_notdef, "greek") == 0.0
+
+    valid_groups = [(cp, cp, 10 + i) for i, cp in enumerate(greek_cps)]
+    font_valid = _build_sfnt(_cmap_table([(3, 10, _cmap_fmt12(valid_groups))]))
+    assert fontscan.coverage(font_valid, "greek") == 1.0
+
+    # Range starting at glyph 0: first codepoint maps to .notdef (0), subsequent ones map to >= 1
+    mixed_font = _build_sfnt(_cmap_table([(3, 10, _cmap_fmt12([(0x0391, 0x0392, 0)]))]))
+    tables = fontscan._tables(mixed_font, 0)
+    look = fontscan._cmap_lookup(mixed_font, tables[b"cmap"][0])
+    assert look is not None
+    assert look(0x0391) is False
+    assert look(0x0392) is True
+
+
+def test_cmap_skips_corrupt_mac_subtable_and_uses_unicode():
+    greek_groups = [(cp, cp, 1 + i) for i, cp in enumerate(fontscan.SAMPLES["greek"])]
+    cmap = _cmap_table([
+        (1, 0, 0x00FFFFFF),  # Out-of-bounds Mac Roman subtable
+        (3, 10, _cmap_fmt12(greek_groups)),
+    ])
+    font_data = _build_sfnt(cmap)
+    assert fontscan.coverage(font_data, "greek") == 1.0
+
+
+def test_cmap_rejects_windows_symbol_subtable():
+    # Windows Symbol (3, 0) subtable should never be treated as Unicode coverage
+    symbol_sub = _cmap_fmt4([(0x0390, 0x03CE, 1)])
+    font_data = _build_sfnt(_cmap_table([(3, 0, symbol_sub)]))
+    assert fontscan.coverage(font_data, "greek") is None
+
+
+def test_script_mappings_and_non_latin_coverage():
+    # Every script-sensitive language in scanner._SCRIPT_LANGS must map to a dedicated non-latin-ext script
+    for lang in scanner._SCRIPT_LANGS:
+        script = fontscan.script_for(lang)
+        assert script != "latin-ext", f"{lang} should not fall back to latin-ext"
+        assert script in fontscan.SAMPLES
+
+    assert fontscan.script_for("ar") == "arabic"
+    assert fontscan.script_for("he") == "hebrew"
+    assert fontscan.script_for("th") == "thai"
+    assert fontscan.script_for("ja") == "japanese"
+    assert fontscan.script_for("zh") == "chinese"
+    assert fontscan.script_for("zh-hans") == "chinese"
+    assert fontscan.script_for("zh-hant") == "chinese"
+    assert fontscan.script_for("ko") == "korean"
+
+    noto = fontfix.font_bytes("noto-sans-regular")
+    for script in ("arabic", "hebrew", "thai", "japanese", "chinese", "korean"):
+        assert fontscan.coverage(noto, script) == 0.0
+
+    # Synthetic single-script fonts get 1.0 for their own script and do not falsely pass unrelated CJK scripts
+    for script in ("arabic", "hebrew", "thai", "japanese", "chinese", "korean"):
+        groups = [(cp, cp, 1 + i) for i, cp in enumerate(sorted(fontscan.SAMPLES[script]))]
+        data = _build_sfnt(_cmap_table([(3, 10, _cmap_fmt12(groups))]))
+        assert fontscan.coverage(data, script) == 1.0
+        if script == "korean":
+            assert fontscan.coverage(data, "japanese") == 0.0
+            assert fontscan.coverage(data, "chinese") == 0.0
+        elif script == "chinese":
+            assert fontscan.coverage(data, "korean") == 0.0
+            assert fontscan.coverage(data, "japanese") < fontfix.COVERAGE_OK
+
+
+def test_library_rejects_unreadable_catalog_font_and_handles_missing_keys(tmp_path: Path, monkeypatch):
+    fdir = tmp_path / "fonts"
+    fdir.mkdir()
+    (fdir / "corrupt.ttf").write_bytes(b"not a real font")
+    valid_greek = _build_sfnt(_cmap_table([
+        (3, 10, _cmap_fmt12([(cp, cp, 1 + i) for i, cp in enumerate(sorted(fontscan.SAMPLES["greek"]))]))
+    ]))
+    (fdir / "valid.ttf").write_bytes(valid_greek)
+    (fdir / "catalog.json").write_text(json.dumps([
+        {"id": "corrupt-font", "file": "corrupt.ttf", "name": "Corrupt"},
+        {"id": "valid-font", "file": "valid.ttf", "name": "Valid"},
+    ]), encoding="utf-8")
+    monkeypatch.setattr(fontfix, "fonts_dir", lambda: fdir)
+
+    greek_lib = fontfix.library("greek")
+    assert [f["id"] for f in greek_lib] == ["valid-font"]
+    assert fontfix.library("arabic") == []
+
+
+def test_save_replacements_validates_target_script(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    (game_dir / "localization").mkdir(parents=True)
+    (game_dir / "localization" / "en.json").write_text(json.dumps({"k1": "Hello world"}), encoding="utf-8")
+
+    rep = scanner.scan(game_dir, "en", "ru")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("RuFonts", "Russian", "ru", str(game_dir),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        # gfs-didot lacks Cyrillic glyphs and must be rejected; noto-sans-regular and KEEP_MULTI_ATLAS_ID must save
+        saved = fontfix.save_replacements(p, {
+            "fonts/title.ttf": {
+                "font_id": "gfs-didot",
+                "path": "fonts/title.ttf",
+                "install": "replace",
+                "name": "Title",
+            },
+            "fonts/ui.ttf": {
+                "font_id": "noto-sans-regular",
+                "path": "fonts/ui.ttf",
+                "install": "replace",
+                "name": "UI",
+            },
+            "Game_Data/sharedassets0.assets::tmp-multi:472": {
+                "font_id": fontfix.KEEP_MULTI_ATLAS_ID,
+                "path": "Game_Data/sharedassets0.assets",
+                "member": "TMP_FontAsset/UI (472)",
+                "container": "unity",
+                "install": "unity-font",
+                "action": "tmp_multi_atlas",
+                "path_id": 472,
+                "name": "UI SDF",
+            },
+        })
+        assert "fonts/title.ttf" not in saved
+        assert saved["fonts/ui.ttf"]["font_id"] == "noto-sans-regular"
+        assert saved["Game_Data/sharedassets0.assets::tmp-multi:472"]["font_id"] == fontfix.KEEP_MULTI_ATLAS_ID
+    finally:
+        p.close()
+
+
+def test_scan_project_fonts_diagnostics_and_api(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    (game_dir / "localization").mkdir(parents=True)
+    (game_dir / "localization" / "en.json").write_text(json.dumps({"k1": "Hello world"}), encoding="utf-8")
+
+    # Add 82 Latin-only loose fonts (missing Greek) plus 1 corrupt font to trigger unreadable + 80-font truncation
+    fonts_sub = game_dir / "fonts"
+    fonts_sub.mkdir()
+    latin_only = _build_sfnt(_cmap_table([(3, 10, _cmap_fmt12([(0x0041, 0x005A, 1)]))]))
+    (fonts_sub / "000_corrupt.ttf").write_bytes(b"corrupt-font-bytes")
+    for i in range(82):
+        (fonts_sub / f"font_{i:03d}.ttf").write_bytes(latin_only)
+
+    # Also add a Unity _Data folder and force UnityPy unavailable to verify missing_unitypy diagnostic
+    (game_dir / "MyGame_Data").mkdir()
+    from localie.archives import unity as unity_mod
+    monkeypatch.setattr(unity_mod, "have_unitypy", lambda: False)
+
+    rep = scanner.scan(game_dir, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("DiagTest", "Greek", "el", str(game_dir),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        diags: list[dict] = []
+        found = fontfix.scan_project_fonts(p, diagnostics=diags)
+        assert len(found) == 80
+        codes = {d["code"] for d in diags}
+        assert "unreadable_font" in codes
+        assert "truncated" in codes
+        assert "missing_unitypy" in codes
+        trunc = [d for d in diags if d["code"] == "truncated"]
+        assert any(d.get("scope") == "loose" and d.get("limit") == 80 for d in trunc)
+
+        # Verify /api/p/{slug}/fonts surfaces diagnostics
+        from localie.server import app as server_app
+        monkeypatch.setattr(server_app, "PROJECTS_DIR", tmp_path / "projects")
+        api_res = server_app.project_fonts(res["slug"])
+        assert "diagnostics" in api_res
+        assert {d["code"] for d in api_res["diagnostics"]} >= {"unreadable_font", "truncated", "missing_unitypy"}
+
+        # Verify archive_read_error diagnostic when a referenced .pak archive cannot be opened
+        bad_pak = game_dir / "broken.pak"
+        bad_pak.write_bytes(b"not-a-valid-pak")
+        p.adapter.manifest["resources"].append({"container": "ue_pak", "path": "broken.pak"})
+        pak_diags: list[dict] = []
+        fontfix.scan_project_fonts(p, diagnostics=pak_diags)
+        assert any(d["code"] == "archive_read_error" and d.get("path") == "broken.pak" for d in pak_diags)
+    finally:
+        p.close()
+
+    # Verify Unity 100-candidate truncation diagnostic
+    unity_dir = tmp_path / "unity_many"
+    data_dir = unity_dir / "Big_Data"
+    data_dir.mkdir(parents=True)
+    for i in range(105):
+        (data_dir / f"bundle_{i:03d}.bundle").write_bytes(b"X" * 250)
+    u_diags: list[dict] = []
+    cands = fontfix._unity_font_candidates(unity_dir, {}, diagnostics=u_diags)
+    assert len(cands) == 100
+    assert any(d["code"] == "truncated" and d.get("scope") == "unity" and d.get("total") == 105 for d in u_diags)
+
+
+def test_scanner_fonts_records_unreadable_and_export_reports_missing_loose_font(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    (game_dir / "localization").mkdir(parents=True)
+    (game_dir / "localization" / "en.json").write_text(json.dumps({"k1": "Hello world"}), encoding="utf-8")
+    (game_dir / "broken.ttf").write_bytes(b"not-a-valid-sfnt")
+
+    rep = scanner.scan(game_dir, "en", "el")
+    assert rep.fonts["verdict"] == "unknown"
+    assert rep.fonts["unreadable"] == 1
+
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("MissingLoose", "Greek", "el", str(game_dir),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        fontfix.save_replacements(p, {
+            "fonts/deleted.ttf": {
+                "font_id": "noto-sans-regular",
+                "path": "fonts/deleted.ttf",
+                "install": "replace",
+                "name": "Deleted Font",
+            }
+        })
+        exp = gamefiles.export_to_game(p)
+        assert exp["fonts_applied"] == 0
+        assert any("fonts/deleted.ttf" in prob for prob in exp["problems"])
+    finally:
+        p.close()
+
