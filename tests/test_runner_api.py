@@ -23,6 +23,11 @@ FAKE = [sys.executable, str(Path(__file__).with_name("fake_agy.py"))]
 API = "api:gemini:test-model"
 
 
+@pytest.fixture(autouse=True)
+def _no_host_agy_models(monkeypatch):
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+
+
 @pytest.fixture()
 def project(tmp_path, monkeypatch):
     monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
@@ -113,7 +118,7 @@ def test_sensitive_100_line_batch_keeps_clean_lines_on_cli(tmp_path, monkeypatch
         api_sizes: list[int] = []
 
         def fake_api_call(model, prompt, stop=None, timeout=600.0):
-            matched = list(re.finditer(r"^(\d+)\| (.*)$", prompt.split("## Lines to", 1)[-1], re.M))
+            matched = list(re.finditer(r"^(\d+)\| (.*)$", str(prompt).split("## Lines to", 1)[-1], re.M))
             api_sizes.append(len(matched))
             lines = [f"{m.group(1)}| {greekify(m.group(2))}" for m in matched]
             return ApiReply(text="\n".join(lines) + "\n", tokens_in=100, tokens_out=50, seconds=0.01)
@@ -147,7 +152,7 @@ def test_non_sensitive_large_refusal_splits_before_api_fallback(tmp_path, monkey
         api_sizes: list[int] = []
 
         def fake_api_call(model, prompt, stop=None, timeout=600.0):
-            matched = list(re.finditer(r"^(\d+)\| (.*)$", prompt.split("## Lines to", 1)[-1], re.M))
+            matched = list(re.finditer(r"^(\d+)\| (.*)$", str(prompt).split("## Lines to", 1)[-1], re.M))
             api_sizes.append(len(matched))
             lines = [f"{m.group(1)}| {greekify(m.group(2))}" for m in matched]
             return ApiReply(text="\n".join(lines) + "\n", tokens_in=100, tokens_out=50, seconds=0.01)

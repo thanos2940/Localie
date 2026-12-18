@@ -38,10 +38,12 @@ class PromptParts:
         return "\n\n".join(parts) + "\n"
 
     def joined(self) -> str:
-        return self.combined
+        if self.static and self.dynamic:
+            return f"{self.static}\n\n{self.dynamic}"
+        return self.static or self.dynamic
 
     def __str__(self) -> str:
-        return self.combined
+        return self.joined()
 
 
 def _static(project: Project, kind: str) -> str:
