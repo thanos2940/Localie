@@ -386,6 +386,12 @@ def _abort_connection(conn: http.client.HTTPConnection) -> None:
         except OSError:
             pass
         try:
+            # On Windows, sock.close() only decrements _io_refs while HTTPResponse's
+            # makefile() holds a reference, leaving Winsock recv() blocked.
+            super(socket.socket, sock).close()
+        except OSError:
+            pass
+        try:
             sock.close()
         except OSError:
             pass
