@@ -138,6 +138,16 @@ def set_meta(conn: sqlite3.Connection, key: str, value) -> None:
     import json
 
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, json.dumps(value, ensure_ascii=False)))
+    if key == "schema_version":
+        try:
+            ver = int(value)
+        except (TypeError, ValueError):
+            ver = None
+        if ver != SCHEMA_VERSION:
+            path_key = _conn_path_key(conn)
+            if path_key:
+                with _POOL_LOCK:
+                    _INITIALIZED.discard(path_key)
 
 
 def add_usage(conn: sqlite3.Connection, engine: str, model: str, **counts) -> None:
