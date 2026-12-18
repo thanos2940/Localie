@@ -87,6 +87,7 @@ export async function strings(params = {}) {
     status: params.status || '',
     kind: params.kind || '',
     flagged: params.flagged === '1' || params.flagged === 'true',
+    ignored: params.ignored === '1' || params.ignored === 'true',
     code: params.code || '',
     sort: params.sort || '',
     offset: parsedOffset,
@@ -130,6 +131,7 @@ export async function strings(params = {}) {
   const kindSel = select(KIND_OPTS, f.kind);
   const flagged = h('input', { type: 'checkbox', checked: f.flagged });
   const byRisk = h('input', { type: 'checkbox', checked: f.sort === 'risk' });
+  const ignoredCb = h('input', { type: 'checkbox', checked: f.ignored });
 
   const chipsEl = h('div', { class: 'filter-chips', 'data-purpose': 'active-filter-chips' });
   const info = h('span', { class: 'muted small' });
@@ -160,6 +162,7 @@ export async function strings(params = {}) {
     if (f.status) qs.set('status', f.status);
     if (f.kind) qs.set('kind', f.kind);
     if (f.flagged) qs.set('flagged', '1');
+    if (f.ignored) qs.set('ignored', '1');
     if (f.code) qs.set('code', f.code);
     if (f.sort) qs.set('sort', f.sort);
     if (f.offset > 0) qs.set('offset', String(f.offset));
@@ -183,6 +186,7 @@ export async function strings(params = {}) {
       status: f.status,
       kind: f.kind,
       flagged: f.flagged,
+      ignored: f.ignored,
       code: f.code,
       sort: f.sort,
     };
@@ -213,8 +217,9 @@ export async function strings(params = {}) {
         }, '×')));
     };
 
-    if (f.code) addChip(`issue: ${f.code}`, () => { f.code = ''; });
+    if (f.code) addChip(`${f.ignored ? 'ignored' : 'issue'}: ${f.code}`, () => { f.code = ''; });
     if (f.flagged) addChip('With issues', () => { f.flagged = false; flagged.checked = false; });
+    if (f.ignored) addChip('Ignored warnings', () => { f.ignored = false; ignoredCb.checked = false; });
     if (f.sort === 'risk') addChip('Riskiest first', () => { f.sort = ''; byRisk.checked = false; });
     if (f.status) addChip(`status: ${labelFor(STATUS_OPTS, f.status)}`, () => { f.status = ''; statusSel.value = ''; });
     if (f.kind) addChip(`kind: ${labelFor(KIND_OPTS, f.kind)}`, () => { f.kind = ''; kindSel.value = ''; });
@@ -231,6 +236,7 @@ export async function strings(params = {}) {
           f.status = ''; statusSel.value = '';
           f.kind = ''; kindSel.value = '';
           f.flagged = false; flagged.checked = false;
+          f.ignored = false; ignoredCb.checked = false;
           f.code = '';
           f.sort = ''; byRisk.checked = false;
           f.offset = 0;
@@ -286,6 +292,10 @@ export async function strings(params = {}) {
       return;
     }
 
+    const hasSelectedWarnings = selectAllMatching
+      || f.flagged
+      || Boolean(f.code && !f.ignored)
+      || rows.some((u) => checkedIds.has(u.id) && (u.flags || []).some((x) => x.level === 'warning'));
     const countLabel = selectAllMatching ? `All ${fmt(total)} selected` : `${fmt(count)} selected`;
     fill(bulkBar,
       h('div', { class: 'row', style: { gap: '8px' } },
@@ -297,11 +307,110 @@ export async function strings(params = {}) {
         }, 'Clear')),
       h('div', { class: 'bulk-actions' },
         h('button', { type: 'button', onclick: () => runBulkAction('approve') }, 'Approve'),
+        hasSelectedWarnings
+          ? h('button', { type: 'button', class: 'warn-btn', onclick: () => openBulkDismissModal() }, 'Ignore warnings')
+          : null,
+        f.ignored
+          ? h('button', { type: 'button', onclick: () => runBulkRestoreWarnings() }, 'Restore warnings')
+          : null,
         h('button', { type: 'button', onclick: () => runBulkAction('reset') }, 'Send back'),
         f.status === 'skip'
           ? h('button', { type: 'button', onclick: () => runBulkAction('unskip') }, 'Un-skip')
           : h('button', { type: 'button', onclick: () => runBulkAction('skip') }, 'Skip'),
         h('button', { type: 'button', class: 'primary', onclick: () => openFindReplaceModal() }, 'Find & Replace')));
+  }
+
+  function openBulkDismissModal() {
+    const count = selectedCount();
+    if (!count) return;
+    const targetPayload = bulkTargetPayload();
+    const scopeText = selectAllMatching
+      ? `all ${fmt(total)} matching strings`
+      : `${fmt(count)} selected string${count === 1 ? '' : 's'}`;
+
+    const codeCounts = new Map();
+    const selectedRows = selectAllMatching ? rows : rows.filter((u) => checkedIds.has(u.id));
+    for (const u of selectedRows) {
+      const seen = new Set();
+      for (const fl of (u.flags || [])) {
+        if (fl.level === 'warning' && fl.code && !seen.has(fl.code)) {
+          seen.add(fl.code);
+          codeCounts.set(fl.code, (codeCounts.get(fl.code) || 0) + 1);
+        }
+      }
+    }
+    if (f.code && !f.ignored && !codeCounts.has(f.code)) {
+      codeCounts.set(f.code, 0);
+    }
+
+    const opts = [['all', 'All non-error warnings']];
+    for (const [c, n] of [...codeCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) {
+      opts.push([c, n > 0 ? `${c} (${fmt(n)} on this page)` : c]);
+    }
+    const defaultCode = (f.code && !f.ignored && codeCounts.has(f.code)) ? f.code : 'all';
+    const codeSel = select(opts, defaultCode);
+
+    let closeFn = () => {};
+    const confirmBtn = h('button', {
+      type: 'button',
+      class: 'primary',
+      onclick: async () => {
+        confirmBtn.disabled = true;
+        try {
+          const payload = { ...targetPayload, action: 'dismiss_warnings' };
+          if (codeSel.value && codeSel.value !== 'all') payload.code = codeSel.value;
+          const res = await api(`/p/${state.slug}/units/bulk`, { method: 'POST', body: payload });
+          const parts = [
+            res.updated > 0
+              ? `Ignored ${fmt(res.dismissed)} warning${res.dismissed === 1 ? '' : 's'} on ${fmt(res.updated)} string${res.updated === 1 ? '' : 's'}.`
+              : 'No matching warnings to ignore.',
+          ];
+          if (res.skipped_locked) parts.push(`${fmt(res.skipped_locked)} skipped (locked in open task).`);
+          toast(parts.join(' '), res.updated > 0 ? 'ok' : 'warn');
+          closeFn();
+          clearSelection();
+          await load();
+          if (selected) open(selected).catch(() => {});
+          state.onSidebarRefresh?.();
+        } catch (e) {
+          fail(e);
+          confirmBtn.disabled = false;
+        }
+      },
+    }, 'Ignore warnings');
+
+    const body = h('div', { class: 'stack' },
+      h('div', { class: 'small muted' }, `Scope: ${scopeText}. Dismissed warnings stay hidden across QA runs until the translation text changes.`),
+      field('Warning type to ignore', codeSel),
+      h('div', { class: 'small muted' }, 'Hard errors (markup, format, empty, script) are never dismissed. Locked strings in open tasks are skipped.'),
+      h('div', { class: 'row', style: { justifyContent: 'flex-end', marginTop: '6px' } },
+        h('button', { type: 'button', onclick: () => closeFn() }, 'Cancel'),
+        confirmBtn));
+
+    closeFn = modal('Ignore warnings', body, { narrow: true });
+  }
+
+  async function runBulkRestoreWarnings() {
+    const count = selectedCount();
+    if (!count) return;
+    try {
+      const payload = { ...bulkTargetPayload(), action: 'restore_warnings' };
+      if (f.code && f.ignored) payload.code = f.code;
+      const res = await api(`/p/${state.slug}/units/bulk`, { method: 'POST', body: payload });
+      const parts = [
+        res.updated > 0
+          ? `Restored ${fmt(res.restored)} warning${res.restored === 1 ? '' : 's'} on ${fmt(res.updated)} string${res.updated === 1 ? '' : 's'}.`
+          : 'No ignored warnings to restore.',
+      ];
+      if (res.skipped_locked) parts.push(`${fmt(res.skipped_locked)} skipped (locked in open task).`);
+      toast(parts.join(' '), res.updated > 0 ? 'ok' : 'warn');
+      clearSelection();
+      await load();
+      if (selected) open(selected).catch(() => {});
+      state.onSidebarRefresh?.();
+    } catch (e) {
+      fail(e);
+    }
   }
 
   async function runBulkAction(action) {
@@ -579,6 +688,7 @@ export async function strings(params = {}) {
       status: statusSel.value,
       kind: kindSel.value,
       flagged: flagged.checked,
+      ignored: ignoredCb.checked,
       sort: byRisk.checked ? 'risk' : '',
     });
     const needTotal = fetchTotal || total === null;
@@ -586,7 +696,7 @@ export async function strings(params = {}) {
     syncHash();
     const qs = new URLSearchParams({
       q: f.q, field: f.field, status: f.status, kind: f.kind,
-      flagged: f.flagged, code: f.code, sort: f.sort, limit: f.limit,
+      flagged: f.flagged, ignored: f.ignored, code: f.code, sort: f.sort, limit: f.limit,
       include_total: needTotal ? '1' : '0',
     });
     if (nav.cursor) {
@@ -693,21 +803,118 @@ export async function strings(params = {}) {
     });
     const issuesEl = h('div', { class: 'issues' });
     const note = h('input', { value: u.note || '', placeholder: 'Note for yourself / reviewers' });
-    const showIssues = (list) => issuesEl.replaceChildren(...(list.length
-      ? list.map((x) => h('div', { class: `issue ${x.level}` }, x.msg))
-      : [ta.value ? h('div', { class: 'issue ok' }, 'No problems found.') : '']));
-    showIssues(u.issues || []);
+    let ignoredOpen = true;
+    let currentDismissed = u.dismissed_issues || [];
+
+    async function dismissWarning(code, btn) {
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api(`/p/${state.slug}/units/${u.id}/dismissals`, {
+          method: 'POST',
+          body: { code },
+        });
+        showIssues(res.issues || [], res.dismissed_issues || []);
+        toast(`Ignored "${code}" warning.`, 'ok', {
+          action: {
+            label: 'Undo',
+            onClick: async () => {
+              await restoreWarning(code);
+            },
+          },
+        });
+        await load(false);
+      } catch (e) {
+        fail(e);
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function restoreWarning(code, btn) {
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api(`/p/${state.slug}/units/${u.id}/dismissals?code=${encodeURIComponent(code)}`, {
+          method: 'DELETE',
+        });
+        showIssues(res.issues || [], res.dismissed_issues || []);
+        toast(`Restored "${code}" warning.`, 'ok');
+        await load(false);
+      } catch (e) {
+        fail(e);
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    const showIssues = (list, dismissed = currentDismissed) => {
+      currentDismissed = dismissed || [];
+      const savedTarget = (u.target || '').trim();
+      const canDismissSaved = Boolean(savedTarget) && ta.value.trim() === savedTarget && !u.task_id;
+      const children = [];
+
+      if (list.length) {
+        children.push(h('div', { class: 'issues-head' }, `QA issues (${list.length})`));
+        for (const x of list) {
+          const isWarn = x.level === 'warning';
+          const ignoreBtn = (isWarn && canDismissSaved)
+            ? h('button', {
+                type: 'button',
+                class: 'issue-ignore-btn',
+                title: 'Ignore this warning for the current translation',
+                onclick: (e) => dismissWarning(x.code, e.currentTarget),
+              }, 'Ignore')
+            : null;
+          children.push(h('div', { class: `issue ${x.level}`, 'data-code': x.code },
+            h('div', { class: 'issue-main' },
+              h('span', { class: 'issue-icon', 'aria-hidden': 'true' }, isWarn ? '⚠' : '✕'),
+              h('span', { class: 'issue-msg' }, x.msg)),
+            ignoreBtn));
+        }
+      } else if (ta.value) {
+        children.push(h('div', { class: 'issue ok' }, 'No problems found.'));
+      }
+
+      if (currentDismissed.length) {
+        const listWrap = h('div', {
+          class: 'ignored-list',
+          style: { display: ignoredOpen ? '' : 'none' },
+        }, currentDismissed.map((x) => h('div', { class: 'ignored-item', 'data-code': x.code },
+          h('span', { class: 'ignored-item-msg' }, `${x.msg} (${x.code})`),
+          h('button', {
+            type: 'button',
+            class: 'ignored-restore-btn',
+            onclick: (e) => restoreWarning(x.code, e.currentTarget),
+          }, 'Restore'))));
+
+        const toggleBtn = h('button', {
+          type: 'button',
+          class: 'ignored-toggle',
+          'aria-expanded': String(ignoredOpen),
+          onclick: () => {
+            ignoredOpen = !ignoredOpen;
+            toggleBtn.textContent = `Ignored warnings (${currentDismissed.length}) ${ignoredOpen ? '▾' : '▸'}`;
+            toggleBtn.setAttribute('aria-expanded', String(ignoredOpen));
+            listWrap.style.display = ignoredOpen ? '' : 'none';
+          },
+        }, `Ignored warnings (${currentDismissed.length}) ${ignoredOpen ? '▾' : '▸'}`);
+
+        children.push(h('div', { class: 'ignored-section', 'data-purpose': 'ignored-warnings' },
+          toggleBtn,
+          listWrap));
+      }
+
+      issuesEl.replaceChildren(...children);
+    };
+    showIssues(u.issues || [], u.dismissed_issues || []);
     let t;
     const validate = () => {
       clearTimeout(t);
       t = setTimeout(async () => {
-        if (!ta.value.trim()) return showIssues([]);
+        if (!ta.value.trim()) return showIssues([], []);
         try {
           const res = await api(`/p/${state.slug}/units/${u.id}/validate`, {
             method: 'POST',
             body: { target: ta.value, target_f: taF.value },
           });
-          showIssues(res.issues);
+          showIssues(res.issues || [], res.dismissed_issues || []);
         } catch (e) { fail(e); }
       }, 350);
     };
@@ -924,7 +1131,7 @@ export async function strings(params = {}) {
     load(true).catch(fail);
   };
   q.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
-  [fieldSel, statusSel, kindSel, flagged, byRisk].forEach((el) => el.addEventListener('change', go));
+  [fieldSel, statusSel, kindSel, flagged, byRisk, ignoredCb].forEach((el) => el.addEventListener('change', go));
 
   main.append(
     head('Strings', `${i.source_lang} → ${i.target_lang}`),
@@ -934,6 +1141,7 @@ export async function strings(params = {}) {
           q, fieldSel, statusSel, kindSel,
           h('label', { class: 'check small' }, flagged, 'With issues'),
           h('label', { class: 'check small', title: 'Model translations that show a warning sign, the most doubtful first' }, byRisk, 'Riskiest first'),
+          h('label', { class: 'check small', title: 'Strings with one or more ignored QA warnings' }, ignoredCb, 'Ignored warnings'),
           h('button', { onclick: go }, 'Search')),
         chipsEl,
         h('div', { class: 'row between' }, info),

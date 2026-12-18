@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import re
 import sqlite3
 import threading
@@ -214,12 +215,20 @@ def _evict_expired_locked(key: str, now_mono: float) -> list[sqlite3.Connection]
     return expired
 
 
+def target_hash(text: str | None) -> str:
+    """Stable SHA-256 hash of trimmed translation text, used to bind warning dismissals to a specific translation."""
+    if not text:
+        return ""
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
 def connect(path: str | Path) -> sqlite3.Connection:
     from .langs import fold
 
     conn = sqlite3.connect(str(path), timeout=30, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.create_function("fold", 1, lambda s: fold(s) if s else "", deterministic=True)
+    conn.create_function("target_hash", 1, target_hash, deterministic=True)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=30000")
@@ -477,6 +486,31 @@ def _usage_cost(conn: sqlite3.Connection) -> None:
     _add_column(conn, "usage", "cost_usd", "REAL NOT NULL DEFAULT 0")
 
 
+def _dismissed_flags(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS dismissed_flags ("
+        "unit_id INTEGER NOT NULL, "
+        "code TEXT NOT NULL, "
+        "target_hash TEXT NOT NULL, "
+        "created_at TEXT NOT NULL, "
+        "PRIMARY KEY (unit_id, code, target_hash))"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_dismissed_flags_code ON dismissed_flags(code, unit_id)")
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS dismissed_flags_ad AFTER DELETE ON units "
+        "BEGIN "
+        "DELETE FROM dismissed_flags WHERE unit_id = old.id; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS dismissed_flags_au_clear AFTER UPDATE OF status, target ON units "
+        "WHEN new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL "
+        "BEGIN "
+        "DELETE FROM dismissed_flags WHERE unit_id = new.id; "
+        "END"
+    )
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -491,6 +525,7 @@ MIGRATIONS = [
     _claim_indexes,
     _folded_fts,
     _usage_cost,
+    _dismissed_flags,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
