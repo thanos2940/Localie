@@ -5,11 +5,34 @@ streamed through and recompressed the same way).
 """
 from __future__ import annotations
 
+import os
 import shutil
+import tempfile
 import zipfile
 from pathlib import Path
 
 from .base import Archive, ArchiveError, Member, norm
+
+_SUPPORTED_COMPRESS = (
+    zipfile.ZIP_STORED,
+    zipfile.ZIP_DEFLATED,
+    zipfile.ZIP_BZIP2,
+    zipfile.ZIP_LZMA,
+)
+
+
+def _clone_info(info: zipfile.ZipInfo, compress_type: int | None = None) -> zipfile.ZipInfo:
+    new = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+    new.compress_type = info.compress_type if compress_type is None else compress_type
+    new.extra = info.extra
+    new.internal_attr = info.internal_attr
+    new.external_attr = info.external_attr
+    new.create_system = info.create_system
+    new.create_version = info.create_version
+    new.extract_version = info.extract_version
+    new.comment = info.comment
+    new.flag_bits = (info.flag_bits & ~(0x1 | 0x8)) | (new.flag_bits & 0x800)
+    return new
 
 
 class ZipArchive(Archive):
@@ -37,7 +60,7 @@ class ZipArchive(Archive):
         out = []
         for name, i in self._by.items():
             enc = bool(i.flag_bits & 0x1)
-            ok = not enc and i.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA)
+            ok = not enc and i.compress_type in _SUPPORTED_COMPRESS
             out.append(Member(name, i.file_size, i.compress_size, ok,
                               "encrypted" if enc else "" if ok else f"compression method {i.compress_type}"))
         return out
@@ -46,7 +69,10 @@ class ZipArchive(Archive):
         info = self._by.get(norm(name))
         if info is None:
             raise ArchiveError(f"{name} is not in {self.path.name}")
-        return self.zf.read(info)
+        try:
+            return self.zf.read(info)
+        except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+            raise ArchiveError(f"{self.path.name}: {name}: {exc}") from None
 
     def rebuild(self, out_path, replace: dict[str, bytes]) -> dict:
         replace = {norm(k): v for k, v in replace.items()}
@@ -54,30 +80,58 @@ class ZipArchive(Archive):
         if missing:
             raise ArchiveError(f"not in {self.path.name}: {', '.join(missing[:3])}")
         out_path = Path(out_path)
-        with zipfile.ZipFile(out_path, "w", allowZip64=True) as out:
-            for info in self.zf.infolist():
-                name = norm(info.filename)
-                if name in replace:
-                    new = zipfile.ZipInfo(info.filename, date_time=info.date_time)
-                    new.compress_type = info.compress_type if info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) else zipfile.ZIP_DEFLATED
-                    new.external_attr, new.create_system, new.comment = info.external_attr, info.create_system, info.comment
-                    out.writestr(new, replace[name], compresslevel=9 if new.compress_type == zipfile.ZIP_DEFLATED else None)
-                else:
-                    self._copy_raw(info, out)
-            out.comment = self.zf.comment
+        same_file = False
+        try:
+            same_file = out_path.resolve() == self.path.resolve()
+        except OSError:
+            pass
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp", delete=False
+        ) as tf:
+            tmp_path = Path(tf.name)
+        try:
+            with zipfile.ZipFile(tmp_path, "w", allowZip64=True) as out:
+                for info in self.zf.infolist():
+                    name = norm(info.filename)
+                    if name in replace:
+                        ctype = info.compress_type if info.compress_type in _SUPPORTED_COMPRESS else zipfile.ZIP_DEFLATED
+                        new = _clone_info(info, compress_type=ctype)
+                        compresslevel = 9 if new.compress_type == zipfile.ZIP_DEFLATED else None
+                        out.writestr(new, replace[name], compresslevel=compresslevel)
+                    else:
+                        self._copy_raw(info, out)
+                out.comment = self.zf.comment
+            if same_file:
+                self.zf.close()
+                os.replace(tmp_path, out_path)
+                self.zf = zipfile.ZipFile(self.path)
+                self._by = {norm(i.filename): i for i in self.zf.infolist() if not i.is_dir()}
+            else:
+                os.replace(tmp_path, out_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if same_file and self.zf.fp is None:
+                try:
+                    self.zf = zipfile.ZipFile(self.path)
+                    self._by = {norm(i.filename): i for i in self.zf.infolist() if not i.is_dir()}
+                except (zipfile.BadZipFile, OSError):
+                    pass
+            raise
         return {"members": len(self._by), "replaced": len(replace)}
 
     def _copy_raw(self, info: zipfile.ZipInfo, out: zipfile.ZipFile) -> None:
         """Copy an unchanged member (same name, date and compression method)."""
         if info.flag_bits & 0x1 or info.is_dir():
             if info.is_dir():
-                out.writestr(info, b"")
+                out.writestr(_clone_info(info), b"")
                 return
             raise ArchiveError(f"{info.filename} is encrypted")
         with self.zf.open(info) as src:
-            new = zipfile.ZipInfo(info.filename, date_time=info.date_time)
-            new.compress_type = info.compress_type
-            new.external_attr, new.create_system, new.comment = info.external_attr, info.create_system, info.comment
+            new = _clone_info(info)
             with out.open(new, "w", force_zip64=info.file_size > 0xFFFFFFFF) as dst:
                 shutil.copyfileobj(src, dst, 1 << 20)
 

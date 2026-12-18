@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from localie.archives.asar import AsarArchive, looks_like_asar, write_asar
-from localie.archives.base import ArchiveError
+from localie.archives.base import ArchiveError, norm
 
 
 def _make_manual_asar(tree: dict, file_bytes: bytes) -> bytes:
@@ -342,3 +342,106 @@ def test_context_manager(tmp_path: Path):
     write_asar(asar_path, {"cm.txt": b"context manager test"})
     with AsarArchive(asar_path) as archive:
         assert archive.read("cm.txt") == b"context manager test"
+
+
+def test_norm_valid_and_invalid_paths():
+    assert norm("index.html") == "index.html"
+    assert norm("/index.html") == "index.html"
+    assert norm("///a//b/./c.txt") == "a/b/c.txt"
+    assert norm("src\\utils\\math.js") == "src/utils/math.js"
+    assert norm("./nested/file..name.txt") == "nested/file..name.txt"
+    assert norm(".hidden/file.txt") == ".hidden/file.txt"
+
+    for bad in (
+        "..",
+        "../secret.txt",
+        "a/../secret.txt",
+        "a/b/..",
+        "..\\secret.txt",
+        "a\\..\\b.txt",
+        "file\x00.txt",
+        "C:/Windows/win.ini",
+        "C:\\Windows\\win.ini",
+        "c:relative.txt",
+        "/C:/Windows/win.ini",
+    ):
+        with pytest.raises(ArchiveError):
+            norm(bad)
+
+
+def test_asar_rejects_traversal_in_header(tmp_path: Path):
+    (tmp_path / "secret.txt").write_bytes(b"secret")
+
+    nested_traversal = {
+        "files": {
+            "..": {
+                "files": {
+                    "secret.txt": {"size": 6, "unpacked": True},
+                }
+            }
+        }
+    }
+    p1 = tmp_path / "nested_traversal.asar"
+    p1.write_bytes(_make_manual_asar(nested_traversal, b""))
+    with pytest.raises(ArchiveError):
+        AsarArchive(p1)
+
+    flat_traversal = {
+        "files": {
+            "../secret.txt": {"size": 6, "unpacked": True},
+        }
+    }
+    p2 = tmp_path / "flat_traversal.asar"
+    p2.write_bytes(_make_manual_asar(flat_traversal, b""))
+    with pytest.raises(ArchiveError):
+        AsarArchive(p2)
+
+
+def test_unpacked_symlink_escape_blocked(tmp_path: Path):
+    secret = tmp_path / "host_secret.txt"
+    secret.write_bytes(b"top secret")
+
+    asar_path = tmp_path / "packaged.asar"
+    tree = {
+        "files": {
+            "ok.node": {"size": 2, "unpacked": True},
+            "escape.node": {"size": 10, "unpacked": True},
+        }
+    }
+    asar_path.write_bytes(_make_manual_asar(tree, b""))
+
+    unpacked_dir = tmp_path / "packaged.asar.unpacked"
+    unpacked_dir.mkdir()
+    (unpacked_dir / "ok.node").write_bytes(b"ok")
+    escape_link = unpacked_dir / "escape.node"
+    try:
+        escape_link.symlink_to(secret)
+    except OSError as exc:
+        pytest.skip(f"symlinks not supported: {exc}")
+
+    archive = AsarArchive(asar_path)
+    by_name = {m.name: m for m in archive.members()}
+    assert by_name["ok.node"].readable is True
+    assert by_name["escape.node"].readable is False
+    assert "escapes" in by_name["escape.node"].why
+
+    assert archive.read("ok.node") == b"ok"
+    with pytest.raises(ArchiveError, match="escapes"):
+        archive.read("escape.node")
+
+
+def test_unpacked_containment_defense_in_depth(tmp_path: Path):
+    secret = tmp_path / "secret.txt"
+    secret.write_bytes(b"secret")
+
+    asar_path = tmp_path / "app.asar"
+    write_asar(asar_path, {"ok.txt": b"ok"})
+    (tmp_path / "app.asar.unpacked").mkdir()
+
+    archive = AsarArchive(asar_path)
+    archive._files["../secret.txt"] = {"size": 6, "unpacked": True}
+    by_name = {m.name: m for m in archive.members()}
+    assert by_name["../secret.txt"].readable is False
+    assert "escapes" in by_name["../secret.txt"].why
+    with pytest.raises(ArchiveError, match="escapes"):
+        archive._resolve_unpacked("../secret.txt")

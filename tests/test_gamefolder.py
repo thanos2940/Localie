@@ -277,3 +277,99 @@ def test_task_pipeline_on_a_renpy_project(projects):
         assert r["ok"], r
     finally:
         p.close()
+
+
+def test_loose_path_containment(tmp_path: Path):
+    from localie.core.gamefolder import _loose_path
+
+    real_game = tmp_path / "real_game"
+    (real_game / "game").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    ok = _loose_path(real_game, "game/archive.rpa", "sub/script.rpy")
+    assert ok == (real_game / "game" / "sub" / "script.rpy").resolve()
+
+    for bad_member in (
+        "../../outside.txt",
+        "..\\..\\outside.txt",
+        "/etc/passwd",
+        "C:/Windows/win.ini",
+        "C:\\Windows\\win.ini",
+        "script\x00.rpy",
+    ):
+        with pytest.raises(ValueError):
+            _loose_path(real_game, "game/archive.rpa", bad_member)
+
+    with pytest.raises(ValueError):
+        _loose_path(real_game, "archive.rpa", "../outside.txt")
+
+    link_inside = real_game / "game" / "escape_dir"
+    link_game = tmp_path / "symlink_game"
+    try:
+        link_inside.symlink_to(outside, target_is_directory=True)
+        link_game.symlink_to(real_game, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlinks not supported: {exc}")
+
+    with pytest.raises(ValueError):
+        _loose_path(real_game, "game/archive.rpa", "escape_dir/pwn.txt")
+
+    resolved_via_link = _loose_path(link_game, "game/archive.rpa", "sub/script.rpy")
+    assert resolved_via_link == (real_game / "game" / "sub" / "script.rpy").resolve()
+
+
+def test_loose_export_status_restore_and_containment(projects):
+    from localie.core import gamefolder
+
+    real_root = renpy_like(projects / "real_loose_game")
+    rep = scanner.scan(real_root, "en", "el")
+    chosen = [r.__dict__ | {"id": r.id} for r in rep.resources if r.selected and r.path.endswith("script.rpy")]
+    assert chosen
+
+    res = gamefolder.create_project("Loose Greek", "Greek", "el", str(real_root), chosen, rep.title, rep.engine)
+    p = Project(projects / "projects" / res["slug"])
+    try:
+        _translate_all(p)
+
+        # Configure the resource as a loose archive export inside game/
+        man = p.adapter.manifest
+        man["resources"][0]["install"] = "loose"
+        man["resources"][0]["path"] = "game/archive.rpa"
+        man["resources"][0]["member"] = "sub/script_out.rpy"
+        p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
+
+        # Verify status/export/restore work even when game_dir is a symlink
+        link_root = projects / "symlink_loose_game"
+        try:
+            link_root.symlink_to(real_root, target_is_directory=True)
+            p.settings["game_dir"] = str(link_root)
+            p.save_config()
+        except OSError:
+            pass
+
+        st = gamefolder.status(p)
+        assert st["files"][0]["writes"] == [str(Path("game/sub/script_out.rpy"))]
+        assert st["files"][0]["installed"] is False
+
+        out = gamefolder.export(p)
+        assert not out["problems"], out["problems"]
+        exported_file = real_root / "game" / "sub" / "script_out.rpy"
+        assert exported_file.is_file()
+
+        st_after = gamefolder.status(p)
+        assert st_after["files"][0]["installed"] is True
+
+        restored = gamefolder.restore(p)
+        assert "game/sub/script_out.rpy" in restored["restored"]
+        assert not exported_file.exists()
+
+        # Now tamper member path to escape game_dir and verify export refuses to write
+        man["resources"][0]["member"] = "../../escaped_file.rpy"
+        p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
+        escaped_target = projects / "escaped_file.rpy"
+        with pytest.raises(ValueError, match="escapes"):
+            gamefolder.export(p)
+        assert not escaped_target.exists()
+    finally:
+        p.close()

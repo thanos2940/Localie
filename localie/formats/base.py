@@ -38,26 +38,76 @@ class Text:
 _BOMS = ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"))
 
 
-def _looks_utf16le(data: bytes) -> bool:
+_C0_CONTROL = frozenset(range(1, 32)) - {9, 10, 13}
+
+
+def _detect_utf16(data: bytes, lenient: bool = False) -> str | None:
+    if len(data) < 4:
+        return None
+    if not lenient and len(data) % 2 != 0:
+        return None
     sample = data[:4000]
+    if len(sample) % 2 != 0:
+        sample = sample[:-1]
     if len(sample) < 4:
-        return False
-    odd, even = sample[1::2], sample[0::2]
-    return odd.count(0) > 0.7 * len(odd) and even.count(0) < 0.1 * len(even)
+        return None
+    even, odd = sample[0::2], sample[1::2]
+    n = len(odd)
+    even_nul, odd_nul = even.count(0), odd.count(0)
+    enc: str | None = None
+    if odd_nul > 3 * even_nul and even_nul < 0.1 * n and (odd_nul >= 2 or (n <= 16 and odd_nul >= 1)):
+        enc = "utf-16-le"
+    elif even_nul > 3 * odd_nul and odd_nul < 0.1 * n and (even_nul >= 2 or (n <= 16 and even_nul >= 1)):
+        enc = "utf-16-be"
+    else:
+        even_c0 = sum(1 for b in even if b in _C0_CONTROL)
+        odd_c0 = sum(1 for b in odd if b in _C0_CONTROL)
+        if odd_c0 > 0.5 * n and even_c0 < 0.1 * n:
+            enc = "utf-16-le"
+        elif even_c0 > 0.5 * n and odd_c0 < 0.1 * n:
+            enc = "utf-16-be"
+    if not enc:
+        return None
+    if not lenient:
+        try:
+            data.decode(enc)
+        except UnicodeDecodeError:
+            return None
+    return enc
 
 
-def decode(data: bytes, encoding: str | None = None) -> Text:
+def _looks_utf16le(data: bytes) -> bool:
+    return _detect_utf16(data) == "utf-16-le"
+
+
+def decode(data: bytes, encoding: str | None = None, lenient: bool = False) -> Text:
     """Decode by BOM, else UTF-16 by its zero bytes, else UTF-8, else Windows-1252."""
+    errors = "replace" if lenient else "strict"
     if encoding:
-        for bom, enc in _BOMS:
-            if data.startswith(bom) and codecs.lookup(enc).name == codecs.lookup(encoding).name:
-                return Text(data[len(bom):].decode(enc), enc, bom)
-        return Text(data.decode(encoding), encoding)
+        try:
+            for bom, enc in _BOMS:
+                if data.startswith(bom) and codecs.lookup(enc).name == codecs.lookup(encoding).name:
+                    raw = data[len(bom):]
+                    if lenient and enc.startswith("utf-16") and len(raw) % 2 != 0:
+                        raw = raw[:-1]
+                    return Text(raw.decode(enc, errors=errors), enc, bom)
+            raw = data[:-1] if lenient and encoding.lower().replace("_", "-").startswith("utf-16") and len(data) % 2 != 0 else data
+            return Text(raw.decode(encoding, errors=errors), encoding)
+        except UnicodeDecodeError as e:
+            raise FormatError(f"cannot decode as {encoding}: {e}") from e
     for bom, enc in _BOMS:
         if data.startswith(bom):
-            return Text(data[len(bom):].decode(enc, errors="replace"), enc, bom)
-    if _looks_utf16le(data):
-        return Text(data.decode("utf-16-le", errors="replace"), "utf-16-le")
+            raw = data[len(bom):]
+            if lenient and enc.startswith("utf-16") and len(raw) % 2 != 0:
+                raw = raw[:-1]
+            try:
+                return Text(raw.decode(enc, errors=errors), enc, bom)
+            except UnicodeDecodeError as e:
+                raise FormatError(f"invalid {enc} bytes after BOM: {e}") from e
+    utf16_enc = _detect_utf16(data, lenient=lenient)
+    if utf16_enc:
+        raw = data[:-1] if lenient and len(data) % 2 != 0 else data
+        return Text(raw.decode(utf16_enc, errors=errors), utf16_enc)
     try:
         return Text(data.decode("utf-8"), "utf-8")
     except UnicodeDecodeError:
@@ -97,7 +147,7 @@ def newline_of(raw: str) -> str:
 
 def with_newlines(text: str, newline: str) -> str:
     """Line breaks of a translation (always \\n) in the file's own style."""
-    text = text.replace("\r\n", "\n")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     return text.replace("\n", newline) if newline != "\n" else text
 
 
