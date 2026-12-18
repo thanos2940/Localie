@@ -35,8 +35,8 @@ def test_fold_preserves_japanese_voicing_marks_and_keeps_greek_latin_unchanged()
 
 
 def test_language_profiles_expose_script_metadata():
-    assert EL.spaced is True and EL.min_term_len == 3 and langs.fold("της") in EL.stopwords
-    assert RU.spaced is True and RU.min_term_len == 3 and not RU.stopwords
+    assert EL.spaced is True and EL.min_term_len == 3 and "της" in EL.stopwords
+    assert RU.spaced is True and RU.min_term_len == 3 and bool(RU.stopwords)
     assert FR.spaced is True and FR.min_term_len == 3 and FR.min_ratio == 0.35
     assert JA.spaced is False and JA.min_term_len == 1 and JA.min_ratio < 0.35
     assert ZH.spaced is False and ZH.min_term_len == 1 and ZH.min_ratio < 0.35

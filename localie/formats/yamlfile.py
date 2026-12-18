@@ -51,11 +51,11 @@ def _is_safe_plain(text: str) -> bool:
         return False
     if text[0] in _UNSAFE_PLAIN_START:
         return False
-    if ": " in text or ":\t" in text:
+    if ": " in text or ":\t" in text or text.endswith(":"):
         return False
     if " #" in text or "\t#" in text:
         return False
-    if "\n" in text or "\r" in text:
+    if "\n" in text or "\r" in text or "\t" in text:
         return False
     if _is_yaml_keyword_or_number(text):
         return False
@@ -124,6 +124,14 @@ def _unescape_double_quoted(raw: str) -> str:
     return "".join(out)
 
 
+def _has_control_chars(text: str) -> bool:
+    for c in text:
+        o = ord(c)
+        if (o < 0x20 and c not in ("\n", "\t")) or o == 0x7F or 0x80 <= o <= 0x9F:
+            return True
+    return False
+
+
 def _quote_double(text: str) -> str:
     clean = text.replace("\r\n", "\n").replace("\r", "\n")
     escaped = (
@@ -132,6 +140,15 @@ def _quote_double(text: str) -> str:
         .replace("\n", "\\n")
         .replace("\t", "\\t")
     )
+    if _has_control_chars(escaped):
+        out: list[str] = []
+        for c in escaped:
+            o = ord(c)
+            if o < 0x20 or o == 0x7F or 0x80 <= o <= 0x9F:
+                out.append(f"\\x{o:02x}")
+            else:
+                out.append(c)
+        escaped = "".join(out)
     return f'"{escaped}"'
 
 
@@ -147,6 +164,68 @@ def _fold_block(lines: list[str]) -> str:
     return "".join(out)
 
 
+def _format_block_scalar(item: _YamlItem, clean_text: str, nl: str) -> str:
+    if not clean_text or _has_control_chars(clean_text):
+        return _quote_double(clean_text)
+
+    indicator = item.indicator
+    is_folded = indicator.startswith(">")
+
+    if "-" in indicator:
+        if clean_text.endswith("\n") or "\n" not in clean_text:
+            return _quote_double(clean_text)
+        content_body = clean_text
+        trailing_blanks = 0
+    elif "+" in indicator:
+        if not clean_text.endswith("\n"):
+            return _quote_double(clean_text)
+        stripped = clean_text.rstrip("\n")
+        if not stripped:
+            return _quote_double(clean_text)
+        content_body = stripped
+        trailing_blanks = len(clean_text) - len(stripped) - 1
+    else:
+        if not clean_text.endswith("\n") or clean_text.endswith("\n\n"):
+            return _quote_double(clean_text)
+        content_body = clean_text[:-1]
+        if not content_body:
+            return _quote_double(clean_text)
+        trailing_blanks = 0
+
+    lines = content_body.split("\n")
+    if any(line and not line.strip() for line in lines):
+        return _quote_double(clean_text)
+
+    if is_folded:
+        if content_body.startswith("\n"):
+            return _quote_double(clean_text)
+        if any(line.startswith((" ", "\t")) for line in lines if line):
+            return _quote_double(clean_text)
+        parts: list[str] = []
+        for seg in re.split(r"(\n+)", content_body):
+            if not seg:
+                continue
+            if seg[0] == "\n":
+                parts.append(nl * (len(seg) + 1))
+            else:
+                parts.append(item.block_indent + seg)
+        body = "".join(parts)
+    else:
+        first_non_empty = next((line for line in lines if line), "")
+        if first_non_empty.startswith(" "):
+            if not re.search(r"[1-9]", indicator):
+                rel_indent = len(item.block_indent) - item.parent_indent
+                if 1 <= rel_indent <= 9:
+                    indicator = f"{indicator}{rel_indent}"
+                else:
+                    return _quote_double(clean_text)
+        body = nl.join((item.block_indent + line if line else "") for line in lines)
+
+    if trailing_blanks:
+        body += nl * trailing_blanks
+    return f"{indicator}{nl}{body}"
+
+
 @dataclass
 class _YamlItem:
     key: str
@@ -156,6 +235,7 @@ class _YamlItem:
     style: str              # "plain", "single", "double", "block"
     indicator: str = ""     # "|", ">", etc.
     block_indent: str = ""  # "    "
+    parent_indent: int = 0
 
 
 @dataclass
@@ -254,7 +334,7 @@ def _parse_scalar(
     val_str: str,
     line_start: int,
     col_offset: int,
-    lines_info: list[tuple[int, str]],
+    lines_info: list[tuple[int, str, bool]],
     line_idx: int,
     parent_indent: int,
 ) -> tuple[_YamlItem | None, int]:
@@ -266,34 +346,46 @@ def _parse_scalar(
         return None, line_idx
 
     # Block scalar
-    m_block = re.match(r"^([|>][\-+]?\d*|\d*[\-+])(?:\s*(?:#.*)?)?$", val_stripped)
+    m_block = re.match(r"^([|>](?:[+-]?[1-9]?|[1-9][+-]))(?:\s*(?:#.*)?)?$", val_stripped)
     if m_block:
         indicator = m_block.group(1)
         indicator_start = line_start + col
+        explicit_indent_m = re.search(r"[1-9]", indicator)
+        explicit_indent = int(explicit_indent_m.group(0)) if explicit_indent_m else None
+
         # Scan subsequent lines for block body
         first_non_blank_idx = None
-        block_indent_len = None
+        first_non_blank_indent = None
         next_idx = line_idx + 1
         while next_idx < len(lines_info):
-            l_start, l_text = lines_info[next_idx]
+            l_start, l_text, _ = lines_info[next_idx]
             if l_text.strip():
                 first_non_blank_idx = next_idx
-                block_indent_len = len(l_text) - len(l_text.lstrip(" "))
+                first_non_blank_indent = len(l_text) - len(l_text.lstrip(" "))
                 break
             next_idx += 1
 
-        if first_non_blank_idx is None or block_indent_len is None or block_indent_len <= parent_indent:
-            return None, line_idx
+        if explicit_indent is not None:
+            block_indent_len = parent_indent + explicit_indent
+            if first_non_blank_idx is None or first_non_blank_indent is None or first_non_blank_indent < block_indent_len:
+                return None, line_idx
+        else:
+            block_indent_len = first_non_blank_indent
+            if first_non_blank_idx is None or block_indent_len is None or block_indent_len <= parent_indent:
+                return None, line_idx
 
         block_indent_str = " " * block_indent_len
         body_lines: list[str] = []
         last_body_line_end = indicator_start + len(indicator)
+        last_body_has_nl = False
+        trailing_blank_ends: list[tuple[int, bool]] = []
         curr_idx = line_idx + 1
         while curr_idx < len(lines_info):
-            l_start, l_text = lines_info[curr_idx]
+            l_start, l_text, l_has_nl = lines_info[curr_idx]
             l_stripped = l_text.strip()
             if not l_stripped:
                 body_lines.append("")
+                trailing_blank_ends.append((l_start + len(l_text), l_has_nl))
                 curr_idx += 1
                 continue
             indent = len(l_text) - len(l_text.lstrip(" "))
@@ -301,24 +393,43 @@ def _parse_scalar(
                 break
             body_lines.append(l_text[block_indent_len:])
             last_body_line_end = l_start + len(l_text)
+            last_body_has_nl = l_has_nl
+            trailing_blank_ends.clear()
             curr_idx += 1
 
+        trailing_blanks = 0
         while body_lines and not body_lines[-1]:
             body_lines.pop()
+            trailing_blanks += 1
 
         if indicator.startswith(">"):
             text_val = _fold_block(body_lines)
         else:
             text_val = "\n".join(body_lines)
 
+        span_end = last_body_line_end
+        if "-" in indicator:
+            pass
+        elif "+" in indicator:
+            if trailing_blank_ends:
+                span_end = trailing_blank_ends[-1][0]
+            if last_body_has_nl:
+                text_val += "\n" * (1 + trailing_blanks)
+            elif trailing_blanks:
+                text_val += "\n" * trailing_blanks
+        else:
+            if body_lines and last_body_has_nl:
+                text_val += "\n"
+
         item = _YamlItem(
             key="",
             text=text_val,
             span_start=indicator_start,
-            span_end=last_body_line_end,
+            span_end=span_end,
             style="block",
             indicator=indicator,
             block_indent=block_indent_str,
+            parent_indent=parent_indent,
         )
         return item, curr_idx - 1
 
@@ -413,11 +524,12 @@ def _scan(text: str) -> tuple[list[_YamlItem], list[str]]:
         if "\t" in leading:
             raise FormatError(f"tabs used for indentation (line {line_no})")
 
-    lines_info: list[tuple[int, str]] = []
+    lines_info: list[tuple[int, str, bool]] = []
     curr_pos = 0
     for line in lines_raw:
         no_nl = line.rstrip("\r\n")
-        lines_info.append((curr_pos, no_nl))
+        has_nl = len(no_nl) < len(line)
+        lines_info.append((curr_pos, no_nl, has_nl))
         curr_pos += len(line)
 
     items: list[_YamlItem] = []
@@ -428,7 +540,7 @@ def _scan(text: str) -> tuple[list[_YamlItem], list[str]]:
     n_lines = len(lines_info)
 
     while line_idx < n_lines:
-        line_start, line_text = lines_info[line_idx]
+        line_start, line_text, _ = lines_info[line_idx]
         stripped = line_text.strip()
         if not stripped or stripped.startswith("#"):
             line_idx += 1
@@ -551,7 +663,7 @@ class YamlFormat(Format):
     def sniff(self, name: str, head: bytes) -> float:
         if not name.lower().endswith((".yml", ".yaml")):
             return 0.0
-        text = decode(head).text
+        text = decode(head, lenient=True).text
         if re.search(r"^\s*l_[a-zA-Z_]+:\s*(?:#.*)?$", text[:4000], re.M):
             return 0.0
         if re.search(r'^\s*[^\s#:"][^:\s]*:\d+\s*"[^\r\n]*"', text[:4000], re.M):   # Paradox: KEY:0 "text"
@@ -631,12 +743,7 @@ class YamlFormat(Format):
             elif item.style == "double":
                 repl = _quote_double(clean_text)
             elif item.style == "block":
-                if "\n" in clean_text:
-                    lines = clean_text.split("\n")
-                    body = nl.join((item.block_indent + line if line else "") for line in lines)
-                    repl = f"{item.indicator}{nl}{body}"
-                else:
-                    repl = _quote_double(clean_text)
+                repl = _format_block_scalar(item, clean_text, nl)
             else:
                 repl = _quote_double(clean_text)
 
@@ -647,3 +754,23 @@ class YamlFormat(Format):
         spliced = splice(doc.text, edits)
         out_bytes, _ = encode(doc, spliced)
         return out_bytes
+
+    def validate(self, data: bytes, opts: dict | None = None) -> None:
+        doc = decode(data, (opts or {}).get("encoding"))
+        items, _ = _scan(doc.text)
+        for item in items:
+            if item.style == "plain":
+                if item.text.endswith(":"):
+                    raise FormatError(f"YAML plain scalar ends with ':' ({item.key})")
+                if "\t" in item.text:
+                    raise FormatError(f"YAML plain scalar contains tab ({item.key})")
+                if ": " in item.text or ":\t" in item.text:
+                    raise FormatError(f"YAML plain scalar contains ': ' ({item.key})")
+        try:
+            import yaml  # type: ignore[import-untyped]
+        except ImportError:
+            return
+        try:
+            list(yaml.safe_load_all(doc.text))
+        except Exception as exc:
+            raise FormatError(f"invalid YAML: {exc}") from exc
