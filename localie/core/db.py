@@ -1,6 +1,7 @@
 """SQLite storage for one localization project (one game, one target language)."""
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -283,6 +284,122 @@ def _claim_indexes(conn: sqlite3.Connection) -> None:
     )
 
 
+_FTS_TOKEN = re.compile(r"[^\W_]+")
+
+
+def fts_query(q: str, columns: tuple[str, ...]) -> str | None:
+    """Build a column-scoped FTS5 prefix MATCH expression from user input.
+    Returns None when the query is too short (<2 chars) or has no indexable word tokens,
+    signaling the caller to fall back to folded LIKE filtering."""
+    from .langs import fold
+
+    folded = fold((q or "").strip())
+    if len(folded) < 2:
+        return None
+    tokens = _FTS_TOKEN.findall(folded)
+    if not tokens:
+        return None
+    expr = " AND ".join(f'"{t}"*' for t in tokens)
+    if len(columns) == 1:
+        return f"{columns[0]} : ({expr})"
+    return "{" + " ".join(columns) + "} : (" + expr + ")"
+
+
+def create_units_fts_triggers(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS units_ai AFTER INSERT ON units BEGIN
+            INSERT INTO units_fts(rowid, source, target, ref)
+            VALUES (new.id, fold(new.source), fold(coalesce(new.target, '')), fold(coalesce(new.ref, '')));
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS units_ad AFTER DELETE ON units BEGIN
+            DELETE FROM units_fts WHERE rowid = old.id;
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS units_au AFTER UPDATE OF source, target, ref ON units
+        WHEN old.source IS NOT new.source OR old.target IS NOT new.target OR old.ref IS NOT new.ref BEGIN
+            DELETE FROM units_fts WHERE rowid = old.id;
+            INSERT INTO units_fts(rowid, source, target, ref)
+            VALUES (new.id, fold(new.source), fold(coalesce(new.target, '')), fold(coalesce(new.ref, '')));
+        END
+    """)
+
+
+def rebuild_units_fts(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM units_fts")
+    conn.execute(
+        "INSERT INTO units_fts(rowid, source, target, ref) "
+        "SELECT id, fold(source), fold(coalesce(target, '')), fold(coalesce(ref, '')) FROM units"
+    )
+
+
+def create_glossary_fts_triggers(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS glossary_ai AFTER INSERT ON glossary BEGIN
+            INSERT INTO glossary_fts(rowid, term, translation, note)
+            VALUES (new.id, fold(new.term), fold(coalesce(new.translation, '')), fold(coalesce(new.note, '')));
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS glossary_ad AFTER DELETE ON glossary BEGIN
+            DELETE FROM glossary_fts WHERE rowid = old.id;
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS glossary_au AFTER UPDATE OF term, translation, note ON glossary BEGIN
+            DELETE FROM glossary_fts WHERE rowid = old.id;
+            INSERT INTO glossary_fts(rowid, term, translation, note)
+            VALUES (new.id, fold(new.term), fold(coalesce(new.translation, '')), fold(coalesce(new.note, '')));
+        END
+    """)
+
+
+def rebuild_glossary_fts(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM glossary_fts")
+    conn.execute(
+        "INSERT INTO glossary_fts(rowid, term, translation, note) "
+        "SELECT id, fold(term), fold(coalesce(translation, '')), fold(coalesce(note, '')) FROM glossary"
+    )
+
+
+def _folded_fts(conn: sqlite3.Connection) -> None:
+    def _apply() -> None:
+        conn.execute("DROP TRIGGER IF EXISTS units_ai")
+        conn.execute("DROP TRIGGER IF EXISTS units_ad")
+        conn.execute("DROP TRIGGER IF EXISTS units_au")
+        conn.execute("DROP TABLE IF EXISTS units_fts")
+        conn.execute(
+            "CREATE VIRTUAL TABLE units_fts USING fts5("
+            "source, target, ref, tokenize='unicode61 remove_diacritics 2')"
+        )
+        create_units_fts_triggers(conn)
+        rebuild_units_fts(conn)
+
+        conn.execute("DROP TRIGGER IF EXISTS glossary_ai")
+        conn.execute("DROP TRIGGER IF EXISTS glossary_ad")
+        conn.execute("DROP TRIGGER IF EXISTS glossary_au")
+        conn.execute("DROP TABLE IF EXISTS glossary_fts")
+        conn.execute(
+            "CREATE VIRTUAL TABLE glossary_fts USING fts5("
+            "term, translation, note, tokenize='unicode61 remove_diacritics 2')"
+        )
+        create_glossary_fts_triggers(conn)
+        rebuild_glossary_fts(conn)
+
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_units_risk_id ON units(risk DESC, id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_glossary_freq ON glossary(freq DESC, term, id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_glossary_term ON glossary(term COLLATE NOCASE, id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_glossary_updated ON glossary(updated_at DESC, id)")
+
+    if conn.in_transaction:
+        _apply()
+    else:
+        with Tx(conn):
+            _apply()
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -295,6 +412,7 @@ MIGRATIONS = [
     lambda conn: _add_column(conn, "usage", "cached_in", "INTEGER NOT NULL DEFAULT 0"),
     _indexes_and_fts_guard,
     _claim_indexes,
+    _folded_fts,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
