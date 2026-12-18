@@ -478,6 +478,39 @@ def test_script_mappings_and_non_latin_coverage():
             assert fontscan.coverage(data, "japanese") < fontfix.COVERAGE_OK
 
 
+def test_vietnamese_script_mapping_and_coverage(tmp_path: Path):
+    assert fontscan.script_for("vi") == "vietnamese"
+    assert fontscan.script_for("VI") == "vietnamese"
+    assert fontscan.script_for("vi-VN") == "vietnamese"
+
+    vi_sample = fontscan.SAMPLES["vietnamese"]
+    assert all(cp <= 0xFFFF for cp in vi_sample)
+
+    # PressStart2P-Regular lacks Vietnamese diacritics and must not pass coverage or scanner checks
+    press_start = fontfix.font_bytes("press-start-2p")
+    cov = fontscan.coverage(press_start, "vietnamese")
+    assert cov is not None and cov < fontfix.COVERAGE_OK
+
+    font_report = scanner._fonts(tmp_path, [], [("PressStart2P-Regular.ttf", press_start)], "vi")
+    assert font_report["script"] == "vietnamese"
+    assert font_report["verdict"] == "missing"
+
+    # Bundled library filtering for Vietnamese excludes incomplete fonts and keeps full-coverage fonts
+    vi_lib_ids = {item["id"] for item in fontfix.library("vietnamese")}
+    assert "press-start-2p" not in vi_lib_ids
+    assert "caudex-regular" not in vi_lib_ids
+    assert "caudex-bold" not in vi_lib_ids
+    assert "noto-sans-regular" in vi_lib_ids
+
+    # Full Vietnamese coverage scores 1.0 for both bundled and synthetic Format 4 / Format 12 fonts
+    assert fontscan.coverage(fontfix.font_bytes("noto-sans-regular"), "vietnamese") == 1.0
+    sorted_vi = sorted(vi_sample)
+    fmt4_font = _build_sfnt(_cmap_table([(3, 1, _cmap_fmt4([(cp, cp, 1 + i) for i, cp in enumerate(sorted_vi)]))]))
+    fmt12_font = _build_sfnt(_cmap_table([(3, 10, _cmap_fmt12([(cp, cp, 1 + i) for i, cp in enumerate(sorted_vi)]))]))
+    assert fontscan.coverage(fmt4_font, "vietnamese") == 1.0
+    assert fontscan.coverage(fmt12_font, "vietnamese") == 1.0
+
+
 def test_library_rejects_unreadable_catalog_font_and_handles_missing_keys(tmp_path: Path, monkeypatch):
     fdir = tmp_path / "fonts"
     fdir.mkdir()
