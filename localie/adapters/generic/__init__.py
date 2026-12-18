@@ -193,7 +193,12 @@ class GenericAdapter:
                 opts["view"] = "written"
             if r["format"] == "renpy":
                 opts["speakers"] = speakers
-            entries = list(fmt.read(self._resource_data(base, r), opts))
+            try:
+                entries = list(fmt.read(self._resource_data(base, r), opts))
+            except fbase.FormatError:
+                raise
+            except (ValueError, KeyError, IndexError, LookupError, TypeError, UnicodeError, struct.error) as exc:
+                raise fbase.FormatError(f"{r.get('member') or r['path']} ({r['format']}): {exc}") from exc
             for e, (scene, order) in zip(entries, sequence.assign(entries)):
                 group = f"{r['id']}:{scene}" if scene else ""
                 out.append(Unit(f"{r['id']}:{e.key}", e.text, e.note, self._kind(e), group, order, e.speaker))
@@ -266,7 +271,7 @@ class GenericAdapter:
             try:
                 new = fmt.write(self._resource_data(base, r), own, opts)
                 back = {e.key: e.text for e in fmt.read(new, {**opts, "view": "written"})}
-            except (ValueError, KeyError, UnicodeError, struct.error):
+            except (fbase.FormatError, ValueError, KeyError, IndexError, LookupError, TypeError, UnicodeError, struct.error):
                 for key in own:
                     out[prefix + key] = None
                 continue
