@@ -21,6 +21,7 @@ def _static(project: Project, kind: str) -> str:
     src, lang = c.get("source_lang", "English"), c["target_lang"]
     game = project.adapter.GAME_NAME
     markup = getattr(project.adapter, "MARKUP_HELP", "Keep every tag and placeholder exactly as written.")
+    extras = getattr(project.adapter, "PROMPT_EXTRAS", None) or {}
     out = [f"You are an expert video-game localizer {ROLES[kind]} {game} from {src} into {lang}. "
            f"Accuracy, natural {lang} and consistency matter more than speed.",
            "Do not use tools and do not open or write files: everything you need is in this message. "
@@ -43,9 +44,7 @@ def _static(project: Project, kind: str) -> str:
                    "later answer lands on the wrong line.\n"
                    f"- {markup}\n"
                    "- `\\n` inside a line is a line break in the game: keep the same number of them.\n"
-                   + ("- When a line must change for a female player character (adjectives/participles about the player), "
-                      "first try a wording that works for any gender. Only if impossible, give the masculine on `N|` and add "
-                      "the feminine on a line `N.f| …` right after it.\n" if c.get("game") == "bg3" else "")
+                   + extras.get("translate_format_extra", "")
                    + "- A line that must stay exactly as it is (key names, codes, names, Latin incantations, invented "
                    "languages) is answered `N| =` — do not copy it. Everything else is translated.\n"
                    "- At the very end you may list recurring names or game terms that are NOT in the glossary below, one "
@@ -69,7 +68,7 @@ def _static(project: Project, kind: str) -> str:
                    "- One answer line per term: `N| translation | type | gender | note | used as`.\n"
                    f"- translation: the {lang} rendering in dictionary form (nominative singular, no article, normal accents); "
                    f"for personal names the established {lang} transliteration; translate the meaning of descriptive "
-                   "names (places, titles, factions); use established terminology for D&D/game rules.\n"
+                   f"names (places, titles, factions); use established terminology for {extras.get('glossary_rules', 'game rules')}.\n"
                    f"- type: one of {', '.join(glossary.TYPES)}. gender: masculine, feminine, neuter or plural "
                    f"(of the {lang} noun, or the person's gender). note: optional and short — only something useful for "
                    "translators (e.g. 'indeclinable', 'title, used before names'); leave it empty otherwise and never "
@@ -195,7 +194,7 @@ def _line_block(ctx: dict, items: list[int], sources: dict[int, str], current: d
             cur_speaker = None
         note = at(notes, n)
         if note:
-            out.append(f"#   {ctx.get('note_label') or 'stage note'}: {escape(note)[:300]}")
+            out.append(f"#   {ctx.get('note_label') or 'context'}: {escape(note)[:300]}")
         ref = at(refs, n)
         if ref:
             out.append(f"#   old machine translation (often wrong): {escape(ref)}")
