@@ -50,7 +50,19 @@ class Archive:
 
 
 def norm(name: str) -> str:
-    return name.replace("\\", "/").lstrip("/")
+    if "\x00" in name:
+        raise ArchiveError(f"invalid archive member path: {name!r}")
+    cleaned = name.replace("\\", "/")
+    parts: list[str] = []
+    for part in cleaned.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            raise ArchiveError(f"invalid archive member path: {name!r}")
+        parts.append(part)
+    if parts and len(parts[0]) >= 2 and parts[0][0].isascii() and parts[0][0].isalpha() and parts[0][1] == ":":
+        raise ArchiveError(f"invalid archive member path: {name!r}")
+    return "/".join(parts)
 
 
 # ---- optional codecs ---------------------------------------------------------------------------
