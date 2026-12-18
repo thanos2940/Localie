@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -355,4 +356,36 @@ def test_call_guard_blocks_api_when_cli_only_enabled(project, api):
     assert r.session["calls"] == 0
     assert project.conn.execute("SELECT count(*) FROM usage WHERE engine='api'").fetchone()[0] == 0
     assert any(e["level"] == "warn" and API in e["text"] for e in r.log_lines)
+def test_api_quota_failure_never_calls_antigravity_quota(project, monkeypatch):
+    quota_calls: list[bool] = []
+    monkeypatch.setattr(runner_mod, "antigravity_quota", lambda exe: (_ for _ in ()).throw(AssertionError("antigravity_quota called")))
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low")
+    monkeypatch.setattr(r, "quota_status", lambda force=False: quota_calls.append(force) or None)
+
+    r._failure(Reply(failure="quota", message="HTTP 429: quota exceeded", wait=45.0), API, 0, "t0001")
+    assert quota_calls == []
+    assert API in r.pauses and "gemini-3.7-flash-low" not in r.pauses
+    assert 40.0 <= r.pauses[API] - time.time() <= 45.0 + runner_mod.QUOTA_MARGIN + 2.0
+
+    # Without a retry hint, falls back to 600s backoff and still never calls quota_status
+    r.pauses.clear()
+    r.quota_streak.clear()
+    r._failure(Reply(failure="quota", message="HTTP 429: quota exceeded", wait=None), API, 0, "t0002")
+    assert quota_calls == []
+    assert 590.0 <= r.pauses[API] - time.time() <= 605.0
+
+
+def test_check_quota_skips_api_models(project, monkeypatch):
+    project.update_settings({"antigravity_fallbacks": "", "api_fallbacks": API})
+    quota_calls: list[bool] = []
+    monkeypatch.setattr(runner_mod, "antigravity_quota", lambda exe: (_ for _ in ()).throw(AssertionError("antigravity_quota called")))
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+    r.pauses["fake-1"] = time.time() + 3600
+    monkeypatch.setattr(r, "quota_status", lambda force=False: quota_calls.append(force) or None)
+
+    r._check_quota("translate")
+    assert r._quota_group(API) == (None, [API])
+    assert quota_calls == []
 

@@ -1,10 +1,13 @@
 """Tests for localie.engines.api against a local fake HTTP server."""
 from __future__ import annotations
 
+import email.utils
 import http.server
 import json
 import threading
+import time
 from collections import deque
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -364,4 +367,104 @@ def test_plain_str_and_empty_static_omit_system_fields(fake_server):
         assert r_oai.cached_tokens == 0
         _, _, oai_body = recorded[-1]
         assert oai_body["messages"] == [{"role": "user", "content": "Plain user prompt"}]
+def test_retry_after_numeric_http_date_and_gemini_json(fake_server):
+    _, _, queue = fake_server
+
+    # Direct _retry_after unit checks
+    assert api._retry_after({"Retry-After": "42"}) == 42.0
+    assert api._retry_after({"retry-after": "1.5"}) == 1.5
+    assert api._retry_after({"Retry-After": "-5"}) is None
+
+    future_dt = datetime.now(timezone.utc) + timedelta(seconds=120)
+    future_hdr = email.utils.format_datetime(future_dt, usegmt=True)
+    assert api._retry_after({"Retry-After": future_hdr}) == pytest.approx(120.0, abs=3.0)
+
+    past_dt = datetime.now(timezone.utc) - timedelta(seconds=60)
+    past_hdr = email.utils.format_datetime(past_dt, usegmt=True)
+    assert api._retry_after({"Retry-After": past_hdr}) == 0.0
+
+    gemini_body = json.dumps({
+        "error": {
+            "code": 429,
+            "message": "Resource has been exhausted",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "42s"},
+            ],
+        }
+    })
+    assert api._retry_after({}, gemini_body) == 42.0
+    assert api._retry_after({"Retry-After": "not-a-date"}, gemini_body) == 42.0
+    assert api._retry_after({}, json.dumps({"error": {"details": [{"retryDelay": "37.5s"}]}})) == 37.5
+    assert api._retry_after({}, json.dumps({"error": {"details": [{"retryDelay": "1m30s"}]}})) == 90.0
+    assert api._retry_after({}, json.dumps({"error": {"details": [{"retryDelay": "500ms"}]}})) == 0.5
+
+    # End-to-end HTTP 429 with HTTP-date Retry-After
+    queue.append((429, {"Retry-After": future_hdr}, {"error": {"message": "Quota exceeded"}}))
+    r_date = call("api:gemini:x", "hi")
+    assert r_date.failure == "quota"
+    assert r_date.wait == pytest.approx(120.0, abs=3.0)
+
+    # End-to-end HTTP 429 with Gemini JSON retryDelay and no Retry-After header
+    queue.append((
+        429,
+        {},
+        {
+            "error": {
+                "code": 429,
+                "message": "Quota exceeded",
+                "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "53s"}],
+            }
+        },
+    ))
+    r_json = call("api:gemini:x", "hi")
+    assert r_json.failure == "quota"
+    assert r_json.wait == 53.0
+
+
+def test_stop_interrupts_stalled_http_request(clean_env, monkeypatch):
+    received = threading.Event()
+    release = threading.Event()
+
+    class StalledHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            received.set()
+            release.wait(timeout=30.0)
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StalledHandler)
+    server.daemon_threads = True
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    monkeypatch.setenv("GEMINI_BASE_URL", f"http://127.0.0.1:{server.server_address[1]}")
+    monkeypatch.setenv("GEMINI_API_KEY", "k-gem")
+
+    stop_ev = threading.Event()
+    result: list[api.ApiReply] = []
+
+    def _run() -> None:
+        result.append(call("api:gemini:x", "hi", stop=stop_ev, timeout=60.0))
+
+    worker = threading.Thread(target=_run, daemon=True)
+    try:
+        worker.start()
+        assert received.wait(timeout=2.0), "server never received request"
+        t0 = time.monotonic()
+        stop_ev.set()
+        worker.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert not worker.is_alive(), "api.call did not abort within 2 seconds"
+        assert elapsed < 2.0
+        assert len(result) == 1
+        assert result[0].failure == "stopped"
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
 

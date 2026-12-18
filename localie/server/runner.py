@@ -584,6 +584,9 @@ class Runner:
         self.stop_event = threading.Event()
         self.draining = threading.Event()   # graceful stop: finish running batches, take no new ones
         self.ready = threading.Event()      # the project's guides are in place: lanes may take batches
+        self.wake_event = threading.Event()
+        self._wake_cond = threading.Condition()
+        self._wake_seq = 0
         self._settings_cache: tuple[float, dict] | None = None
         self._model_warnings: set[tuple] = set()
         self.started = 0                    # batches taken this session (for "stop after N batches")
@@ -712,6 +715,10 @@ class Runner:
             self.stop_event = threading.Event()
             self.draining = threading.Event()
             self.ready = threading.Event()      # set by lane 0 once the project's guides are in place
+            self.wake_event = threading.Event()
+            self._wake_cond = threading.Condition()
+            self._wake_seq = 0
+            self._settings_cache = None         # settings saved just before Start apply at once
             self.session = {k: 0 for k in self.session}
             self.started = 0
             self.consecutive_errors = 0
@@ -741,6 +748,7 @@ class Runner:
                     self.status, self.message = "stopping", reason or "Finishing the current batches, then stopping."
                 else:
                     self.status, self.message = "stopped", reason or "Stopped."
+            self._wake()
             self._save()
             self.log(self.message, "warn")
             return self.info()
@@ -751,10 +759,27 @@ class Runner:
             self.draining.set()
             self.stop_event.set()
             procs = list(self.procs.values())
+        self._wake()
         for p in procs:
             _kill(p)
         self._save()
         self.log(self.message + " Requests in flight were cut off; finished lines are kept.", "warn")
+        return self.info()
+
+    def _wake(self) -> None:
+        with self._wake_cond:
+            self._wake_seq += 1
+            self.wake_event.set()
+            self._wake_cond.notify_all()
+
+    def resume_now(self) -> dict:
+        """Forget quota pauses and wake sleeping lanes immediately."""
+        with self.lock:
+            self.pauses.clear()
+            self.recovering.clear()
+        self._wake()
+        self._save()
+        self.log("Pauses cleared by you; trying again now.", "warn")
         return self.info()
 
     def _no_new_work(self) -> str | None:
@@ -767,9 +792,24 @@ class Runner:
         return None
 
     def _sleep(self, seconds: float) -> None:
-        end = time.time() + seconds
-        while time.time() < end and not (self.stop_event.is_set() or self.draining.is_set()):
-            self.stop_event.wait(min(1.0, end - time.time()))
+        end = time.monotonic() + seconds
+        with self._wake_cond:
+            if self.wake_event.is_set():
+                self.wake_event.clear()
+                return
+            seq = self._wake_seq
+        while not (self.stop_event.is_set() or self.draining.is_set()):
+            rem = end - time.monotonic()
+            if rem <= 0:
+                break
+            with self._wake_cond:
+                if self._wake_seq != seq or self.wake_event.is_set():
+                    self.wake_event.clear()
+                    break
+                self._wake_cond.wait(min(0.25, rem))
+                if self._wake_seq != seq or self.wake_event.is_set():
+                    self.wake_event.clear()
+                    break
 
     def _wrap_up(self) -> None:
         """Called by the last lane to leave: set the final status if nothing else did."""
@@ -793,6 +833,7 @@ class Runner:
             self.status = status
             self.message = message
             self.stop_event.set()
+        self._wake()
         self._save()
         self.log(message, level)
 
@@ -957,6 +998,8 @@ class Runner:
     def _quota_group(self, model: str, configured: set[str] | None = None,
                      settings: dict | None = None) -> tuple[dict | None, list[str]]:
         """The provider's quota group for ``model`` and the configured models that share it."""
+        if api_engine.is_api(model):
+            return None, [model]
         q = self.quota_status()
         if not q:
             return None, [model]
@@ -965,6 +1008,7 @@ class Runner:
             return None, [model]
         if configured is None:
             configured = self._configured_models(settings)
+        configured = {m for m in configured if not api_engine.is_api(m)}
         return group, sorted(m for m in configured if group_of(m, q["groups"]) is group) or [model]
 
     def _check_quota(self, phase: str, settings: dict | None = None) -> None:
@@ -972,6 +1016,8 @@ class Runner:
         s = self._settings() if settings is None else settings
         configured: set[str] | None = None
         for m in self._models(phase, s):
+            if api_engine.is_api(m):
+                continue
             if self.pauses.get(m or "default", 0) > time.time():
                 continue
             if configured is None:
@@ -1583,7 +1629,7 @@ class Runner:
                 streak = self.quota_streak.get(key, 0) + 1
                 self.quota_streak[key] = streak
             members = [model]
-            if self.config.get("engine") == "antigravity":  # ask when it refills, for the whole quota group
+            if self.config.get("engine") == "antigravity" and not api_engine.is_api(model):  # ask when it refills, for the whole quota group
                 self.quota_status(force=True)
                 group, members = self._quota_group(model)
                 until = (exhausted_until(group) or exhausted_until(group, 0.10)) if group else None
@@ -1709,6 +1755,7 @@ def stop_all() -> None:
     """Shutdown: stop the processes but leave 'enabled' set so the runner resumes next time."""
     for r in list(_RUNNERS.values()):
         r.stop_event.set()
+        r._wake()
         for p in list(r.procs.values()):
             _kill(p)
 

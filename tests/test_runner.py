@@ -807,4 +807,31 @@ def test_runner_models_live_validation_and_retired_fallback(project, monkeypatch
     monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
     r.config.update(engine="antigravity", model="custom-offline-model", fallback_models=["custom-fb"])
     assert r._models("translate") == ["custom-offline-model", "custom-fb"]
+def test_resume_now_wakes_sleeping_lane(project):
+    import threading
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.pauses["fake-1"] = time.time() + 3600
+    r.recovering["fake-1"] = None
+    started = threading.Event()
+
+    def _sleeper() -> None:
+        started.set()
+        r._sleep(60)
+
+    t = threading.Thread(target=_sleeper, daemon=True)
+    t.start()
+    assert started.wait(timeout=1.0)
+    time.sleep(0.05)
+
+    t0 = time.monotonic()
+    info = r.resume_now()
+    t.join(timeout=1.0)
+    elapsed = time.monotonic() - t0
+
+    assert not t.is_alive(), "sleeping lane did not wake within 1 second"
+    assert elapsed < 1.0
+    assert r.pauses == {}
+    assert info["pauses"] == {}
+    assert any("Pauses cleared by you" in e["text"] for e in r.log_lines)
 
