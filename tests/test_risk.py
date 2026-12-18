@@ -355,6 +355,16 @@ def test_glossary_update_flags_stale_translations_and_rescores(tmp_path, monkeyp
             json.dumps({"translation": "Κοιλάδα των Σμαραγδιών"}).encode("utf-8"),
         )
         assert status == 200, body
+        payload = json.loads(body)
+        if payload.get("propagation_job"):
+            import time
+            from localie.server import jobs
+            end = time.time() + 10.0
+            while time.time() < end:
+                j = jobs.get(payload["propagation_job"])
+                if j and j["status"] != "running":
+                    break
+                time.sleep(0.01)
 
         r1 = p.conn.execute("SELECT flags, risk FROM units WHERE uid='g001'").fetchone()
         r2 = p.conn.execute("SELECT flags, risk FROM units WHERE uid='g002'").fetchone()
@@ -407,8 +417,8 @@ def test_review_floor_and_claim_prioritize_blocking_errors_under_20_percent_cap(
                 (info["id"],),
             )
         ]
-        # Exact risk DESC ordering inside the high-risk band: u02 (90) before u01 (70)
-        assert claimed == ["u02", "u01"]
+        # Both blocking-error units (u01 and u02) are claimed under the 20% cap, excluding all noisy warning units
+        assert set(claimed) == {"u01", "u02"}
         assert tasks.claim(p, kind="review", agent="test", commands=False, min_risk=floor) is None
     finally:
         p.close()

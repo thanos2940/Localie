@@ -6,8 +6,10 @@ specific part (glossary hits, examples, lines) comes last. Fix rounds resend onl
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import re
+from dataclasses import dataclass
 
 from . import glossary
 from .project import Project
@@ -16,11 +18,40 @@ from .tasks import KIND_LABEL, KIND_NOTES, around_lines, escape
 ROLES = {"translate": "translating", "review": "reviewing the translation of", "glossary": "building the terminology for"}
 
 
+@dataclass(frozen=True)
+class PromptParts:
+    """Split prompt: byte-identical project-level static prefix and batch-specific dynamic content."""
+
+    static: str
+    batch: str = ""
+    dynamic: str = ""
+
+    def __post_init__(self) -> None:
+        if self.batch and not self.dynamic:
+            object.__setattr__(self, "dynamic", self.batch + ("\n" if not self.batch.endswith("\n") else ""))
+        elif self.dynamic and not self.batch:
+            object.__setattr__(self, "batch", self.dynamic.rstrip("\n"))
+
+    @property
+    def combined(self) -> str:
+        parts = [p for p in (self.static, self.batch) if p]
+        return "\n\n".join(parts) + "\n"
+
+    def joined(self) -> str:
+        if self.static and self.dynamic:
+            return f"{self.static}\n\n{self.dynamic}"
+        return self.static or self.dynamic
+
+    def __str__(self) -> str:
+        return self.joined()
+
+
 def _static(project: Project, kind: str) -> str:
     c = project.config
     src, lang = c.get("source_lang", "English"), c["target_lang"]
     game = project.adapter.GAME_NAME
     markup = getattr(project.adapter, "MARKUP_HELP", "Keep every tag and placeholder exactly as written.")
+    extras = getattr(project.adapter, "PROMPT_EXTRAS", None) or {}
     out = [f"You are an expert video-game localizer {ROLES[kind]} {game} from {src} into {lang}. "
            f"Accuracy, natural {lang} and consistency matter more than speed.",
            "Do not use tools and do not open or write files: everything you need is in this message. "
@@ -43,9 +74,7 @@ def _static(project: Project, kind: str) -> str:
                    "later answer lands on the wrong line.\n"
                    f"- {markup}\n"
                    "- `\\n` inside a line is a line break in the game: keep the same number of them.\n"
-                   + ("- When a line must change for a female player character (adjectives/participles about the player), "
-                      "first try a wording that works for any gender. Only if impossible, give the masculine on `N|` and add "
-                      "the feminine on a line `N.f| …` right after it.\n" if c.get("game") == "bg3" else "")
+                   + extras.get("translate_format_extra", "")
                    + "- A line that must stay exactly as it is (key names, codes, names, Latin incantations, invented "
                    "languages) is answered `N| =` — do not copy it. Everything else is translated.\n"
                    "- At the very end you may list recurring names or game terms that are NOT in the glossary below, one "
@@ -69,7 +98,7 @@ def _static(project: Project, kind: str) -> str:
                    "- One answer line per term: `N| translation | type | gender | note | used as`.\n"
                    f"- translation: the {lang} rendering in dictionary form (nominative singular, no article, normal accents); "
                    f"for personal names the established {lang} transliteration; translate the meaning of descriptive "
-                   "names (places, titles, factions); use established terminology for D&D/game rules.\n"
+                   f"names (places, titles, factions); use established terminology for {extras.get('glossary_rules', 'game rules')}.\n"
                    f"- type: one of {', '.join(glossary.TYPES)}. gender: masculine, feminine, neuter or plural "
                    f"(of the {lang} noun, or the person's gender). note: optional and short — only something useful for "
                    "translators (e.g. 'indeclinable', 'title, used before names'); leave it empty otherwise and never "
@@ -95,43 +124,64 @@ def _static(project: Project, kind: str) -> str:
 def _glossary_section(matches: list[dict]) -> str:
     if not matches:
         return ""
-    return ("## Glossary terms in these lines\n"
-            "Use these renderings where a line uses the word as this game term, declined as the sentence needs; "
-            "where it means something else, translate it by context.\n"
-            + "\n".join(glossary.brief_lines(matches)))
+    return "## Glossary terms in these lines\n" + "\n".join(glossary.brief_lines(matches))
 
 
-def translate_prompt(project: Project, ctx: dict, items: list[int], sources: dict[int, str]) -> str:
+def filter_glossary(project: Project, entries: list[dict], items: list[int], sources: dict[int, str]) -> list[dict]:
+    """Return the deduplicated subset of ``entries`` that match any line in ``items``."""
+    if not entries or not items:
+        return []
+    rows = [e if e.get("id") is not None else {**e, "id": -(i + 1)} for i, e in enumerate(entries)]
+    m = glossary.Matcher(rows, project.vocab())
+    matches: dict[int, dict] = {}
+    for n in items:
+        src = sources.get(n)
+        if not src:
+            continue
+        for hit in m.find(src):
+            prev = matches.get(hit["id"])
+            if prev and prev.get("in_tag") and not hit.get("in_tag"):
+                continue
+            matches[hit["id"]] = hit
+    return list(matches.values())
+
+
+def translate_prompt_parts(project: Project, ctx: dict, items: list[int], sources: dict[int, str]) -> PromptParts:
     kinds = ctx.get("kinds") or []
     present = []
     for n in items:
         k = kinds[n - 1] if n - 1 < len(kinds) else ""
         if k and k not in present:
             present.append(k)
-    parts = [_static(project, "translate")]
+    batch_parts: list[str] = []
+    groups = ctx.get("groups") or []
+    if any(groups[n - 1] for n in items if n - 1 < len(groups)):
+        batch_parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
     if present:
-        parts.append("## Kinds of text in this batch\n" + "\n".join(
+        batch_parts.append("## Kinds of text in this batch\n" + "\n".join(
             f"- {KIND_LABEL.get(k, k)}: {getattr(project.adapter, 'KIND_NOTES', KIND_NOTES).get(k, KIND_NOTES.get(k, ''))}"
             for k in present))
     g = _glossary_section(ctx.get("glossary") or [])
     if g:
-        parts.append(g)
+        batch_parts.append(g)
     ex = ctx.get("examples") or []
     if ex:
-        parts.append("## Lines translated earlier (stay consistent with their wording)\n" + "\n".join(
+        batch_parts.append("## Lines translated earlier (stay consistent with their wording)\n" + "\n".join(
             f"- {escape(e['source'])} → {escape(e['target'])}" for e in ex))
-    groups = ctx.get("groups") or []
-    if any(groups[n - 1] for n in items if n - 1 < len(groups)):
-        parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
-    parts.append("\n".join([f"## Lines to translate ({len(items)})", *_line_block(ctx, items, sources)]))
-    return "\n\n".join(parts) + "\n"
+    batch_parts.append("\n".join([f"## Lines to translate ({len(items)})", *_line_block(ctx, items, sources)]))
+    return PromptParts(static=_static(project, "translate"), batch="\n\n".join(batch_parts))
+
+
+def translate_prompt(project: Project, ctx: dict, items: list[int], sources: dict[int, str]) -> str:
+    return translate_prompt_parts(project, ctx, items, sources).combined
 
 
 CONVERSATION_NOTES = (
     "## Conversations\n"
     "Lines from the same conversation are grouped under `# === Conversation ===`, in the order they are spoken "
-    "(branches follow each other), with what the scene is about. `# Name:` says who speaks the next line and, "
-    "when known, their gender — use it for first-person adjectives and participles. `Player (choice)` lines are "
+    "(branches follow each other), with what the scene is about. `# Name:` says who speaks the following lines "
+    "(until the next `# Name:` header or section boundary) and, when known, their gender — use it for first-person "
+    "adjectives and participles. `Player (choice)` lines are "
     "the player's dialogue options; `Player` lines are spoken by the player character — the player's gender is "
     "unknown (see the answer format). `Narrator` lines are the narrator. Stage notes describe what happens on "
     "screen; they help with tone and are not translated. `(already translated)` lines are neighbouring lines of the "
@@ -143,7 +193,8 @@ SECTION_NOTES = (
     "file. Read a section as one passage before translating it — a conversation, a scene, the pages of a note, "
     "the steps of a tutorial — so that its lines fit together: who speaks to whom, the same form of address, "
     "the same words for the same things, sentences that continue from one line to the next. `# Name:` says who "
-    "speaks the next line and, when known, their gender. `(already translated)` lines are neighbouring lines of "
+    "speaks the following lines (until the next `# Name:` header or section boundary) and, when known, their gender. "
+    "`(already translated)` lines are neighbouring lines of "
     "the same section, shown for context only — do not answer them.")
 
 _GENDER_TAG = {"masculine": "m", "feminine": "f", "neuter": "n", "plural": "pl"}
@@ -164,11 +215,12 @@ def _line_block(ctx: dict, items: list[int], sources: dict[int, str], current: d
 
     out: list[str] = []
     cur_kind = cur_group = None
+    cur_speaker: tuple[str, str] | None = None
     for n in items:
         g = at(groups, n)
         if g:
             if g != cur_group:
-                cur_group, cur_kind = g, None
+                cur_group, cur_kind, cur_speaker = g, None, None
                 title = (ctx.get("group_titles") or {}).get(g) or g
                 out.append(f"# === {ctx.get('group_label') or 'Conversation'}: {title} ===")
                 info = dialogs.get(g) or {}
@@ -177,17 +229,25 @@ def _line_block(ctx: dict, items: list[int], sources: dict[int, str], current: d
         else:
             k = at(kinds, n) or ""
             if k != cur_kind or cur_group:
-                cur_kind, cur_group = k, None
+                cur_kind, cur_group, cur_speaker = k, None, None
                 out.append(f"# {KIND_LABEL.get(k, k)}")
         near = around.get(str(n)) or {}
-        out += around_lines(near.get("before", []))
+        before = around_lines(near.get("before", []))
+        if before:
+            out += before
+            cur_speaker = None
         sp = at(speakers, n)
         if sp:
             tag = _GENDER_TAG.get(genders.get(sp, ""), "")
-            out.append(f"# {sp}{f' ({tag})' if tag else ''}:")
+            speaker_key = (sp, tag)
+            if speaker_key != cur_speaker:
+                out.append(f"# {sp}{f' ({tag})' if tag else ''}:")
+                cur_speaker = speaker_key
+        else:
+            cur_speaker = None
         note = at(notes, n)
         if note:
-            out.append(f"#   {ctx.get('note_label') or 'stage note'}: {escape(note)[:300]}")
+            out.append(f"#   {ctx.get('note_label') or 'context'}: {escape(note)[:300]}")
         ref = at(refs, n)
         if ref:
             out.append(f"#   old machine translation (often wrong): {escape(ref)}")
@@ -196,21 +256,25 @@ def _line_block(ctx: dict, items: list[int], sources: dict[int, str], current: d
             out.append(f"{n} TR: {escape(current.get(n, ''))}")
         else:
             out.append(f"{n}| {escape(sources[n])}")
-        out += around_lines(near.get("after", []))
+        after = around_lines(near.get("after", []))
+        if after:
+            out += after
+            cur_speaker = None
     return out
 
 
-def fix_prompt(project: Project, kind: str, ctx: dict, report: dict, sources: dict[int, str],
-               current: dict[int, str]) -> str:
+def fix_prompt_parts(project: Project, kind: str, ctx: dict, report: dict, sources: dict[int, str],
+                     current: dict[int, str]) -> PromptParts:
     """Only the lines that are missing or failed validation, with the reason."""
-    parts = [_static(project, "translate" if kind == "translate" else kind)]
-    g = _glossary_section(ctx.get("glossary") or [])
+    batch_parts: list[str] = []
+    target = sorted(set(report["remaining"]) | set(report["errors"]))
+    g = _glossary_section(filter_glossary(project, ctx.get("glossary") or [], target, sources))
     if g:
-        parts.append(g)
+        batch_parts.append(g)
     lines = ["## Lines to fix",
              "Your previous answer left these lines missing or wrong. Answer with the corrected lines only, in the "
              "same format."]
-    for n in sorted(set(report["remaining"]) | set(report["errors"])):
+    for n in target:
         lines.append(f"{n}| {escape(sources[n])}")
         prev = current.get(n)
         if n in report["errors"] and prev is not None:
@@ -218,19 +282,26 @@ def fix_prompt(project: Project, kind: str, ctx: dict, report: dict, sources: di
             lines.append("#   problem: " + "; ".join(i["msg"] for i in report["errors"][n]))
         else:
             lines.append("#   problem: not translated yet")
-    parts.append("\n".join(lines))
-    return "\n\n".join(parts) + "\n"
+    batch_parts.append("\n".join(lines))
+    return PromptParts(static=_static(project, "translate" if kind == "translate" else kind),
+                       batch="\n\n".join(batch_parts))
 
 
-def review_prompt(project: Project, ctx: dict, items: list[int], sources: dict[int, str],
-                  current: dict[int, str], flags: dict[int, list]) -> str:
-    parts = [_static(project, "review")]
-    g = _glossary_section(ctx.get("glossary") or [])
-    if g:
-        parts.append(g)
+def fix_prompt(project: Project, kind: str, ctx: dict, report: dict, sources: dict[int, str],
+               current: dict[int, str]) -> str:
+    """Only the lines that are missing or failed validation, with the reason."""
+    return fix_prompt_parts(project, kind, ctx, report, sources, current).combined
+
+
+def review_prompt_parts(project: Project, ctx: dict, items: list[int], sources: dict[int, str],
+                        current: dict[int, str], flags: dict[int, list]) -> PromptParts:
+    batch_parts: list[str] = []
     groups = ctx.get("groups") or []
     if any(groups[n - 1] for n in items if n - 1 < len(groups)):
-        parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
+        batch_parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
+    g = _glossary_section(ctx.get("glossary") or [])
+    if g:
+        batch_parts.append(g)
     block = _line_block(ctx, items, sources, current)
     lines = [f"## Items to review ({len(items)})"]
     for line in block:  # add the automatic-check notes after each item's TR line
@@ -238,17 +309,22 @@ def review_prompt(project: Project, ctx: dict, items: list[int], sources: dict[i
         m = re.match(r"^(\d+) TR: ", line)
         if m and flags.get(int(m.group(1))):
             lines.append("#   automatic check: " + "; ".join(f["msg"] for f in flags[int(m.group(1))])[:300])
-    parts.append("\n".join(lines))
-    return "\n\n".join(parts) + "\n"
+    batch_parts.append("\n".join(lines))
+    return PromptParts(static=_static(project, "review"), batch="\n\n".join(batch_parts))
 
 
-def glossary_prompt(project: Project, rows: list, items: list[int]) -> str:
-    parts = [_static(project, "glossary")]
+def review_prompt(project: Project, ctx: dict, items: list[int], sources: dict[int, str],
+                  current: dict[int, str], flags: dict[int, list]) -> str:
+    return review_prompt_parts(project, ctx, items, sources, current, flags).combined
+
+
+def glossary_prompt_parts(project: Project, rows: list, items: list[int]) -> PromptParts:
+    batch_parts: list[str] = []
     known = project.conn.execute(
         "SELECT term, translation, type, gender, status, keep_original, note, sense FROM glossary "
         "WHERE status IN ('approved','proposed') ORDER BY status='approved' DESC, freq DESC LIMIT 150").fetchall()
     if known:
-        parts.append("## Terms already decided (keep the same style)\n" + "\n".join(glossary.brief_lines([dict(k) for k in known])))
+        batch_parts.append("## Terms already decided (keep the same style)\n" + "\n".join(glossary.brief_lines([dict(k) for k in known])))
     by_n = dict(zip(range(1, len(rows) + 1), rows))
     lines = [f"## Candidate terms ({len(items)})"]
     for n in items:
@@ -262,5 +338,9 @@ def glossary_prompt(project: Project, rows: list, items: list[int]) -> str:
         lines.append(f"#   {' · '.join(info)}")
         for ex in json.loads(r["examples"] or "[]")[:2]:
             lines.append(f"#   e.g. {ex}")
-    parts.append("\n".join(lines))
-    return "\n\n".join(parts) + "\n"
+    batch_parts.append("\n".join(lines))
+    return PromptParts(static=_static(project, "glossary"), batch="\n\n".join(batch_parts))
+
+
+def glossary_prompt(project: Project, rows: list, items: list[int]) -> str:
+    return glossary_prompt_parts(project, rows, items).combined

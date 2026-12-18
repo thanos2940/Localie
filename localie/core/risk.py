@@ -195,17 +195,26 @@ def review_floor(conn: sqlite3.Connection, share: float) -> int:
     if share <= 0:
         return 101
     total = conn.execute(f"SELECT count(*) FROM units WHERE status IN {_TRANSLATED_SQL}").fetchone()[0]
-    waiting = conn.execute(f"SELECT count(*) FROM units WHERE {_WAITING_SQL}").fetchone()[0]
+    dist = conn.execute(
+        f"SELECT risk, count(*) FROM units WHERE {_WAITING_SQL} GROUP BY risk ORDER BY risk DESC"
+    ).fetchall()
+    waiting = sum(int(r[1]) for r in dist)
     left = round(total * share / 100) - (total - waiting)
     if left <= 0 or not waiting:
         return 101
-    row = conn.execute(f"SELECT risk FROM units WHERE {_WAITING_SQL} ORDER BY risk DESC LIMIT 1 OFFSET ?",
-                       (min(left, waiting) - 1,)).fetchone()
-    if int(row[0]) > 0:
-        return int(row[0])
+    target = min(left, waiting)
+    seen = 0
+    cutoff = 0
+    for r, cnt in dist:
+        seen += int(cnt)
+        if seen >= target:
+            cutoff = int(r)
+            break
+    if cutoff > 0:
+        return cutoff
     # a string without any warning sign is never "the riskiest": take what has one, or stop
-    top = conn.execute(f"SELECT max(risk) FROM units WHERE {_WAITING_SQL}").fetchone()[0]
-    return 1 if top else 101
+    top = int(dist[0][0]) if dist else 0
+    return 1 if top > 0 else 101
 
 
 def ensure(
@@ -274,6 +283,17 @@ def rescore_with_copies(
     if flag_updates:
         conn.executemany("UPDATE units SET flags=? WHERE id=?", flag_updates)
     rescore(conn, ids=ids + twins, lang=lang)
+
+
+def band(risk_score: int) -> str:
+    """Risk band name for a score (0-100), matching summary()."""
+    if risk_score >= 70:
+        return "high"
+    if risk_score >= 40:
+        return "medium"
+    if risk_score >= 1:
+        return "low"
+    return "none"
 
 
 def summary(conn: sqlite3.Connection) -> dict:

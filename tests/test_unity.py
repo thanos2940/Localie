@@ -442,3 +442,280 @@ def test_font_blob_span_and_patch_font_raw() -> None:
     assert p_name == "TestFont"
     assert p_data == replacement
     assert patched.endswith(trailer)
+
+
+def test_font_blob_rejects_non_sfnt_and_invalid_replacement() -> None:
+    import struct
+    from localie.archives.base import ArchiveError
+    from localie.archives.unity import _font_blob, _font_blob_span, patch_font_raw
+    from localie.core import fontfix
+
+    # Non-SFNT blob that happens to start with \x00\x01\x00\x00 and has a matching length prefix
+    fake_payload = b"\x00\x01\x00\x00" + bytes(range(256)) * 8
+    raw_non_sfnt = struct.pack("<i", 8) + b"SysFont1" + b"\x00" * 12 + struct.pack("<I", len(fake_payload)) + fake_payload + b"\x00" * 16
+    assert _font_blob(raw_non_sfnt) == ("SysFont1", b"")
+    assert _font_blob_span(raw_non_sfnt) == ("SysFont1", b"", -1, 0, "<")
+    with pytest.raises(ArchiveError, match="no embedded TTF/OTF"):
+        patch_font_raw(raw_non_sfnt, fontfix.font_bytes("open-sans-regular"))
+
+    # Valid Font object, but replacement bytes are not a valid SFNT font
+    ttf = fontfix.font_bytes("open-sans-regular")
+    pad = (-len(ttf)) & 3
+    raw_valid = struct.pack("<i", 8) + b"RealFont" + struct.pack("<I", len(ttf)) + ttf + (b"\x00" * pad) + b"\x01\x02\x03\x04"
+    with pytest.raises(ArchiveError, match="not a valid SFNT"):
+        patch_font_raw(raw_valid, fake_payload)
+
+
+def test_font_blob_endianness_and_metadata_preservation() -> None:
+    import struct
+    from types import SimpleNamespace
+    from localie.archives.unity import _font_blob_span, _is_valid_sfnt, _obj_endian, patch_font_raw
+    from localie.core import fontfix
+
+    ttf = fontfix.font_bytes("open-sans-regular")
+    # Ensure trailing garbage after a valid SFNT fails _is_valid_sfnt
+    assert _is_valid_sfnt(ttf) is True
+    assert _is_valid_sfnt(ttf + b"\x00" * 64) is False
+
+    # Build a little-endian Font object with large trailing metadata (65280+ bytes)
+    name = b"OpenSans"
+    pad = (-len(ttf)) & 3
+    trailer = b"META" * 17000  # 68000 bytes of trailing Unity Font metadata
+    raw_le = struct.pack("<i", len(name)) + name + struct.pack("<I", len(ttf)) + ttf + (b"\x00" * pad) + trailer
+
+    parsed_name, parsed_data, at, sz, order = _font_blob_span(raw_le, endian="<")
+    assert parsed_name == "OpenSans"
+    assert parsed_data == ttf
+    assert sz == len(ttf)
+    assert order == "<"
+
+    replacement = fontfix.font_bytes("noto-sans-regular")
+    patched_le = patch_font_raw(raw_le, replacement, endian="<")
+    assert patched_le.endswith(trailer)
+    _, back_data, _, _, back_order = _font_blob_span(patched_le, endian="<")
+    assert back_data == replacement
+    assert back_order == "<"
+
+    # Big-endian SerializedFile handling
+    raw_be = struct.pack(">i", len(name)) + name + struct.pack(">I", len(ttf)) + ttf + (b"\x00" * pad) + trailer[:64]
+    assert _font_blob_span(raw_be, endian="<")[1] == b""
+    be_name, be_data, _, be_sz, be_order = _font_blob_span(raw_be, endian=">")
+    assert be_name == "OpenSans" and be_data == ttf and be_sz == len(ttf) and be_order == ">"
+
+    # _obj_endian checks both header.endian (UnityPy) and header.endianness (synthetic/legacy), defaulting to '<'
+    assert _obj_endian(SimpleNamespace(assets_file=SimpleNamespace(header=SimpleNamespace(endian=">")))) == ">"
+    assert _obj_endian(SimpleNamespace(assets_file=SimpleNamespace(header=SimpleNamespace(endian="<")))) == "<"
+    assert _obj_endian(SimpleNamespace(assets_file=SimpleNamespace(header=SimpleNamespace(endianness=1)))) == ">"
+    assert _obj_endian(SimpleNamespace(assets_file=SimpleNamespace(header=SimpleNamespace(endianness=0)))) == "<"
+    assert _obj_endian(SimpleNamespace(assets_file=SimpleNamespace())) == "<"
+
+
+def _make_fake_unity_archive(objs: list) -> unity.UnityAssets:
+    """Create a UnityAssets instance backed by synthetic objects without requiring a real .assets file."""
+    from types import SimpleNamespace
+    ar = object.__new__(unity.UnityAssets)
+    ar.path = Path("multi.bundle")
+    ar.root = None
+    ar.problems = []
+    ar._index = None
+    ar._file_idx = {}
+    ar._scripts = {}
+    ar._obj_script = {}
+    ar._nodes = {}
+    ar.file = SimpleNamespace(files={})
+    ar.env = SimpleNamespace(objects=objs)
+    return ar
+
+
+def test_multi_file_bundle_path_id_disambiguation() -> None:
+    import struct
+    from types import SimpleNamespace
+    from localie.core import fontfix
+
+    sf0 = SimpleNamespace(name="CAB-file0", header=SimpleNamespace(endian="<"), externals=[])
+    sf1 = SimpleNamespace(name="CAB-file1", header=SimpleNamespace(endian="<"), externals=[])
+
+    class FakeTextAssetObj:
+        def __init__(self, af, pid: int, name: str, script_text: str):
+            self.assets_file = af
+            self.path_id = pid
+            self.type = SimpleNamespace(name="TextAsset")
+            self._asset = SimpleNamespace(m_Name=name, m_Script=script_text, save=lambda: None)
+
+        def read(self):
+            return self._asset
+
+    class FakeUITextObj:
+        def __init__(self, af, pid: int, text: str):
+            self.assets_file = af
+            self.path_id = pid
+            self.type = SimpleNamespace(name="TextMesh")
+            self.serialized_type = None
+            self.tree = {"m_Name": f"Label_{af.name}", "m_Text": text}
+
+        def read_typetree(self, nodes=None):
+            return dict(self.tree)
+
+        def save_typetree(self, tree, nodes=None):
+            self.tree = dict(tree)
+
+    ttf_a = fontfix.font_bytes("open-sans-regular")
+    ttf_b = fontfix.font_bytes("roboto-regular")
+    ttf_new = fontfix.font_bytes("noto-sans-regular")
+
+    def _font_raw(label: bytes, ttf: bytes) -> bytes:
+        npad = (-len(label)) & 3
+        pad = (-len(ttf)) & 3
+        return struct.pack("<i", len(label)) + label + (b"\x00" * npad) + struct.pack("<I", len(ttf)) + ttf + (b"\x00" * pad) + b"\x01\x00\x00\x00"
+
+    class FakeFontObj:
+        def __init__(self, af, pid: int, raw: bytes):
+            self.assets_file = af
+            self.path_id = pid
+            self.type = SimpleNamespace(name="Font")
+            self._raw = raw
+
+        def get_raw_data(self):
+            return self._raw
+
+        def set_raw_data(self, data: bytes):
+            self._raw = data
+
+    ta0 = FakeTextAssetObj(sf0, 42, "Story", "Hello from sub-file zero!")
+    ta1 = FakeTextAssetObj(sf1, 42, "Story", "Hello from sub-file one!")
+    ui0 = FakeUITextObj(sf0, 43, "Sub-file zero label.")
+    ui1 = FakeUITextObj(sf1, 43, "Sub-file one label.")
+    f0 = FakeFontObj(sf0, 44, _font_raw(b"Font0", ttf_a))
+    f1 = FakeFontObj(sf1, 44, _font_raw(b"Font1", ttf_b))
+
+    ar = _make_fake_unity_archive([ta0, ta1, ui0, ui1, f0, f1])
+    index = ar._scan()
+
+    # TextAssets with identical path_id=42 get distinct member names with file_idx
+    assert "TextAsset/Story.0.42.txt" in index
+    assert "TextAsset/Story.1.42.txt" in index
+    assert ar.read("TextAsset/Story.0.42.txt") == b"Hello from sub-file zero!"
+    assert ar.read("TextAsset/Story.1.42.txt") == b"Hello from sub-file one!"
+
+    # UIText doc rows carry "f" and UnityTextFormat keys include file_idx
+    raw_doc = ar.read("UIText/TextMesh.unitytext")
+    fmt = formats.get("unitytext")
+    opts = fmt.detect(raw_doc, "UIText/TextMesh.unitytext", "en")
+    entries = fmt.read(raw_doc, opts)
+    assert [e.key for e in entries] == ["0:43:m_Text", "1:43:m_Text"]
+
+    # Translating only sub-file 1 updates ONLY ui1, leaving ui0 untouched
+    updated_doc = fmt.write(raw_doc, {"1:43:m_Text": "Ετικέτα ένα."}, opts)
+    changed = ar._apply(index["UIText/TextMesh.unitytext"], updated_doc)
+    assert changed == 1
+    assert ui0.tree["m_Text"] == "Sub-file zero label."
+    assert ui1.tree["m_Text"] == "Ετικέτα ένα."
+
+    # Patching Font with file_idx=1 updates ONLY f1, leaving f0 untouched
+    n = ar.patch_fonts([{"action": "replace_font", "file_idx": 1, "path_id": 44, "data": ttf_new}])
+    assert n == 1
+    assert unity._font_blob(f0.get_raw_data())[1] == ttf_a
+    assert unity._font_blob(f1.get_raw_data())[1] == ttf_new
+    assert ar.verify_font_patches([{"action": "replace_font", "file_idx": 1, "path_id": 44, "data": ttf_new}]) == []
+
+    # Legacy patch without file_idx defaults to file_idx=0
+    n2 = ar.patch_fonts([{"action": "replace_font", "path_id": 44, "data": ttf_new}])
+    assert n2 == 1
+    assert unity._font_blob(f0.get_raw_data())[1] == ttf_new
+
+
+def test_patch_fonts_isolates_unreadable_tmp_and_resets_legacy_and_cross_file() -> None:
+    import struct
+    from types import SimpleNamespace
+    from localie.core import fontfix
+
+    sf0 = SimpleNamespace(name="CAB-fonts", header=SimpleNamespace(endian="<"), externals=[])
+    sf1 = SimpleNamespace(
+        name="CAB-ui",
+        header=SimpleNamespace(endian="<"),
+        externals=[SimpleNamespace(path="archive:/CAB-fonts/CAB-fonts")],
+    )
+
+    ttf_old = fontfix.font_bytes("open-sans-regular")
+    ttf_new = fontfix.font_bytes("noto-sans-regular")
+    pad = (-len(ttf_old)) & 3
+    font_raw = struct.pack("<i", 8) + b"GameFont" + struct.pack("<I", len(ttf_old)) + ttf_old + (b"\x00" * pad) + b"\x01\x00\x00\x00"
+
+    class FakeFontObj:
+        def __init__(self, af, pid: int, raw: bytes):
+            self.assets_file = af
+            self.path_id = pid
+            self.type = SimpleNamespace(name="Font")
+            self._raw = raw
+
+        def get_raw_data(self):
+            return self._raw
+
+        def set_raw_data(self, data: bytes):
+            self._raw = data
+
+    class FakeTMPObj:
+        def __init__(self, af, pid: int, tree: dict | None, fail_read: bool = False):
+            self.assets_file = af
+            self.path_id = pid
+            self.type = SimpleNamespace(name="MonoBehaviour")
+            self.serialized_type = SimpleNamespace(node=object())
+            self.tree = tree
+            self.fail_read = fail_read
+            self.saved = False
+
+        def read_typetree(self, nodes=None):
+            if self.fail_read:
+                raise RuntimeError("corrupt TMP typetree")
+            return self.tree
+
+        def save_typetree(self, tree, nodes=None):
+            self.tree = tree
+            self.saved = True
+
+    fobj = FakeFontObj(sf0, 10, font_raw)
+    broken_tmp = FakeTMPObj(sf0, 20, None, fail_read=True)
+    legacy_tmp = FakeTMPObj(sf0, 21, {
+        "m_Name": "LegacyTMP",
+        "m_SourceFontFile": {"m_FileID": 0, "m_PathID": 10},
+        "m_AtlasPopulationMode": 0,
+        "m_IsMultiAtlasTexturesEnabled": False,
+        "m_CharacterTable": [{"m_Unicode": 65}],
+        "m_GlyphTable": [{"m_Index": 1}],
+        "m_glyphInfoList": [{"id": 65}],
+        "m_UsedGlyphRects": [{"m_X": 0}],
+        "m_AtlasWidth": 512,
+        "m_AtlasHeight": 512,
+    })
+    cross_tmp = FakeTMPObj(sf1, 22, {
+        "m_Name": "CrossFileTMP",
+        "m_SourceFontFile": {"m_FileID": 1, "m_PathID": 10},
+        "m_AtlasPopulationMode": 0,
+        "m_IsMultiAtlasTexturesEnabled": False,
+        "m_CharacterTable": [{"m_Unicode": 66}],
+        "m_GlyphTable": [{"m_Index": 2}],
+        "m_UsedGlyphRects": [{"m_X": 0}],
+        "m_AtlasWidth": 1024,
+        "m_AtlasHeight": 1024,
+    })
+
+    ar = _make_fake_unity_archive([fobj, broken_tmp, legacy_tmp, cross_tmp])
+    # Populate script cache so _script() identifies all 3 MonoBehaviours as TMP_FontAsset
+    for tobj in (broken_tmp, legacy_tmp, cross_tmp):
+        ar._obj_script[(id(tobj.assets_file), tobj.path_id)] = ("Unity.TextMeshPro.dll", "TMPro.TMP_FontAsset", "TMP_FontAsset")
+
+    changed = ar.patch_fonts([{"action": "replace_font", "file_idx": 0, "path_id": 10, "data": ttf_new}])
+    assert changed == 1
+    assert unity._font_blob(fobj.get_raw_data())[1] == ttf_new
+    # Legacy TMP asset had both modern tables and legacy m_glyphInfoList cleared
+    assert legacy_tmp.saved is True
+    assert legacy_tmp.tree["m_glyphInfoList"] == []
+    assert legacy_tmp.tree["m_CharacterTable"] == []
+    assert legacy_tmp.tree["m_AtlasPopulationMode"] == 1
+    assert legacy_tmp.tree["m_IsMultiAtlasTexturesEnabled"] is True
+    # Cross-file TMP asset (m_FileID=1 -> CAB-fonts) was also resolved and reset
+    assert cross_tmp.saved is True
+    assert cross_tmp.tree["m_CharacterTable"] == []
+    assert cross_tmp.tree["m_AtlasPopulationMode"] == 1
+    assert cross_tmp.tree["m_IsMultiAtlasTexturesEnabled"] is True
+

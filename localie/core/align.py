@@ -38,11 +38,11 @@ REALIGN_EVIDENCE = 20.0   # a reply that came back short (or long) is only re-so
 DROP_EVIDENCE = 8.0       # ... and with less (but this much), the answers that seem to have slipped are asked again
 DEFAULT_FILE = Path(__file__).with_name("align_default.json")
 
-_TRAIL = re.compile(r"[\s\"'*)\]»”’>]+$")
+_TRAIL = re.compile(r"[\s\"'*)\]»”’>」』】）》]+$")
 _SPACE = re.compile(r"\s+")
 _NOTES = re.compile(r"\[[^\[\]]*\]|\|")   # writers' notes and condition markers that translators may drop
 _NUM = re.compile(r"\d+(?:[.,]\d+)?")
-_TOKEN = re.compile(r"([^\W\d_]+(?:['’\-][^\W\d_]+)*)|([.!?…:;]+)")
+_TOKEN = re.compile(r"([^\W\d_]+(?:['’\-][^\W\d_]+)*)|([.!?…:;؟。！？：]+)")
 _WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
 _STOP_CAPS = {"i", "i'm", "i'll", "i've", "i'd", "o", "ok"}
 _EMPHASIS = re.compile(r"</?(i|b|hl|I|B)>|<br>")
@@ -63,26 +63,46 @@ class Sig:
     stems: frozenset           # content-word stems (target-language strings only)
 
 
-def signature(text: str | None, protected: re.Pattern, greek_q: bool = False, stems: bool = False) -> Sig | None:
-    """``greek_q``: ';' is the question mark (Greek). ``stems``: collect word stems (target language)."""
+def signature(text: str | None, protected: re.Pattern, greek_q: bool = False, stems: bool = False,
+              lang: langs.Language | None = None) -> Sig | None:
+    """``greek_q``: ';' is the question mark (Greek). ``stems``: collect word stems (target language).
+    ``lang``: optional Language profile supplying question marks, sentence stops, and casing."""
     if text is None:
         return None
+    if lang is not None:
+        q_marks = set(lang.question_marks)
+        stops = set(lang.sentence_stops)
+        if greek_q:
+            q_marks.add(";")
+            stops.add(";")
+        cased = lang.cased
+    else:
+        q_marks = {"?", ";"} if greek_q else {"?"}
+        stops = {".", "!", "?", ";"} if greek_q else {".", "!", "?"}
+        cased = True
     raw = text.strip()
     tags = sum(1 for t in protected.findall(raw) if not _EMPHASIS.fullmatch(t))
     plain = _SPACE.sub(" ", _NOTES.sub(" ", protected.sub(" ", raw))).strip()
     tail = _TRAIL.sub("", plain)
+    last = tail[-1:]
     if tail.endswith(("...", "…")):
         end = "…"
-    elif tail[-1:] == "?" or (greek_q and tail[-1:] == ";"):
+    elif last in q_marks:
         end = "?"
-    elif tail[-1:] in ("!", ".", ":", ","):
-        end = tail[-1]
-    elif tail[-1:] in ("-", "—", "–"):
+    elif last in ("!", "！"):
+        end = "!"
+    elif last in (".", "。"):
+        end = "."
+    elif last in (":", "："):
+        end = ":"
+    elif last in (",", "、", "，", "،"):
+        end = ","
+    elif last in ("-", "—", "–"):
         end = "-"
     else:
         end = "w"
-    q = plain.count("?") + (plain.count(";") if greek_q else 0)
-    stops = ".!?" + (";" if greek_q else "")
+    q = sum(plain.count(m) for m in q_marks)
+    ex = plain.count("!") + plain.count("！")
     caps = sents = 0
     start, brk, seen = True, False, False
     for word, punct in _TOKEN.findall(plain):
@@ -92,12 +112,12 @@ def signature(text: str | None, protected: re.Pattern, greek_q: bool = False, st
                 continue
             if seen and any(c in stops for c in punct):
                 start = brk = True
-            elif punct.startswith(":"):
+            elif punct.startswith((":", "：")):
                 start = True  # capitals after a colon are not names
             continue
         if brk:
             sents += 1
-        elif not start and word[0].isupper() and word.lower() not in _STOP_CAPS:
+        elif cased and not start and word[0].isupper() and word.lower() not in _STOP_CAPS:
             caps += 1
         start = brk = False
         seen = True
@@ -105,7 +125,7 @@ def signature(text: str | None, protected: re.Pattern, greek_q: bool = False, st
     if stems:
         st = frozenset(w[:max(4, len(w) - 2)] for w in _WORD.findall(langs.fold(plain)) if len(w) >= 4)
     return Sig(math.log(len(plain) + 8), end, tuple(sorted(_NUM.findall(plain))), min(caps, 3), sents, min(q, 2),
-               min(plain.count("!"), 2), int(raw.startswith("*")), tags, st)
+               min(ex, 2), int(raw.startswith("*")), tags, st)
 
 
 def _ref_bin(t: Sig, r: Sig | None) -> str:
@@ -388,7 +408,7 @@ _lock = threading.Lock()
 
 
 def _greek_q(project) -> bool:
-    return project.lang.code == "el"
+    return ";" in project.lang.question_marks or project.lang.code == "el"
 
 
 def model_for(project) -> Model:
@@ -415,7 +435,7 @@ def usable(r) -> bool:
 
 def retrain(project, progress=lambda m: None) -> Model:
     """Learn the project's own weights from a sample of its saved batches."""
-    protected, gq = project.adapter.PROTECTED, _greek_q(project)
+    protected, gq, lang = project.adapter.PROTECTED, _greek_q(project), project.lang
     ids = [r[0] for r in project.conn.execute(
         "SELECT id FROM tasks WHERE kind='translate' AND status='submitted' ORDER BY created_at")]
     random.Random(1).shuffle(ids)
@@ -424,8 +444,9 @@ def retrain(project, progress=lambda m: None) -> Model:
         if lines >= TRAIN_SAMPLE:
             break
         rows = batch_rows(project, tid)
-        batch = [(signature(r["source"], protected), signature(r["target"], protected, gq, True) if usable(r) else None,
-                  signature(r["ref"], protected, gq, True) if r["ref"] else None) for r in rows]
+        batch = [(signature(r["source"], protected),
+                  signature(r["target"], protected, gq, True, lang=lang) if usable(r) else None,
+                  signature(r["ref"], protected, gq, True, lang=lang) if r["ref"] else None) for r in rows]
         lines += sum(1 for b in batch if b[1] is not None)
         batches.append(batch)
     if lines < MIN_TRAIN:
@@ -449,10 +470,10 @@ def check_lines(project, lines: list[tuple[str, str | None, str | None]], model:
     if len(lines) < 2:
         return {}
     model = model or model_for(project)
-    protected, gq = project.adapter.PROTECTED, _greek_q(project)
+    protected, gq, lang = project.adapter.PROTECTED, _greek_q(project), project.lang
     src = [signature(s, protected) for s, _, _ in lines]
-    tgt = [signature(t, protected, gq, True) if t else None for _, t, _ in lines]
-    ref = [signature(r, protected, gq, True) if r else None for _, _, r in lines]
+    tgt = [signature(t, protected, gq, True, lang=lang) if t else None for _, t, _ in lines]
+    ref = [signature(r, protected, gq, True, lang=lang) if r else None for _, _, r in lines]
     out: dict[int, dict] = {}
     weak_margins: dict[int, float] = {}
     for i, (d, _) in find_shifts(src, tgt, ref, model, weak_out=weak_margins).items():
@@ -485,14 +506,14 @@ def repair_reply(project, order: list[int], updates: dict[int, dict], extra: int
     if gap == 0:
         return updates, None
     gap = max(-MAX_OFFSET, min(MAX_OFFSET, gap))
-    protected, gq = project.adapter.PROTECTED, _greek_q(project)
+    protected, gq, lang = project.adapter.PROTECTED, _greek_q(project), project.lang
     ids = [unit_ids[n] for n in order if n in unit_ids]
     refs = {r[0]: r[1] for r in project.conn.execute(
         f"SELECT id, ref FROM units WHERE id IN ({','.join('?' * len(ids))})", ids)} if ids else {}
     src = {n: signature(sources[n], protected) for n in order}
-    ref = {n: signature(refs.get(unit_ids.get(n)), protected, gq, True) if refs.get(unit_ids.get(n)) else None
+    ref = {n: signature(refs.get(unit_ids.get(n)), protected, gq, True, lang=lang) if refs.get(unit_ids.get(n)) else None
            for n in order}
-    answers = {n: signature(updates[n]["text"], protected, gq, True) for n in answered}
+    answers = {n: signature(updates[n]["text"], protected, gq, True, lang=lang) for n in answered}
     res = realign(order, answers, src, ref, gap, model_for(project))
     if not res["slipped"] or res["evidence"] < DROP_EVIDENCE:
         return updates, None
