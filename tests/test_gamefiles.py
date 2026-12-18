@@ -157,3 +157,41 @@ def test_runner_exports_automatically(setup):
     assert texts["h0002"].startswith("*") and any("α" <= c <= "ω" for c in texts["h0002"])
     assert any("Exported to the game" in e["text"] for e in r.log_lines)
     assert live.with_name("English.pak.localie-original").is_file()
+
+
+def test_restore_original_atomic_and_preserves_live_on_gamelocked(setup, monkeypatch):
+    p, game, live = setup
+    orig = live.read_bytes()
+    translate_all(p)
+    gamefiles.export_to_game(p)
+    translated = live.read_bytes()
+    assert translated != orig
+
+    real_replace = os.replace
+    replaced_via_tmp = []
+
+    def locked(src, dst, *a, **k):
+        if Path(dst) == live:
+            assert Path(src).name.endswith(".localie-tmp")
+            raise PermissionError("in use")
+        return real_replace(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "replace", locked)
+    with pytest.raises(gamefiles.GameLocked):
+        gamefiles.restore_original(p)
+    assert live.read_bytes() == translated
+    assert not live.with_name("English.pak.localie-tmp").exists()
+    assert db.get_meta(p.conn, "last_export") is not None
+
+    def track_replace(src, dst, *a, **k):
+        if Path(dst) == live:
+            replaced_via_tmp.append(Path(src).name)
+        return real_replace(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "replace", track_replace)
+    res = gamefiles.restore_original(p)
+    assert res["restored"] == str(live)
+    assert replaced_via_tmp == ["English.pak.localie-tmp"]
+    assert live.read_bytes() == orig
+    assert db.get_meta(p.conn, "last_export") is None
+
