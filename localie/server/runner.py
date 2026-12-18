@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 import threading
 import time
 from collections import deque
@@ -53,6 +54,29 @@ FIX_MIN = 12       # fewer failed lines than this (or 5% of a batch) go back to 
 BATCH_MIN = 40     # a model's batch size is not cut below this many lines
 BATCH_CLEAN = 2    # full batches without a slip before a cut size grows again
 CLAUDE_SYSTEM = "You are an expert video-game localizer. Follow the user's instructions exactly. Answer in plain text."
+# Stay safely under Windows CreateProcess 32,767-char command-line limit when passing --system-prompt.
+CLAUDE_SYSTEM_PROMPT_MAX_CHARS = 24_000
+
+# Optional minimal-harness flags probed once per (engine, exe) via `<cli> --help`.
+# Within each group, the first advertised flag is used.
+ANTIGRAVITY_FLAG_GROUPS: tuple[tuple[tuple[str, tuple[str, ...]], ...], ...] = (
+    (("--no-tools", ("--no-tools",)), ("--disable-tools", ("--disable-tools",)), ("--tools", ("--tools", ""))),
+    (("--no-mcp", ("--no-mcp",)), ("--disable-mcp", ("--disable-mcp",)), ("--strict-mcp-config", ("--strict-mcp-config",))),
+    (("--no-workspace", ("--no-workspace",)), ("--no-context", ("--no-context",))),
+)
+GEMINI_FLAG_GROUPS: tuple[tuple[tuple[str, tuple[str, ...]], ...], ...] = (
+    (("--no-extensions", ("--no-extensions",)), ("--extensions", ("--extensions", "none"))),
+    (("--no-mcp", ("--no-mcp",)), ("--allowed-mcp-server-names", ("--allowed-mcp-server-names", ""))),
+)
+_FLAG_GROUPS = {"antigravity": ANTIGRAVITY_FLAG_GROUPS, "gemini": GEMINI_FLAG_GROUPS}
+_CLI_FLAGS_LOCK = threading.Lock()
+_CLI_FLAGS_CACHE: dict[tuple[str, tuple[str, ...]], tuple[str, ...]] = {}
+_CLI_REJECTED_FLAGS: dict[tuple[str, tuple[str, ...]], set[str]] = {}
+_UNKNOWN_FLAG_RE = re.compile(
+    r"(?:unknown|unrecognized|unexpected|invalid)\s+(?:option|flag|argument)s?|"
+    r"flag provided but not defined|no such option",
+    re.I,
+)
 
 DEFAULT_CONFIG = {
     "engine": "antigravity",
@@ -270,113 +294,272 @@ class Reply:
     tools_used: list = field(default_factory=list)
 
 
-def build_command(engine: str, exe: list[str], model: str, prompt: str) -> tuple[list[str], str, dict]:
+def _probe_cli_flags(engine: str, exe: list[str]) -> tuple[str, ...]:
+    """Return supported minimal-harness CLI flags for ``engine``/``exe``, probed once via ``--help``."""
+    groups = _FLAG_GROUPS.get(engine)
+    if not groups or not exe:
+        return ()
+    key = (engine, tuple(exe))
+    with _CLI_FLAGS_LOCK:
+        if key in _CLI_FLAGS_CACHE:
+            rejected = _CLI_REJECTED_FLAGS.get(key, set())
+            return () if rejected and any(f in rejected for f in _CLI_FLAGS_CACHE[key]) else _CLI_FLAGS_CACHE[key]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    help_text = ""
+    try:
+        proc = subprocess.run(
+            [*exe, "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+            creationflags=flags,
+        )
+        if proc.returncode == 0:
+            help_text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    except (OSError, subprocess.SubprocessError):
+        help_text = ""
+    found: list[str] = []
+    if help_text:
+        for group in groups:
+            for flag_name, flag_args in group:
+                if re.search(rf"(?:^|[\s,/=]){re.escape(flag_name)}(?=$|[\s,/=])", help_text, re.M):
+                    found.extend(flag_args)
+                    break
+    result = tuple(found)
+    with _CLI_FLAGS_LOCK:
+        _CLI_FLAGS_CACHE[key] = result
+        rejected = _CLI_REJECTED_FLAGS.get(key, set())
+        return () if rejected and any(f in rejected for f in result) else result
+
+
+def _reject_cli_flags(engine: str, exe: list[str], flags: tuple[str, ...] | list[str]) -> None:
+    if not flags:
+        return
+    key = (engine, tuple(exe))
+    with _CLI_FLAGS_LOCK:
+        _CLI_REJECTED_FLAGS.setdefault(key, set()).update(flags)
+
+
+def _is_unknown_flag_error(text: str) -> bool:
+    return bool(text and _UNKNOWN_FLAG_RE.search(text))
+
+
+def _split_prompt(prompt: str | prompts.PromptParts, system_prompt: str = "") -> tuple[str, str, str]:
+    """Return ``(static, batch, combined)`` from either a plain string or ``PromptParts``."""
+    if isinstance(prompt, prompts.PromptParts):
+        static = prompt.static
+        batch = prompt.batch
+        combined = prompt.combined
+    else:
+        static = system_prompt or ""
+        batch = prompt
+        if static:
+            combined = "\n\n".join(p for p in (static, batch) if p)
+            if not combined.endswith("\n"):
+                combined += "\n"
+        else:
+            combined = batch
+    return static, batch, combined
+
+
+def _extract_token_counts(tokens: dict) -> tuple[int, int]:
+    """Extract ``(tokens_in, tokens_out)`` from a Gemini CLI token counter dict."""
+    if not isinstance(tokens, dict):
+        return 0, 0
+    if tokens.get("input") is not None:
+        base_in = int(tokens["input"] or 0)
+    elif tokens.get("input_tokens") is not None:
+        base_in = int(tokens["input_tokens"] or 0)
+    elif tokens.get("prompt") is not None:
+        base_in = int(tokens["prompt"] or 0)
+    else:
+        base_in = 0
+    tokens_in = base_in + int(tokens.get("cached") or 0)
+
+    if tokens.get("output") is not None:
+        base_out = int(tokens["output"] or 0)
+    elif tokens.get("output_tokens") is not None:
+        base_out = int(tokens["output_tokens"] or 0)
+    elif tokens.get("candidates") is not None:
+        base_out = int(tokens["candidates"] or 0)
+    else:
+        base_out = 0
+    tokens_out = base_out + int(tokens.get("thoughts") or 0)
+    return tokens_in, tokens_out
+
+
+def _extract_usage(ev: dict) -> tuple[int, int]:
+    """Extract ``(tokens_in, tokens_out)`` from Claude Code flat ``usage`` or Gemini CLI nested ``stats.models``."""
+    u = ev.get("usage")
+    if isinstance(u, dict) and u:
+        tokens_in = (int(u.get("input_tokens") or 0)
+                     + int(u.get("cache_read_input_tokens") or 0)
+                     + int(u.get("cache_creation_input_tokens") or 0))
+        tokens_out = int(u.get("output_tokens") or 0)
+        return tokens_in, tokens_out
+    stats = ev.get("stats")
+    if not isinstance(stats, dict):
+        return 0, 0
+    models = stats.get("models")
+    if isinstance(models, dict) and models:
+        total_in = 0
+        total_out = 0
+        for model_data in models.values():
+            if not isinstance(model_data, dict):
+                continue
+            tok = model_data.get("tokens")
+            if isinstance(tok, dict):
+                ti, to = _extract_token_counts(tok)
+                total_in += ti
+                total_out += to
+            else:
+                ti, to = _extract_token_counts(model_data)
+                total_in += ti
+                total_out += to
+        if total_in or total_out:
+            return total_in, total_out
+    return _extract_token_counts(stats)
+
+
+def build_command(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts,
+                  system_prompt: str = "",
+                  extra_flags: tuple[str, ...] | list[str] | None = None) -> tuple[list[str], str, dict]:
     env = dict(os.environ)
+    static, batch, combined = _split_prompt(prompt, system_prompt)
     if engine == "antigravity":
+        opt = _probe_cli_flags("antigravity", exe) if extra_flags is None else tuple(extra_flags)
         cmd = [*exe, "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
-               "--print-timeout", f"{CALL_TIMEOUT // 60}m"]
+               *opt, "--print-timeout", f"{CALL_TIMEOUT // 60}m"]
         if model:
             cmd += ["--model", model]
-        stdin = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+        stdin = json.dumps({"event": "user", "message": {"content": combined}}, ensure_ascii=False) + "\n"
     elif engine == "claude":
-        cmd = [*exe, "-p", "--output-format", "stream-json", "--verbose", "--tools", "", "--system-prompt", CLAUDE_SYSTEM,
+        if static and len(static) <= CLAUDE_SYSTEM_PROMPT_MAX_CHARS:
+            sys_prompt = static
+            stdin = batch + ("\n" if batch and not batch.endswith("\n") else "")
+        else:
+            sys_prompt = CLAUDE_SYSTEM
+            stdin = combined
+        cmd = [*exe, "-p", "--output-format", "stream-json", "--verbose", "--tools", "", "--system-prompt", sys_prompt,
                "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
         if model:
             cmd += ["--model", model]
-        stdin = prompt
     else:
-        cmd = [*exe, "-p", "Answer the request above.", "-o", "stream-json"]
+        opt = _probe_cli_flags("gemini", exe) if extra_flags is None else tuple(extra_flags)
+        cmd = [*exe, "-p", "Answer the request above.", "-o", "stream-json", *opt]
         if model:
             cmd += ["-m", model]
-        env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
-        stdin = prompt
+        env.pop("GEMINI_CLI_TRUST_WORKSPACE", None)
+        stdin = combined
     return cmd, stdin, env
 
 
-def call_model(engine: str, exe: list[str], model: str, prompt: str, cwd: Path, stop: threading.Event,
-               on_proc=lambda p: None) -> Reply:
-    cmd, stdin, env = build_command(engine, exe, model, prompt)
+def _run_cli_once(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts, cwd: Path,
+                  stop: threading.Event, on_proc, system_prompt: str,
+                  extra_flags: tuple[str, ...] | list[str] | None) -> tuple[Reply, str]:
+    cmd, stdin, env = build_command(engine, exe, model, prompt, system_prompt=system_prompt, extra_flags=extra_flags)
     started = time.time()
     flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
-    try:
-        proc = subprocess.Popen(cmd, cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, encoding="utf-8", errors="replace", creationflags=flags, env=env)
-    except OSError as exc:
-        return Reply(failure="error", message=f"could not start {ENGINES[engine]}: {exc}")
-    on_proc(proc)
-    timer = threading.Timer(CALL_TIMEOUT + 60, lambda: _kill(proc))
-    timer.start()
-    reply = Reply()
-    deltas: list[str] = []
-    raw: list[str] = []
-    status_error = ""
+    temp_dir = tempfile.TemporaryDirectory(prefix="localie-gemini-") if engine == "gemini" else None
+    run_cwd = temp_dir.name if temp_dir is not None else str(cwd)
     try:
         try:
-            proc.stdin.write(stdin)
-            proc.stdin.close()
-        except OSError:
-            pass
-        for line in proc.stdout:
-            line = line.strip()
-            if not line:
-                continue
+            proc = subprocess.Popen(cmd, cwd=run_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, encoding="utf-8", errors="replace", creationflags=flags, env=env)
+        except OSError as exc:
+            return Reply(failure="error", message=f"could not start {ENGINES[engine]}: {exc}"), ""
+        on_proc(proc)
+        timer = threading.Timer(CALL_TIMEOUT + 60, lambda: _kill(proc))
+        timer.start()
+        reply = Reply()
+        deltas: list[str] = []
+        raw: list[str] = []
+        status_error = ""
+        try:
             try:
-                ev = json.loads(line)
-            except json.JSONDecodeError:
-                raw.append(line[:500])
-                continue
-            if ev.get("event") == "step_update":                      # Antigravity
-                su = ev.get("step_update") or {}
-                if su.get("step_type") == "agent_response" and su.get("text_delta"):
-                    deltas.append(su["text_delta"])
-                if su.get("step_type") == "tool" and su.get("state") == "ACTIVE":
-                    reply.tools_used.append(su.get("tool_name"))
-                if su.get("state") == "ERROR":
-                    raw.append(json.dumps(su)[:500])
-            elif ev.get("event") == "result":
-                r = ev.get("result") or {}
-                reply.text = r.get("response") or "".join(deltas)
-                u = r.get("usage") or {}
-                reply.tokens_in += u.get("input_tokens") or 0
-                reply.tokens_out += (u.get("output_tokens") or 0) + (u.get("thinking_tokens") or 0)
-                if str(r.get("status", "")).upper() not in ("SUCCESS", ""):
-                    status_error = str(r.get("error") or r.get("status"))
-            elif ev.get("event") == "error":
-                status_error = json.dumps(ev)[:800]
-            elif ev.get("type") == "assistant":                        # Claude Code
-                for c in (ev.get("message") or {}).get("content", []):
-                    if c.get("type") == "text":
-                        deltas.append(c.get("text", ""))
-            elif ev.get("type") == "result":
-                if "result" in ev and isinstance(ev["result"], str):
-                    reply.text = ev["result"]
-                elif not reply.text:
-                    reply.text = "".join(deltas)
-                u = ev.get("usage") or (ev.get("stats") or {}).get("models") or {}
-                if isinstance(u, dict):
-                    reply.tokens_in += (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) \
-                        + (u.get("cache_creation_input_tokens") or 0)
-                    reply.tokens_out += u.get("output_tokens") or 0
-                if ev.get("is_error") or ev.get("status") == "error":
-                    status_error = str(ev.get("result") or ev.get("error") or "error")
-            elif ev.get("type") == "message" and ev.get("role") == "assistant":   # Gemini CLI
-                deltas.append(ev.get("content") or "")
-            elif ev.get("type") == "error":
-                status_error = json.dumps(ev)[:800]
+                proc.stdin.write(stdin)
+                proc.stdin.close()
+            except OSError:
+                pass
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    raw.append(line[:500])
+                    continue
+                if ev.get("event") == "step_update":                      # Antigravity
+                    su = ev.get("step_update") or {}
+                    if su.get("step_type") == "agent_response" and su.get("text_delta"):
+                        deltas.append(su["text_delta"])
+                    if su.get("step_type") == "tool" and su.get("state") == "ACTIVE":
+                        reply.tools_used.append(su.get("tool_name"))
+                    if su.get("state") == "ERROR":
+                        raw.append(json.dumps(su)[:500])
+                elif ev.get("event") == "result":
+                    r = ev.get("result") or {}
+                    reply.text = r.get("response") or "".join(deltas)
+                    u = r.get("usage") or {}
+                    reply.tokens_in += u.get("input_tokens") or 0
+                    reply.tokens_out += (u.get("output_tokens") or 0) + (u.get("thinking_tokens") or 0)
+                    if str(r.get("status", "")).upper() not in ("SUCCESS", ""):
+                        status_error = str(r.get("error") or r.get("status"))
+                elif ev.get("event") == "error":
+                    status_error = json.dumps(ev)[:800]
+                elif ev.get("type") == "assistant":                        # Claude Code
+                    for c in (ev.get("message") or {}).get("content", []):
+                        if c.get("type") == "text":
+                            deltas.append(c.get("text", ""))
+                        elif c.get("type") == "tool_use":
+                            reply.tools_used.append(c.get("name") or "tool")
+                elif ev.get("type") == "result":
+                    if "result" in ev and isinstance(ev["result"], str):
+                        reply.text = ev["result"]
+                    elif not reply.text:
+                        reply.text = "".join(deltas)
+                    tok_in, tok_out = _extract_usage(ev)
+                    reply.tokens_in += tok_in
+                    reply.tokens_out += tok_out
+                    if ev.get("is_error") or ev.get("status") == "error":
+                        status_error = str(ev.get("result") or ev.get("error") or "error")
+                elif ev.get("type") == "message" and ev.get("role") == "assistant":   # Gemini CLI
+                    deltas.append(ev.get("content") or "")
+                elif ev.get("type") == "tool_use":                                   # Gemini CLI
+                    reply.tools_used.append(ev.get("tool_name") or ev.get("name") or "tool")
+                elif ev.get("type") == "error":
+                    status_error = json.dumps(ev)[:800]
+        finally:
+            timer.cancel()
+            proc.wait()
+        if not reply.text:
+            reply.text = "".join(deltas)
+        reply.seconds = time.time() - started
+        if stop.is_set() and (proc.returncode != 0 or not reply.text.strip()):
+            reply.failure = "stopped"  # cut off; an answer that did arrive is kept and used
+            return reply, ""
+        blob = " ".join([status_error, *raw[-20:]])
+        if proc.returncode != 0 or status_error:
+            reply.failure = classify_failure(blob)
+            reply.message = (status_error or " ".join(raw[-5:]) or f"exit code {proc.returncode}")[:600]
+            reply.wait = parse_wait(blob)
+        return reply, blob
     finally:
-        timer.cancel()
-        proc.wait()
-    if not reply.text:
-        reply.text = "".join(deltas)
-    reply.seconds = time.time() - started
-    if stop.is_set() and (proc.returncode != 0 or not reply.text.strip()):
-        reply.failure = "stopped"  # cut off; an answer that did arrive is kept and used
-        return reply
-    blob = " ".join([status_error, *raw[-20:]])
-    if proc.returncode != 0 or status_error:
-        reply.failure = classify_failure(blob)
-        reply.message = (status_error or " ".join(raw[-5:]) or f"exit code {proc.returncode}")[:600]
-        reply.wait = parse_wait(blob)
+        if temp_dir is not None:
+            temp_dir.cleanup()
+
+
+def call_model(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts, cwd: Path,
+               stop: threading.Event, on_proc=lambda p: None, system_prompt: str = "") -> Reply:
+    opt = _probe_cli_flags(engine, exe) if engine in _FLAG_GROUPS else ()
+    reply, blob = _run_cli_once(engine, exe, model, prompt, cwd, stop, on_proc, system_prompt, extra_flags=opt)
+    if opt and reply.failure and not reply.text.strip() and not stop.is_set() and _is_unknown_flag_error(blob):
+        _reject_cli_flags(engine, exe, opt)
+        reply, _ = _run_cli_once(engine, exe, model, prompt, cwd, stop, on_proc, system_prompt, extra_flags=())
     return reply
 
 
@@ -1017,22 +1200,22 @@ class Runner:
             self.log(f"Font check failed: {exc!r}; translating without automatic font repair.", "warn")
 
     def _prompt(self, project: Project, phase: str, round_no: int, chunk: list[int], ctx: dict, sources: dict,
-                report: dict, manifest: dict, folder: Path) -> str:
+                report: dict, manifest: dict, folder: Path) -> prompts.PromptParts:
         sub = {"remaining": [n for n in report["remaining"] if n in chunk],
                "errors": {n: e for n, e in report["errors"].items() if n in chunk}}
         current = {n: line.get("text") for n, line in report["lines"].items()} if phase != "glossary" else {}
         if phase == "translate":
             if all(n in report["remaining"] for n in chunk):
-                return prompts.translate_prompt(project, ctx, chunk, sources)
-            return prompts.fix_prompt(project, "translate", ctx, sub, sources, current)
+                return prompts.translate_prompt_parts(project, ctx, chunk, sources)
+            return prompts.fix_prompt_parts(project, "translate", ctx, sub, sources, current)
         if phase == "review":
             if round_no == 0:
                 flags = {n: json.loads(r["flags"] or "[]") for n, r in self._unit_rows(project, manifest).items()}
-                return prompts.review_prompt(project, ctx, chunk, sources, self._current_targets(folder), flags)
-            return prompts.fix_prompt(project, "translate", ctx, sub, sources, current)
+                return prompts.review_prompt_parts(project, ctx, chunk, sources, self._current_targets(folder), flags)
+            return prompts.fix_prompt_parts(project, "translate", ctx, sub, sources, current)
         if all(n in report["remaining"] for n in chunk):
-            return prompts.glossary_prompt(project, self._glossary_rows(project, manifest), chunk)
-        return prompts.fix_prompt(project, "glossary", ctx, sub, sources, {})
+            return prompts.glossary_prompt_parts(project, self._glossary_rows(project, manifest), chunk)
+        return prompts.fix_prompt_parts(project, "glossary", ctx, sub, sources, {})
 
     def _realign(self, project: Project, lane: int, order: list[int], updates: dict, text: str, sources: dict,
                  manifest: dict) -> dict:
@@ -1052,14 +1235,16 @@ class Runner:
                          f"line(s) but kept counting) — {slip['dropped']} answers are asked again.", "warn")
         return fixed
 
-    def _call(self, lane: int, engine: str, exe: list[str], model: str, prompt: str, folder: Path) -> Reply:
+    def _call(self, lane: int, engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts,
+              folder: Path) -> Reply:
         model = (model or "").strip()
         if api_engine.is_api(model):       # a fallback model reached over HTTP, not through the agent CLI
             if bool(self._settings().get("cli_only")):
                 msg = f"Blocked API model {model} because 'CLI only' is enabled."
                 self.log(f"Lane {lane + 1}: {msg}", "warn")
                 return Reply(failure="error", message=msg)
-            r = api_engine.call(model, prompt, self.stop_event)
+            text_prompt = prompt.combined if isinstance(prompt, prompts.PromptParts) else prompt
+            r = api_engine.call(model, text_prompt, self.stop_event)
             reply = Reply(text=r.text, tokens_in=r.tokens_in, tokens_out=r.tokens_out, seconds=r.seconds,
                           failure=r.failure, message=r.message, wait=r.wait)
             engine = "api"
