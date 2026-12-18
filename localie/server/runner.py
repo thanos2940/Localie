@@ -504,13 +504,19 @@ class Runner:
                 raise FileNotFoundError(f"{ENGINES[cfg['engine']]} is not installed")
             cfg["phases"] = [p for p in cfg["phases"] if p in PHASES] or ["translate"]
             cfg["lanes"] = max(1, min(6, int(cfg["lanes"] or 1)))
+            self._settings_cache = None         # settings saved just before Start apply at once
+            phase_models = {p: self._models(p) for p in cfg["phases"]}
+            if not any(phase_models.values()):
+                self.threads = []
+                self.lanes = {}
+                self._finish("error", self._no_models_message(), "error")
+                return self.info()
             self.enabled = True
             self.status = "running"
             self.message = ""
             self.stop_event = threading.Event()
             self.draining = threading.Event()
             self.ready = threading.Event()      # set by lane 0 once the project's guides are in place
-            self._settings_cache = None         # settings saved just before Start apply at once
             self.session = {k: 0 for k in self.session}
             self.started = 0
             self.consecutive_errors = 0
@@ -518,7 +524,8 @@ class Runner:
             self.lanes = {}
             self.threads = [threading.Thread(target=self._lane, args=(i,), name=f"runner-{self.slug}-{i}", daemon=True)
                             for i in range(cfg["lanes"])]
-            models = ", ".join(self._models("translate"))
+            shown = self._models("translate") or next((ms for ms in phase_models.values() if ms), [])
+            models = ", ".join(m or "default" for m in shown)
             limit = int(cfg.get("max_batches") or 0)
             self.log(f"{'Resumed after restart' if resumed else 'Started'}: {ENGINES[cfg['engine']]} ({models}), "
                      f"{cfg['lanes']} lane(s), work: {', '.join(cfg['phases'])}"
@@ -623,12 +630,24 @@ class Runner:
             return []
         return [m.strip() for m in str(s.get("api_fallbacks") or "").split(",") if api_engine.is_api(m.strip())]
 
+    def _no_models_message(self) -> str:
+        if self._settings().get("cli_only"):
+            return (
+                "No usable CLI models are configured for the selected work because 'CLI only' is enabled. "
+                "Choose a CLI model or turn off 'CLI only' in Settings."
+            )
+        return "No usable models are configured for the selected work."
+
     def _models(self, phase: str) -> list[str]:
         """Models for ``phase`` in the order they are tried: the main model, its CLI fallbacks, then the
         API fallbacks. With "CLI only", API models are left out even when the user typed one."""
         cli_only = bool(self._settings().get("cli_only"))
-        main = (self.config.get("review_model") if phase == "review" else "") or self.config.get("model") or self._default_model()
-        out = [main]
+        main = (
+            ((self.config.get("review_model") or "").strip() if phase == "review" else "")
+            or (self.config.get("model") or "").strip()
+            or self._default_model().strip()
+        )
+        out: list[str] = [] if (cli_only and api_engine.is_api(main)) else [main]
         for m in [*(self.config.get("fallback_models") or self._default_fallbacks()), *self._api_fallbacks()]:
             m = m.strip()
             if m and m not in out and not (cli_only and api_engine.is_api(m)):
@@ -642,8 +661,11 @@ class Runner:
             self._check_quota(phase)
         now = time.time()
         with self.lock:
+            models = self._models(phase)
+            if not models:
+                return None, 0.0
             waits = []
-            for m in self._models(phase):
+            for m in models:
                 key = m or "default"
                 until = self.pauses.get(key, 0)
                 if until > now:
@@ -828,9 +850,13 @@ class Runner:
                     self.maybe_export()  # 'interval' mode exports on a timer
                 if self._no_new_work():
                     break  # stopping gracefully or batch limit reached; running batches finish in other lanes
+                if not any(self._models(p) for p in self.config["phases"]):
+                    self._finish("error", self._no_models_message(), "error")
+                    break
                 phase_models = [self._pick(p) for p in self.config["phases"]]
                 if all(m is None for m, _ in phase_models):
-                    wait = min(w for _, w in phase_models)
+                    waits = [w for _, w in phase_models if w > 0]
+                    wait = min(waits) if waits else 60.0
                     with self.lock:
                         self.status = "waiting"
                         self.message = f"All models are paused (see the log). Resuming at {datetime.now() + timedelta(seconds=wait):%H:%M}."
@@ -988,7 +1014,12 @@ class Runner:
         return fixed
 
     def _call(self, lane: int, engine: str, exe: list[str], model: str, prompt: str, folder: Path) -> Reply:
+        model = (model or "").strip()
         if api_engine.is_api(model):       # a fallback model reached over HTTP, not through the agent CLI
+            if bool(self._settings().get("cli_only")):
+                msg = f"Blocked API model {model} because 'CLI only' is enabled."
+                self.log(f"Lane {lane + 1}: {msg}", "warn")
+                return Reply(failure="error", message=msg)
             r = api_engine.call(model, prompt, self.stop_event)
             reply = Reply(text=r.text, tokens_in=r.tokens_in, tokens_out=r.tokens_out, seconds=r.seconds,
                           failure=r.failure, message=r.message, wait=r.wait)
