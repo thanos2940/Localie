@@ -570,7 +570,7 @@ export async function agentsPage() {
       h('div', { style: { marginTop: '10px' } },
         field('Fallback models', h('div', { class: 'stack', style: { gap: '4px' } }, fallbacks, fallbackChipsHost),
           'Used in order while the main model is out of quota. Click chips to toggle.')),
-      h('div', { class: 'grid g3', style: { marginTop: '10px' } },
+      h('div', { class: 'grid g3 agents-model-row', style: { marginTop: '10px' } },
         field('Review model', reviewHost, 'A stronger model here improves the review pass.'),
         field('Kind of text', unitKind),
         field('Stop after batches (0 = until done)', maxBatches)),

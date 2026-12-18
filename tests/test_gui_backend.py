@@ -39,11 +39,21 @@ def _call(method: str, path: str, query: str = "", headers: dict | None = None, 
             return {"type": "http.request", "body": body, "more_body": False}
         await disconnected.wait()
         return {"type": "http.disconnect"}
+    finished = asyncio.Event()
+
+    async def receive():
+        nonlocal done
+        if done:
+            await finished.wait()
+            return {"type": "http.disconnect"}
+        done = True
+        return {"type": "http.request", "body": body, "more_body": False}
 
     async def send(message):
         sent.append(message)
         if message["type"] == "http.response.body" and not message.get("more_body", False):
             disconnected.set()
+            finished.set()
 
     asyncio.run(server.app(scope, receive, send))
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
@@ -791,4 +801,38 @@ def test_stats_single_pass_parity_and_write_invalidated_cache(tmp_path: Path, mo
         assert sf_calls == 1
     finally:
         runner.drop(slug)
+def test_static_css_and_html_layout_a11y_regressions():
+    status_css, _ = _call("GET", "/static/style.css", headers={"Host": "127.0.0.1:8765"})
+    assert status_css == 200
+    css = (server.STATIC_DIR / "style.css").read_text(encoding="utf-8")
+
+    # Grid and split sibling cards reset margin-top while preserving stacked card margin
+    assert ".card + .card { margin-top: 14px; }" in css
+    assert ".grid > .card + .card, .split > .card + .card { margin-top: 0; }" in css
+
+    # Shared keyboard focus-visible outline for interactive controls
+    assert ":focus-visible" in css
+    assert "outline: 2px solid var(--accent);" in css
+    assert "outline-offset: 2px;" in css
+
+    # Accessible log timestamp contrast (#9aa2b2 on #0f1218 -> 7.31:1)
+    assert ".log .t { color: #9aa2b2;" in css
+    assert ".log .t { color: #6a7385;" not in css
+
+    # Stopped runner pill is muted without strikethrough
+    line_through_rules = [line for line in css.splitlines() if "line-through" in line]
+    assert line_through_rules
+    assert all(".pill.stopped" not in line for line in line_through_rules)
+
+    # Slide-over drawer for narrow viewports
+    assert ".editor.drawer-open" in css
+
+    # Collapsible mobile sidebar toggle in index.html
+    status_html, body_html = _call("GET", "/", headers={"Host": "127.0.0.1:8765"})
+    assert status_html == 200
+    html = body_html.decode("utf-8")
+    assert 'id="sidebar-body"' in html
+    assert 'id="sidebar-toggle"' in html
+    assert 'aria-expanded="false"' in html
+    assert 'aria-controls="sidebar-body"' in html
 

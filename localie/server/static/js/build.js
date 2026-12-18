@@ -337,7 +337,7 @@ export async function buildPage() {
     const last = g.last_export;
     const exportCard = h('div', { class: 'card' },
       h('h2', {}, 'Export into the game'),
-      h('div', { class: 'grid g2' }, field('Export automatically', mode), field('Untranslated strings use', fallback)),
+      h('div', { class: 'stack', style: { gap: '10px' } }, field('Export automatically', mode), field('Untranslated strings use', fallback)),
       h('div', { class: 'row', style: { marginTop: '8px' } }, field('At most every (minutes, after batches)', gap), field('Every (minutes, timed)', interval)),
       h('div', { class: 'row', style: { marginTop: '10px' } },
         h('button', {
@@ -453,7 +453,7 @@ function genericGamePage(g, body) {
     const last = g.last_export;
     const exportCard = h('div', { class: 'card' },
       h('h2', {}, 'Export into the game'),
-      h('div', { class: 'grid g2' }, field('Export automatically', mode), field('Untranslated strings use', fallback)),
+      h('div', { class: 'stack', style: { gap: '10px' } }, field('Export automatically', mode), field('Untranslated strings use', fallback)),
       h('div', { class: 'row', style: { marginTop: '8px' } }, field('At most every (minutes, after batches)', gap), field('Every (minutes, timed)', interval)),
       h('div', { class: 'row', style: { marginTop: '10px' } },
         h('button', {
