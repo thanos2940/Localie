@@ -15,16 +15,20 @@ def call(method: str, path: str, headers: dict | None = None, body: bytes = b"")
              "http_version": "1.1", "asgi": {"version": "3.0"}, "root_path": ""}
     sent: list[dict] = []
     done = False
+    disconnected = asyncio.Event()
 
     async def receive():
         nonlocal done
         if done:
+            await disconnected.wait()
             return {"type": "http.disconnect"}
         done = True
         return {"type": "http.request", "body": body, "more_body": False}
 
     async def send(message):
         sent.append(message)
+        if message["type"] == "http.response.body" and not message.get("more_body", False):
+            disconnected.set()
 
     asyncio.run(server.app(scope, receive, send))
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
