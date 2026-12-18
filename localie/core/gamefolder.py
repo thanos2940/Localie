@@ -312,20 +312,6 @@ def _write_resource(p: Project, r: dict, base: Path, texts: dict[str, str]) -> t
     return p.adapter.write_resource(r, base, texts)
 
 
-def _verify_unity_fonts(check, fpatches: list[dict]) -> None:
-    if not fpatches:
-        return
-    if hasattr(check, "verify_font_patches"):
-        errors = check.verify_font_patches(fpatches)
-        if errors:
-            raise RuntimeError("; ".join(errors))
-    elif hasattr(check, "font_inventory"):
-        from ..archives import unity
-        errors = unity.verify_font_inventory(check.font_inventory(), fpatches)
-        if errors:
-            raise RuntimeError("; ".join(errors))
-
-
 def _flag_not_stored(p: Project, not_stored: dict[str, str | None]) -> None:
     """Record a ``format`` QA issue on every unit whose translation could not be stored on export."""
     if not not_stored:

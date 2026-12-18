@@ -482,6 +482,10 @@ def test_unreal_multipak_export_merges_containers_and_fonts(projects):
 
         gamefolder.restore(p)
         assert not patch.is_file()
+    finally:
+        p.close()
+
+
 def test_font_only_unity_export_verification_and_stale_backup(projects, monkeypatch):
     from localie.core import fontfix, gamefolder
 
