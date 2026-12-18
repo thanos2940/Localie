@@ -581,6 +581,7 @@ class Runner:
         self.slug = self.folder.name
         self.exe_override = exe_override or {}
         self.lock = threading.RLock()
+        self.claim_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.draining = threading.Event()   # graceful stop: finish running batches, take no new ones
         self.ready = threading.Event()      # the project's guides are in place: lanes may take batches
@@ -687,10 +688,20 @@ class Runner:
     def start(self, config: dict | None = None, resumed: bool = False) -> dict:
         with self.lock:
             if self.running():
+                updated = False
                 if config:
                     self.config.update({k: v for k, v in config.items() if k in DEFAULT_CONFIG})
                     self._model_warnings.clear()
-                    self._save()
+                    updated = True
+                if not updated:
+                    return self.info()
+            else:
+                updated = None
+        if updated:
+            self._save()
+            return self.info()
+        with self.lock:
+            if self.running():
                 return self.info()
             if config:
                 self.config = {**DEFAULT_CONFIG, **{k: v for k, v in config.items() if k in DEFAULT_CONFIG}}
@@ -1086,55 +1097,92 @@ class Runner:
         s = self._settings() if settings is None else settings
         share = int(s.get("review_share", 20) or 0)
         floor = risk.review_floor(project.conn, share)
-        if floor > 100 and not self.review_done_said:
-            self.review_done_said = True
-            self.log(f"Review: nothing more to do — the riskiest {share}% of the translations have been looked at, "
-                     "or no other translation shows a warning sign. Raise “Share to review” in Settings "
-                     "(100 reviews everything).")
+        if floor > 100:
+            with self.lock:
+                should_log = not self.review_done_said
+                self.review_done_said = True
+            if should_log:
+                self.log(f"Review: nothing more to do — the riskiest {share}% of the translations have been looked at, "
+                         "or no other translation shows a warning sign. Raise “Share to review” in Settings "
+                         "(100 reviews everything).")
         return floor
 
     # ---- work selection ---------------------------------------------------------------------------
     def _next(self, project: Project, lane: int, settings: dict | None = None) -> tuple:
-        """(task_row, phase, wait) — unfinished batches of this runner first, then new work by phase.
+        """(task_row, phase, wait, model) — unfinished batches of this runner first, then new work by phase.
         ``wait`` > 0 means there may be work but its models are paused."""
         wait = 0.0
-        if self._no_new_work():
-            return None, None, 0.0, None
+        with self.lock:
+            if self._no_new_work():
+                return None, None, 0.0, None
         s = self._settings() if settings is None else settings
-        for t in tasks.open_runner_tasks(project):
-            with self.lock:
-                if t["id"] in self.held:
-                    continue
-            model, w = self._pick(t["kind"], lane, settings=s)
-            if model is None:
-                wait = max(wait, w)
-                continue
-            with self.lock:
-                if t["id"] in self.held or self._no_new_work():
-                    self._release_probe(model, lane)
-                    continue
-                self.held.add(t["id"])
-                self.started += 1
-            return t, t["kind"], 0.0, model
-        for phase in self.config["phases"]:
-            model, w = self._pick(phase, lane, settings=s)
-            if model is None:
-                wait = max(wait, w)
-                continue
-            size = self._batch_size(model, settings=s) if phase == "translate" else (int(self.config.get("batch_units") or 0) or None)
+        pending_workspace: tuple[str, str, list, set[str], str | None] | None = None
+        with self.claim_lock:
             with self.lock:
                 if self._no_new_work():
-                    self._release_probe(model, lane)
                     return None, None, 0.0, None
-                info = tasks.claim(project, kind=phase, unit_kind=(self.config.get("unit_kind") or None) if phase == "translate" else None,
-                                   agent=f"runner:{self.config['engine']}/{model or 'default'}", max_units=size, commands=False,
-                                   max_attempts=MAX_ATTEMPTS, min_risk=self._review_floor(project, settings=s) if phase == "review" else 0)
-                if info:
-                    self.held.add(info["id"])
+            for t in tasks.open_runner_tasks(project):
+                with self.lock:
+                    if t["id"] in self.held:
+                        continue
+                model, w = self._pick(t["kind"], lane, settings=s)
+                if model is None:
+                    wait = max(wait, w)
+                    continue
+                with self.lock:
+                    if t["id"] in self.held or self._no_new_work():
+                        self._release_probe(model, lane)
+                        continue
+                    self.held.add(t["id"])
                     self.started += 1
-            if info:
-                return project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone(), phase, 0.0, model
-            self._release_probe(model, lane)
+                return t, t["kind"], 0.0, model
+            for phase in self.config["phases"]:
+                model, w = self._pick(phase, lane, settings=s)
+                if model is None:
+                    wait = max(wait, w)
+                    continue
+                size = self._batch_size(model, settings=s) if phase == "translate" else (int(self.config.get("batch_units") or 0) or None)
+                with self.lock:
+                    if self._no_new_work():
+                        self._release_probe(model, lane)
+                        return None, None, 0.0, None
+                agent_name = f"runner:{self.config['engine']}/{model or 'default'}"
+                if phase == "glossary":
+                    info = tasks.claim_glossary(project, agent=agent_name, max_units=size, commands=False)
+                    if info:
+                        with self.lock:
+                            self.held.add(info["id"])
+                            self.started += 1
+                        return project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone(), phase, 0.0, model
+                else:
+                    min_risk = self._review_floor(project, settings=s) if phase == "review" else 0
+                    claimed = tasks._claim_db(
+                        project,
+                        kind=phase,
+                        unit_kind=(self.config.get("unit_kind") or None) if phase == "translate" else None,
+                        agent=agent_name,
+                        max_units=size,
+                        max_attempts=MAX_ATTEMPTS,
+                        min_risk=min_risk,
+                    )
+                    if claimed:
+                        task_id, picked, hashes = claimed
+                        with self.lock:
+                            self.held.add(task_id)
+                            self.started += 1
+                        pending_workspace = (task_id, phase, picked, hashes, model)
+                        break
+                self._release_probe(model, lane)
+        if pending_workspace is not None:
+            task_id, phase, picked, hashes, model = pending_workspace
+            try:
+                tasks._finalize_claim(project, task_id, phase, picked, hashes, commands=False)
+            except Exception:
+                with self.lock:
+                    self.held.discard(task_id)
+                self._release_probe(model, lane)
+                raise
+            return project.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone(), phase, 0.0, model
         return None, None, wait, None
 
     def _release_probe(self, model: str | None, lane: int) -> None:

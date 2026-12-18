@@ -532,14 +532,20 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
                 pass
         return json.dumps(payload, ensure_ascii=False, default=str)
 
+    first_data: str | None = await asyncio.to_thread(_snapshot)
+
     async def stream():
+        nonlocal first_data
         last_sent = ""
         sent_count = 0
         last_keepalive = time.monotonic()
         while True:
             if await request.is_disconnected():
                 break
-            data = _snapshot()
+            if first_data is not None:
+                data, first_data = first_data, None
+            else:
+                data = await asyncio.to_thread(_snapshot)
             if data != last_sent:
                 last_sent = data
                 sent_count += 1

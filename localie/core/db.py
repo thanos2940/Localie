@@ -169,6 +169,11 @@ def _add_column(conn: sqlite3.Connection, table: str, column: str, definition: s
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+RISK_BAND_EXPR = (
+    "CASE WHEN risk >= 70 THEN 0 WHEN risk >= 40 THEN 1 WHEN risk >= 1 THEN 2 ELSE 3 END"
+)
+
+
 def _risk(conn: sqlite3.Connection) -> None:
     _add_column(conn, "units", "risk", "INTEGER NOT NULL DEFAULT 0")   # 0-100: how likely the translation is wrong
     conn.execute("CREATE INDEX IF NOT EXISTS ix_units_risk ON units(status, risk)")
@@ -242,6 +247,42 @@ def _indexes_and_fts_guard(conn: sqlite3.Connection) -> None:
     )
 
 
+def _claim_indexes(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_claimed_hash "
+        "ON units(source_hash) WHERE task_id IS NOT NULL"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_attempts_hash "
+        "ON units(attempts, source_hash) WHERE attempts > 0"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_new_nogrp "
+        "ON units(kind, ord, id) "
+        "WHERE status = 'new' AND task_id IS NULL AND grp IS NULL"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_new_grp "
+        "ON units(status, grp, ord, id) "
+        "WHERE status = 'new' AND task_id IS NULL AND grp IS NOT NULL"
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS ix_units_review_nogrp "
+        f"ON units(({RISK_BAND_EXPR}), kind, ord, id) "
+        f"WHERE status = 'translated' AND task_id IS NULL AND coalesce(origin, '') != 'human' AND grp IS NULL"
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS ix_units_review_grp "
+        f"ON units(({RISK_BAND_EXPR}), grp, ord, id) "
+        f"WHERE status = 'translated' AND task_id IS NULL AND coalesce(origin, '') != 'human' AND grp IS NOT NULL"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_review_risk "
+        "ON units(status, risk, origin) "
+        "WHERE status = 'translated' AND coalesce(origin, '') != 'human'"
+    )
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -253,6 +294,7 @@ MIGRATIONS = [
     _unit_flags,
     lambda conn: _add_column(conn, "usage", "cached_in", "INTEGER NOT NULL DEFAULT 0"),
     _indexes_and_fts_guard,
+    _claim_indexes,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

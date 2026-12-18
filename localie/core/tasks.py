@@ -344,6 +344,300 @@ def _context_notes(project: Project, u, twins: int) -> list[str]:
     return notes
 
 
+_REVIEW_BANDS = ((0, 70, 100), (1, 40, 69), (2, 1, 39), (3, 0, 0))
+_KNOWN_KINDS_SQL = ",".join(f"'{k}'" for k in KIND_ORDER)
+
+
+def _iter_nogrp_rows(conn, base_where: str, base_params: tuple, unit_kind: str, page_size: int):
+    """Yield rows for a standalone (grp IS NULL) kind in exact (ord, id) order using partial indexes."""
+    # Phase 1: ord IS NULL (sorts before all non-NULL ord values in SQLite)
+    last_id: int | None = None
+    while True:
+        if last_id is None:
+            sql = f"SELECT * FROM units WHERE {base_where} AND grp IS NULL AND kind = ? AND ord IS NULL ORDER BY id LIMIT ?"
+            params = (*base_params, unit_kind, page_size)
+        else:
+            sql = f"SELECT * FROM units WHERE {base_where} AND grp IS NULL AND kind = ? AND ord IS NULL AND id > ? ORDER BY id LIMIT ?"
+            params = (*base_params, unit_kind, last_id, page_size)
+        rows = conn.execute(sql, params).fetchall()
+        if not rows:
+            break
+        yield from rows
+        if len(rows) < page_size:
+            break
+        last_id = rows[-1]["id"]
+
+    # Phase 2: ord IS NOT NULL
+    last_ord: int | None = None
+    last_id = None
+    while True:
+        if last_ord is None:
+            sql = f"SELECT * FROM units WHERE {base_where} AND grp IS NULL AND kind = ? AND ord IS NOT NULL ORDER BY ord, id LIMIT ?"
+            params = (*base_params, unit_kind, page_size)
+        else:
+            sql = (f"SELECT * FROM units WHERE {base_where} AND grp IS NULL AND kind = ? AND ord IS NOT NULL "
+                   f"AND (ord, id) > (?, ?) ORDER BY ord, id LIMIT ?")
+            params = (*base_params, unit_kind, last_ord, last_id, page_size)
+        rows = conn.execute(sql, params).fetchall()
+        if not rows:
+            break
+        yield from rows
+        if len(rows) < page_size:
+            break
+        last_ord, last_id = rows[-1]["ord"], rows[-1]["id"]
+
+
+def _iter_grp_rows(conn, base_where: str, base_params: tuple, unit_kind: str | None, page_size: int):
+    """Yield grouped (grp IS NOT NULL) rows in (grp, ord, id) order using partial indexes."""
+    kind_sql = " AND kind = ?" if unit_kind else ""
+    kind_params = (unit_kind,) if unit_kind else ()
+    cursor_mode = "start"  # start | null_ord | nonnull_ord | after_grp
+    last_grp: str | None = None
+    last_ord: int | None = None
+    last_id: int | None = None
+    while True:
+        if cursor_mode == "start":
+            sql = f"SELECT * FROM units WHERE {base_where} AND grp IS NOT NULL{kind_sql} ORDER BY grp, ord, id LIMIT ?"
+            params = (*base_params, *kind_params, page_size)
+        elif cursor_mode == "null_ord":
+            sql = (f"SELECT * FROM units WHERE {base_where} AND grp IS NOT NULL{kind_sql} "
+                   f"AND grp = ? AND ord IS NULL AND id > ? ORDER BY id LIMIT ?")
+            params = (*base_params, *kind_params, last_grp, last_id, page_size)
+        elif cursor_mode == "nonnull_ord":
+            sql = (f"SELECT * FROM units WHERE {base_where} AND grp IS NOT NULL{kind_sql} "
+                   f"AND grp = ? AND ord IS NOT NULL ORDER BY ord, id LIMIT ?")
+            params = (*base_params, *kind_params, last_grp, page_size)
+        elif cursor_mode == "after_grp":
+            sql = (f"SELECT * FROM units WHERE {base_where} AND grp IS NOT NULL{kind_sql} "
+                   f"AND grp > ? ORDER BY grp, ord, id LIMIT ?")
+            params = (*base_params, *kind_params, last_grp, page_size)
+        else:  # rowval: (grp, ord, id) > (?, ?, ?)
+            sql = (f"SELECT * FROM units WHERE {base_where} AND grp IS NOT NULL{kind_sql} "
+                   f"AND (grp, ord, id) > (?, ?, ?) ORDER BY grp, ord, id LIMIT ?")
+            params = (*base_params, *kind_params, last_grp, last_ord, last_id, page_size)
+
+        rows = conn.execute(sql, params).fetchall()
+        if not rows:
+            if cursor_mode == "null_ord":
+                cursor_mode = "nonnull_ord"
+                continue
+            if cursor_mode == "nonnull_ord":
+                cursor_mode = "after_grp"
+                continue
+            break
+        yield from rows
+        last = rows[-1]
+        last_grp, last_ord, last_id = last["grp"], last["ord"], last["id"]
+        if len(rows) < page_size:
+            if cursor_mode == "null_ord":
+                cursor_mode = "nonnull_ord"
+                continue
+            if cursor_mode == "nonnull_ord":
+                cursor_mode = "after_grp"
+                continue
+            break
+        cursor_mode = "null_ord" if last_ord is None else "rowval"
+
+
+def _iter_other_nogrp_rows(conn, base_where: str, base_params: tuple, page_size: int):
+    """Fallback for any custom unit kind not in KIND_ORDER."""
+    exists = conn.execute(
+        f"SELECT 1 FROM units WHERE {base_where} AND grp IS NULL AND kind NOT IN ({_KNOWN_KINDS_SQL}) LIMIT 1",
+        base_params,
+    ).fetchone()
+    if not exists:
+        return
+    offset = 0
+    while True:
+        rows = conn.execute(
+            f"SELECT * FROM units WHERE {base_where} AND grp IS NULL AND kind NOT IN ({_KNOWN_KINDS_SQL}) "
+            f"ORDER BY ord, id LIMIT ? OFFSET ?",
+            (*base_params, page_size, offset),
+        ).fetchall()
+        if not rows:
+            break
+        yield from rows
+        if len(rows) < page_size:
+            break
+        offset += len(rows)
+
+
+def _select_candidates(
+    conn,
+    kind: str,
+    unit_kind: str | None,
+    max_units: int,
+    max_chars: int,
+    busy: set[str],
+    min_risk: int = 0,
+) -> tuple[list, set[str], str | None]:
+    """Select the next batch using indexed tier queries in exact priority order."""
+    if kind == "review":
+        bands = [(b, lo, hi) for b, lo, hi in _REVIEW_BANDS if min_risk <= hi]
+    else:
+        bands = [(None, 0, 100)]
+
+    tiers: list[tuple[str, str | None]] = []
+    if unit_kind in (None, "name"):
+        tiers.append(("nogrp", "name"))
+    tiers.append(("grp", unit_kind))
+    if unit_kind is None:
+        tiers.extend(("nogrp", k) for k in KIND_ORDER[1:])
+        tiers.append(("nogrp_other", None))
+    elif unit_kind != "name":
+        tiers.append(("nogrp", unit_kind))
+
+    active_page = max(64, min(max_units * 4, 1500))
+    probe_page = 32
+    picked: list = []
+    hashes: set[str] = set()
+    chars = 0
+    lane_rows: list = []
+    seen_hashes: set[str] = set()
+    first_kind: str | None = None
+    lookahead = int(max_units * 1.5) + 2
+    done = False
+
+    for band_idx, band_lo, _band_hi in bands:
+        if kind == "review":
+            base_where = (
+                f"status = 'translated' AND task_id IS NULL AND coalesce(origin, '') != 'human' "
+                f"AND ({db.RISK_BAND_EXPR}) = ?"
+            )
+            base_params: tuple = (band_idx,)
+            if min_risk > band_lo:
+                base_where += " AND risk >= ?"
+                base_params += (min_risk,)
+        else:
+            base_where = "status = 'new' AND task_id IS NULL"
+            base_params = ()
+
+        for tier_type, tier_kind in tiers:
+            expected_lane = "dialog" if tier_type == "grp" else tier_kind
+            page_size = probe_page if (first_kind is not None and expected_lane != first_kind) else active_page
+            if tier_type == "nogrp":
+                row_iter = _iter_nogrp_rows(conn, base_where, base_params, tier_kind, page_size)
+            elif tier_type == "grp":
+                row_iter = _iter_grp_rows(conn, base_where, base_params, tier_kind, page_size)
+            else:
+                row_iter = _iter_other_nogrp_rows(conn, base_where, base_params, page_size)
+
+            for r in row_iter:
+                if r["source_hash"] in busy or r["source_hash"] in seen_hashes:
+                    continue
+                lane = "dialog" if r["grp"] else r["kind"]
+                if first_kind is None:
+                    first_kind = lane
+                if lane != first_kind:
+                    done = True
+                    break
+                lane_rows.append(r)
+                seen_hashes.add(r["source_hash"])
+                if len(lane_rows) >= lookahead:
+                    done = True
+                    break
+            if done:
+                break
+        if done:
+            break
+
+    total = len(lane_rows)
+    limit = (total + 1) // 2 if max_units < total < max_units * 1.2 else max_units
+    picked, hashes, chars = [], set(), 0
+    for idx, r in enumerate(lane_rows):
+        size = len(r["source"]) + (len(r["target"] or "") if kind == "review" else 0)
+        if picked and (len(picked) >= limit or chars + size > max_chars):
+            same_grp = bool(r["grp"] and r["grp"] == picked[-1]["grp"])
+            over_review_chars = kind == "review" and chars + size > max_chars
+            if over_review_chars or not same_grp or len(picked) >= max_units * 1.5:
+                rem = total - idx
+                if (not over_review_chars and not same_grp and total <= max_units * 1.1
+                        and rem < max_units * 0.2
+                        and chars + sum(len(x["source"]) + (len(x["target"] or "") if kind == "review" else 0)
+                                        for x in lane_rows[idx:]) <= max_chars):
+                    pass
+                else:
+                    break
+        picked.append(r)
+        hashes.add(r["source_hash"])
+        chars += size
+
+    return picked, hashes, first_kind
+
+
+def _claim_db(
+    project: Project,
+    kind: str = "translate",
+    unit_kind: str | None = None,
+    agent: str = "manual",
+    max_units: int | None = None,
+    max_chars: int | None = None,
+    max_attempts: int | None = None,
+    min_risk: int = 0,
+) -> tuple[str, list, set[str]] | None:
+    """Atomically claim the next translate/review batch in SQLite without writing workspace files."""
+    if max_attempts is not None and kind == "translate" and max_attempts <= 0:
+        return None
+    if kind == "review" and min_risk > 100:
+        return None
+    conn = project.conn
+    s = project.settings
+    max_units = max_units or (s["review_units"] if kind == "review" else s["batch_units"])
+    max_chars = max_chars or (s["review_chars"] if kind == "review" else s["batch_chars"])
+    with db.Tx(conn):
+        busy = {r[0] for r in conn.execute("SELECT source_hash FROM units WHERE task_id IS NOT NULL")}
+        if max_attempts is not None and kind == "translate":
+            busy |= {
+                r[0]
+                for r in conn.execute(
+                    "SELECT source_hash FROM units WHERE attempts > 0 AND attempts >= ?",
+                    (max_attempts,),
+                )
+            }
+        picked, hashes, first_kind = _select_candidates(
+            conn, kind, unit_kind, max_units, max_chars, busy, min_risk=min_risk
+        )
+        if not picked:
+            return None
+        label = f"{'review-' if kind == 'review' else ''}{first_kind}"
+        task_id = _new_task_id(conn, kind, label)
+        folder = project.path("work", task_id)
+        conn.executemany(
+            "UPDATE units SET task_id=?, status=? WHERE id=?",
+            [(task_id, "claimed" if kind == "translate" else r["status"], r["id"]) for r in picked],
+        )
+        conn.executemany(
+            "INSERT INTO task_items(task_id, n, ref_id) VALUES (?,?,?)",
+            [(task_id, i, r["id"]) for i, r in enumerate(picked, 1)],
+        )
+        conn.execute(
+            "INSERT INTO tasks(id, kind, status, agent, filter, unit_count, path, created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (task_id, kind, "open", agent, unit_kind or "", len(picked), str(folder), db.now()),
+        )
+    return task_id, picked, hashes
+
+
+def _finalize_claim(
+    project: Project,
+    task_id: str,
+    kind: str,
+    picked: list,
+    hashes: set[str],
+    commands: bool = True,
+) -> dict:
+    """Build workspace files and similar-example lookups outside the DB write transaction."""
+    conn = project.conn
+    twins = {
+        r[0]: r[1]
+        for r in conn.execute(
+            f"SELECT source_hash, count(*) FROM units WHERE source_hash IN ({','.join('?' * len(hashes))}) GROUP BY source_hash",
+            list(hashes),
+        )
+    }
+    _write_workspace(project, task_id, kind, picked, twins, commands)
+    return task_info(project, task_id)
+
+
 # ---- claim ----------------------------------------------------------------------------
 def claim(project: Project, kind: str = "translate", unit_kind: str | None = None, agent: str = "manual",
           max_units: int | None = None, max_chars: int | None = None, commands: bool = True,
@@ -353,92 +647,20 @@ def claim(project: Project, kind: str = "translate", unit_kind: str | None = Non
     riskiest translations first, and with ``min_risk`` none below that score."""
     if kind == "glossary":
         return claim_glossary(project, agent=agent, max_units=max_units, commands=commands)
-    conn = project.conn
-    s = project.settings
-    max_units = max_units or (s["review_units"] if kind == "review" else s["batch_units"])
-    max_chars = max_chars or (s["review_chars"] if kind == "review" else s["batch_chars"])
-    want_status = "translated" if kind == "review" else "new"
-    kind_rank = "CASE kind " + " ".join(f"WHEN '{k}' THEN {i}" for i, k in enumerate(KIND_ORDER)) + " ELSE 99 END"
-    # standalone names first (they feed the glossary), then whole conversations in story order,
-    # then everything else one kind of text at a time
-    order = (f"CASE WHEN grp IS NULL AND kind='name' THEN 0 WHEN grp IS NOT NULL THEN 1 ELSE 2 END, "
-             f"grp, ord, {kind_rank}, id")
-    if kind == "review":
-        # high, medium, then the rest; inside a band conversations stay together and in story order
-        order = "CASE WHEN risk >= 70 THEN 0 WHEN risk >= 40 THEN 1 WHEN risk >= 1 THEN 2 ELSE 3 END, " + order
-    with db.Tx(conn):
-        busy = {r[0] for r in conn.execute("SELECT DISTINCT source_hash FROM units WHERE task_id IS NOT NULL")}
-        params: list = [want_status]
-        where = "status=? AND task_id IS NULL"
-        if kind == "review":  # your own edits are never re-reviewed by an agent, approved or not
-            where += " AND coalesce(origin, '') != 'human'"
-            if min_risk > 0:
-                where += " AND risk >= ?"
-                params.append(min_risk)
-        if max_attempts is not None and kind == "translate":
-            where += " AND source_hash NOT IN (SELECT source_hash FROM units WHERE attempts >= ?)"
-            params.append(max_attempts)
-        if unit_kind:
-            where += " AND kind=?"
-            params.append(unit_kind)
-        rows = conn.execute(f"SELECT * FROM units WHERE {where} ORDER BY {order} LIMIT ?",
-                            (*params, max_units * 25)).fetchall()
-        lane_rows, seen_hashes = [], set()
-        first_kind = None
-        lookahead = int(max_units * 1.5) + 2
-        for r in rows:
-            if r["source_hash"] in busy or r["source_hash"] in seen_hashes:
-                continue
-            lane = "dialog" if r["grp"] else r["kind"]
-            if first_kind is None:
-                first_kind = lane
-            if lane != first_kind:
-                break  # conversations together; other text one kind at a time
-            lane_rows.append(r)
-            seen_hashes.add(r["source_hash"])
-            if len(lane_rows) >= lookahead:
-                break
-        total = len(lane_rows)
-        # If remaining eligible lines in this lane would leave a tail smaller than 20% of
-        # max_units, split them evenly across the final two batches.
-        limit = (total + 1) // 2 if max_units < total < max_units * 1.2 else max_units
-        picked, hashes, chars = [], set(), 0
-        for idx, r in enumerate(lane_rows):
-            size = len(r["source"]) + (len(r["target"] or "") if kind == "review" else 0)
-            if picked and (len(picked) >= limit or chars + size > max_chars):
-                same_grp = bool(r["grp"] and r["grp"] == picked[-1]["grp"])
-                over_review_chars = kind == "review" and chars + size > max_chars
-                if over_review_chars or not same_grp or len(picked) >= max_units * 1.5:
-                    # If finishing a conversation group pushed us past limit and only a tiny tail
-                    # (<= 10% over max_units, < 20% of max_units remaining) is left, absorb it if
-                    # it stays within max_chars.
-                    rem = total - idx
-                    if (not over_review_chars and not same_grp and total <= max_units * 1.1
-                            and rem < max_units * 0.2
-                            and chars + sum(len(x["source"]) + (len(x["target"] or "") if kind == "review" else 0)
-                                            for x in lane_rows[idx:]) <= max_chars):
-                        pass
-                    else:
-                        break
-            picked.append(r)
-            hashes.add(r["source_hash"])
-            chars += size
-        if not picked:
-            return None
-        label = f"{'review-' if kind == 'review' else ''}{first_kind}"
-        task_id = _new_task_id(conn, kind, label)
-        folder = project.path("work", task_id)
-        conn.executemany("UPDATE units SET task_id=?, status=? WHERE id=?",
-                         [(task_id, "claimed" if kind == "translate" else r["status"], r["id"]) for r in picked])
-        conn.executemany("INSERT INTO task_items(task_id, n, ref_id) VALUES (?,?,?)",
-                         [(task_id, i, r["id"]) for i, r in enumerate(picked, 1)])
-        conn.execute("INSERT INTO tasks(id, kind, status, agent, filter, unit_count, path, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                     (task_id, kind, "open", agent, unit_kind or "", len(picked), str(folder), db.now()))
-    twins = {r[0]: r[1] for r in conn.execute(
-        f"SELECT source_hash, count(*) FROM units WHERE source_hash IN ({','.join('?' * len(hashes))}) GROUP BY source_hash",
-        list(hashes))}
-    _write_workspace(project, task_id, kind, picked, twins, commands)
-    return task_info(project, task_id)
+    claimed = _claim_db(
+        project,
+        kind=kind,
+        unit_kind=unit_kind,
+        agent=agent,
+        max_units=max_units,
+        max_chars=max_chars,
+        max_attempts=max_attempts,
+        min_risk=min_risk,
+    )
+    if claimed is None:
+        return None
+    task_id, picked, hashes = claimed
+    return _finalize_claim(project, task_id, kind, picked, hashes, commands=commands)
 
 
 def _write_workspace(project: Project, task_id: str, kind: str, units: list, twins: dict, commands: bool) -> None:
