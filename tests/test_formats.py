@@ -451,3 +451,149 @@ def test_language_names():
     assert language.from_path("data/item_id.csv") is None
     assert language.tag("Localization/German_xml.pak") == language.tag("Localization/English_xml.pak")
     assert language.detect(["Where were you last night? I was at the station with the others."]) == "en"
+
+
+# ---- Hardening regressions -----------------------------------------------------------------------
+def test_properties_non_bmp_surrogate_pairs_and_bare_cr():
+    src = b"greeting=Hello \\u00e9l\\u00e8ve\nneighbor=Untouched value\n"
+    fmt = formats.get("ini")
+    opts = fmt.detect(src, "messages.properties")
+    assert opts["ascii"] is True
+    out = fmt.write(src, {"greeting": "Hi 😀!\rLine 2"}, opts)
+    text = out.decode("ascii")
+    assert r"\ud83d\ude00" in text
+    assert r"\u1f600" not in text
+    assert "neighbor=Untouched value\n" in text
+    back = {e.key: e.text for e in fmt.read(out, opts)}
+    assert back["greeting"] == "Hi 😀!\nLine 2"
+    assert back["neighbor"] == "Untouched value"
+
+
+def test_ini_ue3_struct_and_quoted_escapes_and_bare_cr():
+    src = (
+        '[Menu]\r\n'
+        'Title="Main Menu"\r\n'
+        'Tips=(Text="Say \\"hi\\" and \\\\ path",Icon=3)\r\n'
+        'Neighbor=Keep me untouched\r\n'
+    )
+    data = codecs.BOM_UTF16_LE + src.encode("utf-16-le")
+    fmt = formats.get("ini")
+    opts = fmt.detect(data, "Core.int")
+    entries = {e.key: e.text for e in fmt.read(data, opts)}
+    assert entries["Menu/Tips.Text"] == 'Say "hi" and \\ path'
+
+    out = fmt.write(data, {
+        "Menu/Title": "Main\rNext",
+        "Menu/Tips.Text": 'Press "X" \\ Go\rNow',
+    }, opts)
+    decoded = out[2:].decode("utf-16-le")
+    assert 'Title="Main\\nNext"' in decoded
+    assert 'Tips=(Text="Press \\"X\\" \\ Go\\nNow",Icon=3)' in decoded
+    assert "Neighbor=Keep me untouched\r\n" in decoded
+    back = {e.key: e.text for e in fmt.read(out, opts)}
+    assert back["Menu/Title"] == "Main\\nNext"
+    assert back["Menu/Tips.Text"] == 'Press "X" \\ Go\\nNow'
+    assert back["Menu/Neighbor"] == "Keep me untouched"
+
+
+def test_paradox_quoted_comments_and_bare_cr():
+    src = (
+        "\ufeffl_english:\n"
+        ' KEY_A:0 "Hello world" # comment with "quotes" inside\n'
+        ' KEY_B:0 "He said "no"" # trailing "note"\n'
+        ' NEIGHBOR:0 "Untouched"\n'
+    ).encode("utf-8")
+    fmt = formats.get("paradox_yml")
+    entries = {e.key: e.text for e in fmt.read(src)}
+    assert entries["KEY_A"] == "Hello world"
+    assert entries["KEY_B"] == 'He said "no"'
+    assert entries["NEIGHBOR"] == "Untouched"
+
+    out = fmt.write(src, {"KEY_A": "Line 1\rLine 2"})
+    decoded = out.decode("utf-8-sig")
+    assert ' KEY_A:0 "Line 1\\nLine 2" # comment with "quotes" inside\n' in decoded
+    assert ' KEY_B:0 "He said "no"" # trailing "note"\n' in decoded
+    assert ' NEIGHBOR:0 "Untouched"\n' in decoded
+    back = {e.key: e.text for e in fmt.read(out)}
+    assert back["KEY_A"] == "Line 1\\nLine 2"
+    assert back["KEY_B"] == 'He said "no"'
+    assert back["NEIGHBOR"] == "Untouched"
+
+
+def test_renpy_bare_cr_escaped():
+    src = 'label start:\n    e "Hello."\n    e "Untouched neighbor."\n'.encode("utf-8")
+    fmt = formats.get("renpy")
+    entries = fmt.read(src)
+    assert [e.key for e in entries] == ["start:1", "start:2"]
+    out = fmt.write(src, {"start:1": "Line 1\rLine 2"})
+    assert b"\r" not in out
+    back = {e.key: e.text for e in fmt.read(out)}
+    assert back["start:1"] == "Line 1\nLine 2"
+    assert back["start:2"] == "Untouched neighbor."
+
+
+def test_mo_plural_only_and_empty_msgstr_updates():
+    mo = _mo([
+        ("", "Content-Type: text/plain; charset=UTF-8\n"),
+        ("%d apple\x00%d apples", ""),
+        ("%d sword\x00%d swords", "%d Schwert\x00%d Schwerter"),
+        ("Untouched", "Untouched"),
+    ])
+    fmt = formats.get("mo")
+
+    # Plural-only update on an already-translated entry keeps its singular form
+    out1 = fmt.write(mo, {"%d sword#plural": "%d σπαθιά"})
+    assert out1 != mo
+    back1 = {e.key: e.text for e in fmt.read(out1, {"view": "written"})}
+    assert back1["%d sword"] == "%d Schwert"
+    assert back1["%d sword#plural"] == "%d σπαθιά"
+    assert back1["Untouched"] == "Untouched"
+
+    # Untranslated empty-msgstr entry keeps both singular and plural translations
+    out2 = fmt.write(mo, {"%d apple": "%d μήλο", "%d apple#plural": "%d μήλα"})
+    back2 = {e.key: e.text for e in fmt.read(out2, {"view": "written"})}
+    assert back2["%d apple"] == "%d μήλο"
+    assert back2["%d apple#plural"] == "%d μήλα"
+    assert back2["Untouched"] == "Untouched"
+
+    # Plural-only update on an untranslated empty-msgstr entry stores the plural
+    out3 = fmt.write(mo, {"%d apple#plural": "%d μήλα"})
+    back3 = {e.key: e.text for e in fmt.read(out3, {"view": "written"})}
+    assert back3["%d apple"] == "%d apple"
+    assert back3["%d apple#plural"] == "%d μήλα"
+    assert back3["Untouched"] == "Untouched"
+
+
+def test_base_decode_strict_and_utf16_detection():
+    from localie.formats.base import FormatError, decode, with_newlines
+
+    # Strict mode raises FormatError on invalid/truncated BOM-tagged bytes
+    with pytest.raises(FormatError):
+        decode(codecs.BOM_UTF8 + b"\xff\xfe")
+    with pytest.raises(FormatError):
+        decode(codecs.BOM_UTF16_LE + b"A\x00B")
+    with pytest.raises(FormatError):
+        decode(codecs.BOM_UTF16_LE + b"\x3d\xd8")
+
+    # Lenient mode tolerates truncated prefixes for sniff(head)
+    assert decode(codecs.BOM_UTF16_LE + "Hello".encode("utf-16-le")[:-1], lenient=True).text == "Hell"
+    assert "\ufffd" in decode(codecs.BOM_UTF8 + b"Hi\xe2\x82", lenient=True).text
+    assert formats.get("ini").sniff("Core.int", codecs.BOM_UTF16_LE + "[Menu]\nKey=Val\n".encode("utf-16-le")[:-1]) > 0.5
+    assert formats.get("paradox_yml").sniff("foo_l_english.yml", codecs.BOM_UTF8 + b'l_english:\n A:0 "Hi\xe2\x82') > 0.5
+
+    # BOM-less UTF-16LE and UTF-16BE (ASCII and non-ASCII)
+    for enc in ("utf-16-le", "utf-16-be"):
+        for sample in ("[Menu]\nKey=Value\n", "Key=Γεια σου κόσμε!\n", "Γεια"):
+            doc = decode(sample.encode(enc))
+            assert doc.encoding == enc
+            assert doc.text == sample
+
+    # Short / ASCII-only / cp1252 streams without BOM must not falsely trigger UTF-16
+    assert decode(b"Test").encoding == "utf-8"
+    assert decode(b"Hi").encoding == "utf-8"
+    assert decode("Café".encode("cp1252")).encoding == "cp1252"
+
+    # with_newlines normalizes bare CR
+    assert with_newlines("a\rb\r\nc", "\r\n") == "a\r\nb\r\nc"
+    assert with_newlines("a\rb\r\nc", "\n") == "a\nb\nc"
+

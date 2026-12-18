@@ -16,7 +16,7 @@ from . import language
 from .base import Entry, Format, FormatError, decode, encode, informative_key, splice, unique_keys
 
 _HEADER = re.compile(r"^﻿?\s*(l_[A-Za-z_]+)\s*:\s*(?:#.*)?$", re.M)
-_ENTRY = re.compile(r'^([ \t]*)([^\s#:"][^:\s]*):(\d*)[ \t]*"([^\r\n]*)"[ \t]*(?:#[^\r\n]*)?\r?$', re.M)
+_ENTRY = re.compile(r'^([ \t]*)([^\s#:"][^:\s]*):(\d*)[ \t]*"([^\r\n]*?)"[ \t]*(?:#[^\r\n]*)?\r?$', re.M)
 
 
 class ParadoxFormat(Format):
@@ -39,7 +39,7 @@ class ParadoxFormat(Format):
     def sniff(self, name: str, head: bytes) -> float:
         if not name.lower().endswith((".yml", ".yaml")):
             return 0.0
-        text = decode(head).text
+        text = decode(head, lenient=True).text
         if _HEADER.search(text[:2000]):
             return 0.95
         return 0.0
@@ -74,7 +74,7 @@ class ParadoxFormat(Format):
         edits = []
         for key, (_, m) in zip(keys, items):
             if key in texts:
-                new = texts[key].replace("\r\n", "\n").replace("\n", "\\n")  # one line per entry
+                new = texts[key].replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")  # one line per entry
                 if new != m.group(4):
                     edits.append((m.start(4), m.end(4), new))
         return encode(doc, splice(doc.text, edits))[0]
