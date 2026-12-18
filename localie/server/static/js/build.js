@@ -1,5 +1,5 @@
 import {
-  INSTALL_LABEL, api, apiDownload, apiUpload, fail, field, fill, fmt, h, head, main, mb, modal, pathInput, runJob, select, state, toast,
+  INSTALL_LABEL, api, apiDownload, apiUpload, fail, field, fill, fmt, h, head, langName, main, mb, modal, pathInput, runJob, select, state, toast,
 } from './core.js';
 
 function formatBuildDate(iso) {
@@ -485,7 +485,8 @@ function genericGamePage(g, body) {
         : 'Not exported yet.'),
       h('p', { class: 'small muted' }, 'Each file is written, read back and checked before it replaces the game\'s copy. Set the game to its original language (usually English) to see the translation. If the game is running, the export waits for the next chance.'));
 
-    const fontsCard = h('div', { class: 'card' }, h('h2', {}, 'Fonts & Greek glyph repair'), h('div', { class: 'small muted' }, 'Checking game fonts…'));
+    const targetLabel = state.info?.target_lang || langName(state.info?.target_code) || 'target language';
+    const fontsCard = h('div', { class: 'card' }, h('h2', {}, `Fonts & ${targetLabel} glyph repair`), h('div', { class: 'small muted' }, 'Checking game fonts…'));
     const loadFonts = async () => {
       try {
         const fd = await api(`/p/${slug}/fonts`);
@@ -509,7 +510,7 @@ function genericGamePage(g, body) {
           selects.set(f.key, { sel, f, reason: cur.reason || '' });
           const covPct = Math.round((f.coverage || 0) * 100);
           const badge = isMulti
-            ? h('span', { class: 'pill proposed', title: 'Original font supports Greek; single-page TMP atlas is full' }, 'atlas full')
+            ? h('span', { class: 'pill proposed', title: `Original font supports ${targetLabel}; single-page TMP atlas is full` }, 'atlas full')
             : h('span', { class: `pill ${covPct < 50 ? 'error' : 'proposed'}` }, `${covPct}% ${fd.script}`);
           return h('tr', {},
             h('td', {},
