@@ -3,59 +3,15 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass, field
 from functools import lru_cache
+
+from ..lang import ALIASES, PROFILES as LANGUAGES, RTL_CODES, Language, all_profiles, get, target_languages  # noqa: F401
 
 LATIN_WORD = re.compile(r"\b[A-Za-z][A-Za-z'’]{2,}\b")
 _WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
 _ASCII_WORD = re.compile(r"[A-Za-z']+")
 
-
-@dataclass
-class Language:
-    code: str
-    name: str
-    script: re.Pattern | None          # None = Latin-script target
-    suffixes: tuple[str, ...] = ()
-    punctuation_checks: list[tuple[re.Pattern, str]] = field(default_factory=list)
-    rtl: bool = False
-
-
-RTL_CODES = frozenset({"ar", "he", "fa", "ur"})
-
-GREEK_SUFFIXES = tuple(sorted({  # compared with folded words, where the final ς is σ
-    s.replace("ς", "σ") for s in (
-        "ουμε", "ετε", "ουν", "ουσα", "ουσαν", "ησα", "ησε", "ησαν", "ηκε", "ηκαν", "ομαι", "εσαι", "εται",
-        "ομαστε", "οντουσαν", "ονται", "ωντας", "οντας", "μενος", "μενη", "μενο", "μενοι", "μενες", "μενα",
-        "ματος", "ματα", "ματων", "ιου", "ιων", "ιες", "εις", "εως", "ους", "ων", "ος", "ου", "ον", "ες",
-        "ας", "ης", "ις", "υς", "ει", "αν", "ια", "οι", "αι", "η", "ο", "ι", "ε", "α", "σ", "ω", "υ")
-}, key=len, reverse=True))
-
-LANGUAGES: dict[str, Language] = {
-    "el": Language(
-        "el", "Greek", re.compile(r"[Ͱ-Ͽἀ-῿]"), GREEK_SUFFIXES,
-        [
-            (re.compile(r"\?"), "uses the Latin question mark '?'; Greek uses ';'"),
-        ],
-    ),
-    "ru": Language("ru", "Russian", re.compile(r"[Ѐ-ӿ]")),
-    "uk": Language("uk", "Ukrainian", re.compile(r"[Ѐ-ӿ]")),
-    "ja": Language("ja", "Japanese", re.compile(r"[぀-ヿ一-鿿]")),
-    "zh": Language("zh", "Chinese", re.compile(r"[一-鿿]")),
-    "ko": Language("ko", "Korean", re.compile(r"[가-힯]")),
-    "ar": Language("ar", "Arabic", re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]"), rtl=True),
-    "he": Language("he", "Hebrew", re.compile(r"[\u0590-\u05FF]"), rtl=True),
-}
-
-
-def get(code: str, name: str = "") -> Language:
-    low = (code or "").strip().lower()
-    if low in LANGUAGES:
-        return LANGUAGES[low]
-    base = low.replace("_", "-").split("-", 1)[0]
-    if base in LANGUAGES:
-        return LANGUAGES[base]
-    return Language(code, name or code, None, rtl=base in RTL_CODES)
+GREEK_SUFFIXES = get("el").suffixes
 
 
 def fold(text: str) -> str:

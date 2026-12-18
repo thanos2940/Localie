@@ -1,6 +1,216 @@
 import {
-  INSTALL_LABEL, api, fail, field, fill, fmt, h, head, main, mb, pathInput, runJob, select, state, toast,
+  INSTALL_LABEL, api, apiDownload, apiUpload, fail, field, fill, fmt, h, head, main, mb, modal, pathInput, runJob, select, state, toast,
 } from './core.js';
+
+function formatBuildDate(iso) {
+  if (!iso) return '—';
+  const s = iso.replace('T', ' ');
+  const today = new Date().toISOString().slice(0, 10);
+  return s.startsWith(today) ? `Today ${s.slice(11, 16)}` : s.slice(0, 16);
+}
+
+function interchangeCard(slug, getFallback, onApplied) {
+  let activeFmt = 'xliff';
+  const fmtDefs = [['csv', 'CSV'], ['xliff', 'XLIFF 1.2'], ['po', 'PO']];
+  const fmtSeg = h('div', { class: 'format-seg', role: 'group', 'aria-label': 'Interchange format' });
+  const renderSeg = () => {
+    fill(fmtSeg, fmtDefs.map(([id, label]) => h('button', {
+      type: 'button',
+      class: activeFmt === id ? 'active' : '',
+      'aria-pressed': activeFmt === id ? 'true' : 'false',
+      onclick: () => { activeFmt = id; renderSeg(); },
+    }, label)));
+  };
+  renderSeg();
+
+  const scopeSel = select([
+    ['active', 'All active strings'],
+    ['untranslated', 'Untranslated only'],
+    ['translated', 'Translated only'],
+    ['flagged', 'Flagged only'],
+  ], 'active');
+  const conflictSel = select([
+    ['fill_empty', 'Fill empty only'],
+    ['overwrite_unapproved', 'Overwrite unapproved only'],
+    ['overwrite_all', 'Overwrite all'],
+  ], 'overwrite_unapproved');
+
+  const exportBtn = h('button', {
+    type: 'button',
+    onclick: async () => {
+      exportBtn.disabled = true;
+      try {
+        const qs = new URLSearchParams({ format: activeFmt, scope: scopeSel.value });
+        const name = await apiDownload(`/p/${slug}/interchange/export?${qs}`, `${slug}.${activeFmt === 'xliff' ? 'xliff' : activeFmt}`);
+        toast(`Downloaded ${name}.`, 'ok');
+      } catch (e) { fail(e); } finally { exportBtn.disabled = false; }
+    },
+  }, 'Export file');
+
+  const fileInput = h('input', {
+    type: 'file',
+    accept: '.csv,.tsv,.xlf,.xliff,.po,.pot',
+    style: { display: 'none' },
+  });
+
+  function openPreviewModal(file, res) {
+    const stats = h('div', { class: 'preview-stats' },
+      h('span', { class: 'pill' }, `Format: ${(res.format || '').toUpperCase()}`),
+      h('span', { class: 'pill checked' }, `Matched: ${fmt(res.matched)}`),
+      h('span', { class: 'pill approved' }, `Will update: ${fmt(res.updated)}`),
+      h('span', { class: 'pill' }, `Skipped: ${fmt(res.skipped)}`),
+      res.unknown_uids ? h('span', { class: 'pill proposed' }, `Unknown UIDs: ${fmt(res.unknown_uids)}`) : null,
+      res.invalid ? h('span', { class: 'pill error' }, `Validation errors: ${fmt(res.invalid)}`) : null);
+
+    const previewRows = (res.preview || []).map((r) => h('tr', {},
+      h('td', { class: 'small mono' }, r.uid),
+      h('td', { class: 'small' }, h('div', { class: 'cell-text' }, r.source || '—')),
+      h('td', { class: 'small' },
+        r.old_target ? h('div', { class: 'muted cell-text' }, r.old_target) : null,
+        r.new_target ? h('div', { class: 'cell-text' }, r.new_target) : null),
+      h('td', {},
+        h('span', { class: `pill ${r.action === 'update' ? 'approved' : r.action === 'invalid' ? 'error' : r.action === 'unknown' ? 'proposed' : ''}` }, r.action),
+        r.reason ? h('div', { class: 'small muted', style: { marginTop: '2px' } }, r.reason) : null)));
+
+    const table = previewRows.length
+      ? h('table', { class: 'fixed' },
+          h('colgroup', {},
+            h('col', { style: { width: '18%' } }), h('col', { style: { width: '26%' } }),
+            h('col', { style: { width: '34%' } }), h('col', { style: { width: '22%' } })),
+          h('thead', {}, h('tr', {}, h('th', {}, 'UID'), h('th', {}, 'Source'), h('th', {}, 'Translation'), h('th', {}, 'Action'))),
+          h('tbody', {}, previewRows))
+      : h('div', { class: 'empty' }, 'No changes to preview.');
+
+    let close;
+    const applyBtn = h('button', {
+      type: 'button',
+      class: 'primary',
+      disabled: !res.updated,
+      onclick: async () => {
+        applyBtn.disabled = true;
+        try {
+          const fd = new FormData();
+          fd.append('file', file);
+          fd.append('conflict_mode', res.conflict_mode);
+          fd.append('dry_run', 'false');
+          const applied = await apiUpload(`/p/${slug}/interchange/import`, fd);
+          close();
+          toast(`Imported ${fmt(applied.updated)} translation(s) (${fmt(applied.skipped)} skipped).`, 'ok');
+          if (onApplied) await onApplied();
+        } catch (e) {
+          fail(e);
+          applyBtn.disabled = false;
+        }
+      },
+    }, `Apply ${fmt(res.updated)} update${res.updated === 1 ? '' : 's'}`);
+
+    close = modal(`Import preview — ${file.name}`, h('div', { class: 'stack' },
+      stats,
+      res.invalid ? h('div', { class: 'issue warning' }, `${fmt(res.invalid)} row(s) failed placeholder or markup validation and will be skipped.`) : null,
+      h('div', { style: { overflowX: 'auto' } }, table)),
+    [applyBtn]);
+  }
+
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files?.[0];
+    fileInput.value = '';
+    if (!file) return;
+    importBtn.disabled = true;
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('conflict_mode', conflictSel.value);
+      fd.append('dry_run', 'true');
+      const res = await apiUpload(`/p/${slug}/interchange/import`, fd);
+      openPreviewModal(file, res);
+    } catch (e) { fail(e); } finally { importBtn.disabled = false; }
+  });
+
+  const importBtn = h('button', {
+    type: 'button',
+    class: 'primary',
+    onclick: () => fileInput.click(),
+  }, 'Import translations…');
+
+  // Right column: Standalone builds
+  const buildsBody = h('tbody', {}, h('tr', {}, h('td', { colspan: '3', class: 'small muted' }, 'Loading builds…')));
+  const buildStatus = h('span', { class: 'progress-msgs' });
+
+  async function loadBuilds() {
+    try {
+      const list = await api(`/p/${slug}/builds`);
+      if (!list.length) {
+        fill(buildsBody, h('tr', {}, h('td', { colspan: '3', class: 'small muted' }, 'No standalone builds yet.')));
+        return;
+      }
+      fill(buildsBody, list.slice(0, 5).map((b) => h('tr', {},
+        h('td', { class: 'small mono' }, b.file_name || b.name),
+        h('td', { class: 'small muted' }, formatBuildDate(b.at)),
+        h('td', { class: 'num' }, h('button', {
+          type: 'button',
+          class: 'small',
+          onclick: async (e) => {
+            const btn = e.target;
+            btn.disabled = true;
+            try {
+              const name = await apiDownload(`/p/${slug}/builds/${encodeURIComponent(b.name)}/download`, b.file_name || b.name);
+              toast(`Downloaded ${name}.`, 'ok');
+            } catch (err) { fail(err); } finally { btn.disabled = false; }
+          },
+        }, 'Download')))));
+    } catch (e) {
+      fill(buildsBody, h('tr', {}, h('td', { colspan: '3', class: 'small muted' }, `Could not load builds: ${e.message}`)));
+    }
+  }
+  loadBuilds();
+
+  const createBuildBtn = h('button', {
+    type: 'button',
+    onclick: async () => {
+      createBuildBtn.disabled = true;
+      try {
+        const j = await api(`/p/${slug}/build`, { method: 'POST', body: { fallback: getFallback() } });
+        const r = await runJob(j.job, buildStatus);
+        buildStatus.textContent = '';
+        toast(`Standalone build created (${fmt(r.counts?.translated || 0)} translated strings).`, 'ok');
+        await loadBuilds();
+      } catch (e) {
+        fail(e);
+        buildStatus.textContent = '';
+      } finally {
+        createBuildBtn.disabled = false;
+      }
+    },
+  }, 'Create standalone build');
+
+  return h('div', { class: 'card' },
+    h('h2', {}, 'Interchange & offline review'),
+    h('div', { class: 'interchange-grid' },
+      h('div', { class: 'interchange-col' },
+        h('div', {},
+          h('h3', { style: { marginTop: 0 } }, 'String interchange'),
+          h('div', { style: { marginBottom: '12px' } },
+            h('div', { class: 'small muted', style: { marginBottom: '5px' } }, 'Format'),
+            fmtSeg),
+          h('div', { class: 'grid g2', style: { marginBottom: '12px' } },
+            field('Export scope', scopeSel),
+            field('Import conflict rule', conflictSel))),
+        h('div', {},
+          h('div', { class: 'row' }, exportBtn, importBtn, fileInput),
+          h('p', { class: 'small muted', style: { marginTop: '8px', marginBottom: 0 } },
+            'Imports show a dry-run preview before updating translations.'))),
+      h('div', { class: 'interchange-col' },
+        h('div', {},
+          h('h3', { style: { marginTop: 0 } }, 'Standalone builds'),
+          h('div', { class: 'builds-table-wrap' },
+            h('table', {},
+              h('thead', {}, h('tr', {}, h('th', {}, 'Build file'), h('th', {}, 'Date'), h('th', { class: 'num' }, ''))),
+              buildsBody))),
+        h('div', {},
+          h('div', { class: 'row' }, createBuildBtn, buildStatus),
+          h('p', { class: 'small muted', style: { marginTop: '8px', marginBottom: 0 } },
+            'Build a shareable package without modifying your game folder.')))));
+}
 
 export async function buildPage() {
   const i = state.info;
@@ -56,8 +266,14 @@ export async function buildPage() {
           field('Work folder (temporary files, on the game\'s disk)', workDir))),
       h('div', { class: 'row', style: { marginTop: '10px' } }, saveDir));
 
+    const refreshInfo = async () => {
+      state.info = await api(`/p/${slug}`);
+      g = await api(`/p/${slug}/game`);
+      render();
+    };
+
     if (!g.configured) {
-      fill(body, folderCard);
+      fill(body, folderCard, interchangeCard(slug, () => i.settings.build_fallback || 'reference', refreshInfo));
       return;
     }
 
@@ -165,7 +381,7 @@ export async function buildPage() {
         ctxStatus),
       h('p', { class: 'small muted', style: { marginTop: '8px' } }, 'Read directly from the game\'s data files; only small character files are converted temporarily in the work folder.'));
 
-    fill(body, folderCard, h('div', { class: 'grid g2' }, filesCard, exportCard), ctxCard);
+    fill(body, folderCard, h('div', { class: 'grid g2' }, filesCard, exportCard), interchangeCard(slug, () => fallback.value, refreshInfo), ctxCard);
   }
   render();
 }
@@ -348,7 +564,11 @@ function genericGamePage(g, body) {
     };
     loadFonts();
 
-    fill(body, h('div', { class: 'grid g2' }, folderCard, exportCard), fontsCard, filesCard);
+    const refreshGeneric = async () => {
+      state.info = await api(`/p/${slug}`);
+      await reload();
+    };
+    fill(body, h('div', { class: 'grid g2' }, folderCard, exportCard), interchangeCard(slug, () => fallback.value, refreshGeneric), fontsCard, filesCard);
   }
   render();
 }

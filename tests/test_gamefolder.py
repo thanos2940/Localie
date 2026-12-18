@@ -486,6 +486,76 @@ def test_unreal_multipak_export_merges_containers_and_fonts(projects):
         p.close()
 
 
+def test_font_only_unity_export_verification_and_stale_backup(projects, monkeypatch):
+    from localie.core import fontfix, gamefolder
+
+    root = unity_like(projects / "unity_font_verify")
+    shared = root / "Game_Data" / "sharedassets0.assets"
+    shared.write_bytes(b"ORIG_SHARED_ARCHIVE")
+
+    rep = scanner.scan(root, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("UnityVerify", "Greek", "el", str(root),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    p = Project(projects / "projects" / res["slug"])
+    try:
+        fontfix.save_replacements(p, {
+            "Game_Data/sharedassets0.assets::tmp-multi:472": {
+                "font_id": fontfix.KEEP_MULTI_ATLAS_ID,
+                "reason": "Multi-atlas",
+                "path": "Game_Data/sharedassets0.assets",
+                "member": "TMP_FontAsset/Main (472)",
+                "container": "unity",
+                "install": "unity-font",
+                "action": "tmp_multi_atlas",
+                "path_id": 472,
+                "name": "Main SDF",
+            },
+        })
+
+        verify_should_fail = True
+
+        class VerifyingUnityArchive:
+            def __init__(self, path: Path):
+                self.path = Path(path)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def rebuild(self, out_path, replace, font_patches=None):
+                Path(out_path).write_bytes(b"REBUILT_SHARED_ARCHIVE")
+                return {"replaced": 0, "fonts": len(font_patches or [])}
+
+            def verify_font_patches(self, patches):
+                return ["TMP_FontAsset 472 multi-atlas not enabled"] if verify_should_fail else []
+
+        monkeypatch.setattr(archives, "open_archive", lambda path, kind=None, **kw: VerifyingUnityArchive(Path(path)))
+
+        # 1. Failed read-back verification deletes .localie-build, preserves live file, records problem
+        exp_fail = gamefiles.export_to_game(p)
+        assert any("did not verify" in pr for pr in exp_fail["problems"]), exp_fail["problems"]
+        assert shared.read_bytes() == b"ORIG_SHARED_ARCHIVE"
+        assert not shared.with_name(shared.name + ".localie-build").exists()
+
+        # 2. Successful read-back verification replaces live file
+        verify_should_fail = False
+        exp_ok = gamefiles.export_to_game(p)
+        assert not exp_ok["problems"], exp_ok["problems"]
+        assert exp_ok["fonts_applied"] == 1
+        assert shared.read_bytes() == b"REBUILT_SHARED_ARCHIVE"
+
+        # 3. External game patch modifying live file is refused by stale-backup _original_ok check
+        shared.write_bytes(b"PATCHED_BY_GAME_UPDATE")
+        exp_stale = gamefiles.export_to_game(p)
+        assert any("changed by someone else" in pr for pr in exp_stale["problems"]), exp_stale["problems"]
+        assert shared.read_bytes() == b"PATCHED_BY_GAME_UPDATE"
+    finally:
+        p.close()
+
+
 def test_flag_not_stored_chunks_and_skips_existing_format_flags(projects):
     root = renpy_like(projects / "vn_flags")
     rep = scanner.scan(root, "en", "el")
@@ -637,6 +707,12 @@ def test_unreal_multi_iostore_export_merges_chunks_and_resolves_missing_cids(pro
                 return cid1.upper()
             raise AssertionError(f"unexpected lookup: {self.path} {member}")
 
+        def read(self, member: str) -> bytes:
+            for m, data in write_calls[-1]["chunks"].values():
+                if m == member:
+                    return data
+            raise KeyError(member)
+
     real_open = archives.open_archive
 
     def fake_open(path, kind=None, **kw):
@@ -681,7 +757,8 @@ def test_unreal_multi_iostore_export_merges_chunks_and_resolves_missing_cids(pro
         assert not out["problems"], out["problems"]
         assert len(write_calls) == 1
         call = write_calls[0]
-        assert call["out_utoc"] == paks / "~mods" / "Localie_el_P.utoc"
+        assert call["out_utoc"].name == "Localie_el_P.utoc"
+        assert (paks / "~mods" / "Localie_el_P.utoc").is_file()
         assert set(call["chunks"].keys()) == {cid0, cid1}
         assert call["chunks"][cid0][0] == member0
         assert call["chunks"][cid1][0] == member1
@@ -704,13 +781,35 @@ def test_unreal_mixed_patch_pak_and_iostore_preserves_pak_members(projects, monk
     dt_member = "MyGame/Content/Data/DT_Main.uasset"
     dt_cid = "c1c2c3d4e5f6070800000001"
 
+    staged_chunks: dict[str, bytes] = {}
+
     def fake_write_iostore(out_utoc, chunks, mount="../../../", toc_version="PerfectHashWithOverflow", game_dir=None):
         out_utoc = Path(out_utoc)
         out_utoc.parent.mkdir(parents=True, exist_ok=True)
         out_utoc.write_bytes(b"IO_UTOC")
         out_utoc.with_suffix(".ucas").write_bytes(b"IO_UCAS")
+        for m, data in chunks.values():
+            staged_chunks[m] = data
         return {"path": str(out_utoc), "chunks": len(chunks), "mount": mount}
 
+    real_open = archives.open_archive
+
+    class FakeStagedIoStore:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, member: str) -> bytes:
+            return staged_chunks[member]
+
+    def fake_open(path, kind=None, **kw):
+        if kind == "ue_iostore":
+            return FakeStagedIoStore()
+        return real_open(path, kind, **kw)
+
+    monkeypatch.setattr(archives, "open_archive", fake_open)
     monkeypatch.setattr(archives, "write_patch_iostore", fake_write_iostore)
 
     # Put patch-iostore FIRST in manifest to verify companion .pak never overwrites patch-pak members
@@ -879,3 +978,44 @@ def test_generic_import_source_writes_metadata_once_and_updates_only_changes(pro
         assert p.conn.execute("SELECT speaker FROM units WHERE id=?", (eileen["id"],)).fetchone()["speaker"] == "Eileen"
     finally:
         p.close()
+def test_loose_font_replacement_stale_backup_protection(projects):
+    from localie.core import fontfix, gamefolder
+
+    root = unity_like(projects / "loose_font_stale")
+    font_path = root / "Game_Data" / "Fonts" / "game.ttf"
+    font_path.parent.mkdir(parents=True)
+    font_path.write_bytes(b"ORIGINAL_LOOSE_FONT")
+
+    rep = scanner.scan(root, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("LooseFont", "Greek", "el", str(root),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    p = Project(projects / "projects" / res["slug"])
+    try:
+        fontfix.save_replacements(p, {
+            "Game_Data/Fonts/game.ttf": {
+                "font_id": "open-sans-regular",
+                "reason": "UI font",
+                "path": "Game_Data/Fonts/game.ttf",
+                "member": "",
+                "container": "",
+                "install": "replace",
+                "name": "game",
+            },
+        })
+
+        # First export creates backup and replaces loose font
+        exp1 = gamefiles.export_to_game(p)
+        assert not exp1["problems"], exp1["problems"]
+        assert exp1["fonts_applied"] == 1
+        assert font_path.with_name(font_path.name + gamefolder.BACKUP).read_bytes() == b"ORIGINAL_LOOSE_FONT"
+        assert font_path.read_bytes() == fontfix.font_bytes("open-sans-regular")
+
+        # External modification to live loose font must not be overwritten
+        font_path.write_bytes(b"EXTERNAL_PATCH_FONT")
+        exp2 = gamefiles.export_to_game(p)
+        assert any("changed by someone else" in pr for pr in exp2["problems"]), exp2["problems"]
+        assert font_path.read_bytes() == b"EXTERNAL_PATCH_FONT"
+    finally:
+        p.close()
+
