@@ -209,11 +209,16 @@ def _read_entries(fmt, data: bytes, name: str, source_lang: str):
 
 def _evaluate(res: Resource, data: bytes, name: str, source_lang: str, known_lang: str | None) -> None:
     """Fill in format, options, counts and language from the bytes; mark as detected if unreadable."""
+    first_error = ""
     for score, fmt in formats.candidates(name, data[:65536]):
         if score < 0.3:
             break
         try:
             opts, entries = _read_entries(fmt, data, name, source_lang)
+        except formats.FormatError as exc:
+            if not first_error:
+                first_error = str(exc)
+            continue
         except Exception:
             continue
         texts = [e.text for e in entries if re.search(r"[^\W\d_]", e.text)]
@@ -235,7 +240,7 @@ def _evaluate(res: Resource, data: bytes, name: str, source_lang: str, known_lan
         res.language = declared or seen
         return
     res.support = "detected"
-    res.why = res.why or "no string table found in this file"
+    res.why = res.why or first_error or "no string table found in this file"
 
 
 # ---- the scan ---------------------------------------------------------------------------------------
@@ -326,7 +331,12 @@ def scan(root: str | Path, source_lang: str = "en", target_lang: str = "el",
             continue
         with ar:
             hint = bool(arch_lang) or bool(LOC_WORDS.search(rel.lower()))
-            members = ar.members()
+            try:
+                members = ar.members()
+            except archives.ArchiveError as exc:
+                if hint:
+                    resources.append(Resource(path=rel, container=kind, support="detected", why=str(exc), size=size))
+                continue
             member_index = _lang_index(m.name for m in members if _member_candidate(m.name, m.size or m.stored, hint))
             font_members = sorted(
                 (m for m in members if _ext(m.name) in FONT_EXTS and m.readable and m.size < 40 * 1024 * 1024),
@@ -607,8 +617,12 @@ def _iostore_datatables(report: Report, root: Path, utoc: Path, resources: list[
         return False
     utoc_rel = str(utoc.relative_to(root)).replace("\\", "/")
     with ar:
+        try:
+            all_members = ar.members()
+        except archives.ArchiveError:
+            return False
         candidates = []
-        for m in ar.members():
+        for m in all_members:
             low = m.name.lower()
             if not low.endswith(".uasset") or low.startswith("engine/") or _IOSTORE_SKIP.search(f"/{low}"):
                 continue

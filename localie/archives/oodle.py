@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 
 from ..paths import ROOT
+from .base import ArchiveCorruptError, ArchiveMissingCodecError
 
 INSTALL_HINT = "Oodle-compressed: install the decoder once with '.venv\\Scripts\\python.exe -m pip install pyooz'"
 
@@ -66,13 +67,15 @@ def _load(extra_dirs: list[Path] | None = None):
 
 
 def _decompress_dll(fn, data: bytes, size: int) -> bytes:
+    if size < 0:
+        raise ArchiveCorruptError("Oodle could not decompress this data")
     out = ctypes.create_string_buffer(size)
     try:
         n = fn(data, len(data), out, size, 1, 0, 0, None, 0, None, None, None, 0, 3)
     except Exception as exc:
-        raise RuntimeError("Oodle could not decompress this data") from exc
+        raise ArchiveCorruptError("Oodle could not decompress this data") from exc
     if n != size:
-        raise RuntimeError("Oodle could not decompress this data")
+        raise ArchiveCorruptError("Oodle could not decompress this data")
     return out.raw
 
 
@@ -89,6 +92,8 @@ def available(extra_dirs: list[Path] | None = None) -> bool:
 
 
 def decompress(data: bytes, size: int, extra_dirs: list[Path] | None = None) -> bytes:
+    if size < 0:
+        raise ArchiveCorruptError("Oodle could not decompress this data")
     ooz = _get_ooz()
     if ooz is not None:
         try:
@@ -100,9 +105,9 @@ def decompress(data: bytes, size: int, extra_dirs: list[Path] | None = None) -> 
         fn = _load(extra_dirs)
         if fn is not None:
             return _decompress_dll(fn, data, size)
-        raise RuntimeError("Oodle could not decompress this data")
+        raise ArchiveCorruptError("Oodle could not decompress this data")
 
     fn = _load(extra_dirs)
     if fn is not None:
         return _decompress_dll(fn, data, size)
-    raise RuntimeError(INSTALL_HINT)
+    raise ArchiveMissingCodecError(INSTALL_HINT)

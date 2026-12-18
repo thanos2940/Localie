@@ -3,7 +3,7 @@ import {
 } from './core.js';
 
 export async function glossaryPage(params = {}) {
-  const g = { status: params.status ?? 'proposed', q: '', type: '', sort: 'freq', offset: 0, limit: 100 };
+  const g = { status: params.status ?? 'proposed', q: '', type: '', sort: 'freq', limit: 100 };
   const tabs = h('div', { class: 'tabs' });
   const q = h('input', { placeholder: 'Search terms or translations…', style: { flex: 1, minWidth: '200px' } });
   const typeSel = h('select');
@@ -57,28 +57,60 @@ export async function glossaryPage(params = {}) {
       if (btn) btn.disabled = false;
     }
   }
+  let total = null, nav = { cursor: '', direction: 'next', page: 1 };
+  let nextCursor = null, prevCursor = null;
 
-  async function load() {
-    const qs = new URLSearchParams({ status: g.status, q: q.value, type: typeSel.value, sort: sortSel.value, offset: g.offset, limit: g.limit });
+  const resetNav = () => { nav = { cursor: '', direction: 'next', page: 1 }; total = null; };
+
+  async function load(fetchTotal = true) {
+    const needTotal = fetchTotal || total === null;
+    const qs = new URLSearchParams({
+      status: g.status, q: q.value, type: typeSel.value, sort: sortSel.value, limit: g.limit,
+      include_total: needTotal ? '1' : '0',
+    });
+    if (nav.cursor) {
+      qs.set('cursor', nav.cursor);
+      qs.set('direction', nav.direction);
+    }
     const r = await api(`/p/${state.slug}/glossary?${qs}`);
+    if (!r.rows.length && nav.cursor) {
+      resetNav();
+      return load(true);
+    }
     meta = r;
     rowsCache = r.rows;
     if (r.propagation_job) watchPropagation(r.propagation_job);
+    if (r.total !== null && r.total !== undefined) total = r.total;
+    nextCursor = r.next_cursor || null;
+    prevCursor = r.prev_cursor || null;
+    if (!prevCursor) nav.page = 1;
     if (!typeSel.options.length) {
       typeSel.replaceChildren(...[['', 'Any type'], ...r.types.map((t) => [t, t])].map(([v, l]) => h('option', { value: v }, l)));
     }
     const tabDefs = [['candidate', 'Candidates'], ['proposed', 'Proposed'], ['approved', 'Approved'], ['rejected', 'Rejected'], ['', 'All']];
     tabs.replaceChildren(...tabDefs.map(([s, l]) => h('button', {
       class: g.status === s ? 'active' : '',
-      onclick: () => { g.status = s; g.offset = 0; selected.clear(); load().catch(fail); },
+      onclick: () => { g.status = s; resetNav(); selected.clear(); load(true).catch(fail); },
     }, `${l}${s ? ` (${fmt(r.counts[s] || 0)})` : ''}`)));
-    info.textContent = `${fmt(r.total)} terms`;
+    info.textContent = `${fmt(total ?? r.rows.length)} terms`;
     tbody.replaceChildren(...r.rows.map(row));
-    const page = Math.floor(g.offset / g.limit) + 1;
+    const pages = Math.max(1, Math.ceil((total ?? r.rows.length) / g.limit));
     pager.replaceChildren(
-      h('span', { class: 'muted small' }, `Page ${page} of ${Math.max(1, Math.ceil(r.total / g.limit))}`),
-      h('button', { disabled: g.offset === 0, onclick: () => { g.offset -= g.limit; load().catch(fail); } }, '‹ Prev'),
-      h('button', { disabled: g.offset + g.limit >= r.total, onclick: () => { g.offset += g.limit; load().catch(fail); } }, 'Next ›'));
+      h('span', { class: 'muted small' }, `Page ${nav.page} of ${fmt(pages)}`),
+      h('button', {
+        disabled: !prevCursor,
+        onclick: () => {
+          nav = { cursor: prevCursor, direction: 'prev', page: Math.max(1, nav.page - 1) };
+          load(false).catch(fail);
+        },
+      }, '‹ Prev'),
+      h('button', {
+        disabled: !nextCursor,
+        onclick: () => {
+          nav = { cursor: nextCursor, direction: 'next', page: nav.page + 1 };
+          load(false).catch(fail);
+        },
+      }, 'Next ›'));
   }
 
   async function patch(id, body) {
@@ -196,7 +228,8 @@ export async function glossaryPage(params = {}) {
       const res = await runJob(r.job, status);
       toast(`${fmt(res.added)} new candidates (${fmt(res.candidates)} found).`, 'ok');
       g.status = 'candidate';
-      load();
+      resetNav();
+      load(true);
     } catch (err) { fail(err); } finally {
       e.target.disabled = false;
       status.textContent = '';
@@ -233,8 +266,8 @@ export async function glossaryPage(params = {}) {
       }, 'Add (approved)'))));
   }
 
-  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { g.offset = 0; load().catch(fail); } });
-  [typeSel, sortSel].forEach((el) => el.addEventListener('change', () => { g.offset = 0; load().catch(fail); }));
+  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { resetNav(); load(true).catch(fail); } });
+  [typeSel, sortSel].forEach((el) => el.addEventListener('change', () => { resetNav(); load(true).catch(fail); }));
 
   const runnerStatus = h('div', { style: { marginBottom: '10px' } });
   const glossaryPassBtn = h('button', {
@@ -289,7 +322,7 @@ export async function glossaryPage(params = {}) {
               type: 'checkbox',
               onchange: (e) => {
                 rowsCache.forEach((r) => (e.target.checked ? selected.add(r.id) : selected.delete(r.id)));
-                load();
+                load(false);
               },
             })),
             h('th', {}, 'Term'), h('th', {}, 'Translation'), h('th', {}, 'Type'), h('th', {}, 'Gender'),
