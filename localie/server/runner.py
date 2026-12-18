@@ -619,38 +619,23 @@ class Runner:
 
     # ---- persistence ------------------------------------------------------------------------
     def _conn(self):
-        conn = db.connect(self.folder / "localie.db")
-        try:
-            db.init(conn)
-        except Exception:
-            conn.close()
-            raise
-        return conn
+        return db.pooled(self.folder / "localie.db")
 
     def _load(self) -> dict:
-        conn = self._conn()
-        try:
+        with self._conn() as conn:
             return db.get_meta(conn, "runner", {}) or {}
-        finally:
-            conn.close()
 
     def _save(self) -> None:
         with self.lock:
             state = {"enabled": self.enabled, "config": self.config, "pauses": self.pauses,
                      "batch_sizes": self.batch_sizes, "status": self.status,
                      "message": self.message, "updated_at": db.now()}
-        conn = self._conn()
-        try:
+        with self._conn() as conn:
             db.set_meta(conn, "runner", state)
-        finally:
-            conn.close()
 
     def _usage(self, engine: str, model: str, **counts) -> None:
-        conn = self._conn()
-        try:
+        with self._conn() as conn:
             db.add_usage(conn, engine, model, **counts)
-        finally:
-            conn.close()
 
     def log(self, text: str, level: str = "info") -> None:
         with self.lock:

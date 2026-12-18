@@ -48,6 +48,7 @@ async def lifespan(_app):
         print(f"Resumed continuous translation for: {', '.join(resumed)}")
     yield
     runner.stop_all()
+    db.close_all_pools()
 
 
 app = FastAPI(title="Localie", version=__version__, lifespan=lifespan)
@@ -116,7 +117,7 @@ def proj(slug: str) -> Project:
 
 
 class opened:
-    """``with opened(slug) as p:`` — a project with its own connection, closed afterwards."""
+    """``with opened(slug) as p:`` — a project borrowing a pooled connection, returned afterwards."""
 
     def __init__(self, slug: str):
         self.p = proj(slug)
