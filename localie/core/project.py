@@ -122,9 +122,9 @@ def clear_caches(folder: Path) -> None:
 def delete_project(folder: Path) -> None:
     """Clear caches and remove a project folder from disk.
 
-    Removes ``project.json`` first so concurrent readers (SSE/project list) stop opening
-    ``localie.db``, then retries ``shutil.rmtree`` briefly on Windows sharing violations
-    while any in-flight SQLite handle finishes closing.
+    Closes pooled SQLite handles and retries ``shutil.rmtree`` briefly on Windows sharing
+    violations while any in-flight SQLite handle finishes closing. Leaves ``project.json``
+    intact if removal ultimately fails so the project is never stranded on disk.
     """
     folder = Path(folder)
     clear_caches(folder)
@@ -132,10 +132,13 @@ def delete_project(folder: Path) -> None:
     if not folder.exists():
         db.close_pool(db_path)
         return
-    try:
-        (folder / "project.json").unlink(missing_ok=True)
-    except OSError:
-        pass
+    cfg_path = folder / "project.json"
+    cfg_bytes: bytes | None = None
+    if cfg_path.is_file():
+        try:
+            cfg_bytes = cfg_path.read_bytes()
+        except OSError:
+            cfg_bytes = None
     db.close_pool(db_path)
     for attempt in range(25):
         gc.collect()
@@ -145,6 +148,11 @@ def delete_project(folder: Path) -> None:
         except PermissionError:
             db.close_pool(db_path)
             if attempt == 24:
+                if cfg_bytes is not None and folder.is_dir() and not cfg_path.exists():
+                    try:
+                        cfg_path.write_bytes(cfg_bytes)
+                    except OSError:
+                        pass
                 raise
             time.sleep(0.1)
 
