@@ -300,15 +300,37 @@ export function initJobTray() {
   refreshJobTray();
 }
 
-const TOKEN = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]/g;
-export function rich(text) {
+const FALLBACK_TOKEN = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]/g;
+let _tokSource = null;
+let _tokRegex = FALLBACK_TOKEN;
+
+export function tokenRegex(pattern = state.info?.highlight) {
+  const src = typeof pattern === 'string' && pattern ? pattern : null;
+  if (src === _tokSource) return _tokRegex;
+  _tokSource = src;
+  if (!src) {
+    _tokRegex = FALLBACK_TOKEN;
+    return _tokRegex;
+  }
+  try {
+    _tokRegex = new RegExp(src, 'g');
+  } catch {
+    _tokRegex = FALLBACK_TOKEN;
+  }
+  return _tokRegex;
+}
+
+export function rich(text, pattern) {
+  const str = text || '';
+  const rx = pattern !== undefined ? tokenRegex(pattern) : tokenRegex();
   const frag = document.createDocumentFragment();
   let last = 0;
-  for (const m of (text || '').matchAll(TOKEN)) {
-    frag.append(text.slice(last, m.index), h('span', { class: 'tok' }, m[0]));
+  for (const m of str.matchAll(rx)) {
+    if (!m[0]) continue;
+    frag.append(str.slice(last, m.index), h('span', { class: 'tok' }, m[0]));
     last = m.index + m[0].length;
   }
-  frag.append((text || '').slice(last));
+  frag.append(str.slice(last));
   return frag;
 }
 
@@ -516,7 +538,7 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
   const sel = h('select');
   const customInput = h('input', {
     value: curVal,
-    placeholder: 'e.g. gemini-4-hydrogen-low',
+    placeholder: 'Enter Antigravity model ID',
     style: { display: 'none', flex: 1, minWidth: '160px' },
   });
   const refreshBtn = h('button', {
@@ -539,13 +561,13 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
   }, 'Refresh models');
 
   const getModels = () => state.meta?.models?.antigravity || [];
-  const getDef = () => defaultLabel || state.meta?.models?.default_antigravity || state.info?.default_models?.antigravity || 'gemini-4-hydrogen-low';
+  const getDef = () => defaultLabel || state.meta?.models?.default_antigravity || state.info?.default_models?.antigravity || getModels()[0]?.id || '';
 
   function populate() {
     const models = getModels();
     const defId = getDef();
     const defEntry = models.find((m) => m.id === defId);
-    const defText = defEntry ? `${defEntry.name} (${defId})` : defId;
+    const defText = defEntry ? `${defEntry.name} (${defId})` : (defId || 'CLI default (auto)');
     const opts = [];
     if (includeDefaultOption) opts.push(['', `Default — ${defText}`]);
     for (const m of models) opts.push([m.id, `${m.name} (${m.id})`]);
