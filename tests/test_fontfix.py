@@ -634,4 +634,96 @@ def test_scanner_fonts_records_unreadable_and_export_reports_missing_loose_font(
         assert any("fonts/deleted.ttf" in prob for prob in exp["problems"])
     finally:
         p.close()
+def test_scan_unity_fonts_resolves_cross_file_source_font(tmp_path: Path, monkeypatch):
+    from localie.archives import unity
+
+    game_dir = tmp_path / "game"
+    data_dir = game_dir / "Game_Data"
+    data_dir.mkdir(parents=True)
+    res_file = data_dir / "resources.assets"
+    shared_file = data_dir / "sharedassets0.assets"
+    bundle_file = data_dir / "fonts.bundle"
+    for f in (res_file, shared_file, bundle_file):
+        f.write_bytes(b"\x00" * 300)
+
+    greek_ttf = fontfix.font_bytes("noto-sans-regular")
+
+    inventories = {
+        "resources.assets": {
+            "fonts": [{"path_id": 10, "file_idx": 0, "file_name": "resources.assets",
+                       "name": "NotoSans", "ttf_name": "Noto Sans", "data": greek_ttf, "size": len(greek_ttf)}],
+            "tmp_fonts": [],
+            "tmp_settings": None,
+            "multi_file": False,
+        },
+        "sharedassets0.assets": {
+            "fonts": [],
+            "tmp_fonts": [{
+                "path_id": 55, "file_idx": 0, "name": "CrossRefDynamic SDF",
+                "chars": {65, 66, 67}, "pop_mode": 1, "multi_atlas": False,
+                "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 4,
+                "src_font": {"m_FileID": 1, "m_PathID": 10},
+                "src_font_file": "resources.assets",
+                "fallbacks": [],
+            }],
+            "tmp_settings": None,
+            "multi_file": False,
+        },
+        "fonts.bundle": {
+            "fonts": [{"path_id": 99, "file_idx": 1, "file_name": "cab-fonts",
+                       "name": "FallbackFont", "ttf_name": "FallbackFont", "data": greek_ttf, "size": len(greek_ttf)}],
+            "tmp_fonts": [
+                {
+                    "path_id": 200, "file_idx": 0, "name": "StaticHUD SDF",
+                    "chars": {65, 66}, "pop_mode": 0, "multi_atlas": False,
+                    "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 0,
+                    "src_font": {}, "src_font_file": "", "fallbacks": [],
+                },
+                {
+                    "path_id": 201, "file_idx": 0, "name": "FallbackDyn SDF",
+                    "chars": set(), "pop_mode": 1, "multi_atlas": False,
+                    "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 50,
+                    "src_font": {"m_FileID": 1, "m_PathID": 99},
+                    "src_font_file": "cab-fonts",
+                    "fallbacks": [],
+                },
+            ],
+            "tmp_settings": {"path_id": 300, "file_idx": 0, "default_font": {}, "fallbacks": []},
+            "multi_file": True,
+        },
+    }
+
+    class FakeUnity:
+        collect_on_close = True
+
+        def __init__(self, path: Path):
+            self.path = Path(path)
+
+        def font_inventory(self):
+            return inventories[self.path.name]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(unity, "have_unitypy", lambda: True)
+    monkeypatch.setattr(unity, "UnityAssets", FakeUnity)
+
+    found: list[dict] = []
+    seen: set[str] = set()
+    fontfix._scan_unity_fonts(game_dir, {}, "greek", found, seen, lambda m: None)
+
+    # Cross-file m_FileID=1 in sharedassets0.assets resolved Font 10 in resources.assets -> tmp_multi_atlas detected
+    multi_entries = [f for f in found if f.get("action") == "tmp_multi_atlas"]
+    assert len(multi_entries) == 1
+    assert multi_entries[0]["path"] == "Game_Data/sharedassets0.assets"
+    assert multi_entries[0]["path_id"] == 55
+
+    # Cross-subfile m_FileID=1 in fonts.bundle resolved Font 99 in file_idx=1 -> tmp_global_fallback detected
+    fb_entries = [f for f in found if f.get("action") == "tmp_global_fallback"]
+    assert len(fb_entries) == 1
+    assert fb_entries[0]["path"] == "Game_Data/fonts.bundle"
+    assert fb_entries[0]["font_path_id"] == 99
+    assert fb_entries[0]["font_file_idx"] == 1
+    assert fb_entries[0]["fallback_file_idx"] == 0
+    assert fb_entries[0]["settings_file_idx"] == 0
 

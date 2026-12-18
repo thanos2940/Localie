@@ -11,7 +11,7 @@ from .project import Project
 CODES = {
     "shifted": "Translation belongs to another line (the reply slipped)",
     "markup": "Tags / placeholders differ from the source",
-    "script": "Latin and Greek letters mixed in a word",
+    "script": "Letters of two scripts mixed in a word",
     "newlines": "Line breaks differ from the source",
     "format": "The game's file cannot hold this text as written",
     "untranslated": "Still in the source language",
