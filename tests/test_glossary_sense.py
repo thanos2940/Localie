@@ -121,3 +121,70 @@ def test_glossary_task_records_the_sense_and_prompts_explain_it(project):
     prompt = prompts.translate_prompt(project, ctx, sorted(sources), sources)
     assert "## How to translate" in prompt and "translate it by its" in prompt
     assert "only as the dice rule (roll twice, keep the lower)" in prompt
+
+
+def test_bootstrap_refreshes_candidates_and_preserves_worked_terms(project):
+    project.conn.executemany(
+        "INSERT INTO glossary(term, translation, status, freq, examples, origin) VALUES (?,?,?,?,?,?)",
+        [
+            ("Shadowheart", "Σάντοουχαρτ", "approved", 1, "[]", "human"),
+            ("Absolute", "Απόλυτο", "proposed", 1, "[]", "agent:test"),
+            ("Disadvantage", None, "candidate", 0, "[]", "human"),
+        ],
+    )
+    res = glossary.bootstrap(project.conn, min_freq=2, adapter=project.adapter)
+    assert res["added"] >= 1 and res["updated"] >= 3
+    g = {r["term"]: dict(r) for r in project.conn.execute("SELECT * FROM glossary")}
+    # Candidate is refreshed by id; approved and proposed are left untouched.
+    assert g["Disadvantage"]["freq"] >= 1 and g["Disadvantage"]["examples"] != "[]"
+    assert g["Shadowheart"]["status"] == "approved" and g["Shadowheart"]["freq"] == 1
+    assert g["Absolute"]["status"] == "proposed" and g["Absolute"]["freq"] == 1
+    assert "Gauntlet of Shar" in g and g["Gauntlet of Shar"]["status"] == "candidate"
+
+
+def test_ingest_new_terms_duplicates_and_chunking(project):
+    project.conn.executemany(
+        "INSERT INTO glossary(term, translation, type, status, note) VALUES (?,?,?,?,?)",
+        [
+            ("CandidateTerm", None, "item", "candidate", ""),
+            ("ApprovedTerm", "Εγκεκριμένος", "item", "approved", "locked"),
+            ("ExistingTerm520", "Παλιός", "item", "proposed", ""),
+        ],
+    )
+    items = [
+        # Duplicate new term with same translation (case-insensitive)
+        {"term": "Moonrise", "translation": "Ανατολή Φεγγαριού", "type": "location"},
+        {"term": "moonrise", "translation": "ανατολή φεγγαριού", "type": "location"},
+        # Duplicate new term with update=True
+        {"term": "Silverblade", "translation": "Ασημένια Λεπίδα", "type": "item"},
+        {"term": "silverblade", "translation": "Ασημόλεπίδα", "type": "item", "update": True},
+        # Duplicate new term with conflict (update=False)
+        {"term": "Shadowfell", "translation": "Σκιόκοσμος", "type": "location"},
+        {"term": "shadowfell", "translation": "Τόπος Σκιών", "type": "location"},
+        # Existing candidate promoted, then conflicted in the same call
+        {"term": "CandidateTerm", "translation": "Υποψήφιος", "type": "item"},
+        {"term": "candidateterm", "translation": "Άλλος", "type": "item"},
+        # Existing approved term cannot be updated; repeated conflict suggestion is deduplicated in note
+        {"term": "ApprovedTerm", "translation": "Νέος", "update": True},
+        {"term": "ApprovedTerm", "translation": "Νέος", "update": True},
+    ]
+    # Add >500 terms to exercise 500-item IN (...) chunking, including a hit in the second chunk.
+    for i in range(525):
+        items.append({"term": f"ExistingTerm{i}", "translation": f"Όρος{i}", "type": "item"})
+
+    res = glossary.ingest_new_terms(project.conn, items, "agent:batch")
+    assert res == {"added": 527, "changed": 2, "conflicts": 5, "skipped": 0}
+
+    g = {r["term"]: dict(r) for r in project.conn.execute("SELECT * FROM glossary")}
+    assert g["Moonrise"]["translation"] == "Ανατολή Φεγγαριού"
+    assert g["Silverblade"]["translation"] == "Ασημόλεπίδα"
+    assert "(was: Ασημένια Λεπίδα)" in g["Silverblade"]["note"]
+    assert g["Shadowfell"]["translation"] == "Σκιόκοσμος"
+    assert "agent:batch suggested: Τόπος Σκιών" in g["Shadowfell"]["note"]
+    assert g["CandidateTerm"]["status"] == "proposed" and g["CandidateTerm"]["translation"] == "Υποψήφιος"
+    assert "agent:batch suggested: Άλλος" in g["CandidateTerm"]["note"]
+    assert g["ApprovedTerm"]["translation"] == "Εγκεκριμένος"
+    assert g["ApprovedTerm"]["note"].count("agent:batch suggested: Νέος") == 1
+    assert g["ExistingTerm520"]["translation"] == "Παλιός"
+    assert "agent:batch suggested: Όρος520" in g["ExistingTerm520"]["note"]
+    assert g["ExistingTerm524"]["translation"] == "Όρος524"

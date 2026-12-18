@@ -7,8 +7,10 @@ import sqlite3
 from collections import Counter, defaultdict
 from typing import Callable, Iterable
 
-from . import db, langs
+from . import db, langs, risk
 from .markup import WARNING, issue
+
+STALE_META_KEY = "glossary_stale"
 
 TYPES = ["character", "location", "organization", "deity", "creature", "item", "spell",
          "mechanic", "title", "other"]
@@ -26,9 +28,6 @@ Perhaps Maybe Indeed Only Even After Before Over Under With Without For From Int
 By At To In On As No So Up Out Off Not Nor Yet Once Also Too Than Like More Most Much Many Such Same Other
 Sir Madam Mister Lord Lady Master Mistress""".split()) - {"Lord", "Lady", "Master", "Mistress", "Sir", "Madam", "Mister"}
 _CONNECTORS = {"of", "the", "de", "du", "la", "le", "von", "van"}
-_GREEK_STOP = {langs.fold(w) for w in (
-    "ο", "η", "το", "οι", "τα", "του", "της", "των", "τον", "την", "τους", "τις", "και", "στο", "στη", "στην",
-    "στον", "στα", "στις", "στους", "από", "για", "με", "σε", "ένα", "μια", "ενός", "μιας")}
 
 
 def _plain(text: str, adapter=None) -> str:
@@ -168,6 +167,7 @@ def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[
     tgt_words = langs.words(target or "")
     tgt_stems = {langs.stem(w, lang) for w in tgt_words}
     tgt_fold = langs.fold(target or "")
+    stop = {langs.fold(w) for w in lang.stopwords}
     for m in matches:
         if m.get("ambiguous") and not m.get("in_tag"):
             continue
@@ -178,7 +178,7 @@ def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[
         tr = (m.get("translation") or "").strip()
         if not tr:
             continue
-        sig = [w for w in langs.words(tr) if len(langs.fold(w)) >= 3 and langs.fold(w) not in _GREEK_STOP]
+        sig = [w for w in langs.words(tr) if len(langs.fold(w)) >= 3 and langs.fold(w) not in stop]
         if not sig:
             continue
         hits = 0
@@ -375,20 +375,31 @@ def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda
             "DELETE FROM glossary WHERE status='candidate' AND origin='bootstrap' AND id NOT IN ("
             " SELECT ti.ref_id FROM task_items ti JOIN tasks t ON t.id = ti.task_id"
             " WHERE t.kind='glossary' AND t.status='open')").rowcount
-        existing = {r["term"].lower() for r in conn.execute("SELECT term FROM glossary")}
+        existing: dict[str, list[tuple[int, str]]] = defaultdict(list)
+        for r in conn.execute("SELECT id, term, status FROM glossary"):
+            existing[r["term"].lower()].append((r["id"], r["status"]))
+        to_update: list[tuple[int, str, int]] = []
+        to_insert: list[tuple] = []
         for f, term, ctype, note, cs, ex in scored:
             ex_json = json.dumps(ex, ensure_ascii=False)
-            if term.lower() in existing:
-                conn.execute("UPDATE glossary SET freq=?, examples=? WHERE lower(term)=? AND status='candidate'",
-                             (f, ex_json, term.lower()))
+            key = term.lower()
+            if key in existing:
+                for gid, status in existing[key]:
+                    if status == "candidate":
+                        to_update.append((f, ex_json, gid))
                 updated += 1
                 continue
-            conn.execute(
+            to_insert.append((term, ctype, note, "candidate", cs, f, ex_json, "bootstrap", stamp))
+            existing[key] = []
+            added += 1
+        if to_update:
+            conn.executemany("UPDATE glossary SET freq=?, examples=? WHERE id=?", to_update)
+        if to_insert:
+            conn.executemany(
                 "INSERT INTO glossary(term, type, note, status, case_sensitive, freq, examples, origin, updated_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?)",
-                (term, ctype, note, "candidate", cs, f, ex_json, "bootstrap", stamp))
-            existing.add(term.lower())
-            added += 1
+                to_insert,
+            )
     return {"candidates": len(scored), "added": added, "updated": updated, "keywords": len(tags),
             "replaced_old": removed}
 
@@ -402,49 +413,368 @@ def _snippet(text: str, term: str, width: int = 70, adapter=None) -> str:
     return ("…" if a else "") + plain[a:b] + ("…" if b < len(plain) else "")
 
 
-# ---- edits -----------------------------------------------------------------------
-def ingest_new_terms(conn: sqlite3.Connection, items: list[dict], origin: str, ordinary: set[str] | None = None) -> dict:
+# ---- edits & propagation ---------------------------------------------------------
+def _fts_query(term: str) -> str | None:
+    """FTS5 prefix query narrowing units_fts to rows containing all significant words of ``term``."""
+    pieces = [x for w in _TOKEN.findall(term) for x in re.findall(r"\w+", w) if len(x) >= 2]
+    if not pieces:
+        return None
+    # the matcher also accepts plurals ("ladies" for "Lady"), so search by each word's beginning
+    stems = []
+    for x in pieces:
+        s = re.sub(r"(ies|es|s|y)$", "", x.lower()) if len(x) > 3 else x.lower()
+        stems.append(s if len(s) >= 2 else x.lower())
+    return "source : (" + " AND ".join(f'"{x}" *' for x in stems) + ")"
+
+
+def _parse_flags(raw: str | None) -> list[dict]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    return parsed if isinstance(parsed, list) else []
+
+
+def get_stale_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    """Cached per-term stale translation counts stored in the existing ``meta`` table."""
+    raw = db.get_meta(conn, STALE_META_KEY, {})
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): int(v) for k, v in raw.items() if int(v or 0) > 0}
+
+
+def set_stale_count(conn: sqlite3.Connection, gid: int, count: int) -> None:
+    """Update one term's cached stale translation count inside ``meta``."""
+    stale = get_stale_counts(conn)
+    key = str(gid)
+    if count > 0:
+        stale[key] = int(count)
+    else:
+        stale.pop(key, None)
+    db.set_meta(conn, STALE_META_KEY, stale)
+
+
+def clear_stale_counts(conn: sqlite3.Connection, gids: Iterable[int]) -> None:
+    """Remove deleted or inactive glossary IDs from the cached stale counts in ``meta``."""
+    keys = {str(g) for g in gids}
+    if not keys:
+        return
+    stale = get_stale_counts(conn)
+    changed = False
+    for k in keys:
+        if k in stale:
+            del stale[k]
+            changed = True
+    if changed:
+        db.set_meta(conn, STALE_META_KEY, stale)
+
+
+def term_usage(
+    conn: sqlite3.Connection,
+    row: dict,
+    lang: langs.Language,
+    ordinary: set[str] | None = None,
+    adapter=None,
+):
+    """Every non-obsolete string whose original has this term, with how its translation treats it:
+    True (uses the rendering), False (does not), 'context' (an everyday word or kept unchanged),
+    None (not translated yet)."""
+    query = _fts_query(row["term"])
+    if not query:
+        return
+    m = Matcher([row], ordinary, adapter=adapter)
+    try:
+        candidates = conn.execute(
+            "SELECT u.id, u.uid, u.source, u.target, u.status FROM units_fts f JOIN units u ON u.id=f.rowid "
+            "WHERE units_fts MATCH ? AND u.status != 'obsolete' ORDER BY u.id", (query,)).fetchall()
+    except sqlite3.OperationalError:
+        return
+    for r in candidates:
+        hits = m.find(r["source"])
+        if not hits:
+            continue
+        used = None
+        if r["target"]:
+            if r["target"].strip() == r["source"].strip() and not row.get("keep_original"):
+                used = "context"
+            elif hits[0]["ambiguous"] and not hits[0]["in_tag"]:
+                used = "context"
+            else:
+                used = not check_terms(r["target"], hits, lang)
+        yield r, used
+
+
+def propagate(
+    conn: sqlite3.Connection,
+    lang: langs.Language,
+    ordinary: set[str] | None = None,
+    terms: Iterable[str] | None = None,
+    term_ids: Iterable[int] | None = None,
+    progress: Callable[[str], None] = lambda m: None,
+    chunk_size: int = 500,
+    adapter=None,
+) -> dict:
+    """Re-evaluate ``glossary`` QA flags and ``units.risk`` for translated strings matching the given terms.
+
+    Preserves all non-glossary QA flags, skips strings kept identical to their source text, respects
+    ambiguous terms, keeps SQLite write transactions bounded, and refreshes cached stale counts in ``meta``.
+    """
+    term_texts: list[str] = []
+    seen_terms: set[str] = set()
+    for t in terms or ():
+        s = str(t or "").strip()
+        if s and s.lower() not in seen_terms:
+            seen_terms.add(s.lower())
+            term_texts.append(s)
+    if term_ids:
+        id_list = list(dict.fromkeys(int(i) for i in term_ids))
+        for i in range(0, len(id_list), 500):
+            chunk = id_list[i:i + 500]
+            for (t,) in conn.execute(
+                f"SELECT term FROM glossary WHERE id IN ({','.join('?' * len(chunk))})", chunk
+            ):
+                s = str(t or "").strip()
+                if s and s.lower() not in seen_terms:
+                    seen_terms.add(s.lower())
+                    term_texts.append(s)
+
+    if not term_texts:
+        return {"terms": 0, "checked": 0, "updated": 0, "flagged": 0, "cleared": 0, "stale": {}}
+
+    progress(f"Checking translations for {len(term_texts):,} glossary term(s)…")
+    active_rows = usable_rows(conn)
+    full_matcher = Matcher(active_rows, ordinary, adapter=adapter)
+
+    target_norms = {_key(_TOKEN.findall(t)) for t in term_texts if _TOKEN.findall(t)}
+    active_target_ids = {
+        r["id"] for r in active_rows
+        if _TOKEN.findall(r["term"]) and _key(_TOKEN.findall(r["term"])) in target_norms
+    }
+    all_matching_ids = {
+        r["id"] for r in conn.execute("SELECT id, term FROM glossary")
+        if _TOKEN.findall(r["term"]) and _key(_TOKEN.findall(r["term"])) in target_norms
+    }
+    inactive_target_ids = all_matching_ids - active_target_ids
+
+    candidates: dict[int, sqlite3.Row] = {}
+    for t in term_texts:
+        query = _fts_query(t)
+        if not query:
+            continue
+        try:
+            rows = conn.execute(
+                "SELECT u.id, u.source, u.target, u.status, u.flags "
+                "FROM units_fts f JOIN units u ON u.id = f.rowid "
+                "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') "
+                "AND u.target IS NOT NULL",
+                (query,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            continue
+        for r in rows:
+            candidates[r["id"]] = r
+
+    flag_updates: list[tuple[str | None, int]] = []
+    stale_counts: Counter = Counter()
+    flagged = 0
+    cleared = 0
+
+    for u in candidates.values():
+        source = u["source"]
+        target = u["target"]
+        old_flags = _parse_flags(u["flags"])
+        had_glossary = any(isinstance(f, dict) and f.get("code") == "glossary" for f in old_flags)
+        other_flags = [f for f in old_flags if not (isinstance(f, dict) and f.get("code") == "glossary")]
+
+        if (target or "").strip() == (source or "").strip():
+            new_glossary: list[dict] = []
+        else:
+            hits = full_matcher.find(source)
+            new_glossary = check_terms(target, hits, lang)
+            for h in hits:
+                if h["id"] in active_target_ids and not (h.get("ambiguous") and not h.get("in_tag")):
+                    if check_terms(target, [h], lang):
+                        stale_counts[h["id"]] += 1
+
+        new_flags = other_flags + new_glossary
+        if new_flags != old_flags:
+            new_json = json.dumps(new_flags, ensure_ascii=False) if new_flags else None
+            flag_updates.append((new_json, u["id"]))
+            if new_glossary:
+                flagged += 1
+            elif had_glossary:
+                cleared += 1
+
+    def _apply_chunk(chunk: list[tuple[str | None, int]]) -> None:
+        conn.executemany("UPDATE units SET flags=? WHERE id=?", chunk)
+        risk.rescore(conn, ids=[uid for _, uid in chunk])
+
+    def _update_stale_meta() -> None:
+        stale = get_stale_counts(conn)
+        if stale:
+            existing_ids = {
+                str(r[0]) for r in conn.execute("SELECT id FROM glossary")
+            }
+            for k in list(stale):
+                if k not in existing_ids:
+                    stale.pop(k, None)
+        for gid in inactive_target_ids:
+            stale.pop(str(gid), None)
+        for gid in active_target_ids:
+            c = stale_counts.get(gid, 0)
+            if c > 0:
+                stale[str(gid)] = c
+            else:
+                stale.pop(str(gid), None)
+        db.set_meta(conn, STALE_META_KEY, stale)
+
+    if conn.in_transaction:
+        if flag_updates:
+            _apply_chunk(flag_updates)
+        _update_stale_meta()
+    else:
+        for i in range(0, len(flag_updates), chunk_size):
+            chunk = flag_updates[i:i + chunk_size]
+            if i:
+                progress(f"Updating {i:,} / {len(flag_updates):,} translations…")
+            with db.Tx(conn):
+                _apply_chunk(chunk)
+        with db.Tx(conn):
+            _update_stale_meta()
+
+    return {
+        "terms": len(term_texts),
+        "checked": len(candidates),
+        "updated": len(flag_updates),
+        "flagged": flagged,
+        "cleared": cleared,
+        "stale": {str(gid): stale_counts.get(gid, 0) for gid in active_target_ids},
+    }
+
+
+def ingest_new_terms(
+    conn: sqlite3.Connection,
+    items: list[dict],
+    origin: str,
+    ordinary: set[str] | None = None,
+    lang: langs.Language | None = None,
+    _changed_terms: list[str] | None = None,
+    adapter=None,
+) -> dict:
     """Terms reported by an agent (new_terms.json). New ones become 'proposed'; a different
     translation for an existing term is only applied when the item says "update": true.
 
     ``ordinary``: everyday words of the source language. A single everyday word is not taken as a
-    new term unless the agent says in which sense it is one ("sense"); a rejected term stays rejected."""
+    new term unless the agent says in which sense it is one ("sense"); a rejected term stays rejected.
+    When ``lang`` is provided (and ``_changed_terms`` is not used to defer propagation), affected
+    translated strings are propagated immediately."""
     added = changed = conflicts = skipped = 0
+    touched: list[str] = []
     stamp = db.now()
+    parsed: list[tuple[str, str, str, str, str, str, bool]] = []
     for it in items:
         term = str(it.get("term", "")).strip()
         tr = str(it.get("translation", "")).strip()
         if not term or not tr:
             continue
-        ctype = str(it.get("type", "") or "").strip().lower()
-        gender = str(it.get("gender", "") or "").strip().lower()
-        note = str(it.get("note", "") or "").strip()
-        sense = str(it.get("sense", "") or "").strip()
-        row = conn.execute("SELECT * FROM glossary WHERE lower(term)=lower(?)", (term,)).fetchone()
+        parsed.append((
+            term,
+            tr,
+            str(it.get("type", "") or "").strip().lower(),
+            str(it.get("gender", "") or "").strip().lower(),
+            str(it.get("note", "") or "").strip(),
+            str(it.get("sense", "") or "").strip(),
+            bool(it.get("update")),
+        ))
+    if not parsed:
+        return {"added": 0, "changed": 0, "conflicts": 0, "skipped": 0}
+
+    keys = list(dict.fromkeys(term.lower() for term, *_ in parsed))
+    existing: dict[str, dict] = {}
+    for i in range(0, len(keys), 500):
+        chunk = keys[i:i + 500]
+        placeholders = ",".join("?" * len(chunk))
+        for r in conn.execute(f"SELECT * FROM glossary WHERE lower(term) IN ({placeholders})", chunk):
+            existing.setdefault(r["term"].lower(), dict(r))
+
+    new_rows: list[dict] = []
+    dirty_existing: dict[int, dict] = {}
+    for term, tr, ctype, gender, note, sense, want_update in parsed:
+        key = term.lower()
+        row = existing.get(key)
         cs = int(ctype in CASE_SENSITIVE_TYPES)
         if row is None:
             words = _TOKEN.findall(term)
             if ordinary and len(words) == 1 and words[0].lower() in ordinary and not sense:
                 skipped += 1  # "Hold", "Light", "petal": a rendering that fitted one scene, not a term
                 continue
-            conn.execute(
-                "INSERT INTO glossary(term, translation, type, gender, note, sense, status, case_sensitive, origin, updated_at) "
-                "VALUES (?,?,?,?,?,?,'proposed',?,?,?)", (term, tr, ctype, gender, note, sense, cs, origin, stamp))
+            row = {
+                "id": None,
+                "term": term,
+                "translation": tr,
+                "type": ctype,
+                "gender": gender,
+                "note": note,
+                "sense": sense,
+                "status": "proposed",
+                "case_sensitive": cs,
+                "origin": origin,
+                "updated_at": stamp,
+            }
+            existing[key] = row
+            new_rows.append(row)
             added += 1
+            touched.append(term)
         elif row["status"] == "rejected":
             skipped += 1
         elif row["status"] == "candidate" or not row["translation"]:
-            conn.execute("UPDATE glossary SET translation=?, type=coalesce(nullif(?,''), type), gender=coalesce(nullif(?,''), gender), "
-                         "status='proposed', origin=?, updated_at=? WHERE id=?", (tr, ctype, gender, origin, stamp, row["id"]))
+            row["translation"] = tr
+            if ctype:
+                row["type"] = ctype
+            if gender:
+                row["gender"] = gender
+            row["status"] = "proposed"
+            row["origin"] = origin
+            row["updated_at"] = stamp
+            if row["id"] is not None:
+                dirty_existing[row["id"]] = row
             changed += 1
+            touched.append(row["term"])
         elif langs.fold(row["translation"]) != langs.fold(tr):
-            if it.get("update") and row["status"] != "approved":
-                conn.execute("UPDATE glossary SET translation=?, note=?, origin=?, updated_at=? WHERE id=?",
-                             (tr, f"{row['note'] or ''} (was: {row['translation']})".strip(), origin, stamp, row["id"]))
+            if want_update and row["status"] != "approved":
+                row["note"] = f"{row['note'] or ''} (was: {row['translation']})".strip()
+                row["translation"] = tr
+                row["origin"] = origin
+                row["updated_at"] = stamp
+                if row["id"] is not None:
+                    dirty_existing[row["id"]] = row
                 changed += 1
+                touched.append(row["term"])
             else:
                 suggestion = f"{origin} suggested: {tr}"
                 if suggestion not in (row["note"] or ""):
-                    conn.execute("UPDATE glossary SET note=trim(coalesce(note,'') || ' | ' || ?) WHERE id=?", (suggestion, row["id"]))
+                    row["note"] = f"{row['note'] or ''} | {suggestion}".strip()
+                    if row["id"] is not None:
+                        dirty_existing[row["id"]] = row
                 conflicts += 1
+    if new_rows:
+        conn.executemany(
+            "INSERT INTO glossary(term, translation, type, gender, note, sense, status, case_sensitive, origin, updated_at) "
+            "VALUES (?,?,?,?,?,?,'proposed',?,?,?)",
+            [(r["term"], r["translation"], r["type"], r["gender"], r["note"], r["sense"],
+              r["case_sensitive"], r["origin"], r["updated_at"]) for r in new_rows],
+        )
+    if dirty_existing:
+        conn.executemany(
+            "UPDATE glossary SET translation=?, type=?, gender=?, note=?, status=?, origin=?, updated_at=? WHERE id=?",
+            [(r["translation"], r["type"], r["gender"], r["note"], r["status"], r["origin"], r["updated_at"], r["id"])
+             for r in dirty_existing.values()],
+        )
+    if touched:
+        if _changed_terms is not None:
+            _changed_terms.extend(touched)
+        elif lang is not None:
+            propagate(conn, lang, ordinary=ordinary, terms=touched, adapter=adapter)
     return {"added": added, "changed": changed, "conflicts": conflicts, "skipped": skipped}

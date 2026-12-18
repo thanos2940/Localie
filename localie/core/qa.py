@@ -11,7 +11,7 @@ from .project import Project
 CODES = {
     "shifted": "Translation belongs to another line (the reply slipped)",
     "markup": "Tags / placeholders differ from the source",
-    "script": "Latin and Greek letters mixed in a word",
+    "script": "Letters of two scripts mixed in a word",
     "newlines": "Line breaks differ from the source",
     "format": "The game's file cannot hold this text as written",
     "untranslated": "Still in the source language",
@@ -29,61 +29,279 @@ CODES = {
 # problems a new translation fixes; strings flagged with them can be sent back to the queue
 RETRANSLATE = ("shifted", "markup", "script", "newlines", "untranslated", "empty", "format")
 
+PAGE_SIZE = 2000
+WRITE_CHUNK = 500
+_TRANSLATED_SQL = "('translated','checked','reviewed')"
+
+
+def _dump_flags(issues: list[dict]) -> str | None:
+    return json.dumps(issues, ensure_ascii=False) if issues else None
+
+
+def _inconsistent_counts(conn) -> tuple[int, dict[str, int]]:
+    """Lightweight keyset-paginated read pass to count translated rows and detect inconsistent source_hashes."""
+    total = 0
+    seen: dict[str, str | set[str]] = {}
+    last_id = 0
+    while True:
+        page = conn.execute(
+            f"SELECT id, source_hash, target FROM units "
+            f"WHERE id > ? AND status IN {_TRANSLATED_SQL} AND target IS NOT NULL "
+            f"ORDER BY id LIMIT ?",
+            (last_id, PAGE_SIZE),
+        ).fetchall()
+        if not page:
+            break
+        total += len(page)
+        for r in page:
+            sh = r["source_hash"]
+            folded = langs.fold(r["target"].strip())
+            prev = seen.get(sh)
+            if prev is None:
+                seen[sh] = folded
+            elif isinstance(prev, str):
+                if prev != folded:
+                    seen[sh] = {prev, folded}
+            else:
+                prev.add(folded)
+        last_id = page[-1]["id"]
+    inconsistent = {h: len(v) for h, v in seen.items() if isinstance(v, set)}
+    return total, inconsistent
+
+
+def _validate_unit(
+    r,
+    project: Project,
+    val_ctx: markup.ValidationContext,
+    matcher,
+    free,
+    inconsistent: dict[str, int],
+) -> list[dict]:
+    """Compute base QA issues for one translated unit row."""
+    src = r["source"]
+    tgt = r["target"]
+    issues = markup.validate(
+        src, tgt, project.adapter, project.lang, r["kind"],
+        strict_breaks=not (free and free(r["uid"])),
+        ctx=val_ctx,
+    )
+    src_stripped = src.strip()
+    tgt_stripped = tgt.strip()
+    if tgt_stripped == src_stripped and any(i["code"] == "untranslated" for i in issues):
+        # saved unchanged on purpose (a translator's "keep as is": incantations, voice cues, key names)
+        issues = [i for i in issues if i["code"] not in ("untranslated", "kept")]
+        issues.append(markup.issue(markup.WARNING, "kept", "left unchanged — check that it should stay in the original language"))
+    if tgt_stripped != src_stripped:  # a line kept as it is has no renderings to check
+        issues += glossary.check_terms(tgt, matcher.find(src), project.lang)
+    n_diff = inconsistent.get(r["source_hash"])
+    if n_diff:
+        issues.append(markup.issue(markup.WARNING, "inconsistent",
+                                   f"this text has {n_diff} different translations"))
+    return issues
+
 
 def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> dict:
     conn = project.conn
-    rows = conn.execute("SELECT id, uid, source, source_hash, target, target_f, kind FROM units "
-                        "WHERE status IN ('translated','checked','reviewed') AND target IS NOT NULL").fetchall()
-    progress(f"Checking {len(rows):,} translated strings…")
+    total, inconsistent = _inconsistent_counts(conn)
+    progress(f"Checking {total:,} translated strings…")
+
     vocab = project.vocab()
     m = glossary.matcher(conn, vocab, adapter=project.adapter)
     keep = {r["term"] for r in glossary.usable_rows(conn) if r["keep_original"]}
-    by_hash: dict[str, set] = defaultdict(set)
-    for r in rows:
-        by_hash[r["source_hash"]].add(langs.fold(r["target"].strip()))
+    val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep, vocab=vocab)
     free = getattr(project.adapter, "free_line_breaks", None)
-    flags: dict[int, list] = {}
-    for i, r in enumerate(rows):
-        if i and i % 20000 == 0:
-            progress(f"Checked {i:,} / {len(rows):,}…")
-        issues = markup.validate(r["source"], r["target"], project.adapter, project.lang, r["kind"],
-                                 allow_latin=keep, vocab=vocab, strict_breaks=not (free and free(r["uid"])))
-        if r["target"].strip() == r["source"].strip() and any(i["code"] == "untranslated" for i in issues):
-            # saved unchanged on purpose (a translator's "keep as is": incantations, voice cues, key names)
-            issues = [i for i in issues if i["code"] not in ("untranslated", "kept")]
-            issues.append(markup.issue(markup.WARNING, "kept", "left unchanged — check that it should stay in the original language"))
-        if r["target"].strip() != r["source"].strip():  # a line kept as it is has no renderings to check
-            issues += glossary.check_terms(r["target"], m.find(r["source"]), project.lang)
-        if len(by_hash[r["source_hash"]]) > 1:
-            issues.append(markup.issue(markup.WARNING, "inconsistent",
-                                       f"this text has {len(by_hash[r['source_hash']])} different translations"))
-        flags[r["id"]] = issues
     stored_as = getattr(project.adapter, "stored_as", None)
-    if stored_as:
+    retranslated = {
+        r[0] for r in conn.execute(
+            "SELECT unit_id FROM history GROUP BY unit_id HAVING count(*) >= 2"
+        )
+    }
+    stale_risk_ids = [
+        r[0] for r in conn.execute(
+            f"SELECT id FROM units WHERE risk != 0 AND status NOT IN {_TRANSLATED_SQL}"
+        )
+    ]
+
+    checked = 0
+    flagged = 0
+    errors = 0
+    counts: Counter[str] = Counter()
+    bands = {"high": 0, "medium": 0, "low": 0, "none": 0}
+    error_ids: set[int] = set()
+    # unit_id -> (flags_json, new_risk, expected_target, expected_status)
+    pending: dict[int, tuple[str | None, int, str, str]] = {}
+    null_target_risk_updates: list[tuple[int, int, str]] = []
+    by_uid: dict[str, int] = {}
+    stored_texts: dict[str, str] = {}
+
+    last_id = 0
+    while True:
+        page = conn.execute(
+            f"SELECT id, uid, source, source_hash, target, kind, status, origin, attempts, flags, risk "
+            f"FROM units WHERE id > ? AND status IN {_TRANSLATED_SQL} "
+            f"ORDER BY id LIMIT ?",
+            (last_id, PAGE_SIZE),
+        ).fetchall()
+        if not page:
+            break
+        for r in page:
+            uid_id = r["id"]
+            tgt = r["target"]
+            hist = 2 if uid_id in retranslated else 0
+            if tgt is None:
+                new_risk = risk.score(
+                    risk._parse_flags(r["flags"]), r["source"], None,
+                    origin=r["origin"], status=r["status"], attempts=r["attempts"], history=hist,
+                )
+                bands[risk.band(new_risk)] += 1
+                if new_risk != r["risk"]:
+                    null_target_risk_updates.append((new_risk, uid_id, r["status"]))
+                continue
+
+            if checked and checked % 20000 == 0:
+                progress(f"Checked {checked:,} / {total:,}…")
+            checked += 1
+
+            issues = _validate_unit(r, project, val_ctx, m, free, inconsistent)
+            if issues:
+                flagged += 1
+                if markup.has_errors(issues):
+                    errors += 1
+                    error_ids.add(uid_id)
+                for code in {x["code"] for x in issues}:
+                    counts[code] += 1
+
+            new_risk = risk.score(
+                issues, r["source"], tgt,
+                origin=r["origin"], status=r["status"], attempts=r["attempts"], history=hist,
+            )
+            bands[risk.band(new_risk)] += 1
+
+            flags_json = _dump_flags(issues)
+            if flags_json != r["flags"] or new_risk != r["risk"]:
+                pending[uid_id] = (flags_json, new_risk, tgt, r["status"])
+
+            if stored_as is not None and tgt.strip() != r["source"].strip():
+                by_uid[r["uid"]] = uid_id
+                stored_texts[r["uid"]] = tgt
+        last_id = page[-1]["id"]
+
+    extra_issues: dict[int, list[dict]] = defaultdict(list)
+    if stored_as is not None:
         progress("Checking that the game's files can hold every translation…")
-        by_uid = {r["uid"]: r["id"] for r in rows if r["target"].strip() != r["source"].strip()}
-        differ = stored_as({r["uid"]: r["target"] for r in rows if r["uid"] in by_uid}) if by_uid else {}
+        differ = stored_as(stored_texts) if stored_texts else {}
         for uid, stored in differ.items():
-            flags[by_uid[uid]].append(markup.format_issue(stored))
-    for uid, issue in alignment(project, flags, progress).items():
-        flags[uid].append(issue)
-    counts = Counter(code for v in flags.values() for code in {x["code"] for x in v})
+            unit_id = by_uid[uid]
+            extra_issues[unit_id].append(markup.format_issue(stored))
+            error_ids.add(unit_id)
+        by_uid.clear()
+        stored_texts.clear()
+
+    for unit_id, issue in alignment(project, None, progress, error_ids=error_ids).items():
+        extra_issues[unit_id].append(issue)
+
+    if extra_issues:
+        extra_ids = list(extra_issues)
+        for i in range(0, len(extra_ids), 500):
+            chunk = extra_ids[i:i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                f"SELECT id, uid, source, source_hash, target, kind, status, origin, attempts, flags, risk "
+                f"FROM units WHERE id IN ({placeholders}) AND status IN {_TRANSLATED_SQL} AND target IS NOT NULL",
+                chunk,
+            ):
+                unit_id = r["id"]
+                hist = 2 if unit_id in retranslated else 0
+                base_issues = _validate_unit(r, project, val_ctx, m, free, inconsistent)
+                merged_issues = base_issues + extra_issues[unit_id]
+
+                old_flagged = bool(base_issues)
+                old_err = markup.has_errors(base_issues)
+                old_codes = {x["code"] for x in base_issues}
+                old_risk = risk.score(
+                    base_issues, r["source"], r["target"],
+                    origin=r["origin"], status=r["status"], attempts=r["attempts"], history=hist,
+                )
+
+                new_flagged = bool(merged_issues)
+                new_err = markup.has_errors(merged_issues)
+                new_codes = {x["code"] for x in merged_issues}
+                new_risk = risk.score(
+                    merged_issues, r["source"], r["target"],
+                    origin=r["origin"], status=r["status"], attempts=r["attempts"], history=hist,
+                )
+
+                flagged += int(new_flagged) - int(old_flagged)
+                errors += int(new_err) - int(old_err)
+                for code in new_codes - old_codes:
+                    counts[code] += 1
+                old_band, new_band = risk.band(old_risk), risk.band(new_risk)
+                if new_band != old_band:
+                    bands[old_band] -= 1
+                    bands[new_band] += 1
+
+                flags_json = _dump_flags(merged_issues)
+                if flags_json != r["flags"] or new_risk != r["risk"]:
+                    pending[unit_id] = (flags_json, new_risk, r["target"], r["status"])
+                else:
+                    pending.pop(unit_id, None)
+
+    if pending or null_target_risk_updates or stale_risk_ids:
+        progress("Saving quality check results…")
+        if pending:
+            items = [
+                (flags_json, new_risk, unit_id, expected_target, expected_status)
+                for unit_id, (flags_json, new_risk, expected_target, expected_status) in pending.items()
+            ]
+            for i in range(0, len(items), WRITE_CHUNK):
+                chunk = items[i:i + WRITE_CHUNK]
+                with db.Tx(conn):
+                    conn.executemany(
+                        "UPDATE units SET flags=?, risk=? WHERE id=? AND target IS ? AND status=?",
+                        chunk,
+                    )
+        if null_target_risk_updates:
+            for i in range(0, len(null_target_risk_updates), WRITE_CHUNK):
+                chunk = null_target_risk_updates[i:i + WRITE_CHUNK]
+                with db.Tx(conn):
+                    conn.executemany(
+                        "UPDATE units SET risk=? WHERE id=? AND target IS NULL AND status=?",
+                        chunk,
+                    )
+        if stale_risk_ids:
+            for i in range(0, len(stale_risk_ids), WRITE_CHUNK):
+                chunk = [(unit_id,) for unit_id in stale_risk_ids[i:i + WRITE_CHUNK]]
+                with db.Tx(conn):
+                    conn.executemany(
+                        f"UPDATE units SET risk=0 WHERE id=? AND status NOT IN {_TRANSLATED_SQL}",
+                        chunk,
+                    )
+
+    stamp = db.now()
+    summary = {
+        "checked": checked,
+        "flagged": flagged,
+        "errors": errors,
+        "by_code": dict(counts),
+        "risk": bands,
+        "at": stamp,
+    }
     with db.Tx(conn):
-        conn.executemany("UPDATE units SET flags=? WHERE id=?",
-                         [(json.dumps(v, ensure_ascii=False) if v else None, k) for k, v in flags.items()])
-        progress("Scoring how likely each translation is wrong…")
-        risk.rescore(conn, progress=progress)
-        db.set_meta(conn, "risk_scored", db.now())
-        summary = {"checked": len(rows), "flagged": sum(1 for v in flags.values() if v),
-                   "errors": sum(1 for v in flags.values() if markup.has_errors(v)),
-                   "by_code": dict(counts), "risk": risk.summary(conn)["bands"], "at": db.now()}
+        db.set_meta(conn, "risk_scored", stamp)
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('qa_last', ?)", (json.dumps(summary),))
     return summary
 
 
-def alignment(project: Project, flags: dict[int, list], progress: Callable[[str], None] = lambda m: None) -> dict[int, dict]:
+def alignment(
+    project: Project,
+    flags: dict[int, list] | None = None,
+    progress: Callable[[str], None] = lambda m: None,
+    *,
+    error_ids: set[int] | None = None,
+) -> dict[int, dict]:
     """Translations that sit on the wrong line, batch by batch (the order the model saw them in).
-    ``flags``: the other issues found so far, by unit id (lines with broken markup are judged there)."""
+    ``flags``: the other issues found so far, by unit id (lines with broken markup are judged there);
+    pass ``None`` with ``error_ids`` when streaming."""
     conn = project.conn
     model = align.retrain(project, progress)
     task_ids = [r[0] for r in conn.execute(
@@ -94,19 +312,33 @@ def alignment(project: Project, flags: dict[int, list], progress: Callable[[str]
         if k and k % 200 == 0:
             progress(f"Line order: {k:,} / {len(task_ids):,} batches…")
         rows = align.batch_rows(project, tid)
-        lines = [(r["source"], r["target"] if align.usable(r) and r["origin"] != "human" and r["id"] in flags
-                  and not markup.has_errors(flags[r["id"]]) else None, r["ref"]) for r in rows]
+        if flags is not None:
+            lines = [(r["source"], r["target"] if align.usable(r) and r["origin"] != "human" and r["id"] in flags
+                      and not markup.has_errors(flags[r["id"]]) else None, r["ref"]) for r in rows]
+        else:
+            lines = [(r["source"], r["target"] if align.usable(r) and r["origin"] != "human"
+                      and (error_ids is None or r["id"] not in error_ids) else None, r["ref"]) for r in rows]
         for i, issue in align.check_lines(project, lines, model).items():
             found.setdefault(rows[i]["id"], issue)
     if found:  # copies made for identical originals carry the same mistake
         ids = list(found)
         for i in range(0, len(ids), 500):
             chunk = ids[i:i + 500]
-            for r in conn.execute(
+            if flags is not None:
+                sql = (
                     f"SELECT c.id, o.id AS orig FROM units o JOIN units c ON c.source_hash = o.source_hash "
                     f"AND c.target = o.target AND c.id != o.id AND c.origin = 'propagated' "
-                    f"WHERE o.id IN ({','.join('?' * len(chunk))})", chunk):
-                if r["id"] in flags and r["id"] not in found:
+                    f"WHERE o.id IN ({','.join('?' * len(chunk))})"
+                )
+            else:
+                sql = (
+                    f"SELECT c.id, o.id AS orig FROM units o JOIN units c ON c.source_hash = o.source_hash "
+                    f"AND c.target = o.target AND c.id != o.id AND c.origin = 'propagated' "
+                    f"AND c.status IN {_TRANSLATED_SQL} AND c.target IS NOT NULL "
+                    f"WHERE o.id IN ({','.join('?' * len(chunk))})"
+                )
+            for r in conn.execute(sql, chunk):
+                if (flags is None or r["id"] in flags) and r["id"] not in found:
                     found[r["id"]] = found[r["orig"]]
     return found
 
@@ -119,8 +351,8 @@ def send_back(project: Project, codes: list[str]) -> dict:
         return {"count": 0}
     conn = project.conn
     ids = [r[0] for r in conn.execute(
-        "SELECT id FROM units WHERE (" + " OR ".join("flags LIKE ?" for _ in codes) + ")",
-        [f'%"code": "{c}"%' for c in codes])]
+        f"SELECT DISTINCT unit_id FROM unit_flags WHERE code IN ({','.join('?' * len(codes))})",
+        codes)]
     with db.Tx(conn):
         count = requeue(conn, ids)
         last = db.get_meta(conn, "qa_last")
