@@ -1,6 +1,16 @@
 import {
-  api, bar, fail, field, fill, fmt, h, head, langName, main, openDeleteProjectModal, pathInput, runJob, select, state, toast,
+  api, bar, fail, field, fill, fmt, h, head, isBrokenProject, langName, main, openDeleteProjectModal, pathInput, runJob, select, state, toast,
 } from './core.js';
+import { createAgentSetupDrawer, createReadinessChecklist, ensureDoctor } from './doctor.js';
+
+const ERROR_LABELS = {
+  schema_version: 'Update required',
+  database_locked: 'Database locked',
+  database_corrupt: 'Damaged database',
+  config_invalid: 'Invalid config',
+  adapter_error: 'Load error',
+  unknown: 'Unavailable',
+};
 
 export async function home(params = {}) {
   let projects = await api('/projects');
@@ -10,83 +20,159 @@ export async function home(params = {}) {
   const cardsHost = h('div');
   main.append(cardsHost);
 
+  const refreshProjects = async () => {
+    projects = await api('/projects');
+    state.projects = projects;
+    renderCards(projects);
+    if (state.onSidebarRefresh) state.onSidebarRefresh();
+  };
+
   const renderCards = (list) => {
-    if (!list.length) {
+    const healthy = list.filter((p) => !isBrokenProject(p));
+    const broken = list.filter(isBrokenProject);
+    if (!healthy.length && !broken.length) {
       fill(cardsHost);
       return;
     }
-    const grid = h('div', { class: 'grid g3' });
-    for (const p of list) {
-      const bs = p.by_status || {};
-      const reviewed = bs.reviewed || 0;
-      const translated = (bs.translated || 0) + (bs.checked || 0);
-      const remaining = Math.max(0, (p.active || 0) - (p.done || 0));
-      const isRunning = Boolean(p.runner?.running);
-      const modelId = p.antigravity_model || state.meta?.models?.default_antigravity || '';
 
-      const liveBadge = isRunning
-        ? h('a', {
-            class: 'live-badge compact',
-            href: `#/p/${p.slug}/agents`,
-            title: `Runner status: ${p.runner?.status || 'running'}`,
+    const sections = [];
+
+    if (healthy.length) {
+      const grid = h('div', { class: 'grid g3' });
+      for (const p of healthy) {
+        const bs = p.by_status || {};
+        const reviewed = bs.reviewed || 0;
+        const translated = (bs.translated || 0) + (bs.checked || 0);
+        const remaining = Math.max(0, (p.active || 0) - (p.done || 0));
+        const isRunning = Boolean(p.runner?.running);
+        const modelId = p.antigravity_model || state.meta?.models?.default_antigravity || '';
+
+        const liveBadge = isRunning
+          ? h('a', {
+              class: 'live-badge compact',
+              href: `#/p/${p.slug}/agents`,
+              title: `Runner status: ${p.runner?.status || 'running'}`,
+            },
+            h('span', { class: 'pulse-dot' }),
+            p.runner?.lanes_active ? `Running (${p.runner.lanes_active}/${p.runner.lanes_total || p.runner.lanes_active})` : 'Running')
+          : null;
+
+        const miniSummary = p.by_status
+          ? h('div', { class: 'project-stats-mini' },
+              h('span', { title: 'Approved by you' }, h('span', { class: 'swatch-dot', style: { background: 'var(--ok)' } }), `${fmt(reviewed)} reviewed`),
+              h('span', { title: 'Translated or checked by agents' }, h('span', { class: 'swatch-dot', style: { background: 'var(--warn)' } }), `${fmt(translated)} translated`),
+              h('span', { title: 'Strings still waiting' }, h('span', { class: 'swatch-dot', style: { background: 'var(--muted)' } }), `${fmt(remaining)} remaining`))
+          : h('div', { class: 'small muted' }, `${fmt(p.done)} / ${fmt(p.active)} strings · ${p.percent}%`);
+
+        const delBtn = h('button', {
+          class: 'small danger ghost',
+          type: 'button',
+          title: 'Delete project',
+          onclick: (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            openDeleteProjectModal(p, refreshProjects);
           },
-          h('span', { class: 'pulse-dot' }),
-          p.runner?.lanes_active ? `Running (${p.runner.lanes_active}/${p.runner.lanes_total || p.runner.lanes_active})` : 'Running')
-        : null;
+        }, 'Delete');
 
-      const miniSummary = p.by_status
-        ? h('div', { class: 'project-stats-mini' },
-            h('span', { title: 'Approved by you' }, h('span', { class: 'swatch-dot', style: { background: 'var(--ok)' } }), `${fmt(reviewed)} reviewed`),
-            h('span', { title: 'Translated or checked by agents' }, h('span', { class: 'swatch-dot', style: { background: 'var(--warn)' } }), `${fmt(translated)} translated`),
-            h('span', { title: 'Strings still waiting' }, h('span', { class: 'swatch-dot', style: { background: 'var(--muted)' } }), `${fmt(remaining)} remaining`))
-        : h('div', { class: 'small muted' }, `${fmt(p.done)} / ${fmt(p.active)} strings · ${p.percent}%`);
-
-      const delBtn = h('button', {
-        class: 'small danger ghost',
-        type: 'button',
-        title: 'Delete project',
-        onclick: (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          openDeleteProjectModal(p, async () => {
-            projects = await api('/projects');
-            state.projects = projects;
-            renderCards(projects);
-            if (state.onSidebarRefresh) state.onSidebarRefresh();
-          });
-        },
-      }, 'Delete');
-
-      grid.append(h('div', { class: 'card project-card' },
-        h('div', { class: 'stack', style: { gap: '8px' } },
-          h('div', { class: 'project-card-head' },
-            h('div', {},
-              h('a', { class: 'project-card-title', href: `#/p/${p.slug}/overview` }, p.name),
-              h('div', { class: 'muted small' }, `${p.game_name} · ${p.source_lang} → ${p.target_lang}`)),
-            liveBadge),
-          h('div', { class: 'row', style: { gap: '6px' } },
-            modelId ? h('span', { class: 'pill', title: 'Configured Antigravity model' }, modelId) : null,
-            h('span', { class: 'small muted' }, `${p.percent}% · ${fmt(p.done)}/${fmt(p.active)}`)),
-          bar(p.percent, false, p.percent >= 100 ? 'ok' : ''),
-          miniSummary),
-        h('div', { class: 'row between', style: { paddingTop: '6px', borderTop: '1px solid var(--border)' } },
-          h('a', { class: 'btn small primary', href: `#/p/${p.slug}/overview` }, 'Open'),
-          delBtn)));
+        grid.append(h('div', { class: 'card project-card' },
+          h('div', { class: 'stack', style: { gap: '8px' } },
+            h('div', { class: 'project-card-head' },
+              h('div', {},
+                h('a', { class: 'project-card-title', href: `#/p/${p.slug}/overview` }, p.name),
+                h('div', { class: 'muted small' }, `${p.game_name} · ${p.source_lang} → ${p.target_lang}`)),
+              liveBadge),
+            h('div', { class: 'row', style: { gap: '6px' } },
+              modelId ? h('span', { class: 'pill', title: 'Configured Antigravity model' }, modelId) : null,
+              h('span', { class: 'small muted' }, `${p.percent}% · ${fmt(p.done)}/${fmt(p.active)}`)),
+            bar(p.percent, false, p.percent >= 100 ? 'ok' : ''),
+            miniSummary),
+          h('div', { class: 'row between', style: { paddingTop: '6px', borderTop: '1px solid var(--border)' } },
+            h('a', { class: 'btn small primary', href: `#/p/${p.slug}/overview` }, 'Open'),
+            delBtn)));
+      }
+      sections.push(grid);
     }
-    fill(cardsHost, grid);
+
+    if (broken.length) {
+      const brokenGrid = h('div', { class: 'grid g3' });
+      for (const p of broken) {
+        const badgeLabel = ERROR_LABELS[p.error_type] || 'Unavailable';
+        const retryBtn = h('button', {
+          class: 'small',
+          type: 'button',
+          onclick: async () => {
+            retryBtn.disabled = true;
+            try {
+              await refreshProjects();
+            } catch (e) {
+              fail(e);
+              retryBtn.disabled = false;
+            }
+          },
+        }, 'Retry');
+
+        const delBtn = h('button', {
+          class: 'small danger ghost',
+          type: 'button',
+          title: 'Delete broken project folder',
+          onclick: (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            openDeleteProjectModal(p, refreshProjects);
+          },
+        }, 'Delete');
+
+        brokenGrid.append(h('div', { class: 'card project-card project-card-error', 'data-broken-slug': p.slug },
+          h('div', { class: 'stack', style: { gap: '8px' } },
+            h('div', { class: 'project-card-head' },
+              h('div', {},
+                h('div', { class: 'project-card-title' }, p.name || p.slug),
+                h('div', { class: 'muted small mono' }, p.slug)),
+              h('span', { class: 'pill error' }, badgeLabel)),
+            h('div', { class: 'issue error' }, p.error || 'This project could not be opened.'),
+            p.error_hint ? h('div', { class: 'small muted' }, p.error_hint) : null),
+          h('div', { class: 'row between', style: { paddingTop: '6px', borderTop: '1px solid var(--border)' } },
+            retryBtn,
+            delBtn)));
+      }
+      sections.push(
+        h('div', { class: 'broken-projects-section' },
+          h('h2', { class: 'broken-projects-head' }, `Unavailable projects (${broken.length})`),
+          brokenGrid),
+      );
+    }
+
+    fill(cardsHost, ...sections);
   };
 
   renderCards(projects);
 
+  const readiness = createReadinessChecklist({ projectsCount: projects.length });
+  main.append(readiness.el);
+  if (state.doctor) {
+    readiness.update(state.doctor, { initial: true });
+  } else {
+    readiness.update(null);
+    ensureDoctor().then((doc) => readiness.update(doc, { initial: true })).catch(() => {});
+  }
+
+  const activeDrawers = new Set();
+  state.onDoctorRefresh = (doc) => {
+    readiness.update(doc, { autoCollapse: true });
+    for (const d of activeDrawers) d.sync();
+  };
+
   const prefillFolder = params.rescan || '';
-  const prefillLang = params.lang || 'el';
-  main.append(newProjectCard(projects.length === 0 || Boolean(prefillFolder), { folder: prefillFolder, lang: prefillLang }));
+  const prefillLang = params.lang || getLastTargetLang();
+  main.append(newProjectCard(projects.length === 0 || Boolean(prefillFolder), { folder: prefillFolder, lang: prefillLang, activeDrawers }));
 
   state.onStateChange = (ev) => {
     if (Array.isArray(ev?.active_runners)) {
       const bySlug = new Map(ev.active_runners.map((r) => [r.slug, r]));
       let changed = false;
       projects = projects.map((p) => {
+        if (isBrokenProject(p)) return p;
         const active = bySlug.get(p.slug);
         const wasRunning = Boolean(p.runner?.running);
         const nowRunning = Boolean(active);
@@ -109,23 +195,52 @@ export async function home(params = {}) {
   };
 }
 
-function langPicker(value = 'el') {
+const LAST_LANG_KEY = 'localie-last-target-lang';
+
+function getLastTargetLang() {
+  try {
+    return (localStorage.getItem(LAST_LANG_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function saveLastTargetLang(code) {
+  const c = (code || '').trim().toLowerCase();
+  if (!c || c === 'other') return;
+  try {
+    localStorage.setItem(LAST_LANG_KEY, c);
+  } catch { /* ignore storage errors */ }
+}
+
+function langPicker(value = '') {
   const m = state.meta;
-  const known = m.languages.some((l) => l.code === value);
-  const sel = select([...m.languages.map((l) => [l.code, `${l.name} (${l.code})`]), ['other', 'Other…']], known ? value : 'other');
+  const clean = (value || '').trim();
+  const known = Boolean(clean) && m.languages.some((l) => l.code === clean);
+  const initial = !clean ? '' : (known ? clean : 'other');
+  const opts = [
+    ['', 'Select target language…'],
+    ...m.languages.map((l) => [l.code, `${l.name} (${l.code})`]),
+    ['other', 'Other…'],
+  ];
+  const sel = select(opts, initial);
   const code = h('input', {
     placeholder: 'code, e.g. pt',
-    value: known ? '' : value,
-    style: { display: known ? 'none' : '', width: '110px' },
+    value: !clean || known ? '' : clean,
+    style: { display: initial === 'other' ? '' : 'none', width: '110px' },
   });
   const name = h('input', {
     placeholder: 'name, e.g. Portuguese',
-    value: known ? '' : langName(value),
-    style: { display: known ? 'none' : '' },
+    value: !clean || known ? '' : langName(clean),
+    style: { display: initial === 'other' ? '' : 'none' },
   });
   sel.addEventListener('change', () => {
     const o = sel.value === 'other';
     code.style.display = name.style.display = o ? '' : 'none';
+    if (sel.value && !o) saveLastTargetLang(sel.value);
+  });
+  code.addEventListener('change', () => {
+    if (code.value.trim()) saveLastTargetLang(code.value.trim());
   });
   return {
     el: h('div', { class: 'row' }, field('Target language', sel), code, name),
@@ -144,7 +259,7 @@ function newProjectCard(open, prefill = {}) {
       class: id === mode ? 'active' : '',
       onclick: () => { mode = id; show(); },
     }, label)));
-    fill(body, mode === 'folder' ? folderProjectForm(prefill) : fileProjectForm());
+    fill(body, mode === 'folder' ? folderProjectForm(prefill) : fileProjectForm(prefill));
   };
   show();
   return h('details', { class: 'card', open, style: { marginTop: '14px' } },
@@ -154,20 +269,26 @@ function newProjectCard(open, prefill = {}) {
 
 function folderProjectForm(prefill = {}) {
   const dir = pathInput(prefill.folder || '', 'the game\'s install folder, e.g. S:\\Games\\Kingdom Come Deliverance II', { folder: true });
-  const lang = langPicker(prefill.lang || 'el');
+  const lang = langPicker(prefill.lang || getLastTargetLang());
   const status = h('span', { class: 'progress-msgs' });
   const result = h('div', { class: 'stack', style: { marginTop: '14px' } });
   const btn = h('button', {
     class: 'primary',
     onclick: async () => {
+      const targetCode = lang.code();
+      if (!targetCode) {
+        toast('Please choose a target language.', 'error');
+        return;
+      }
+      saveLastTargetLang(targetCode);
       btn.disabled = true;
       fill(result);
       try {
         status.textContent = 'Scanning…';
-        const r = await api('/scan', { method: 'POST', body: { folder: dir.input.value, target_code: lang.code() } });
+        const r = await api('/scan', { method: 'POST', body: { folder: dir.input.value, target_code: targetCode } });
         const rep = await runJob(r.job, status);
         status.textContent = '';
-        fill(result, scanResult(rep, lang));
+        fill(result, scanResult(rep, lang, prefill.activeDrawers));
       } catch (e) {
         fail(e);
         status.textContent = '';
@@ -185,7 +306,7 @@ function folderProjectForm(prefill = {}) {
     result);
 }
 
-function scanResult(rep, lang) {
+function scanResult(rep, lang, activeDrawers = null, opts = {}) {
   const e = rep.engine || {};
   const head1 = h('div', {},
     h('h2', { style: { marginBottom: '2px' } }, rep.title),
@@ -229,15 +350,17 @@ function scanResult(rep, lang) {
         h('tbody', {}, rows))
     : h('div', { class: 'empty' }, 'No text Localie can read was found.');
   const otherLangs = [...new Set(others.map((r) => r.language))].filter(Boolean);
+  const refAsEditable = h('input', { type: 'checkbox', checked: Boolean(opts.asEditable) });
   const refBlock = refs.length
     ? h('div', { class: 'stack' },
         h('h3', {}, `Already in ${langName(target)}`),
-        h('p', { class: 'small muted' }, 'These files are in the target language already (an official or fan translation). Use them as the reference: agents can be shown them as a hint and builds can fall back to them.'),
+        h('p', { class: 'small muted' }, 'These files are in the target language already (an official or fan translation). Use them as a reference hint, or import them directly as editable project translations.'),
         refs.map((r) => {
           const b = h('input', { type: 'checkbox', checked: true });
           refChecks.set(r.id, b);
           return h('label', { class: 'check small' }, b, label(r), ` (${fmt(r.strings)})`);
-        }))
+        }),
+        h('label', { class: 'check small' }, refAsEditable, 'Import as editable translations (populates project progress directly)'))
     : null;
   const groups = {};
   for (const r of detected) {
@@ -279,6 +402,8 @@ function scanResult(rep, lang) {
           engine: rep.engine,
           source_lang: rep.source_lang,
           reference: refs.filter((x) => refChecks.get(x.id)?.checked),
+          reference_path: opts.referencePath || '',
+          import_reference_as_editable: Boolean(refAsEditable.checked || opts.asEditable),
           start,
         },
       });
@@ -297,11 +422,19 @@ function scanResult(rep, lang) {
       create.disabled = createStart.disabled = !rows.length;
     }
   };
+  const setupDrawer = createAgentSetupDrawer();
+  if (activeDrawers) activeDrawers.add(setupDrawer);
   const create = h('button', { disabled: !rows.length, onclick: () => make(false) }, 'Create project & import');
   const createStart = h('button', {
     class: 'primary',
     disabled: !rows.length,
-    onclick: () => make(true),
+    onclick: () => {
+      if (!state.meta?.agents_ready) {
+        setupDrawer.open();
+        return;
+      }
+      make(true);
+    },
     title: 'Creates the project, collects glossary terms, writes the context guide and starts continuous translation with your default agent',
   }, 'Create & start translating');
   const fontList = (f.fonts || []).length
@@ -318,6 +451,7 @@ function scanResult(rep, lang) {
     fontList,
     h('div', { class: 'row', style: { marginTop: '6px' } }, field('Project name', name), h('div', { class: 'small muted' }, 'Selected: ', total, ' strings')),
     h('div', { class: 'row' }, createStart, create, status),
+    setupDrawer.el,
   ];
 }
 
@@ -354,44 +488,56 @@ function bg3FromScan(rep, lang) {
   return h('div', { class: 'stack' }, h('div', { class: 'small mono' }, rep.suggested?.source_path), field('Project name', name), h('div', { class: 'row' }, btn, status));
 }
 
-function fileProjectForm() {
+function fileProjectForm(prefill = {}) {
   const m = state.meta;
-  const name = h('input', { placeholder: "e.g. Baldur's Gate 3 — Greek" });
+  const name = h('input', { placeholder: "e.g. Baldur's Gate 3 — Spanish" });
   const game = select(m.games.map((g) => [g.id, g.id === 'generic' ? 'Another game (CSV, JSON, XML, PO, YML, INI, locres, STRINGS…)' : g.name]), 'bg3');
   const src = pathInput('', m.games[0].source_hint, { title: 'Original-language localization file' });
   const ref = pathInput('', 'optional — e.g. an existing machine translation', { title: 'Existing translation (reference)' });
-  const lang = select([...m.languages.map((l) => [l.code, `${l.name} (${l.code})`]), ['other', 'Other…']], 'el');
-  const otherCode = h('input', { placeholder: 'code, e.g. pt', style: { display: 'none', width: '110px' } });
-  const otherName = h('input', { placeholder: 'name, e.g. Portuguese', style: { display: 'none' } });
-  lang.addEventListener('change', () => {
-    const o = lang.value === 'other';
-    otherCode.style.display = otherName.style.display = o ? '' : 'none';
-  });
+  const lang = langPicker(getLastTargetLang());
+  const asEditable = h('input', { type: 'checkbox' });
   const status = h('div', { class: 'progress-msgs' });
   const result = h('div', { class: 'stack' });
   const btn = h('button', {
     class: 'primary',
     onclick: async () => {
+      const code = lang.code();
+      const lname = lang.name();
+      if (!code) {
+        toast('Please choose a target language.', 'error');
+        return;
+      }
+      saveLastTargetLang(code);
       btn.disabled = true;
       try {
-        const code = lang.value === 'other' ? otherCode.value.trim() : lang.value;
-        const lname = lang.value === 'other' ? otherName.value.trim() : m.languages.find((l) => l.code === code)?.name;
         if (game.value === 'generic') {
           status.textContent = 'Reading the file…';
           const r = await api('/scan', { method: 'POST', body: { file: src.input.value, target_code: code } });
           const rep = await runJob(r.job, status);
           status.textContent = '';
           if (name.value) rep.suggested = { ...(rep.suggested || {}), name: name.value };
-          fill(result, scanResult(rep, { code: () => code, name: () => lname }));
+          fill(result, scanResult(rep, { code: () => code, name: () => lname }, prefill.activeDrawers, {
+            referencePath: ref.input.value.trim(),
+            asEditable: asEditable.checked,
+          }));
           return;
         }
         status.textContent = 'Checking the source file…';
         const r = await api('/projects', {
           method: 'POST',
-          body: { name: name.value, game: game.value, source_path: src.input.value, reference_path: ref.input.value, target_code: code, target_lang: lname },
+          body: {
+            name: name.value,
+            game: game.value,
+            source_path: src.input.value,
+            reference_path: ref.input.value,
+            import_reference_as_editable: asEditable.checked,
+            target_code: code,
+            target_lang: lname,
+          },
         });
         const res = await runJob(r.job, status);
-        toast(`Imported ${fmt(res.total)} strings.`, 'ok');
+        const ed = res.reference?.editable_imported;
+        toast(`Imported ${fmt(res.total)} strings${ed ? ` (${fmt(ed)} editable translations loaded)` : ''}.`, 'ok');
         location.hash = `#/p/${r.slug}/overview`;
       } catch (e) {
         fail(e);
@@ -401,18 +547,19 @@ function fileProjectForm() {
       }
     },
   }, 'Create project & import');
-  const refField = field('Reference translation (optional)', ref.el, 'An older translation of the same file. Agents can be shown it as a hint, and builds can fall back to it for untranslated lines.');
+  const refField = h('div', { class: 'stack', style: { gap: '6px' } },
+    field('Existing translation / reference file (optional)', ref.el, 'An existing translation of the same file. By default it is stored as a read-only reference hint; check below to import it as editable project translations.'),
+    h('label', { class: 'check small' }, asEditable, 'Import as editable translations'));
   game.addEventListener('change', () => {
     const generic = game.value === 'generic';
     btn.textContent = generic ? 'Read the file' : 'Create project & import';
-    refField.style.display = generic ? 'none' : '';
     src.input.placeholder = generic ? 'e.g. ...\\Localization\\en.json, strings.csv, english.po, Game.locres' : m.games[0].source_hint;
   });
   return h('div', { class: 'stack' },
     h('div', { class: 'grid g2' }, field('Project name', name), field('Game', game)),
     field('Source file (original language)', src.el, 'For Baldur\'s Gate 3: Data\\Localization\\English.pak from an unmodified install (.pak, .loca or LSLib .xml). For other games pick any supported text file — or use "From a game folder" to let Localie find them.'),
     refField,
-    h('div', { class: 'row' }, field('Target language', lang), otherCode, otherName),
+    lang.el,
     h('div', { class: 'row' }, btn, status),
     result);
 }
