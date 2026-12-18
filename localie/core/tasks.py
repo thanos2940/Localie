@@ -34,18 +34,15 @@ KIND_LABEL = {
     "dialogue": "Dialogue", "narration": "Narration", "book": "Books, letters & notes",
 }
 KIND_NOTES = {
-    "name": "Item, spell, location and UI names. Short, idiomatic, consistent with the glossary. "
-            "Capitalise like a title only where the target language does so; no final full stop.",
-    "rules": "Game-mechanics text. Precise and consistent wording; every <LSTag> term is a game "
-             "keyword — translate the words inside the tag using the glossary, declined to fit the sentence. "
-             "[1], [2] are numbers/values filled in by the game: keep them exactly.",
-    "description": "Item lore, journal and codex text. Written register, consistent tense.",
-    "dialogue": "Spoken lines. Natural spoken language for the speaker's personality; keep the "
-                "address form (singular/plural, familiar/formal) consistent between the same characters.",
-    "narration": "The narrator (the Dungeon Master voice) speaking to the player in the second person, "
-                 "wrapped in *asterisks*. Keep the asterisks and the narrator's literary tone.",
-    "book": "Whole in-game texts (books, letters, notes). Keep <br> line breaks where they are; keep the "
-            "author's voice and the document's register.",
+    "name": "Names and labels: items, places, characters, buttons, menu entries, short UI texts. Short, consistent "
+            "with the glossary; follow the target language's conventions for menus and buttons; no final full stop.",
+    "rules": "Game-mechanics text (skills, effects, battle or system messages). Precise, consistent wording; keep "
+             "every placeholder exactly.",
+    "description": "Descriptions, tooltips, journal, quest and lore text. Written register, consistent tense.",
+    "dialogue": "Spoken lines and player choices. Natural spoken language for the speaker; keep the address form "
+                "(familiar/polite, singular/plural) consistent between the same characters.",
+    "narration": "Narration addressed to the player. Keep the narrator's literary tone and any surrounding symbols.",
+    "book": "Long texts (books, letters, notes, help pages). Keep line breaks where they are and the document's register.",
 }
 LINE = re.compile(r"^(\d+)(\.f)?\|[ \t]?(.*)$")
 
@@ -222,10 +219,10 @@ def _brief(project: Project, task_id: str, kind: str, units: list, matches: list
                    f"the listed lines, then `{py} submit {task_id}`. Then `{py} next` for the next batch.\n")
     else:
         out.append("5. When every line is done, reply DONE. Do not run commands or create other files.\n")
-    bg3 = project.config.get("game") == "bg3"
-    markup_rule = ("Keep markup exactly: `<LSTag …>` … `</LSTag>` (translate only the words between them and decline "
-                   "them to fit the sentence), `<i>` `</i>` `<b>` `</b>` `<br>` and `[1]`-style placeholders."
-                   if bg3 else getattr(project.adapter, "MARKUP_HELP", "Keep every tag and placeholder exactly as written."))
+    extras = getattr(project.adapter, "PROMPT_EXTRAS", None) or {}
+    markup_rule = extras.get("brief_markup") or getattr(
+        project.adapter, "MARKUP_HELP", "Keep every tag and placeholder exactly as written."
+    )
     out.append("### Format rules for the work file\n")
     out.append("- One string per `N|` line; keep every number exactly once and do not merge or split lines.\n"
                f"- {markup_rule}\n"
@@ -233,9 +230,7 @@ def _brief(project: Project, task_id: str, kind: str, units: list, matches: list
                "- Lines starting with `#` are notes and are ignored.\n"
                "- `N| =` keeps the original text unchanged — only for strings that must stay as they are "
                "(symbols, codes, a name deliberately kept in Latin letters).\n"
-               + (f"- When a line must change for a **female player character** (adjectives/participles about the "
-                  f"player), first try a wording that works for any gender. If impossible, write the masculine form "
-                  f"on `N|` and add the feminine form on a line `N.f| …` directly below it.\n" if bg3 else ""))
+               + extras.get("brief_format_extra", ""))
     guide = project.read_text("context_guide.md").strip()
     out.append("## Game context\n")
     out.append((guide or "_No context guide yet._") + "\n")
@@ -338,7 +333,7 @@ def _context_notes(project: Project, u, twins: int) -> list[str]:
     if u["speaker"]:
         notes.append(f"# {u['speaker']}:")
     if u["context"]:
-        label = "stage note" if project.config.get("game") == "bg3" else "context"
+        label = getattr(project.adapter, "NOTE_LABEL", "context")
         notes.append(f"#   ({label}: {escape(u['context'])[:300]})")
     if twins >= 3:
         notes.append(f"#   (this exact text is used {twins}× in the game)")
@@ -494,10 +489,10 @@ def _select_candidates(
 
     active_page = max(64, min(max_units * 4, 1500))
     probe_page = 32
-    lookahead = int(max_units * 1.5) + 2
     lane_rows: list = []
     seen_hashes: set[str] = set()
     first_kind: str | None = None
+    lookahead = int(max_units * 1.5) + 2
     done = False
 
     for band_idx, band_lo, _band_hi in bands:
@@ -696,7 +691,7 @@ def _write_workspace(project: Project, task_id: str, kind: str, units: list, twi
         "speakers": [u["speaker"] for u in units],
         "groups": [u["grp"] for u in units],
         "notes": [u["context"] for u in units] if project.settings.get("stage_notes", True) else [],
-        "note_label": "stage note" if project.config.get("game") == "bg3" else "context (id, comment or column from the game's file)",
+        "note_label": getattr(project.adapter, "PROMPT_NOTE_LABEL", None) or getattr(project.adapter, "NOTE_LABEL", "context"),
         "dialogs": _dialog_info(project, units),
         "group_label": group_label(project),
         "group_titles": {g: group_title(project, g) for g in {u["grp"] for u in units if u["grp"]}},
@@ -802,7 +797,7 @@ def claim_glossary(project: Project, agent: str = "manual", max_units: int | Non
              "- `N| -` rejects a candidate that is not a real term (an ordinary capitalised word or phrase).\n",
              "Use the example sentences under each term to understand what it is. "
              "Translate meaning for descriptive names (e.g. places like 'Emerald Grove'), transliterate personal "
-             "names, and use established terminology for D&D/game mechanics.",
+             f"names, and use established terminology for {(getattr(project.adapter, 'PROMPT_EXTRAS', None) or {}).get('glossary_mechanics', 'game mechanics')}.",
              ]
     if commands:
         py = r".venv\Scripts\python.exe -m localie"
@@ -994,6 +989,9 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
     affected_terms: list[str] = []
     with db.Tx(conn):
         if task["kind"] == "glossary":
+            reject_updates: list[tuple] = []
+            keep_updates: list[tuple] = []
+            propose_updates: list[tuple] = []
             for n, gid in items.items():
                 parsed = report["lines"].get(n)
                 if parsed is None:
@@ -1005,57 +1003,107 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                 if term_text:
                     affected_terms.append(term_text)
                 if parsed.get("reject"):
-                    conn.execute("UPDATE glossary SET status='rejected', origin=?, updated_at=? WHERE id=?", (origin, stamp, gid))
+                    reject_updates.append((origin, stamp, gid))
                 elif parsed.get("keep"):
-                    conn.execute("UPDATE glossary SET translation=term, keep_original=1, status='proposed', origin=?, "
-                                 "updated_at=? WHERE id=?", (origin, stamp, gid))
+                    keep_updates.append((origin, stamp, gid))
                 else:
                     ctype = parsed["type"] if parsed["type"] in glossary.TYPES else ""
                     note = _useful_note(parsed["note"], manifest["sources"].get(str(n), ""))
                     sense = _useful_note(parsed.get("sense", ""), manifest["sources"].get(str(n), ""))
-                    conn.execute(
-                        "UPDATE glossary SET translation=?, type=coalesce(nullif(?,''), type), gender=nullif(?,''), "
-                        "note=CASE WHEN ?='' THEN note ELSE ? END, sense=CASE WHEN ?='' THEN sense ELSE ? END, "
-                        "status='proposed', case_sensitive=?, origin=?, updated_at=? WHERE id=?",
-                        (parsed["translation"], ctype, parsed["gender"], note, note, sense, sense,
-                         int(ctype in glossary.CASE_SENSITIVE_TYPES), origin, stamp, gid))
+                    propose_updates.append((
+                        parsed["translation"], ctype, parsed["gender"], note, note, sense, sense,
+                        int(ctype in glossary.CASE_SENSITIVE_TYPES), origin, stamp, gid,
+                    ))
+            if reject_updates:
+                conn.executemany(
+                    "UPDATE glossary SET status='rejected', origin=?, updated_at=? WHERE id=?",
+                    reject_updates,
+                )
+            if keep_updates:
+                conn.executemany(
+                    "UPDATE glossary SET translation=term, keep_original=1, status='proposed', origin=?, "
+                    "updated_at=? WHERE id=?",
+                    keep_updates,
+                )
+            if propose_updates:
+                conn.executemany(
+                    "UPDATE glossary SET translation=?, type=coalesce(nullif(?,''), type), gender=nullif(?,''), "
+                    "note=CASE WHEN ?='' THEN note ELSE ? END, sense=CASE WHEN ?='' THEN sense ELSE ? END, "
+                    "status='proposed', case_sensitive=?, origin=?, updated_at=? WHERE id=?",
+                    propose_updates,
+                )
             saved = len(report["lines"])
             released = 0
         else:
             new_status = "checked" if task["kind"] == "review" else "translated"
             saved = released = 0
             saved_ids: list[int] = []
+            release_updates: list[tuple] = []
+            save_updates: list[tuple] = []
+            history_inserts: list[tuple] = []
+            prop_candidates: list[tuple[int, str, str | None, str | None]] = []
             for n, uid in items.items():
                 line = report["lines"].get(n)
                 ok = line is not None and n not in report["errors"]
                 if not ok:
                     back = "translated" if task["kind"] == "review" else "new"
                     errs = report["errors"].get(n, [])
+                    errs_json = json.dumps(errs, ensure_ascii=False) if errs else None
                     failed = 1 if (errs or count_untranslated) and task["kind"] == "translate" else 0
-                    conn.execute("UPDATE units SET task_id=NULL, status=?, attempts=attempts+?, "
-                                 "flags=CASE WHEN ? IS NULL THEN flags ELSE ? END WHERE id=? AND task_id=?",
-                                 (back, failed, json.dumps(errs, ensure_ascii=False) if errs else None,
-                                  json.dumps(errs, ensure_ascii=False) if errs else None, uid, task["id"]))
+                    release_updates.append((back, failed, errs_json, errs_json, uid, task["id"]))
                     released += 1
                     continue
                 warns = report["warnings"].get(n, [])
                 flags = json.dumps(warns, ensure_ascii=False) if warns else None
                 review_origin = (f"review:{agent}" if line["changed"] else None) if task["kind"] == "review" else origin
-                conn.execute(
-                    "UPDATE units SET target=?, target_f=?, status=?, origin=coalesce(?, origin), task_id=NULL, flags=?, "
-                    "updated_at=? WHERE id=?",
-                    (line["text"], line.get("f"), new_status, review_origin, flags, stamp, uid))
+                save_updates.append((line["text"], line.get("f"), new_status, review_origin, flags, stamp, uid))
                 if task["kind"] == "translate" or line["changed"]:
-                    conn.execute("INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                                 (uid, line["text"], review_origin or origin, stamp))
-                    conn.execute(
-                        "UPDATE units SET target=?, target_f=?, status='translated', origin='propagated', flags=?, updated_at=? "
-                        "WHERE source_hash=(SELECT source_hash FROM units WHERE id=?) AND id != ? AND task_id IS NULL "
-                        "AND status IN ('new'" + (",'translated'" if task["kind"] == "review" else "") + ") "
-                        "AND (status='new' OR origin='propagated')",
-                        (line["text"], line.get("f"), flags, stamp, uid, uid))
+                    history_inserts.append((uid, line["text"], review_origin or origin, stamp))
+                    prop_candidates.append((uid, line["text"], line.get("f"), flags))
                 saved += 1
                 saved_ids.append(uid)
+            if release_updates:
+                conn.executemany(
+                    "UPDATE units SET task_id=NULL, status=?, attempts=attempts+?, "
+                    "flags=CASE WHEN ? IS NULL THEN flags ELSE ? END WHERE id=? AND task_id=?",
+                    release_updates,
+                )
+            if save_updates:
+                conn.executemany(
+                    "UPDATE units SET target=?, target_f=?, status=?, origin=coalesce(?, origin), task_id=NULL, flags=?, "
+                    "updated_at=? WHERE id=?",
+                    save_updates,
+                )
+            if history_inserts:
+                conn.executemany(
+                    "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                    history_inserts,
+                )
+            if prop_candidates:
+                prop_ids = list(dict.fromkeys(uid for uid, *_ in prop_candidates))
+                hashes: dict[int, str] = {}
+                for i in range(0, len(prop_ids), 500):
+                    chunk = prop_ids[i:i + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    for r in conn.execute(f"SELECT id, source_hash FROM units WHERE id IN ({placeholders})", chunk):
+                        hashes[r["id"]] = r["source_hash"]
+                twin_by_hash: dict[str, tuple] = {}
+                for uid, text, target_f, flags in prop_candidates:
+                    sh = hashes.get(uid)
+                    if sh is None:
+                        continue
+                    # translate only updates 'new' twins (first saved unit wins);
+                    # review also updates already-propagated twins (last changed unit wins)
+                    if task["kind"] == "review" or sh not in twin_by_hash:
+                        twin_by_hash[sh] = (text, target_f, flags, stamp, sh, uid)
+                if twin_by_hash:
+                    conn.executemany(
+                        "UPDATE units SET target=?, target_f=?, status='translated', origin='propagated', flags=?, "
+                        "updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
+                        "AND status IN ('new'" + (",'translated'" if task["kind"] == "review" else "") + ") "
+                        "AND (status='new' OR origin='propagated')",
+                        list(twin_by_hash.values()),
+                    )
             risk.rescore_with_copies(conn, saved_ids)
         terms_file = folder / TERMS
         if terms_file.is_file():

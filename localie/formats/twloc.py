@@ -7,15 +7,9 @@ from __future__ import annotations
 
 import struct
 
-from .base import PH_TAGS, Entry, Format, FormatError, informative_key
+from .base import PH_TAGS, BinaryReader, Entry, Format, FormatError, informative_key
 
 HEADER = b"\xff\xfeLOC\x00"
-
-
-def _read(data: bytes, pos: int) -> tuple[str, int]:
-    (n,) = struct.unpack_from("<H", data, pos)
-    pos += 2
-    return data[pos:pos + 2 * n].decode("utf-16-le", "replace"), pos + 2 * n
 
 
 def _pack(text: str) -> bytes:
@@ -38,15 +32,17 @@ class TotalWarLocFormat(Format):
         return 0.99 if head.startswith(HEADER) else 0.0
 
     def _parse(self, data: bytes):
-        if not data.startswith(HEADER):
+        r = BinaryReader(data, "tw_loc")
+        if r.size < len(HEADER) or r.read_bytes(len(HEADER), "header") != HEADER:
             raise FormatError("not a Total War .loc file")
-        version, count = struct.unpack_from("<2I", data, 6)
-        pos, out = 14, []
+        version, count = r.unpack("<2I", "header")
+        if version != 1:
+            r.fail(f"unsupported .loc version {version}", offset=6)
+        out = []
         for _ in range(count):
-            key, pos = _read(data, pos)
-            text, pos = _read(data, pos)
-            tooltip = data[pos]
-            pos += 1
+            key = r.read_len_str("<H", "utf-16-le", unit_size=2, what="key")
+            text = r.read_len_str("<H", "utf-16-le", unit_size=2, what="text")
+            tooltip = r.read_u8("tooltip flag")
             out.append((key, text, tooltip))
         return version, out
 

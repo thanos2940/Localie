@@ -8,8 +8,11 @@ stay as they were, unless the translation cannot be stored in the old encoding (
 from __future__ import annotations
 
 import codecs
+import json
 import re
+import struct
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass
@@ -25,6 +28,174 @@ class Entry:
 
 class FormatError(ValueError):
     """The bytes are not in the expected format (or are damaged)."""
+
+
+def require_codec(encoding: str, fmt_name: str = "format") -> str:
+    """Validate that ``encoding`` is a known Python codec name, else raise ``FormatError``."""
+    if not isinstance(encoding, str) or not encoding.strip():
+        raise FormatError(f"{fmt_name}: invalid charset/encoding {encoding!r}")
+    try:
+        codecs.lookup(encoding)
+    except LookupError:
+        raise FormatError(f"{fmt_name}: unsupported charset/encoding {encoding!r}") from None
+    return encoding
+
+
+class BinaryReader:
+    """Bounds-checked reader over a ``bytes`` buffer that raises ``FormatError`` with format name and offset."""
+
+    def __init__(self, data: bytes, fmt_name: str, pos: int = 0):
+        self.data = data
+        self.fmt_name = fmt_name
+        self.size = len(data)
+        if not (0 <= pos <= self.size):
+            raise FormatError(f"{fmt_name} at offset {pos}: initial offset out of bounds (size {self.size})")
+        self.pos = pos
+
+    @property
+    def remaining(self) -> int:
+        return self.size - self.pos
+
+    def fail(self, msg: str, offset: int | None = None) -> None:
+        off = self.pos if offset is None else offset
+        raise FormatError(f"{self.fmt_name} at offset {off}: {msg}")
+
+    def check_range(self, offset: int, length: int, what: str = "data") -> None:
+        if offset < 0 or length < 0 or offset + length > self.size:
+            self.fail(f"truncated or out-of-bounds {what} (need {length} bytes, size {self.size})", offset=offset)
+
+    def seek(self, offset: int, what: str = "offset") -> None:
+        if not (0 <= offset <= self.size):
+            self.fail(f"out-of-bounds {what} (size {self.size})", offset=offset)
+        self.pos = offset
+
+    def skip(self, length: int, what: str = "bytes") -> None:
+        self.check_range(self.pos, length, what)
+        self.pos += length
+
+    def unpack(self, fmt: str, what: str = "data") -> tuple[Any, ...]:
+        n = struct.calcsize(fmt)
+        self.check_range(self.pos, n, what)
+        vals = struct.unpack_from(fmt, self.data, self.pos)
+        self.pos += n
+        return vals
+
+    def unpack_one(self, fmt: str, what: str = "value") -> Any:
+        return self.unpack(fmt, what)[0]
+
+    def unpack_at(self, fmt: str, offset: int, what: str = "data") -> tuple[Any, ...]:
+        n = struct.calcsize(fmt)
+        self.check_range(offset, n, what)
+        return struct.unpack_from(fmt, self.data, offset)
+
+    def read_u8(self, what: str = "byte") -> int:
+        self.check_range(self.pos, 1, what)
+        val = self.data[self.pos]
+        self.pos += 1
+        return val
+
+    def read_bytes(self, length: int, what: str = "bytes") -> bytes:
+        self.check_range(self.pos, length, what)
+        start = self.pos
+        self.pos += length
+        return self.data[start:self.pos]
+
+    def slice_at(self, offset: int, length: int, what: str = "slice") -> bytes:
+        self.check_range(offset, length, what)
+        return self.data[offset:offset + length]
+
+    def read_cstr(self, what: str = "NUL-terminated string") -> bytes:
+        start = self.pos
+        raw = self.read_cstr_at(start, what)
+        self.pos = start + len(raw) + 1
+        return raw
+
+    def read_cstr_at(self, offset: int, what: str = "NUL-terminated string") -> bytes:
+        if not (0 <= offset < self.size):
+            self.fail(f"out-of-bounds {what} (size {self.size})", offset=offset)
+        end = self.data.find(b"\x00", offset)
+        if end < 0:
+            self.fail(f"unterminated {what}", offset=offset)
+        return self.data[offset:end]
+
+    def read_len_bytes(self, len_fmt: str, unit_size: int = 1, what: str = "length-prefixed bytes") -> bytes:
+        start = self.pos
+        n = self.unpack_one(len_fmt, f"{what} length")
+        if n < 0:
+            self.fail(f"negative {what} length ({n})", offset=start)
+        return self.read_bytes(n * unit_size, what)
+
+    def read_len_str(self, len_fmt: str, encoding: str, unit_size: int = 1, errors: str = "replace",
+                     what: str = "length-prefixed string") -> str:
+        codec = require_codec(encoding, self.fmt_name)
+        raw = self.read_len_bytes(len_fmt, unit_size=unit_size, what=what)
+        return raw.decode(codec, errors)
+
+
+def _type_names(expected: type | tuple[type, ...]) -> str:
+    types = expected if isinstance(expected, tuple) else (expected,)
+    return " or ".join(t.__name__ for t in types)
+
+
+def _matches_type(value: Any, expected: type | tuple[type, ...]) -> bool:
+    types = expected if isinstance(expected, tuple) else (expected,)
+    if isinstance(value, bool) and bool not in types:
+        return False
+    return isinstance(value, types)
+
+
+def parse_json_object(data: bytes, fmt_name: str, encoding: str = "utf-8") -> dict[str, Any]:
+    """Decode and parse ``data`` as a JSON object, raising ``FormatError`` on failure."""
+    codec = require_codec(encoding, fmt_name)
+    try:
+        doc = json.loads(data.decode(codec))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise FormatError(f"{fmt_name}: invalid JSON ({exc})") from None
+    if not isinstance(doc, dict):
+        raise FormatError(f"{fmt_name}: expected a JSON object, got {type(doc).__name__}")
+    return doc
+
+
+def require_field(obj: Any, key: str, expected_type: type | tuple[type, ...], fmt_name: str,
+                  context: str = "") -> Any:
+    """Validate that ``obj`` is a dict containing ``key`` of ``expected_type``, else raise ``FormatError``."""
+    loc = f" in {context}" if context else ""
+    if not isinstance(obj, dict):
+        raise FormatError(f"{fmt_name}: expected object{loc}, got {type(obj).__name__}")
+    if key not in obj:
+        raise FormatError(f"{fmt_name}: missing required field {key!r}{loc}")
+    val = obj[key]
+    if not _matches_type(val, expected_type):
+        raise FormatError(f"{fmt_name}: field {key!r}{loc} must be {_type_names(expected_type)}, got {type(val).__name__}")
+    return val
+
+
+def optional_field(obj: Any, key: str, expected_type: type | tuple[type, ...], fmt_name: str,
+                   default: Any = None, context: str = "") -> Any:
+    """Validate optional ``key`` in ``obj`` if present, else return ``default``."""
+    loc = f" in {context}" if context else ""
+    if not isinstance(obj, dict):
+        raise FormatError(f"{fmt_name}: expected object{loc}, got {type(obj).__name__}")
+    if key not in obj:
+        return default
+    val = obj[key]
+    if not _matches_type(val, expected_type):
+        raise FormatError(f"{fmt_name}: field {key!r}{loc} must be {_type_names(expected_type)}, got {type(val).__name__}")
+    return val
+
+
+def validate_schema(obj: Any, required: dict[str, type | tuple[type, ...]], fmt_name: str,
+                    optional: dict[str, type | tuple[type, ...]] | None = None,
+                    context: str = "") -> dict[str, Any]:
+    """Validate required and optional fields of a JSON object, raising ``FormatError`` on mismatch."""
+    loc = f" in {context}" if context else ""
+    if not isinstance(obj, dict):
+        raise FormatError(f"{fmt_name}: expected object{loc}, got {type(obj).__name__}")
+    for key, expected_type in required.items():
+        require_field(obj, key, expected_type, fmt_name, context=context)
+    for key, expected_type in (optional or {}).items():
+        optional_field(obj, key, expected_type, fmt_name, context=context)
+    return obj
 
 
 @dataclass
