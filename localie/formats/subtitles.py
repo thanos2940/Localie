@@ -204,7 +204,7 @@ class SubtitleFormat(Format):
         if not head:
             return 0.0
         try:
-            text = decode(head).text
+            text = decode(head, lenient=True).text
         except Exception:
             return 0.0
 
@@ -280,10 +280,16 @@ class SubtitleFormat(Format):
                 continue
             new_text = texts[key]
             if is_ass_format:
-                formatted = new_text.replace("\r\n", "\n").replace("\n", r"\N")
+                formatted = new_text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", r"\N")
                 edits.append((it.start, it.end, formatted))
             else:
-                formatted = with_newlines(new_text, nl)
+                non_empty = [line for line in new_text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if line.strip()]
+                if not non_empty:
+                    continue
+                cleaned = "\n".join(non_empty)
+                if cleaned == it.text:
+                    continue
+                formatted = with_newlines(cleaned, nl)
                 edits.append((it.start, it.end, formatted))
 
         if not edits:

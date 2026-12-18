@@ -30,16 +30,20 @@ def _call(method: str, path: str, query: str = "", headers: dict | None = None, 
     }
     sent: list[dict] = []
     done = False
+    disconnected = asyncio.Event()
 
     async def receive():
         nonlocal done
-        if done:
-            return {"type": "http.disconnect"}
-        done = True
-        return {"type": "http.request", "body": body, "more_body": False}
+        if not done:
+            done = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
 
     async def send(message):
         sent.append(message)
+        if message["type"] == "http.response.body" and not message.get("more_body", False):
+            disconnected.set()
 
     asyncio.run(server.app(scope, receive, send))
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
@@ -247,3 +251,154 @@ def test_pick_file_error_and_cancellation(monkeypatch):
     assert status == 200
     assert json.loads(body) == {"path": str(Path("/tmp/demo/strings.json"))}
 
+
+def test_unit_detail_history_ids_save_undo_and_restore(tmp_path: Path, monkeypatch):
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, name="History Game")
+    try:
+        with server.opened(slug) as p:
+            uid = p.conn.execute("SELECT id FROM units LIMIT 1").fetchone()["id"]
+
+        # First save on an untranslated string: no previous history_id
+        status, body = _call(
+            "PUT",
+            f"/api/p/{slug}/units/{uid}",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"target": "Γεια σου κόσμε", "approve": False}).encode("utf-8"),
+        )
+        assert status == 200
+        first_save = json.loads(body)
+        assert first_save["ok"] is True
+        assert first_save["history_id"] is None
+
+        # Second save updates text and returns previous history_id for Undo
+        status, body = _call(
+            "PUT",
+            f"/api/p/{slug}/units/{uid}",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"target": "Καλημέρα κόσμε", "approve": True}).encode("utf-8"),
+        )
+        assert status == 200
+        second_save = json.loads(body)
+        assert second_save["ok"] is True
+        prev_hid = second_save["history_id"]
+        assert isinstance(prev_hid, int)
+
+        # unit_detail returns history[].id
+        status, body = _call("GET", f"/api/p/{slug}/units/{uid}", headers=AUTH)
+        assert status == 200
+        detail = json.loads(body)
+        assert detail["target"] == "Καλημέρα κόσμε"
+        assert len(detail["history"]) == 2
+        assert all("id" in h and isinstance(h["id"], int) for h in detail["history"])
+        assert detail["history"][1]["id"] == prev_hid
+        assert detail["history"][1]["target"] == "Γεια σου κόσμε"
+
+        # Restore previous version via endpoint
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/history/{prev_hid}/restore", headers=AUTH)
+        assert status == 200
+        restored = json.loads(body)
+        assert restored["ok"] is True
+        assert restored["target"] == "Γεια σου κόσμε"
+
+        # Verify unit updated and new restore history row logged
+        status, body = _call("GET", f"/api/p/{slug}/units/{uid}", headers=AUTH)
+        assert status == 200
+        after = json.loads(body)
+        assert after["target"] == "Γεια σου κόσμε"
+        assert after["origin"] == "human"
+        assert len(after["history"]) == 3
+        assert after["history"][0]["target"] == "Γεια σου κόσμε"
+        assert after["history"][0]["origin"] == "human"
+    finally:
+        runner.drop(slug)
+
+
+def test_restore_history_empty_current_skips_empty_snapshot(tmp_path: Path, monkeypatch):
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Requeue History Game")
+    try:
+        with server.opened(slug) as p:
+            uid = p.conn.execute("SELECT id FROM units LIMIT 1").fetchone()["id"]
+            # Simulate QA requeue: target is cleared, previous text is preserved in history
+            cur = p.conn.execute(
+                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                (uid, "Παλιά μετάφραση", "agent:claude", "2026-12-17 18:00:00"),
+            )
+            hid = cur.lastrowid
+            p.conn.execute("UPDATE units SET target=NULL, status='new', origin=NULL WHERE id=?", (uid,))
+            p.conn.commit()
+
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/history/{hid}/restore", headers=AUTH)
+        assert status == 200
+        data = json.loads(body)
+        assert data["ok"] is True
+        assert data["target"] == "Παλιά μετάφραση"
+        assert data["status"] == "translated"
+
+        with server.opened(slug) as p:
+            hist = p.conn.execute("SELECT target, origin FROM history WHERE unit_id=? ORDER BY id", (uid,)).fetchall()
+            # Only the original history row + the restore row (no empty snapshot)
+            assert [(h["target"], h["origin"]) for h in hist] == [
+                ("Παλιά μετάφραση", "agent:claude"),
+                ("Παλιά μετάφραση", "human"),
+            ]
+    finally:
+        runner.drop(slug)
+
+
+def test_restore_history_mismatched_uid_and_task_lock(tmp_path: Path, monkeypatch):
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(proj_mod, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(server, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(runner, "PROJECTS_DIR", projects_dir)
+
+    game_dir = tmp_path / "game"
+    game_dir.mkdir(parents=True, exist_ok=True)
+    (game_dir / "strings.json").write_text('{"a": "First line", "b": "Second line"}', encoding="utf-8")
+    res = gamefolder.create_project(
+        name="Lock Game",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=[{"path": "strings.json", "format": "json", "language": "en", "install": "replace", "strings": 2}],
+        title="Lock Game",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    slug = res["slug"]
+    try:
+        with server.opened(slug) as p:
+            uids = [r["id"] for r in p.conn.execute("SELECT id FROM units ORDER BY id").fetchall()]
+            uid1, uid2 = uids[0], uids[1]
+            hid1 = p.conn.execute(
+                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                (uid1, "Πρώτη γραμμή", "human", "2026-12-17 18:00:00"),
+            ).lastrowid
+            hid2 = p.conn.execute(
+                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                (uid2, "Δεύτερη γραμμή", "human", "2026-12-17 18:00:00"),
+            ).lastrowid
+            p.conn.execute("UPDATE units SET target='Τρέχουσα' WHERE id=?", (uid1,))
+            p.conn.commit()
+
+        # Cross-unit hid must return 404 and not overwrite uid1
+        status, _ = _call("POST", f"/api/p/{slug}/units/{uid1}/history/{hid2}/restore", headers=AUTH)
+        assert status == 404
+
+        # Non-existent hid returns 404
+        status, _ = _call("POST", f"/api/p/{slug}/units/{uid1}/history/999999/restore", headers=AUTH)
+        assert status == 404
+
+        # Locked by open task_id returns 400
+        with server.opened(slug) as p:
+            p.conn.execute("UPDATE units SET task_id='T-0001' WHERE id=?", (uid1,))
+            p.conn.commit()
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid1}/history/{hid1}/restore", headers=AUTH)
+        assert status == 400
+        err_payload = json.loads(body)
+        assert "T-0001" in (err_payload.get("detail") or err_payload.get("error") or "")
+
+        with server.opened(slug) as p:
+            cur = p.conn.execute("SELECT target FROM units WHERE id=?", (uid1,)).fetchone()["target"]
+            assert cur == "Τρέχουσα"
+    finally:
+        runner.drop(slug)
