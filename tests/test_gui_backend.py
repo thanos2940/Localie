@@ -836,3 +836,118 @@ def test_static_css_and_html_layout_a11y_regressions():
     assert 'aria-expanded="false"' in html
     assert 'aria-controls="sidebar-body"' in html
 
+
+def test_unit_suggest_valid_without_db_mutation(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(runner, "antigravity_models", lambda force=False: [])
+    monkeypatch.setattr(runner, "engine_command", lambda eng: None)
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, model="")
+    try:
+        with server.opened(slug) as p:
+            p.update_settings({"api_fallbacks": "api:gemini:gemini-2.5-flash", "cli_only": False})
+            uid = p.conn.execute("SELECT id FROM units LIMIT 1").fetchone()["id"]
+
+        seen_calls: list[tuple] = []
+
+        def fake_api_call(model, prompt, stop=None, timeout=600.0):
+            seen_calls.append((model, prompt, timeout))
+            return server.api_engine.ApiReply(text="1| Γεια σου κόσμε")
+
+        monkeypatch.setattr(server.api_engine, "available", lambda m: m == "api:gemini:gemini-2.5-flash")
+        monkeypatch.setattr(server.api_engine, "call", fake_api_call)
+
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 200
+        data = json.loads(body)
+        assert data["suggestion"] == "Γεια σου κόσμε"
+        assert data["model"] == "api:gemini:gemini-2.5-flash"
+        assert data["issues"] == []
+        assert len(seen_calls) == 1
+        assert seen_calls[0][2] == 45.0
+
+        # Database must not be mutated by suggestion requests
+        with server.opened(slug) as p:
+            row = p.conn.execute("SELECT target, status FROM units WHERE id=?", (uid,)).fetchone()
+            assert row["target"] is None
+            assert row["status"] == "new"
+            hist_count = p.conn.execute("SELECT count(*) FROM history WHERE unit_id=?", (uid,)).fetchone()[0]
+            assert hist_count == 0
+    finally:
+        runner.drop(slug)
+
+
+def test_unit_suggest_reports_validation_issues(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(runner, "antigravity_models", lambda force=False: [])
+    monkeypatch.setattr(runner, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, model="gemini-3.8-flash-low")
+    try:
+        with server.opened(slug) as p:
+            p.conn.execute("UPDATE units SET source=? WHERE id=1", ("Hello {name}, welcome to Baldur!",))
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, status, origin, updated_at) VALUES (?,?,?,?,?,?)",
+                ("Baldur", "Μπάλντουρ", "location", "approved", "human", "2026-01-01T00:00:00Z"),
+            )
+            p.conn.commit()
+            uid = 1
+
+        monkeypatch.setattr(
+            runner,
+            "call_model",
+            lambda engine, exe, model, prompt, cwd, stop, **kw: runner.Reply(text="1| Γεια σου, καλώς ήρθες!"),
+        )
+
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 200
+        data = json.loads(body)
+        assert data["suggestion"] == "Γεια σου, καλώς ήρθες!"
+        assert data["model"] == "gemini-3.8-flash-low"
+        assert any(i["level"] == "error" for i in data["issues"])
+        assert any("{name}" in i["msg"] or "placeholder" in i["msg"].lower() or "tag" in i["msg"].lower() for i in data["issues"])
+    finally:
+        runner.drop(slug)
+
+
+def test_unit_suggest_missing_model_cli_only_budget_and_404(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(runner, "antigravity_models", lambda force=False: [])
+    monkeypatch.setattr(runner, "engine_command", lambda eng: None)
+    monkeypatch.setattr(server.api_engine, "available", lambda m: False)
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, model="")
+    try:
+        with server.opened(slug) as p:
+            uid = p.conn.execute("SELECT id FROM units LIMIT 1").fetchone()["id"]
+
+        # 1. Unknown unit ID -> 404
+        status, _ = _call("POST", f"/api/p/{slug}/units/999999/suggest", headers=AUTH)
+        assert status == 404
+
+        # 2. No configured CLI or API model -> 400 with setup hint
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 400
+        payload = json.loads(body)
+        err = payload.get("detail") or payload.get("error") or ""
+        assert "Settings" in err
+
+        # 3. cli_only blocks API fallback -> 400
+        with server.opened(slug) as p:
+            p.update_settings({"api_fallbacks": "api:gemini:gemini-2.5-flash", "cli_only": True})
+        monkeypatch.setattr(server.api_engine, "available", lambda m: True)
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 400
+        payload = json.loads(body)
+        assert "CLI only" in (payload.get("detail") or payload.get("error") or "")
+
+        # 4. Budget cap blocks API fallback -> 400
+        with server.opened(slug) as p:
+            p.update_settings({"api_fallbacks": "api:gemini:gemini-2.5-flash", "cli_only": False})
+        monkeypatch.setattr(
+            runner,
+            "budget_status",
+            lambda conn, s: {"blocked": True, "scope": "day", "reason": "Daily API budget cap reached ($1.00 / $1.00)."},
+        )
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 400
+        payload = json.loads(body)
+        assert "Daily API budget cap reached" in (payload.get("detail") or payload.get("error") or "")
+    finally:
+        runner.drop(slug)
+
+

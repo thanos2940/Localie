@@ -28,7 +28,7 @@ from fastapi.staticfiles import StaticFiles
 from .. import __version__, adapters, paths
 from ..adapters.bg3 import lslib
 from ..core import build as builder
-from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, qa, retention, sections, tasks
+from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, prompts, qa, retention, sections, tasks
 from ..formats.base import FormatError
 from ..core.project import (
     DEFAULT_SETTINGS,
@@ -1006,6 +1006,134 @@ def validate_unit(slug: str, uid: int, body: dict = Body(...)):
             issues += [dict(i, msg="feminine: " + i["msg"]) for i in
                        markup.validate(r["source"], body["target_f"], p.adapter, p.lang, r["kind"]) if i["level"] == "error"]
         return {"issues": issues}
+
+
+def _pick_suggest_model(rn: runner.Runner, settings: dict) -> tuple[str, str, list[str] | None]:
+    """Pick the first available model for single-unit AI suggestions, enforcing cli_only and budget caps."""
+    cli_only = bool(settings.get("cli_only"))
+    engine = rn.config.get("engine") or "antigravity"
+    exe = rn.exe_override.get(engine) or runner.engine_command(engine)
+    candidates = [m.strip() for m in rn._models("translate", settings) if m and m.strip()]
+    budget = None
+    blocked_budget_reason = ""
+    for m in candidates:
+        if api_engine.is_api(m):
+            if cli_only:
+                continue
+            if budget is None:
+                budget = rn._check_budget(settings)
+            if budget["blocked"]:
+                blocked_budget_reason = budget["reason"]
+                continue
+            if not api_engine.available(m):
+                continue
+            return m, "api", None
+        if exe:
+            return m, engine, exe
+    if blocked_budget_reason:
+        raise HTTPException(400, blocked_budget_reason)
+    if cli_only:
+        raise HTTPException(
+            400,
+            "No usable CLI model is available because 'CLI only' is enabled. "
+            "Configure a CLI agent (Antigravity, Claude Code, or Gemini CLI) or turn off 'CLI only' in Settings.",
+        )
+    raise HTTPException(
+        400,
+        "No AI model is available. Configure a CLI agent (Antigravity, Claude Code, or Gemini CLI) "
+        "or add an API key and API fallback model in Settings.",
+    )
+
+
+def _extract_suggestion(reply_text: str, source: str) -> tuple[str, str | None]:
+    """Parse a single-unit translation from a model reply without mutating the database."""
+    updates, _ = tasks.parse_reply(reply_text, allowed={1})
+    entry = updates.get(1) or {}
+    raw = entry.get("text")
+    if raw is None:
+        cleaned = [
+            line.strip()
+            for line in (reply_text or "").splitlines()
+            if line.strip() and not line.strip().startswith("```") and not line.strip().startswith("#")
+        ]
+        if not cleaned:
+            raise HTTPException(400, "The model returned an empty suggestion.")
+        raw = cleaned[0]
+    if raw.strip() == "=":
+        raw = source
+    suggestion = _trim_breaks(raw, source)
+    if not suggestion.strip():
+        raise HTTPException(400, "The model returned an empty suggestion.")
+    raw_f = entry.get("f")
+    suggestion_f = _trim_breaks(raw_f, source) if raw_f else None
+    return suggestion, suggestion_f
+
+
+@app.post("/api/p/{slug}/units/{uid}/suggest")
+def suggest_unit(slug: str, uid: int):
+    with opened(slug) as p:
+        r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
+        if r is None:
+            raise HTTPException(404)
+        matches = glossary.matcher(p.conn, p.vocab()).find(r["source"])
+        similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid] if r["kind"] != "name" else []
+        around = tasks._around(p, [r])
+        ctx = {
+            "glossary": matches,
+            "examples": [{"source": e["source"], "target": e["target"]} for e in similar],
+            "kinds": [r["kind"]],
+            "speakers": [r["speaker"]],
+            "groups": [r["grp"]],
+            "notes": [r["context"]] if p.settings.get("stage_notes", True) else [],
+            "note_label": getattr(p.adapter, "PROMPT_NOTE_LABEL", None) or getattr(p.adapter, "NOTE_LABEL", "context"),
+            "dialogs": tasks._dialog_info(p, [r]),
+            "group_label": tasks.group_label(p),
+            "group_titles": {r["grp"]: tasks.group_title(p, r["grp"])} if r["grp"] else {},
+            "genders": tasks._speaker_genders(p, [r]),
+            "refs": [r["ref"]] if p.settings.get("include_reference") else [],
+            "around": around,
+        }
+        prompt = prompts.translate_prompt_parts(p, ctx, [1], {1: r["source"]})
+        folder = p.folder
+        settings = dict(p.settings)
+        source = r["source"]
+        kind = r["kind"]
+        unit_uid = r["uid"]
+
+    rn = runner.get(folder)
+    model, engine, exe = _pick_suggest_model(rn, settings)
+    stop_ev = threading.Event()
+    if engine == "api":
+        reply = api_engine.call(model, prompt, stop_ev, timeout=45.0)
+        if reply.failure:
+            raise HTTPException(400, reply.message or f"AI suggestion failed ({reply.failure}).")
+        reply_text = reply.text
+    else:
+        timer = threading.Timer(45.0, stop_ev.set)
+        timer.start()
+        try:
+            reply = runner.call_model(engine, exe, model, prompt, folder, stop_ev)
+        finally:
+            timer.cancel()
+        if stop_ev.is_set() and (reply.failure == "stopped" or not (reply.text or "").strip()):
+            raise HTTPException(400, "AI suggestion timed out after 45 seconds.")
+        if reply.failure:
+            raise HTTPException(400, reply.message or f"AI suggestion failed ({reply.failure}).")
+        reply_text = reply.text
+
+    suggestion, suggestion_f = _extract_suggestion(reply_text, source)
+    with opened(slug) as p:
+        issues = _validate(p, source, suggestion, kind, matches, uid=unit_uid)
+        if suggestion_f:
+            issues += [
+                dict(i, msg="feminine: " + i["msg"])
+                for i in markup.validate(source, suggestion_f, p.adapter, p.lang, kind)
+                if i["level"] == "error"
+            ]
+    out = {"suggestion": suggestion, "model": model, "issues": issues}
+    if suggestion_f:
+        out["suggestion_f"] = suggestion_f
+    return out
 
 
 @app.put("/api/p/{slug}/units/{uid}")

@@ -2,6 +2,74 @@ import {
   api, apiDownload, apiUpload, confirmDialog, fail, field, fmt, h, head, main, modal, pill, rich, runJob, select, sleep, state, toast,
 } from './core.js';
 
+const DEFAULT_GLOSSARY_TYPES = [
+  'character', 'location', 'organization', 'deity', 'creature', 'item', 'spell', 'mechanic', 'title', 'other',
+];
+const DEFAULT_GLOSSARY_GENDERS = ['masculine', 'feminine', 'neuter', 'plural'];
+
+export function openAddTermModal({ term: initialTerm = '', types, genders, onAdded } = {}) {
+  const typeList = types?.length ? types : DEFAULT_GLOSSARY_TYPES;
+  const genderList = genders?.length ? genders : DEFAULT_GLOSSARY_GENDERS;
+  const term = h('input', { value: initialTerm, placeholder: 'Source term…' });
+  const tr = h('input', { placeholder: `Translation in ${state.info?.target_lang || 'target language'}…` });
+  const ty = select([['', '—'], ...typeList.map((x) => [x, x])], '');
+  const ge = select([['', '—'], ...genderList.map((x) => [x, x])], '');
+  const note = h('input');
+  const sense = h('input', { placeholder: 'only if the word also means something else, e.g. “the menu command”' });
+  const keep = h('input', { type: 'checkbox' });
+  let close = () => {};
+
+  const submitBtn = h('button', {
+    type: 'button',
+    class: 'primary',
+    onclick: async () => {
+      if (!term.value.trim()) {
+        toast('Enter a source term.', 'warn');
+        term.focus();
+        return;
+      }
+      submitBtn.disabled = true;
+      try {
+        const r = await api(`/p/${state.slug}/glossary`, {
+          method: 'POST',
+          body: {
+            term: term.value,
+            translation: tr.value,
+            type: ty.value,
+            gender: ge.value,
+            note: note.value,
+            sense: sense.value,
+            keep_original: keep.checked,
+          },
+        });
+        close();
+        toast('Term added.', 'ok');
+        await onAdded?.(r);
+      } catch (e) {
+        fail(e);
+        submitBtn.disabled = false;
+      }
+    },
+  }, 'Add (approved)');
+
+  [term, tr, sense, note].forEach((el) => el.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitBtn.click();
+    }
+  }));
+
+  close = modal('Add a glossary term', h('div', { class: 'stack' },
+    h('div', { class: 'grid g2' }, field('Term (source language)', term), field(`Translation (${state.info?.target_lang || 'target'})`, tr)),
+    h('div', { class: 'grid g2' }, field('Type', ty), field('Gender', ge)),
+    field('Used as', sense),
+    field('Note', note),
+    h('label', { class: 'check' }, keep, 'Keep the original spelling (no translation)'),
+    h('div', {}, submitBtn)));
+  (initialTerm ? tr : term).focus();
+  return close;
+}
+
 export async function glossaryPage(params = {}) {
   const g = { status: params.status ?? 'proposed', q: '', type: '', sort: 'freq', limit: 100 };
   const tabs = h('div', { class: 'tabs' });
@@ -244,33 +312,14 @@ export async function glossaryPage(params = {}) {
   }
 
   function addTerm() {
-    const term = h('input'), tr = h('input');
-    const ty = select([['', '—'], ...meta.types.map((x) => [x, x])], '');
-    const ge = select([['', '—'], ...meta.genders.map((x) => [x, x])], '');
-    const note = h('input');
-    const sense = h('input', { placeholder: 'only if the word also means something else, e.g. “the menu command”' });
-    const keep = h('input', { type: 'checkbox' });
-    const close = modal('Add a glossary term', h('div', { class: 'stack' },
-      h('div', { class: 'grid g2' }, field('Term (source language)', term), field(`Translation (${state.info.target_lang})`, tr)),
-      h('div', { class: 'grid g2' }, field('Type', ty), field('Gender', ge)),
-      field('Used as', sense),
-      field('Note', note),
-      h('label', { class: 'check' }, keep, 'Keep the original spelling (no translation)'),
-      h('div', {}, h('button', {
-        class: 'primary',
-        onclick: async () => {
-          try {
-            const r = await api(`/p/${state.slug}/glossary`, {
-              method: 'POST',
-              body: { term: term.value, translation: tr.value, type: ty.value, gender: ge.value, note: note.value, sense: sense.value, keep_original: keep.checked },
-            });
-            close();
-            if (r?.propagation_job) watchPropagation(r.propagation_job);
-            load();
-            toast('Term added.', 'ok');
-          } catch (e) { fail(e); }
-        },
-      }, 'Add (approved)'))));
+    openAddTermModal({
+      types: meta.types,
+      genders: meta.genders,
+      onAdded: (r) => {
+        if (r?.propagation_job) watchPropagation(r.propagation_job);
+        load();
+      },
+    });
   }
 
   function exportGlossaryModal() {

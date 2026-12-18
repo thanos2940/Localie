@@ -1,6 +1,7 @@
 import {
   api, confirmDialog, fail, field, fill, fmt, h, head, main, modal, pill, rich, select, state, toast,
 } from './core.js';
+import { openAddTermModal } from './glossary.js';
 
 const DIFF_TOKEN = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]|\{[^{}\s]+\}|%(?:\d+\$)?[sdif]|[\p{L}\p{N}_'-]+|\s+|./gu;
 
@@ -120,6 +121,9 @@ export async function strings(params = {}) {
   const labelFor = (opts, val) => (opts.find(([v]) => v === val)?.[1] || val);
 
   let rows = [], total = null, selected = params.id ? Number(params.id) : null, historyOpen = false, showDiff = false;
+  let editorRenderSeq = 0;
+  let activeEditorActions = null;
+  let cleanupSourceSelection = null;
   let nav = { cursor: '', direction: 'next', page: 1 };
   let nextCursor = null, prevCursor = null;
   const checkedIds = new Set();
@@ -338,10 +342,14 @@ export async function strings(params = {}) {
 
   function openFindReplaceModal() {
     const count = selectedCount();
-    if (!count) return;
-    const targetPayload = bulkTargetPayload();
-    const scopeText = selectAllMatching
-      ? `all ${fmt(total)} matching strings`
+    const targetAll = !count;
+    if (targetAll && !(total ?? rows.length)) {
+      toast('No matching strings to search.', 'warn');
+      return;
+    }
+    const targetPayload = targetAll ? { filter: currentFilterObj() } : bulkTargetPayload();
+    const scopeText = (targetAll || selectAllMatching)
+      ? `all ${fmt(total ?? rows.length)} matching strings`
       : `${fmt(count)} selected string${count === 1 ? '' : 's'}`;
 
     const findInput = h('input', { placeholder: 'Text to find in translations…' });
@@ -546,15 +554,58 @@ export async function strings(params = {}) {
     backdrop.classList.remove('drawer-open');
   }
 
+  function isTextInput(el) {
+    if (!el || !(el instanceof HTMLElement)) return false;
+    const tag = el.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+  }
+
+  function openShortcutsModal() {
+    const shortcuts = [
+      [['Ctrl', 'Enter'], 'Save translation, mark approved, and open next string'],
+      [['Ctrl', 'S'], 'Save translation without approving'],
+      [['Alt', 'A'], 'Request an AI suggestion for the open string'],
+      [['Alt', '↑ / ↓'], 'Move to the previous or next string'],
+      [['Ctrl', 'G'], 'Add selected source phrase (or new term) to glossary'],
+      [['Ctrl', 'H'], 'Open Find & Replace'],
+      [['?'], 'Show this keyboard shortcuts list'],
+      [['Esc'], 'Close modal or narrow-screen editor drawer'],
+    ];
+    const table = h('div', { class: 'shortcuts-list' }, shortcuts.map(([keys, desc]) => h('div', { class: 'shortcut-row' },
+      h('span', { class: 'shortcut-keys' },
+        keys.flatMap((k, idx) => (idx ? [h('span', { class: 'muted' }, '+'), h('kbd', {}, k)] : [h('kbd', {}, k)]))),
+      h('span', { class: 'shortcut-desc' }, desc))));
+    modal('Keyboard shortcuts', table, [], { narrow: true });
+  }
+
   const onKeyDown = (e) => {
     if (!editor.isConnected) {
+      cleanupSourceSelection?.();
+      cleanupSourceSelection = null;
       document.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', onResize);
       return;
     }
-    if (e.key === 'Escape' && editor.classList.contains('drawer-open') && !document.querySelector('dialog[open], .modal-back')) {
+    const hasModal = Boolean(document.querySelector('dialog[open], .modal-back'));
+    if (e.key === 'Escape' && editor.classList.contains('drawer-open') && !hasModal) {
       e.preventDefault();
       closeDrawer();
+      return;
+    }
+    if (hasModal) return;
+    const key = (e.key || '').toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 'h') {
+      e.preventDefault();
+      openFindReplaceModal();
+    } else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 'g' && activeEditorActions) {
+      e.preventDefault();
+      activeEditorActions.addTerm();
+    } else if (e.altKey && !e.ctrlKey && !e.metaKey && (key === 'a' || e.code === 'KeyA') && activeEditorActions) {
+      e.preventDefault();
+      activeEditorActions.suggest();
+    } else if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey && !isTextInput(e.target)) {
+      e.preventDefault();
+      openShortcutsModal();
     }
   };
 
@@ -681,6 +732,10 @@ export async function strings(params = {}) {
   }
 
   function renderEditor(u) {
+    cleanupSourceSelection?.();
+    cleanupSourceSelection = null;
+    const renderSeq = ++editorRenderSeq;
+
     const ta = h('textarea', {
       class: 'target',
       value: u.target || '',
@@ -691,6 +746,7 @@ export async function strings(params = {}) {
       placeholder: 'Feminine form (only when the line must change for a female player character)',
       rows: 2,
     });
+    const aiSuggestWrap = h('div', { class: 'ai-suggest-slot' });
     const issuesEl = h('div', { class: 'issues' });
     const note = h('input', { value: u.note || '', placeholder: 'Note for yourself / reviewers' });
     const showIssues = (list) => issuesEl.replaceChildren(...(list.length
@@ -713,6 +769,126 @@ export async function strings(params = {}) {
     };
     ta.addEventListener('input', validate);
     taF.addEventListener('input', validate);
+
+    const sourceBlock = h('div', { class: 'text-block' }, rich(u.source));
+    let lastSelectedPhrase = '';
+
+    function getSelectedSourcePhrase() {
+      const sel = window.getSelection?.();
+      if (!sel || sel.isCollapsed) return '';
+      if (!sourceBlock.contains(sel.anchorNode) || !sourceBlock.contains(sel.focusNode)) return '';
+      const phrase = sel.toString().replace(/\s+/g, ' ').trim();
+      return phrase.length > 120 ? phrase.slice(0, 120).trim() : phrase;
+    }
+
+    function openEditorAddTerm(explicitTerm = '') {
+      const phrase = (explicitTerm || getSelectedSourcePhrase() || '').trim();
+      openAddTermModal({
+        term: phrase,
+        onAdded: () => open(u.id).catch(fail),
+      });
+    }
+
+    const selectionGlossaryBtn = h('button', {
+      type: 'button',
+      class: 'source-glossary-btn hidden',
+      title: 'Add highlighted phrase to glossary (Ctrl+G)',
+      onmousedown: (e) => e.preventDefault(),
+      onclick: () => {
+        const phrase = getSelectedSourcePhrase() || lastSelectedPhrase;
+        selectionGlossaryBtn.classList.add('hidden');
+        openEditorAddTerm(phrase);
+      },
+    }, '+ Add to glossary (Ctrl+G)');
+
+    const syncSourceSelection = () => {
+      if (!sourceBlock.isConnected) return;
+      const phrase = getSelectedSourcePhrase();
+      lastSelectedPhrase = phrase;
+      selectionGlossaryBtn.classList.toggle('hidden', !phrase);
+    };
+    sourceBlock.addEventListener('mouseup', syncSourceSelection);
+    sourceBlock.addEventListener('keyup', syncSourceSelection);
+    document.addEventListener('selectionchange', syncSourceSelection);
+    cleanupSourceSelection = () => {
+      document.removeEventListener('selectionchange', syncSourceSelection);
+    };
+
+    let aiLoading = false;
+    const suggestBtn = h('button', {
+      type: 'button',
+      class: 'ai-suggest-btn',
+      title: 'Request an AI translation suggestion for this string (Alt+A)',
+      onclick: () => requestAiSuggestion(),
+    }, 'Suggest with AI');
+
+    function renderAiSuggestionCard(res) {
+      const resIssues = res.issues || [];
+      const errCount = resIssues.filter((x) => x.level === 'error').length;
+      const warnCount = resIssues.filter((x) => x.level !== 'error').length;
+      const statusBadge = errCount
+        ? h('span', { class: 'pill error' }, `${errCount} error${errCount === 1 ? '' : 's'}`)
+        : warnCount
+          ? h('span', { class: 'pill translated' }, `${warnCount} warning${warnCount === 1 ? '' : 's'}`)
+          : h('span', { class: 'pill approved' }, 'No problems found.');
+
+      const card = h('div', { class: 'ai-suggestion-card', 'data-purpose': 'ai-suggestion-card' },
+        h('div', { class: 'ai-suggestion-head' },
+          h('span', { class: 'ai-suggestion-title' }, `AI suggestion · ${res.model}`),
+          statusBadge),
+        h('div', { class: 'ai-suggestion-text' }, rich(res.suggestion)),
+        resIssues.length
+          ? h('div', { class: 'issues ai-suggestion-issues' },
+              resIssues.map((x) => h('div', { class: `issue ${x.level} small` }, x.msg)))
+          : null,
+        h('div', { class: 'row ai-suggestion-actions' },
+          h('button', {
+            type: 'button',
+            class: 'primary small',
+            onclick: () => {
+              ta.value = res.suggestion;
+              if (res.suggestion_f && !taF.value) taF.value = res.suggestion_f;
+              fill(aiSuggestWrap);
+              showIssues(resIssues);
+              validate();
+              ta.focus();
+            },
+          }, 'Apply'),
+          h('button', {
+            type: 'button',
+            class: 'ghost small',
+            onclick: () => fill(aiSuggestWrap),
+          }, 'Dismiss')));
+      fill(aiSuggestWrap, card);
+    }
+
+    async function requestAiSuggestion() {
+      if (aiLoading) return;
+      const reqUid = u.id;
+      aiLoading = true;
+      suggestBtn.disabled = true;
+      suggestBtn.textContent = 'Suggesting…';
+      try {
+        const res = await api(`/p/${state.slug}/units/${reqUid}/suggest`, { method: 'POST' });
+        if (selected !== reqUid || renderSeq !== editorRenderSeq || !editor.isConnected) return;
+        renderAiSuggestionCard(res);
+      } catch (e) {
+        if (selected === reqUid && renderSeq === editorRenderSeq && editor.isConnected) {
+          fail(e);
+        }
+      } finally {
+        aiLoading = false;
+        if (selected === reqUid && renderSeq === editorRenderSeq && editor.isConnected) {
+          suggestBtn.disabled = false;
+          suggestBtn.textContent = 'Suggest with AI';
+        }
+      }
+    }
+
+    activeEditorActions = {
+      suggest: requestAiSuggestion,
+      addTerm: () => openEditorAddTerm(),
+    };
 
     async function save(approve, force = false) {
       try {
@@ -762,8 +938,12 @@ export async function strings(params = {}) {
     }
 
     ta.addEventListener('keydown', (e) => {
-      if (e.ctrlKey && e.key === 'Enter') { e.preventDefault(); save(true); }
-      else if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); save(undefined); }
+      const key = (e.key || '').toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); save(true); }
+      else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 's') { e.preventDefault(); save(undefined); }
+      else if (e.altKey && !e.ctrlKey && !e.metaKey && (key === 'a' || e.code === 'KeyA')) { e.preventDefault(); e.stopPropagation(); requestAiSuggestion(); }
+      else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 'g') { e.preventDefault(); e.stopPropagation(); openEditorAddTerm(); }
+      else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 'h') { e.preventDefault(); e.stopPropagation(); openFindReplaceModal(); }
       else if (e.altKey && e.key === 'ArrowDown') { e.preventDefault(); move(1); }
       else if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
     });
@@ -848,13 +1028,16 @@ export async function strings(params = {}) {
           h('button', { class: 'small', onclick: () => move(1) }, '↓'),
           h('button', { type: 'button', class: 'small editor-close', 'aria-label': 'Close editor', title: 'Close (Esc)', onclick: closeDrawer }, '✕'))),
       h('h3', {}, `Source (${i.source_lang})`),
-      h('div', { class: 'text-block' }, rich(u.source)),
+      h('div', { class: 'source-block-wrap' },
+        selectionGlossaryBtn,
+        sourceBlock),
       u.twins > 1 ? h('div', { class: 'small muted', style: { marginTop: '4px' } }, `Identical text appears ${u.twins}× in the game — saving updates the untranslated copies too.`) : null,
       u.ref ? h('details', {},
         h('summary', { class: 'small muted', style: { cursor: 'pointer', marginTop: '8px' } }, 'Reference translation'),
         h('div', { class: 'text-block small' }, rich(u.ref))) : null,
       h('h3', {}, `Translation (${i.target_lang})`),
       ta,
+      aiSuggestWrap,
       h('details', { open: !!u.target_f },
         h('summary', { class: 'small muted', style: { cursor: 'pointer', margin: '6px 0' } }, 'Feminine variant for the player'),
         taF),
@@ -862,6 +1045,7 @@ export async function strings(params = {}) {
       h('div', { class: 'row' },
         h('button', { class: 'primary', onclick: () => save(true), title: 'Saves your text and marks it approved by you, then opens the next string (Ctrl+Enter)' }, 'Approve & next'),
         h('button', { onclick: () => save(undefined), title: 'Saves your text without approving it — come back to it later (Ctrl+S)' }, 'Save'),
+        suggestBtn,
         u.status === 'skip'
           ? h('button', { onclick: () => act('unskip') }, 'Un-skip')
           : h('button', { onclick: () => act('skip') }, 'Skip'),
@@ -878,10 +1062,13 @@ export async function strings(params = {}) {
               },
             }, 'Reset')
           : null),
-      h('div', { class: 'small muted', style: { marginTop: '6px' } },
-        h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'Enter'), ' save + mark approved, next · ',
-        h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'S'), ' save, not approved yet · ',
-        h('kbd', {}, 'Alt'), '+', h('kbd', {}, '↑↓'), ' move'),
+      h('div', { class: 'editor-shortcut-hints small muted' },
+        h('span', {}, h('kbd', {}, 'Ctrl+Enter')),
+        h('span', {}, h('kbd', {}, 'Ctrl+S')),
+        h('span', {}, h('kbd', {}, 'Alt+A'), ' AI suggest'),
+        h('span', {}, h('kbd', {}, 'Ctrl+G'), ' Glossary'),
+        h('span', {}, h('kbd', {}, 'Ctrl+H'), ' Replace'),
+        h('span', {}, h('kbd', {}, '?'), ' Shortcuts')),
       field('Note', note),
       u.conversation
         ? h('div', {},
@@ -900,13 +1087,20 @@ export async function strings(params = {}) {
             x.target ? h('div', { class: 'muted' }, rich(x.target)) : null))))
         : null,
       u.context ? h('div', { class: 'small muted', style: { marginTop: '6px' } }, `Stage note: ${u.context}`) : null,
-      u.glossary.length
-        ? h('div', {},
-            h('h3', {}, 'Glossary terms'),
-            u.glossary.map((g) => h('span', { class: 'chip', title: [g.type, g.gender, g.note].filter(Boolean).join(' · ') },
+      h('div', { class: 'glossary-section' },
+        h('div', { class: 'row between glossary-section-head' },
+          h('h3', { style: { margin: 0 } }, 'Glossary terms'),
+          h('button', {
+            type: 'button',
+            class: 'ghost small glossary-add-btn',
+            title: 'Add a glossary term (Ctrl+G)',
+            onclick: () => openEditorAddTerm(),
+          }, '+ Add term')),
+        u.glossary.length
+          ? h('div', { class: 'glossary-chips' }, u.glossary.map((g) => h('span', { class: 'chip', title: [g.type, g.gender, g.note].filter(Boolean).join(' · ') },
               h('b', {}, g.term), '→', g.keep_original ? g.term : g.translation,
               g.status === 'proposed' ? h('span', { class: 'muted' }, '(proposed)') : null)))
-        : null,
+          : h('div', { class: 'small muted' }, 'No matching glossary terms yet.')),
       u.similar.length
         ? h('div', {},
             h('h3', {}, 'Similar translated lines'),
@@ -927,7 +1121,13 @@ export async function strings(params = {}) {
   [fieldSel, statusSel, kindSel, flagged, byRisk].forEach((el) => el.addEventListener('change', go));
 
   main.append(
-    head('Strings', `${i.source_lang} → ${i.target_lang}`),
+    head('Strings', `${i.source_lang} → ${i.target_lang}`,
+      h('button', {
+        type: 'button',
+        class: 'ghost small shortcuts-trigger',
+        title: 'Keyboard shortcuts (?)',
+        onclick: openShortcutsModal,
+      }, '? Shortcuts')),
     h('div', { class: 'split' },
       h('div', { class: 'card strings-card' },
         h('div', { class: 'row', style: { marginBottom: '10px' } },
