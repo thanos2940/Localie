@@ -88,10 +88,11 @@ export async function strings(params = {}, { signal: routeSignal } = {}) {
     flagged: params.flagged === '1',
     code: params.code || '',
     sort: params.sort || '',
-    offset: 0,
     limit: 50,
   };
-  let rows = [], total = 0, selected = null, historyOpen = false, showDiff = false;
+  let rows = [], total = null, selected = null, historyOpen = false, showDiff = false;
+  let nav = { cursor: '', direction: 'next', page: 1 };
+  let nextCursor = null, prevCursor = null;
   const q = h('input', { placeholder: 'Search text or handle…', value: f.q, style: { flex: 1, minWidth: '200px' } });
   const fieldSel = select([['both', 'Source + translation'], ['source', 'Source'], ['target', 'Translation'], ['ref', 'Reference'], ['uid', 'Handle']], f.field);
   const statusSel = select([
@@ -119,12 +120,11 @@ export async function strings(params = {}, { signal: routeSignal } = {}) {
     }, { once: true });
   }
 
-  async function load() {
+  async function load(fetchTotal = true) {
     const seq = ++loadSeq;
     if (loadAbort) loadAbort.abort();
     const controller = new AbortController();
     loadAbort = controller;
-
     Object.assign(f, {
       q: q.value,
       field: fieldSel.value,
@@ -133,10 +133,16 @@ export async function strings(params = {}, { signal: routeSignal } = {}) {
       flagged: flagged.checked,
       sort: byRisk.checked ? 'risk' : '',
     });
+    const needTotal = fetchTotal || total === null;
     const qs = new URLSearchParams({
       q: f.q, field: f.field, status: f.status, kind: f.kind,
-      flagged: f.flagged, code: f.code, sort: f.sort, offset: f.offset, limit: f.limit,
+      flagged: f.flagged, code: f.code, sort: f.sort, limit: f.limit,
+      include_total: needTotal ? '1' : '0',
     });
+    if (nav.cursor) {
+      qs.set('cursor', nav.cursor);
+      qs.set('direction', nav.direction);
+    }
     let r;
     try {
       r = await api(`/p/${state.slug}/units?${qs}`, { signal: controller.signal });
@@ -145,10 +151,16 @@ export async function strings(params = {}, { signal: routeSignal } = {}) {
       throw e;
     }
     if (seq !== loadSeq || controller.signal.aborted || routeSignal?.aborted) return;
-
+    if (!r.rows.length && nav.cursor) {
+      nav = { cursor: '', direction: 'next', page: 1 };
+      return load(true);
+    }
     rows = r.rows;
-    total = r.total;
-    info.textContent = `${fmt(total)} strings${f.code ? ` · issue: ${f.code}` : ''}`;
+    if (r.total !== null && r.total !== undefined) total = r.total;
+    nextCursor = r.next_cursor || null;
+    prevCursor = r.prev_cursor || null;
+    if (!prevCursor) nav.page = 1;
+    info.textContent = `${fmt(total ?? rows.length)} strings${f.code ? ` · issue: ${f.code}` : ''}`;
     tbody.replaceChildren(...rows.map((u) => h('tr', {
       class: `clickable${selected === u.id ? ' selected' : ''}`,
       onclick: safeAction(() => open(u.id)),
@@ -166,12 +178,23 @@ export async function strings(params = {}, { signal: routeSignal } = {}) {
       u.risk
         ? h('div', { class: 'small muted', title: 'How likely this translation needs a change (0–100), from its warnings, failed attempts, earlier re-translations and length' }, `risk ${u.risk}`)
         : null))));
-    const page = Math.floor(f.offset / f.limit) + 1;
-    const pages = Math.max(1, Math.ceil(total / f.limit));
+    const pages = Math.max(1, Math.ceil((total ?? rows.length) / f.limit));
     pager.replaceChildren(
-      h('span', { class: 'muted small' }, `Page ${page} of ${fmt(pages)}`),
-      h('button', { disabled: f.offset === 0, onclick: safeAction(() => { f.offset = Math.max(0, f.offset - f.limit); return load(); }) }, '‹ Prev'),
-      h('button', { disabled: f.offset + f.limit >= total, onclick: safeAction(() => { f.offset += f.limit; return load(); }) }, 'Next ›'));
+      h('span', { class: 'muted small' }, `Page ${nav.page} of ${fmt(pages)}`),
+      h('button', {
+        disabled: !prevCursor,
+        onclick: safeAction(() => {
+          nav = { cursor: prevCursor, direction: 'prev', page: Math.max(1, nav.page - 1) };
+          return load(false);
+        }),
+      }, '‹ Prev'),
+      h('button', {
+        disabled: !nextCursor,
+        onclick: safeAction(() => {
+          nav = { cursor: nextCursor, direction: 'next', page: nav.page + 1 };
+          return load(false);
+        }),
+      }, 'Next ›'));
   }
 
   async function open(id) {
@@ -419,7 +442,12 @@ export async function strings(params = {}, { signal: routeSignal } = {}) {
     ta.focus();
   }
 
-  const go = safeAction(() => { f.offset = 0; f.code = ''; return load(); });
+  const go = safeAction(() => {
+    nav = { cursor: '', direction: 'next', page: 1 };
+    total = null;
+    f.code = '';
+    return load(true);
+  });
   q.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
   [fieldSel, statusSel, kindSel, flagged, byRisk].forEach((el) => el.addEventListener('change', go));
 
