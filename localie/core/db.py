@@ -228,6 +228,20 @@ def _unit_flags(conn: sqlite3.Connection) -> None:
     )
 
 
+def _indexes_and_fts_guard(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_glossary_term_lower ON glossary(lower(term))")
+    conn.execute("DROP TRIGGER IF EXISTS units_au")
+    conn.execute(
+        "CREATE TRIGGER units_au AFTER UPDATE OF source, target ON units "
+        "WHEN old.source IS NOT new.source OR old.target IS NOT new.target BEGIN "
+        "INSERT INTO units_fts(units_fts, rowid, source, target) "
+        "VALUES ('delete', old.id, old.source, coalesce(old.target, '')); "
+        "INSERT INTO units_fts(rowid, source, target) "
+        "VALUES (new.id, new.source, coalesce(new.target, '')); "
+        "END"
+    )
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -238,6 +252,7 @@ MIGRATIONS = [
     _risk,
     _unit_flags,
     lambda conn: _add_column(conn, "usage", "cached_in", "INTEGER NOT NULL DEFAULT 0"),
+    _indexes_and_fts_guard,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

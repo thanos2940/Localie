@@ -398,7 +398,12 @@ class Project:
         entries = list(latest.values())
         progress(f"Syncing {len(entries):,} strings…")
         conn = self.conn
-        existing = {r["uid"]: r for r in conn.execute("SELECT id, uid, version, source_hash, status, kind, grp FROM units")}
+        existing = {
+            r["uid"]: r
+            for r in conn.execute(
+                "SELECT id, uid, version, source_hash, status, kind, context, grp, ord, speaker FROM units"
+            )
+        }
         seen = set()
         stamp = db.now()
         inserts, changes, versions, reclass, extras = [], [], [], [], []
@@ -409,27 +414,34 @@ class Project:
             # generic projects: the reader already judged the kind and knows context, group and speaker
             kind = getattr(e, "kind", "") or self.adapter.classify(e.text)
             status = "skip" if kind in SKIP_KINDS else "new"
-            if hasattr(e, "note"):
-                extras.append((e.note or None, e.group or None, e.order, e.speaker or None, e.uid))
+            has_extra = hasattr(e, "note")
+            ctx = (e.note or None) if has_extra else None
+            grp = (e.group or None) if has_extra else None
+            ord_val = e.order if has_extra else None
+            speaker = (e.speaker or None) if has_extra else None
             if row is None:
-                inserts.append((e.uid, e.version, e.text, h, kind, status, stamp))
-            elif row["source_hash"] != h:
-                changes.append((e.version, e.text, h, kind, status, stamp[:10], stamp, row["id"]))
+                inserts.append((e.uid, e.version, e.text, h, kind, status, stamp, ctx, grp, ord_val, speaker))
             else:
-                if row["version"] != e.version:
-                    versions.append((e.version, row["id"]))
-                # classification rules improve over time: re-sort strings nobody has worked on yet.
-                # Lines placed in a conversation keep the kind the conversation gave them (unless they are
-                # developer text) — the game's own data knows better than text heuristics.
-                if row["kind"] != kind and row["status"] in ("new", "skip") and (not row["grp"] or kind in SKIP_KINDS):
-                    reclass.append((kind, status, row["id"]))
+                if has_extra and (row["context"], row["grp"], row["ord"], row["speaker"]) != (ctx, grp, ord_val, speaker):
+                    extras.append((ctx, grp, ord_val, speaker, row["id"]))
+                if row["source_hash"] != h:
+                    changes.append((e.version, e.text, h, kind, status, stamp[:10], stamp, row["id"]))
+                else:
+                    if row["version"] != e.version:
+                        versions.append((e.version, row["id"]))
+                    # classification rules improve over time: re-sort strings nobody has worked on yet.
+                    # Lines placed in a conversation keep the kind the conversation gave them (unless they are
+                    # developer text) — the game's own data knows better than text heuristics.
+                    if row["kind"] != kind and row["status"] in ("new", "skip") and (not row["grp"] or kind in SKIP_KINDS):
+                        reclass.append((kind, status, row["id"]))
         gone = [r["id"] for uid, r in existing.items() if uid not in seen and r["status"] != "obsolete"]
         bulk = len(inserts) > 5000
         with db.Tx(conn):
             if bulk:  # indexing row by row is slow; rebuild the search index once instead
                 conn.execute("DROP TRIGGER IF EXISTS units_ai")
             conn.executemany(
-                "INSERT INTO units(uid, version, source, source_hash, kind, status, updated_at) VALUES (?,?,?,?,?,?,?)",
+                "INSERT INTO units(uid, version, source, source_hash, kind, status, updated_at, context, grp, ord, speaker) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 inserts)
             if bulk:
                 progress("Building the search index…")
@@ -441,7 +453,7 @@ class Project:
             conn.executemany("UPDATE units SET kind=?, status=? WHERE id=? AND task_id IS NULL", reclass)
             conn.executemany("UPDATE units SET status='obsolete' WHERE id=?", [(i,) for i in gone])
             if extras:
-                conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=? WHERE uid=?", extras)
+                conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=? WHERE id=?", extras)
         if bulk:
             db.init(conn)  # restores the insert trigger
         added, changed = len(inserts), len(changes)

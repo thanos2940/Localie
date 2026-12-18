@@ -113,4 +113,53 @@ def test_usage_cached_in_migration_and_summary(tmp_path):
     by_model = {r["model"]: r for r in summary["today"]}
     assert by_model["api:anthropic:claude"]["cached_in"] == 320
     assert by_model["api:gemini:flash"]["cached_in"] == 180
+def test_lowercase_glossary_index_and_fts_update_guard(tmp_path):
+    conn = db.connect(tmp_path / "idx.db")
+    db.init(conn)
+
+    indexes = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert "ix_glossary_term_lower" in indexes
+    plan = " ".join(
+        r["detail"]
+        for r in conn.execute("EXPLAIN QUERY PLAN SELECT * FROM glossary WHERE lower(term) = ?", ("shadowheart",))
+    )
+    assert "ix_glossary_term_lower" in plan
+
+    trigger_sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='units_au'"
+    ).fetchone()["sql"]
+    assert "old.source IS NOT new.source OR old.target IS NOT new.target" in trigger_sql
+
+    conn.execute(
+        "INSERT INTO units(uid, source, source_hash, kind, target) VALUES ('u1', 'Hello world', 'h1', 'dialogue', 'Γεια')"
+    )
+    conn.execute(
+        "INSERT INTO units(uid, source, source_hash, kind, target) VALUES ('u2', 'Null target', 'h2', 'dialogue', NULL)"
+    )
+    assert [r[0] for r in conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH 'Γεια'")] == [1]
+
+    # No-op updates on target must not fire units_au (only 1 change, not 1 + 2 FTS writes).
+    before = conn.total_changes
+    conn.execute("UPDATE units SET target='Γεια' WHERE uid='u1'")
+    assert conn.total_changes - before == 1
+
+    before = conn.total_changes
+    conn.execute("UPDATE units SET target=NULL WHERE uid='u2'")
+    assert conn.total_changes - before == 1
+
+    # Real target changes still fire units_au and keep FTS5 in sync.
+    before = conn.total_changes
+    conn.execute("UPDATE units SET target='Καλημέρα' WHERE uid='u1'")
+    assert conn.total_changes - before > 1
+    assert conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH 'Γεια'").fetchall() == []
+    assert [r[0] for r in conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH 'Καλημέρα'")] == [1]
+
+    before = conn.total_changes
+    conn.execute("UPDATE units SET target='Κείμενο' WHERE uid='u2'")
+    assert conn.total_changes - before > 1
+    assert [r[0] for r in conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH 'Κείμενο'")] == [2]
+
+    # Running the migration step again is idempotent.
+    db._indexes_and_fts_guard(conn)
+    assert "ix_glossary_term_lower" in {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
     conn.close()
