@@ -1,6 +1,7 @@
 """Unified string and glossary interchange (CSV, XLIFF 1.2/2.0, PO, TSV, TBX)."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 import csv
 import io
 import json
@@ -10,16 +11,18 @@ from xml.sax.saxutils import escape as xml_escape
 from xml.sax.saxutils import quoteattr as xml_quoteattr
 
 from .. import formats
-from ..formats import csvtable, gettext as po_fmt, xmlspan
+from ..formats import csvtable, gettext as po_fmt
 from ..formats.base import FormatError, decode
 from . import db, glossary, langs, markup
-from .project import TRANSLATED, Project, clear_caches
+from .project import TRANSLATED, Project, clear_caches, text_hash
 
 STRING_EXPORT_FORMATS = ("csv", "xliff", "po")
 STRING_EXPORT_SCOPES = ("active", "untranslated", "translated", "flagged")
 CONFLICT_MODES = ("fill_empty", "overwrite_unapproved", "overwrite_all")
 GLOSSARY_FORMATS = ("csv", "tsv", "tbx")
 GLOSSARY_IMPORT_STATUSES = ("proposed", "approved")
+PAGE_SIZE = 2000
+WRITE_CHUNK = 500
 
 _XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _UID_HEADERS = {"uid", "id", "key", "string_id", "stringid", "handle", "contentuid"}
@@ -47,44 +50,74 @@ def _source_lang_code(project: Project) -> str:
     return "en"
 
 
+_XML_NS = "{http://www.w3.org/XML/1998/namespace}"
+
+
 def _local_tag(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _xml_attr_name(name: str) -> str:
+    if name.startswith(_XML_NS):
+        return "xml:" + name[len(_XML_NS):]
+    return _local_tag(name)
+
+
+def _counting_pages(pages: Iterator[list], counter: list[int]) -> Iterator[list]:
+    for page in pages:
+        counter[0] += len(page)
+        yield page
 
 
 # ---------------------------------------------------------------------------
 # String Export (CSV, XLIFF 1.2, PO)
 # ---------------------------------------------------------------------------
 
-def _query_units_for_export(project: Project, scope: str) -> list[dict]:
+def _export_units_where(scope: str) -> str:
     if scope not in STRING_EXPORT_SCOPES:
         raise ValueError(f"unsupported export scope: {scope!r} (expected one of {', '.join(STRING_EXPORT_SCOPES)})")
     if scope == "active":
-        where = "status NOT IN ('skip', 'obsolete')"
-    elif scope == "untranslated":
-        where = "status IN ('new', 'claimed')"
-    elif scope == "translated":
-        where = "status IN ('translated', 'checked', 'reviewed')"
-    else:  # flagged
-        where = "status != 'obsolete' AND flags IS NOT NULL AND flags != '[]'"
-    rows = project.conn.execute(
-        f"SELECT id, uid, source, target, status, note, context FROM units WHERE {where} ORDER BY id"
-    ).fetchall()
-    return [dict(r) for r in rows]
+        return "status NOT IN ('skip', 'obsolete')"
+    if scope == "untranslated":
+        return "status IN ('new', 'claimed')"
+    if scope == "translated":
+        return "status IN ('translated', 'checked', 'reviewed')"
+    # flagged
+    return "status != 'obsolete' AND flags IS NOT NULL AND flags != '[]'"
 
 
-def _export_strings_csv(rows: list[dict]) -> bytes:
+def _iter_units_for_export(project: Project, scope: str, page_size: int = PAGE_SIZE) -> Iterator[list]:
+    where = _export_units_where(scope)
+    sql = (
+        f"SELECT id, uid, source, target, status, note, context "
+        f"FROM units WHERE id > ? AND ({where}) ORDER BY id LIMIT ?"
+    )
+    last_id = 0
+    while True:
+        page = project.conn.execute(sql, (last_id, page_size)).fetchall()
+        if not page:
+            break
+        yield page
+        last_id = page[-1]["id"]
+
+
+def _stream_strings_csv(pages: Iterator[list]) -> Iterator[bytes]:
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(["uid", "source", "target", "status", "note"])
-    for r in rows:
-        writer.writerow([
-            r["uid"],
-            r["source"] or "",
-            r["target"] or "",
-            r["status"] or "",
-            r["note"] or "",
-        ])
-    return buf.getvalue().encode("utf-8")
+    yield buf.getvalue().encode("utf-8")
+    for page in pages:
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf, lineterminator="\n")
+        for r in page:
+            writer.writerow([
+                r["uid"],
+                r["source"] or "",
+                r["target"] or "",
+                r["status"] or "",
+                r["note"] or "",
+            ])
+        yield buf.getvalue().encode("utf-8")
 
 
 def _xliff_state(status: str, target: str) -> str:
@@ -97,41 +130,40 @@ def _xliff_state(status: str, target: str) -> str:
     return "translated"
 
 
-def _export_strings_xliff(project: Project, rows: list[dict]) -> bytes:
+def _stream_strings_xliff(project: Project, pages: Iterator[list]) -> Iterator[bytes]:
     src_lang = _source_lang_code(project)
     tgt_lang = project.config.get("target_code") or "el"
-    lines = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2">',
+    header = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2">\n'
         f'  <file original={_xml_attr(project.slug)} source-language={_xml_attr(src_lang)} '
-        f'target-language={_xml_attr(tgt_lang)} datatype="plaintext">',
-        "    <body>",
-    ]
-    for r in rows:
-        uid = r["uid"]
-        source = r["source"] or ""
-        target = r["target"] or ""
-        status = r["status"] or "new"
-        note = r["note"] or ""
-        approved = "yes" if status == "reviewed" else "no"
-        state = _xliff_state(status, target)
-        lines.append(f'      <trans-unit id={_xml_attr(uid)} approved="{approved}">')
-        lines.append(f"        <source>{_xml_text(source)}</source>")
-        lines.append(f'        <target state="{state}">{_xml_text(target)}</target>')
-        lines.append(f'        <note from="status">{_xml_text(status)}</note>')
-        if note:
-            lines.append(f'        <note from="localie">{_xml_text(note)}</note>')
-        lines.append("      </trans-unit>")
-    lines.extend([
-        "    </body>",
-        "  </file>",
-        "</xliff>",
-        "",
-    ])
-    return "\n".join(lines).encode("utf-8")
+        f'target-language={_xml_attr(tgt_lang)} datatype="plaintext">\n'
+        "    <body>\n"
+    )
+    yield header.encode("utf-8")
+    for page in pages:
+        lines: list[str] = []
+        for r in page:
+            uid = r["uid"]
+            source = r["source"] or ""
+            target = r["target"] or ""
+            status = r["status"] or "new"
+            note = r["note"] or ""
+            approved = "yes" if status == "reviewed" else "no"
+            state = _xliff_state(status, target)
+            lines.append(f'      <trans-unit id={_xml_attr(uid)} approved="{approved}">')
+            lines.append(f"        <source>{_xml_text(source)}</source>")
+            lines.append(f'        <target state="{state}">{_xml_text(target)}</target>')
+            lines.append(f'        <note from="status">{_xml_text(status)}</note>')
+            if note:
+                lines.append(f'        <note from="localie">{_xml_text(note)}</note>')
+            lines.append("      </trans-unit>")
+        if lines:
+            yield ("\n".join(lines) + "\n").encode("utf-8")
+    yield b"    </body>\n  </file>\n</xliff>\n"
 
 
-def _export_strings_po(project: Project, rows: list[dict]) -> bytes:
+def _stream_strings_po(project: Project, pages: Iterator[list]) -> Iterator[bytes]:
     tgt_lang = project.config.get("target_code") or "el"
     header = (
         f"Project-Id-Version: {project.name}\\n"
@@ -140,23 +172,75 @@ def _export_strings_po(project: Project, rows: list[dict]) -> bytes:
         "Content-Type: text/plain; charset=UTF-8\\n"
         "Content-Transfer-Encoding: 8bit\\n"
     )
-    chunks = [f'msgid ""\nmsgstr "{header}"\n']
-    for r in rows:
-        uid = r["uid"]
-        source = r["source"] or ""
-        target = r["target"] or ""
-        status = r["status"] or "new"
-        note = r["note"] or ""
-        entry_lines = [f"#. status: {status}"]
-        if note:
-            for nline in note.replace("\r\n", "\n").splitlines():
-                entry_lines.append(f"#. note: {nline}")
-        entry_lines.append(f"#: {uid}")
-        entry_lines.append(f"msgctxt {po_fmt._q(uid)}")
-        entry_lines.append(f"msgid {po_fmt._q(source)}")
-        entry_lines.append(f"msgstr {po_fmt._q(target)}")
-        chunks.append("\n".join(entry_lines) + "\n")
-    return "\n".join(chunks).encode("utf-8")
+    yield f'msgid ""\nmsgstr "{header}"\n'.encode("utf-8")
+    for page in pages:
+        chunks: list[str] = []
+        for r in page:
+            uid = r["uid"]
+            source = r["source"] or ""
+            target = r["target"] or ""
+            status = r["status"] or "new"
+            note = r["note"] or ""
+            entry_lines = [f"#. status: {status}"]
+            if note:
+                for nline in note.replace("\r\n", "\n").splitlines():
+                    entry_lines.append(f"#. note: {nline}")
+            entry_lines.append(f"#: {uid}")
+            entry_lines.append(f"msgctxt {po_fmt._q(uid)}")
+            entry_lines.append(f"msgid {po_fmt._q(source)}")
+            entry_lines.append(f"msgstr {po_fmt._q(target)}")
+            chunks.append("\n" + "\n".join(entry_lines) + "\n")
+        if chunks:
+            yield "".join(chunks).encode("utf-8")
+
+
+def _prepare_string_stream(
+    project: Project,
+    fmt: str = "csv",
+    scope: str = "active",
+    *,
+    page_size: int = PAGE_SIZE,
+) -> tuple[Iterator[bytes], str, str, list[int]]:
+    norm_fmt = (fmt or "csv").strip().lower()
+    if norm_fmt in ("xlf", "xliff12", "xliff-1.2"):
+        norm_fmt = "xliff"
+    if norm_fmt not in STRING_EXPORT_FORMATS:
+        raise ValueError(f"unsupported export format: {fmt!r} (expected csv, xliff, or po)")
+    norm_scope = (scope or "active").strip().lower()
+    _export_units_where(norm_scope)  # validate eagerly before returning stream
+    counter = [0]
+    pages = _counting_pages(_iter_units_for_export(project, norm_scope, page_size=page_size), counter)
+    suffix = f"-{norm_scope}" if norm_scope != "active" else ""
+    if norm_fmt == "csv":
+        return _stream_strings_csv(pages), f"{project.slug}{suffix}.csv", "text/csv; charset=utf-8", counter
+    if norm_fmt == "xliff":
+        return (
+            _stream_strings_xliff(project, pages),
+            f"{project.slug}{suffix}.xliff",
+            "application/xliff+xml; charset=utf-8",
+            counter,
+        )
+    return (
+        _stream_strings_po(project, pages),
+        f"{project.slug}{suffix}.po",
+        "text/x-gettext-translation; charset=utf-8",
+        counter,
+    )
+
+
+def stream_strings(
+    project: Project,
+    fmt: str = "csv",
+    scope: str = "active",
+    *,
+    page_size: int = PAGE_SIZE,
+) -> tuple[Iterator[bytes], str, str]:
+    """Stream project strings in CSV, XLIFF 1.2, or PO format.
+
+    Returns ``(chunk_iterator, filename, media_type)``.
+    """
+    chunks, filename, media_type, _ = _prepare_string_stream(project, fmt, scope, page_size=page_size)
+    return chunks, filename, media_type
 
 
 def export_strings(project: Project, fmt: str = "csv", scope: str = "active") -> tuple[bytes, str, str, int]:
@@ -164,24 +248,8 @@ def export_strings(project: Project, fmt: str = "csv", scope: str = "active") ->
 
     Returns ``(data_bytes, filename, media_type, row_count)``.
     """
-    norm_fmt = (fmt or "csv").strip().lower()
-    if norm_fmt in ("xlf", "xliff12", "xliff-1.2"):
-        norm_fmt = "xliff"
-    if norm_fmt not in STRING_EXPORT_FORMATS:
-        raise ValueError(f"unsupported export format: {fmt!r} (expected csv, xliff, or po)")
-    norm_scope = (scope or "active").strip().lower()
-    rows = _query_units_for_export(project, norm_scope)
-    suffix = f"-{norm_scope}" if norm_scope != "active" else ""
-    if norm_fmt == "csv":
-        return _export_strings_csv(rows), f"{project.slug}{suffix}.csv", "text/csv; charset=utf-8", len(rows)
-    if norm_fmt == "xliff":
-        return (
-            _export_strings_xliff(project, rows),
-            f"{project.slug}{suffix}.xliff",
-            "application/xliff+xml; charset=utf-8",
-            len(rows),
-        )
-    return _export_strings_po(project, rows), f"{project.slug}{suffix}.po", "text/x-gettext-translation; charset=utf-8", len(rows)
+    chunks, filename, media_type, counter = _prepare_string_stream(project, fmt, scope)
+    return b"".join(chunks), filename, media_type, counter[0]
 
 
 # ---------------------------------------------------------------------------
@@ -245,42 +313,84 @@ def _parse_csv_import(data: bytes, filename: str, target_code: str, target_lang:
     return records
 
 
+def _xliff_inner_xml(el: ET.Element) -> str:
+    parts: list[str] = []
+    if el.text:
+        parts.append(xml_escape(el.text))
+    for child in el:
+        tag = _local_tag(child.tag)
+        attrs = "".join(f" {_xml_attr_name(k)}={xml_quoteattr(v)}" for k, v in child.attrib.items())
+        if len(child) == 0 and not child.text:
+            parts.append(f"<{tag}{attrs}/>")
+        else:
+            parts.append(f"<{tag}{attrs}>{_xliff_inner_xml(child)}</{tag}>")
+        if child.tail:
+            parts.append(xml_escape(child.tail))
+    return "".join(parts)
+
+
+def _xliff_inner_text(el: ET.Element) -> str:
+    if len(el) == 0:
+        return (el.text or "").replace("\r\n", "\n")
+    return _xliff_inner_xml(el).replace("\r\n", "\n")
+
+
+def _xliff_attr(el: ET.Element, name: str) -> str | None:
+    val = el.attrib.get(name)
+    if val is not None:
+        return val
+    suffix = f"}}{name}"
+    for k, v in el.attrib.items():
+        if k.endswith(suffix):
+            return v
+    return None
+
+
 def _parse_xliff_import(data: bytes) -> list[dict]:
-    xml_format = formats.get("xml_table")
+    doc = decode(data)
     try:
-        doc, root = xml_format._parse(data)
-    except Exception as exc:
-        raise ValueError(f"invalid XLIFF XML: {exc}") from None
-    top = root.children[0] if root.children else None
-    if top is None or top.local != "xliff":
-        raise ValueError("not a valid XLIFF document (missing <xliff> root element)")
-    # Also verify strict XML well-formedness via ElementTree
-    try:
-        ET.fromstring(doc.text)
+        root = ET.fromstring(doc.text)
     except ET.ParseError as exc:
         raise ValueError(f"malformed XLIFF XML: {exc}") from None
+    if _local_tag(root.tag) != "xliff":
+        raise ValueError("not a valid XLIFF document (missing <xliff> root element)")
 
-    items = xml_format._items(doc.text, root, {"layout": "xliff"})
     records = []
-    for key, _, seg, _, _ in items:
-        src_node = seg.child("source")
-        tgt_node = seg.child("target")
-        source = ""
-        if src_node is not None:
-            raw_s = xmlspan.inner(doc.text, src_node)
-            source = (raw_s if src_node.children else xmlspan.unescape(raw_s)).replace("\r\n", "\n")
-        target = ""
-        if tgt_node is not None:
-            raw_t = xmlspan.inner(doc.text, tgt_node)
-            target = (raw_t if tgt_node.children else xmlspan.unescape(raw_t)).replace("\r\n", "\n")
-        note_parts = []
-        for n in seg.find_all("note"):
-            if n.attr("from") == "status":
+    for node in root.iter():
+        tag = _local_tag(node.tag)
+        if tag not in ("trans-unit", "unit"):
+            continue
+        unit_id = _xliff_attr(node, "id")
+        if not unit_id:
+            continue
+        if tag == "trans-unit":
+            segs = [node]
+        else:
+            segs = [c for c in node if _local_tag(c.tag) == "segment"] or [node]
+        multi = len(segs) > 1
+        for i, seg in enumerate(segs):
+            src_el = None
+            tgt_el = None
+            for child in seg:
+                cname = _local_tag(child.tag)
+                if cname == "source" and src_el is None:
+                    src_el = child
+                elif cname == "target" and tgt_el is None:
+                    tgt_el = child
+            if src_el is None:
                 continue
-            val = xmlspan.unescape(xmlspan.inner(doc.text, n)).strip()
-            if val:
-                note_parts.append(val)
-        records.append({"uid": key, "target": target, "source": source, "note": "; ".join(note_parts)})
+            key = f"{unit_id}#{i}" if multi else unit_id
+            source = _xliff_inner_text(src_el)
+            target = _xliff_inner_text(tgt_el) if tgt_el is not None else ""
+            note_parts = []
+            for n in seg.iter():
+                if n is not seg and _local_tag(n.tag) == "note":
+                    if _xliff_attr(n, "from") == "status":
+                        continue
+                    val = "".join(n.itertext()).strip()
+                    if val:
+                        note_parts.append(val)
+            records.append({"uid": key, "target": target, "source": source, "note": "; ".join(note_parts)})
     return records
 
 
@@ -324,8 +434,17 @@ def parse_string_import(project: Project, data: bytes, filename: str = "", fmt: 
     return detected, _parse_po_import(data)
 
 
-def _validate_candidate(project: Project, uid: str, source: str, target: str, kind: str,
-                        keep_original: set[str], vocab: set[str]) -> list[dict]:
+def _validate_candidate(
+    project: Project,
+    uid: str,
+    source: str,
+    target: str,
+    kind: str,
+    keep_original: set[str] | None = None,
+    vocab: set[str] | None = None,
+    *,
+    ctx: markup.ValidationContext | None = None,
+) -> list[dict]:
     free = getattr(project.adapter, "free_line_breaks", None)
     issues = markup.validate(
         source,
@@ -333,9 +452,10 @@ def _validate_candidate(project: Project, uid: str, source: str, target: str, ki
         project.adapter,
         project.lang,
         kind,
-        allow_latin=keep_original,
-        vocab=vocab,
+        allow_latin=keep_original if ctx is None else None,
+        vocab=vocab if ctx is None else None,
         strict_breaks=not (free and free(uid)),
+        ctx=ctx,
     )
     stored_as = getattr(project.adapter, "stored_as", None)
     if stored_as and target.strip() and target.strip() != source.strip():
@@ -365,16 +485,39 @@ def import_strings(
     detected_fmt, records = parse_string_import(project, data, filename, fmt)
 
     conn = project.conn
-    rows = conn.execute(
-        "SELECT id, uid, source, target, status, kind, task_id, note FROM units WHERE status != 'obsolete'"
-    ).fetchall()
-    by_uid = {r["uid"]: r for r in rows}
+    by_uid: dict[str, object] = {}
+    uids = list(dict.fromkeys(rec["uid"] for rec in records if rec.get("uid")))
+    for i in range(0, len(uids), WRITE_CHUNK):
+        chunk = uids[i : i + WRITE_CHUNK]
+        placeholders = ",".join("?" * len(chunk))
+        for r in conn.execute(
+            f"SELECT id, uid, source, target, status, kind, task_id, note "
+            f"FROM units WHERE status != 'obsolete' AND uid IN ({placeholders})",
+            chunk,
+        ):
+            by_uid[r["uid"]] = r
+
     by_source: dict[str, list] = {}
-    for r in rows:
-        by_source.setdefault(r["source"], []).append(r)
+    missing_uid_sources = list(
+        dict.fromkeys(rec["source"] for rec in records if not rec.get("uid") and rec.get("source"))
+    )
+    if missing_uid_sources:
+        needed_sources = set(missing_uid_sources)
+        hashes = list(dict.fromkeys(text_hash(s) for s in missing_uid_sources))
+        for i in range(0, len(hashes), WRITE_CHUNK):
+            chunk = hashes[i : i + WRITE_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                f"SELECT id, uid, source, target, status, kind, task_id, note "
+                f"FROM units WHERE status != 'obsolete' AND source_hash IN ({placeholders})",
+                chunk,
+            ):
+                if r["source"] in needed_sources:
+                    by_source.setdefault(r["source"], []).append(r)
 
     keep_original = {g["term"] for g in glossary.usable_rows(conn) if g["keep_original"]}
     vocab = project.vocab()
+    val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep_original, vocab=vocab)
 
     matched = 0
     updated = 0
@@ -466,7 +609,7 @@ def import_strings(
                     })
                 continue
 
-        issues = _validate_candidate(project, uid, unit["source"], new_target, unit["kind"], keep_original, vocab)
+        issues = _validate_candidate(project, uid, unit["source"], new_target, unit["kind"], ctx=val_ctx)
         err_msgs = [i["msg"] for i in issues if i["level"] == markup.ERROR]
         if err_msgs:
             invalid += 1
@@ -504,18 +647,20 @@ def import_strings(
     if not dry_run and to_apply:
         stamp = db.now()
         origin = f"import:{detected_fmt}"
-        with db.Tx(conn):
-            for unit, new_target, new_note, warns in to_apply:
-                flags_json = json.dumps(warns, ensure_ascii=False) if warns else None
-                conn.execute(
-                    "UPDATE units SET target=?, status='translated', origin=?, flags=?, note=?, "
-                    "updated_at=?, attempts=0, risk=0 WHERE id=?",
-                    (new_target, origin, flags_json, new_note, stamp, unit["id"]),
-                )
-                conn.execute(
-                    "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                    (unit["id"], new_target, origin, stamp),
-                )
+        for i in range(0, len(to_apply), WRITE_CHUNK):
+            chunk = to_apply[i : i + WRITE_CHUNK]
+            with db.Tx(conn):
+                for unit, new_target, new_note, warns in chunk:
+                    flags_json = json.dumps(warns, ensure_ascii=False) if warns else None
+                    conn.execute(
+                        "UPDATE units SET target=?, status='translated', origin=?, flags=?, note=?, "
+                        "updated_at=?, attempts=0, risk=0 WHERE id=?",
+                        (new_target, origin, flags_json, new_note, stamp, unit["id"]),
+                    )
+                    conn.execute(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        (unit["id"], new_target, origin, stamp),
+                    )
         clear_caches(project.folder)
 
     return {
@@ -538,94 +683,167 @@ def import_strings(
 # Glossary Export (CSV, TSV, TBX)
 # ---------------------------------------------------------------------------
 
-def _query_glossary_for_export(project: Project, status: str = "") -> list[dict]:
-    if status:
-        rows = project.conn.execute(
-            "SELECT * FROM glossary WHERE status=? ORDER BY freq DESC, term COLLATE NOCASE", (status,)
-        ).fetchall()
-    else:
-        rows = project.conn.execute(
-            "SELECT * FROM glossary ORDER BY freq DESC, term COLLATE NOCASE"
-        ).fetchall()
-    return [dict(r) for r in rows]
+def _iter_glossary_for_export(project: Project, status: str = "", page_size: int = PAGE_SIZE) -> Iterator[list]:
+    last_freq: int | None = None
+    last_term: str | None = None
+    last_id: int | None = None
+    while True:
+        if last_id is None:
+            if status:
+                page = project.conn.execute(
+                    "SELECT * FROM glossary WHERE status=? "
+                    "ORDER BY freq DESC, term COLLATE NOCASE, id LIMIT ?",
+                    (status, page_size),
+                ).fetchall()
+            else:
+                page = project.conn.execute(
+                    "SELECT * FROM glossary "
+                    "ORDER BY freq DESC, term COLLATE NOCASE, id LIMIT ?",
+                    (page_size,),
+                ).fetchall()
+        else:
+            keyset = (
+                "(freq < ? OR (freq = ? AND (term COLLATE NOCASE > ? "
+                "OR (term COLLATE NOCASE = ? AND id > ?))))"
+            )
+            if status:
+                page = project.conn.execute(
+                    f"SELECT * FROM glossary WHERE status=? AND {keyset} "
+                    "ORDER BY freq DESC, term COLLATE NOCASE, id LIMIT ?",
+                    (status, last_freq, last_freq, last_term, last_term, last_id, page_size),
+                ).fetchall()
+            else:
+                page = project.conn.execute(
+                    f"SELECT * FROM glossary WHERE {keyset} "
+                    "ORDER BY freq DESC, term COLLATE NOCASE, id LIMIT ?",
+                    (last_freq, last_freq, last_term, last_term, last_id, page_size),
+                ).fetchall()
+        if not page:
+            break
+        yield page
+        tail = page[-1]
+        last_freq = tail["freq"]
+        last_term = tail["term"]
+        last_id = tail["id"]
 
 
-def _export_glossary_delimited(rows: list[dict], delim: str) -> bytes:
+def _stream_glossary_delimited(pages: Iterator[list], delim: str) -> Iterator[bytes]:
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, delimiter=delim, lineterminator="\n")
     writer.writerow(["term", "translation", "type", "gender", "status", "sense", "note", "keep_original", "case_sensitive"])
-    for r in rows:
-        writer.writerow([
-            r["term"] or "",
-            r["translation"] or "",
-            r["type"] or "",
-            r["gender"] or "",
-            r["status"] or "",
-            r["sense"] or "",
-            r["note"] or "",
-            "1" if r["keep_original"] else "0",
-            "1" if r["case_sensitive"] else "0",
-        ])
-    return buf.getvalue().encode("utf-8")
+    yield buf.getvalue().encode("utf-8")
+    for page in pages:
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf, delimiter=delim, lineterminator="\n")
+        for r in page:
+            writer.writerow([
+                r["term"] or "",
+                r["translation"] or "",
+                r["type"] or "",
+                r["gender"] or "",
+                r["status"] or "",
+                r["sense"] or "",
+                r["note"] or "",
+                "1" if r["keep_original"] else "0",
+                "1" if r["case_sensitive"] else "0",
+            ])
+        yield buf.getvalue().encode("utf-8")
 
 
-def _export_glossary_tbx(project: Project, rows: list[dict]) -> bytes:
+def _stream_glossary_tbx(project: Project, pages: Iterator[list]) -> Iterator[bytes]:
     src_lang = _source_lang_code(project)
     tgt_lang = project.config.get("target_code") or "el"
-    lines = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        f'<martif type="TBX" xml:lang={_xml_attr(src_lang)}>',
-        "  <martifHeader>",
-        "    <fileDesc>",
-        f"      <titleStmt><title>{_xml_text(project.name)} Glossary</title></titleStmt>",
-        "    </fileDesc>",
-        "  </martifHeader>",
-        "  <text>",
-        "    <body>",
-    ]
-    for r in rows:
-        lines.append(f'      <termEntry id="g-{r["id"]}">')
-        if r.get("type"):
-            lines.append(f'        <descrip type="subjectField">{_xml_text(r["type"])}</descrip>')
-        if r.get("sense"):
-            lines.append(f'        <descrip type="definition">{_xml_text(r["sense"])}</descrip>')
-        if r.get("note"):
-            lines.append(f'        <note>{_xml_text(r["note"])}</note>')
-        lines.append(f'        <langSet xml:lang={_xml_attr(src_lang)}>')
-        lines.append(f'          <tig><term>{_xml_text(r["term"])}</term></tig>')
-        lines.append("        </langSet>")
-        tgt_text = r["term"] if r.get("keep_original") else (r.get("translation") or "")
-        lines.append(f'        <langSet xml:lang={_xml_attr(tgt_lang)}>')
-        lines.append("          <tig>")
-        lines.append(f"            <term>{_xml_text(tgt_text)}</term>")
-        if r.get("gender"):
-            lines.append(f'            <termNote type="grammaticalGender">{_xml_text(r["gender"])}</termNote>')
-        if r.get("status"):
-            lines.append(f'            <termNote type="administrativeStatus">{_xml_text(r["status"])}</termNote>')
-        lines.append("          </tig>")
-        lines.append("        </langSet>")
-        lines.append("      </termEntry>")
-    lines.extend([
-        "    </body>",
-        "  </text>",
-        "</martif>",
-        "",
-    ])
-    return "\n".join(lines).encode("utf-8")
+    header = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<martif type="TBX" xml:lang={_xml_attr(src_lang)}>\n'
+        "  <martifHeader>\n"
+        "    <fileDesc>\n"
+        f"      <titleStmt><title>{_xml_text(project.name)} Glossary</title></titleStmt>\n"
+        "    </fileDesc>\n"
+        "  </martifHeader>\n"
+        "  <text>\n"
+        "    <body>\n"
+    )
+    yield header.encode("utf-8")
+    for page in pages:
+        lines: list[str] = []
+        for r in page:
+            lines.append(f'      <termEntry id="g-{r["id"]}">')
+            if r["type"]:
+                lines.append(f'        <descrip type="subjectField">{_xml_text(r["type"])}</descrip>')
+            if r["sense"]:
+                lines.append(f'        <descrip type="definition">{_xml_text(r["sense"])}</descrip>')
+            if r["note"]:
+                lines.append(f'        <note>{_xml_text(r["note"])}</note>')
+            lines.append(f'        <langSet xml:lang={_xml_attr(src_lang)}>')
+            lines.append(f'          <tig><term>{_xml_text(r["term"])}</term></tig>')
+            lines.append("        </langSet>")
+            tgt_text = r["term"] if r["keep_original"] else (r["translation"] or "")
+            lines.append(f'        <langSet xml:lang={_xml_attr(tgt_lang)}>')
+            lines.append("          <tig>")
+            lines.append(f"            <term>{_xml_text(tgt_text)}</term>")
+            if r["gender"]:
+                lines.append(f'            <termNote type="grammaticalGender">{_xml_text(r["gender"])}</termNote>')
+            if r["status"]:
+                lines.append(f'            <termNote type="administrativeStatus">{_xml_text(r["status"])}</termNote>')
+            lines.append("          </tig>")
+            lines.append("        </langSet>")
+            lines.append("      </termEntry>")
+        if lines:
+            yield ("\n".join(lines) + "\n").encode("utf-8")
+    yield b"    </body>\n  </text>\n</martif>\n"
+
+
+def _prepare_glossary_stream(
+    project: Project,
+    fmt: str = "csv",
+    status: str = "",
+    *,
+    page_size: int = PAGE_SIZE,
+) -> tuple[Iterator[bytes], str, str, list[int]]:
+    norm_fmt = (fmt or "csv").strip().lower()
+    if norm_fmt not in GLOSSARY_FORMATS:
+        raise ValueError(f"unsupported glossary format: {fmt!r} (expected csv, tsv, or tbx)")
+    norm_status = (status or "").strip().lower()
+    counter = [0]
+    pages = _counting_pages(_iter_glossary_for_export(project, norm_status, page_size=page_size), counter)
+    suffix = f"-{status}" if status else ""
+    if norm_fmt == "csv":
+        return _stream_glossary_delimited(pages, ","), f"{project.slug}-glossary{suffix}.csv", "text/csv; charset=utf-8", counter
+    if norm_fmt == "tsv":
+        return (
+            _stream_glossary_delimited(pages, "\t"),
+            f"{project.slug}-glossary{suffix}.tsv",
+            "text/tab-separated-values; charset=utf-8",
+            counter,
+        )
+    return (
+        _stream_glossary_tbx(project, pages),
+        f"{project.slug}-glossary{suffix}.tbx",
+        "application/x-tbx+xml; charset=utf-8",
+        counter,
+    )
+
+
+def stream_glossary(
+    project: Project,
+    fmt: str = "csv",
+    status: str = "",
+    *,
+    page_size: int = PAGE_SIZE,
+) -> tuple[Iterator[bytes], str, str]:
+    """Stream project glossary in CSV, TSV, or TBX format.
+
+    Returns ``(chunk_iterator, filename, media_type)``.
+    """
+    chunks, filename, media_type, _ = _prepare_glossary_stream(project, fmt, status, page_size=page_size)
+    return chunks, filename, media_type
 
 
 def export_glossary(project: Project, fmt: str = "csv", status: str = "") -> tuple[bytes, str, str, int]:
     """Export project glossary in CSV, TSV, or TBX format."""
-    norm_fmt = (fmt or "csv").strip().lower()
-    if norm_fmt not in GLOSSARY_FORMATS:
-        raise ValueError(f"unsupported glossary format: {fmt!r} (expected csv, tsv, or tbx)")
-    rows = _query_glossary_for_export(project, (status or "").strip().lower())
-    suffix = f"-{status}" if status else ""
-    if norm_fmt == "csv":
-        return _export_glossary_delimited(rows, ","), f"{project.slug}-glossary{suffix}.csv", "text/csv; charset=utf-8", len(rows)
-    if norm_fmt == "tsv":
-        return _export_glossary_delimited(rows, "\t"), f"{project.slug}-glossary{suffix}.tsv", "text/tab-separated-values; charset=utf-8", len(rows)
-    return _export_glossary_tbx(project, rows), f"{project.slug}-glossary{suffix}.tbx", "application/x-tbx+xml; charset=utf-8", len(rows)
+    chunks, filename, media_type, counter = _prepare_glossary_stream(project, fmt, status)
+    return b"".join(chunks), filename, media_type, counter[0]
 
 
 # ---------------------------------------------------------------------------
@@ -812,46 +1030,48 @@ def import_glossary(
     updated = 0
     skipped = 0
 
-    with db.Tx(conn):
-        for it in items:
-            term = (it.get("term") or "").strip()
-            if not term:
-                skipped += 1
-                continue
-            tr = (it.get("translation") or "").strip()
-            ctype = it.get("type") or ""
-            if ctype and ctype not in glossary.TYPES:
-                ctype = ""
-            gender = it.get("gender") or ""
-            if gender and gender not in glossary.GENDERS:
-                gender = ""
-            sense = (it.get("sense") or "").strip()
-            note = (it.get("note") or "").strip()
-            keep_original = int(bool(it.get("keep_original")))
-            cs = int(it["case_sensitive"]) if it.get("case_sensitive") is not None else int(ctype in glossary.CASE_SENSITIVE_TYPES)
+    for i in range(0, len(items), WRITE_CHUNK):
+        chunk = items[i : i + WRITE_CHUNK]
+        with db.Tx(conn):
+            for it in chunk:
+                term = (it.get("term") or "").strip()
+                if not term:
+                    skipped += 1
+                    continue
+                tr = (it.get("translation") or "").strip()
+                ctype = it.get("type") or ""
+                if ctype and ctype not in glossary.TYPES:
+                    ctype = ""
+                gender = it.get("gender") or ""
+                if gender and gender not in glossary.GENDERS:
+                    gender = ""
+                sense = (it.get("sense") or "").strip()
+                note = (it.get("note") or "").strip()
+                keep_original = int(bool(it.get("keep_original")))
+                cs = int(it["case_sensitive"]) if it.get("case_sensitive") is not None else int(ctype in glossary.CASE_SENSITIVE_TYPES)
 
-            row = conn.execute("SELECT * FROM glossary WHERE lower(term)=lower(?)", (term,)).fetchone()
-            if row is None:
-                conn.execute(
-                    "INSERT INTO glossary(term, translation, type, gender, note, sense, status, "
-                    "case_sensitive, keep_original, origin, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (term, tr, ctype, gender, note, sense, status, cs, keep_original, f"import:{detected}", stamp),
-                )
-                created += 1
-            else:
-                new_tr = tr if tr else (row["translation"] or "")
-                new_type = ctype if ctype else (row["type"] or "")
-                new_gender = gender if gender else (row["gender"] or "")
-                new_note = note if note else (row["note"] or "")
-                new_sense = sense if sense else (row["sense"] or "")
-                new_keep = keep_original if it.get("keep_original") else row["keep_original"]
-                conn.execute(
-                    "UPDATE glossary SET translation=?, type=?, gender=?, note=?, sense=?, status=?, "
-                    "keep_original=?, origin=?, updated_at=? WHERE id=?",
-                    (new_tr, new_type, new_gender, new_note, new_sense, status, new_keep,
-                     f"import:{detected}", stamp, row["id"]),
-                )
-                updated += 1
+                row = conn.execute("SELECT * FROM glossary WHERE term = ? COLLATE NOCASE", (term,)).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO glossary(term, translation, type, gender, note, sense, status, "
+                        "case_sensitive, keep_original, origin, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (term, tr, ctype, gender, note, sense, status, cs, keep_original, f"import:{detected}", stamp),
+                    )
+                    created += 1
+                else:
+                    new_tr = tr if tr else (row["translation"] or "")
+                    new_type = ctype if ctype else (row["type"] or "")
+                    new_gender = gender if gender else (row["gender"] or "")
+                    new_note = note if note else (row["note"] or "")
+                    new_sense = sense if sense else (row["sense"] or "")
+                    new_keep = keep_original if it.get("keep_original") else row["keep_original"]
+                    conn.execute(
+                        "UPDATE glossary SET translation=?, type=?, gender=?, note=?, sense=?, status=?, "
+                        "keep_original=?, origin=?, updated_at=? WHERE id=?",
+                        (new_tr, new_type, new_gender, new_note, new_sense, status, new_keep,
+                         f"import:{detected}", stamp, row["id"]),
+                    )
+                    updated += 1
 
     clear_caches(project.folder)
     return {

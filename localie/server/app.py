@@ -1550,10 +1550,21 @@ def glossary_bootstrap(slug: str, body: dict = Body(default={})):
 
 @app.get("/api/p/{slug}/glossary/export")
 def glossary_export(slug: str, format: str = "csv", status: str = ""):
-    with opened(slug) as p:
-        data, filename, media_type, _ = interchange.export_glossary(p, fmt=format, status=status)
-    return Response(
-        content=data,
+    p = proj(slug)
+    try:
+        chunks, filename, media_type = interchange.stream_glossary(p, fmt=format, status=status)
+    except BaseException:
+        p.close()
+        raise
+
+    def _body():
+        try:
+            yield from chunks
+        finally:
+            p.close()
+
+    return StreamingResponse(
+        _body(),
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
@@ -1567,14 +1578,19 @@ async def glossary_import(
     format: str = Form(""),
 ):
     data = await file.read()
-    with opened(slug) as p:
-        return interchange.import_glossary(
-            p,
-            data,
-            filename=file.filename or "",
-            fmt=format or None,
-            target_status=target_status,
-        )
+    filename = file.filename or ""
+
+    def _work():
+        with opened(slug) as p:
+            return interchange.import_glossary(
+                p,
+                data,
+                filename=filename,
+                fmt=format or None,
+                target_status=target_status,
+            )
+
+    return await asyncio.to_thread(_work)
 
 
 @app.post("/api/p/{slug}/glossary/{gid}/requeue")
@@ -1842,10 +1858,21 @@ def qa_send_back(slug: str, body: dict = Body(...)):
 
 @app.get("/api/p/{slug}/interchange/export")
 def interchange_export(slug: str, format: str = "csv", scope: str = "active"):
-    with opened(slug) as p:
-        data, filename, media_type, _ = interchange.export_strings(p, fmt=format, scope=scope)
-    return Response(
-        content=data,
+    p = proj(slug)
+    try:
+        chunks, filename, media_type = interchange.stream_strings(p, fmt=format, scope=scope)
+    except BaseException:
+        p.close()
+        raise
+
+    def _body():
+        try:
+            yield from chunks
+        finally:
+            p.close()
+
+    return StreamingResponse(
+        _body(),
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
@@ -1860,15 +1887,20 @@ async def interchange_import(
     format: str = Form(""),
 ):
     data = await file.read()
-    with opened(slug) as p:
-        return interchange.import_strings(
-            p,
-            data,
-            filename=file.filename or "",
-            fmt=format or None,
-            conflict_mode=conflict_mode,
-            dry_run=dry_run,
-        )
+    filename = file.filename or ""
+
+    def _work():
+        with opened(slug) as p:
+            return interchange.import_strings(
+                p,
+                data,
+                filename=filename,
+                fmt=format or None,
+                conflict_mode=conflict_mode,
+                dry_run=dry_run,
+            )
+
+    return await asyncio.to_thread(_work)
 
 
 @app.get("/api/p/{slug}/builds")
