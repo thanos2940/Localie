@@ -29,26 +29,60 @@ class Layouts:
         self._lock = threading.Lock()
         self._restarts = 0
         self.dead = False
+        self.error: str = ""
 
     def _start(self) -> bool:
         if self.dead or self._restarts > MAX_RESTARTS:
+            if not self.error and self._restarts > MAX_RESTARTS:
+                self.error = "TypeTreeGenerator worker restarted too many times"
             self.dead = True
             return False
         self._restarts += 1
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        start_exc = ""
         try:
             self._proc = subprocess.Popen(
                 [sys.executable, "-m", "localie.archives.unity_layouts", str(self.root), self.version],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=flags,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags,
                 cwd=str(Path(__file__).resolve().parents[2]))
             ready = json.loads(self._proc.stdout.readline() or b"{}")
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
             ready = {}
-        if not ready.get("ready"):
+            start_exc = str(exc)
+        if not isinstance(ready, dict) or not ready.get("ready"):
+            ready_err = str(ready.get("error") or "").strip() if isinstance(ready, dict) else ""
+            stderr_err = self._read_stderr_snippet()
+            parts = [p for p in (ready_err, stderr_err) if p]
+            if len(parts) == 2 and parts[1] in parts[0]:
+                parts.pop()
+            self.error = ("; ".join(parts) or start_exc.strip() or "TypeTreeGenerator worker failed to start")[:300]
             self.close()
             self.dead = True          # the game's code cannot be loaded at all
             return False
         return True
+
+    def _read_stderr_snippet(self, limit: int = 300) -> str:
+        proc = self._proc
+        if proc is None or proc.stderr is None:
+            return ""
+        try:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    return ""
+            raw = proc.stderr.read(1024) or b""
+            return " ".join(raw.decode("utf-8", "replace").split())[:limit]
+        except OSError:
+            return ""
 
     def _ask(self, assembly: str, cls: str) -> list | None:
         if self._proc is None or self._proc.poll() is not None:
@@ -72,8 +106,13 @@ class Layouts:
 
     def close(self) -> None:
         if self._proc is not None:
+            for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
             try:
-                self._proc.stdin.close()
                 self._proc.terminate()
             except OSError:
                 pass

@@ -207,6 +207,8 @@ class UnityAssets(Archive):
     install = "archive"
 
     collect_on_close = True    # a scan of hundreds of files sets this to False and collects once at the end
+    _script_errors = 0
+    _reported_script_errors = 0
 
     def __init__(self, path):
         super().__init__(path)
@@ -233,11 +235,28 @@ class UnityAssets(Archive):
         self.file = loaded
         self.root = game_root(self.path)
         self.problems: list[str] = []
+        self._script_errors = 0
+        self._reported_script_errors = 0
         self._index: dict[str, dict] | None = None
         self._file_idx: dict[int, int] = {}
         self._scripts: dict[tuple, tuple] = {}
         self._obj_script: dict[tuple, tuple | None] = {}
         self._nodes: dict[tuple, object] = {}
+
+    def _record_problem(self, msg: str) -> None:
+        if msg and msg not in self.problems and len(self.problems) < 12:
+            self.problems.append(msg)
+
+    def _record_skips(self, label: str, count: int) -> None:
+        if count > 0:
+            noun = label if count == 1 else f"{label}s"
+            self._record_problem(f"{self.path.name}: skipped {count} unreadable {noun}")
+
+    def _flush_script_errors(self) -> None:
+        delta = self._script_errors - self._reported_script_errors
+        if delta > 0:
+            self._reported_script_errors = self._script_errors
+            self._record_skips("script reference", delta)
 
     def close(self) -> None:
         """Let go of the files UnityPy opened (this one's neighbours) so they can be replaced or deleted."""
@@ -275,6 +294,7 @@ class UnityAssets(Archive):
                         _SCRIPT_NAMES[shared] = self._scripts[key]
             found = self._scripts[key]
         except Exception:
+            self._script_errors += 1
             found = None
         self._obj_script[own] = found
         return found
@@ -305,6 +325,9 @@ class UnityAssets(Archive):
             gen = _generator(self.root, obj.assets_file.unity_version)
             if gen is not None and key[0]:
                 nodes = gen.nodes(*key)
+                err = getattr(gen, "error", "")
+                if err:
+                    self._record_problem(f"TypeTreeGenerator: {err}")
             self._nodes[key] = nodes
         return self._nodes[key]
 
@@ -346,6 +369,8 @@ class UnityAssets(Archive):
             return self._index
         index: dict[str, dict] = {}
         no_layout: set[str] = set()
+        skipped_text_assets = 0
+        skipped_mono_headers = 0
         objs = self._unique_objects()
         multi = self._is_multi_file()
         for obj in objs:
@@ -357,6 +382,7 @@ class UnityAssets(Archive):
                     raw = asset.m_Script
                     data = raw.encode("utf-8", "surrogateescape") if isinstance(raw, str) else bytes(raw)
                 except Exception:
+                    skipped_text_assets += 1
                     continue
                 if 16 <= len(data) <= MAX_TEXT_ASSET and b"\0" not in data[:4096]:
                     name = f"TextAsset/{_safe(asset.m_Name)}.{id_tag}{_guess_ext(data)}"
@@ -374,6 +400,7 @@ class UnityAssets(Archive):
                     try:
                         sid = obj.read(check_read=False).m_Script.m_PathID
                     except Exception:
+                        skipped_mono_headers += 1
                         continue
                     script = ("", f"Script{sid}", f"Script{sid}")
                 cls = script[2]
@@ -399,8 +426,11 @@ class UnityAssets(Archive):
                                              "per_language": sum(1 for f in last if language.from_token(f)) >= 2})
                     spec["objs"].append(obj)
         if no_layout:
-            self.problems.append("no layout for the script classes " + ", ".join(sorted(no_layout)[:8])
+            self._record_problem("no layout for the script classes " + ", ".join(sorted(no_layout)[:8])
                                  + " (the game's code could not be read)")
+        self._record_skips("TextAsset object", skipped_text_assets)
+        self._record_skips("MonoBehaviour header", skipped_mono_headers)
+        self._flush_script_errors()
         self._index = index
         return index
 
@@ -456,10 +486,12 @@ class UnityAssets(Archive):
                     rows.append(row)
         else:
             only = UI_CLASSES.get(spec["class"])
+            skipped_mono = 0
             for obj in spec["objs"]:
                 try:
                     tree = self._tree(obj, spec["nodes"])
                 except Exception:
+                    skipped_mono += 1
                     continue
                 found: list = []
                 _strings(tree, "", found)
@@ -474,6 +506,7 @@ class UnityAssets(Archive):
                     if name:
                         row["n"] = name
                     rows.append(row)
+            self._record_skips("MonoBehaviour object", skipped_mono)
             _lang_fields(rows)
         doc["rows"] = rows
         return doc
@@ -580,6 +613,7 @@ class UnityAssets(Archive):
         """Fonts in this file: ``{"name", "data"}`` for fonts that carry their TTF/OTF, ``{"name", "chars"}``
         (the code points) for TextMesh Pro font assets."""
         out: list[dict] = []
+        skipped_fonts = 0
         for obj in self._unique_objects():
             if len(out) >= limit:
                 break
@@ -599,7 +633,10 @@ class UnityAssets(Archive):
                             if chars:
                                 out.append({"name": tree.get("m_Name", ""), "chars": chars})
             except Exception:
+                skipped_fonts += 1
                 continue
+        self._record_skips("font object", skipped_fonts)
+        self._flush_script_errors()
         return out
 
     def font_inventory(self) -> dict:
@@ -608,6 +645,7 @@ class UnityAssets(Archive):
         fonts_list: list[dict] = []
         tmp_fonts: list[dict] = []
         tmp_settings: dict | None = None
+        skipped_fonts = 0
         objs = self._unique_objects()
         multi = self._is_multi_file()
         for obj in objs:
@@ -673,7 +711,10 @@ class UnityAssets(Archive):
                                 "fallbacks": list(tree.get("m_fallbackFontAssets") or []),
                             }
             except Exception:
+                skipped_fonts += 1
                 continue
+        self._record_skips("font object", skipped_fonts)
+        self._flush_script_errors()
         return {"fonts": fonts_list, "tmp_fonts": tmp_fonts, "tmp_settings": tmp_settings, "multi_file": multi}
 
     def verify_font_patches(self, patches: list[dict]) -> list[str]:
