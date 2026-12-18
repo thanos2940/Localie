@@ -835,3 +835,137 @@ def test_resume_now_wakes_sleeping_lane(project):
     assert info["pauses"] == {}
     assert any("Pauses cleared by you" in e["text"] for e in r.log_lines)
 
+
+def test_review_clean_safety_blocked_line_stays_translated_and_caps_attempts(tmp_path, monkeypatch):
+    from localie.core import db
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setenv("FAKE_STATE", str(tmp_path / "calls.txt"))
+    monkeypatch.setenv("FAKE_MODE", "block_line")
+
+    pak = make_english_pak(
+        tmp_path / "English.pak",
+        [
+            ("blk1", "You are Blinded until the end of your turn."),
+            ("ok1", "The quiet road leads to the old harbour town."),
+        ],
+    )
+    p = Project.create("Review Blocked Clean", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        p.update_settings({"review_share": 100, "antigravity_fallbacks": "", "api_fallbacks": ""})
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Είσαι τυφλωμένος μέχρι το τέλος του γύρου σου.', "
+                "status='translated', origin='agent:test', risk=80 WHERE uid='blk1'"
+            )
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Ο ήσυχος δρόμος οδηγεί στην παλιά πόλη του λιμανιού.', "
+                "status='translated', origin='agent:test', risk=50 WHERE uid='ok1'"
+            )
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.start({"engine": "antigravity", "model": "fake-1", "phases": ["review"], "auto_guides": False, "auto_fonts": False})
+        wait_done(r)
+        assert r.status == "done", r.message
+
+        rows = {row["uid"]: row for row in p.conn.execute("SELECT uid, status, attempts, flags FROM units")}
+        assert rows["ok1"]["status"] == "checked"
+        assert rows["blk1"]["status"] == "translated"
+        assert rows["blk1"]["attempts"] == runner_mod.MAX_ATTEMPTS
+        blk_flags = json.loads(rows["blk1"]["flags"] or "[]")
+        assert any(f.get("code") == "blocked" for f in blk_flags)
+        # Blocked line must never be reclaimed in a subsequent review claim
+        assert tasks.claim(p, kind="review", agent="test", max_attempts=runner_mod.MAX_ATTEMPTS, commands=False) is None
+    finally:
+        p.close()
+
+
+def test_review_errored_safety_blocked_line_preserves_errors_and_caps_attempts(tmp_path, monkeypatch):
+    from localie.core import db
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setenv("FAKE_STATE", str(tmp_path / "calls.txt"))
+    monkeypatch.setenv("FAKE_MODE", "block_line")
+
+    pak = make_english_pak(
+        tmp_path / "English.pak",
+        [
+            ("blk_err", "Target becomes <LSTag>Blinded</LSTag> for one turn."),
+            ("ok1", "The quiet road leads to the old harbour town."),
+        ],
+    )
+    p = Project.create("Review Blocked Errored", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        p.update_settings({"review_share": 100, "antigravity_fallbacks": "", "api_fallbacks": ""})
+        with db.Tx(p.conn):
+            # Missing <LSTag> tag in target -> validation error during review
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Ο στόχος τυφλώνεται για έναν γύρο.', "
+                "status='translated', origin='agent:test', risk=90 WHERE uid='blk_err'"
+            )
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Ο ήσυχος δρόμος οδηγεί στην παλιά πόλη του λιμανιού.', "
+                "status='translated', origin='agent:test', risk=50 WHERE uid='ok1'"
+            )
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.start({"engine": "antigravity", "model": "fake-1", "phases": ["review"], "auto_guides": False, "auto_fonts": False})
+        wait_done(r)
+        assert r.status == "done", r.message
+
+        rows = {row["uid"]: row for row in p.conn.execute("SELECT uid, status, attempts, flags FROM units")}
+        assert rows["ok1"]["status"] == "checked"
+        assert rows["blk_err"]["status"] == "translated"
+        assert rows["blk_err"]["attempts"] == runner_mod.MAX_ATTEMPTS
+        flags = json.loads(rows["blk_err"]["flags"] or "[]")
+        codes = {f.get("code") for f in flags}
+        assert "blocked" in codes
+        assert any(f.get("level") == "error" for f in flags), flags
+        assert tasks.claim(p, kind="review", agent="test", max_attempts=runner_mod.MAX_ATTEMPTS, commands=False) is None
+    finally:
+        p.close()
+
+
+def test_review_gives_up_on_unfixable_validation_errors(tmp_path, monkeypatch):
+    from localie.core import db
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setenv("FAKE_STATE", str(tmp_path / "calls.txt"))
+    monkeypatch.setenv("FAKE_MODE", "stubborn")
+
+    pak = make_english_pak(
+        tmp_path / "English.pak",
+        [
+            ("bad1", "Deal <LSTag>Fire</LSTag> damage to the target."),
+            ("bad2", "Deal <LSTag>Cold</LSTag> damage to the target."),
+        ],
+    )
+    p = Project.create("Review Stubborn", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        p.update_settings({"review_share": 100, "antigravity_fallbacks": "", "api_fallbacks": ""})
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Προκαλεί ζημιά στον στόχο.', "
+                "status='translated', origin='agent:test', risk=90"
+            )
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.start({"engine": "antigravity", "model": "fake-1", "phases": ["review"], "fix_rounds": 1,
+                 "auto_guides": False, "auto_fonts": False})
+        wait_done(r, timeout=60)
+        assert r.status == "done", r.message
+
+        rows = p.conn.execute("SELECT status, attempts, flags FROM units").fetchall()
+        assert all(x["status"] == "translated" and x["attempts"] == runner_mod.MAX_ATTEMPTS for x in rows)
+        assert all(any(f.get("level") == "error" for f in json.loads(x["flags"] or "[]")) for x in rows)
+        assert r.session["batches"] == runner_mod.MAX_ATTEMPTS
+    finally:
+        p.close()
+
+

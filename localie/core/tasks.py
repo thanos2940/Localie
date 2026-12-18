@@ -17,7 +17,13 @@ from collections import Counter
 from pathlib import Path
 
 from . import align, db, glossary, langs, markup, retention, risk
-from .project import TRANSLATED, Project
+from .project import STUCK_AFTER, TRANSLATED, Project
+
+_BLOCKED_FLAG = {
+    "level": "warning",
+    "code": "blocked",
+    "msg": "the model refused this line (safety filter); try another model or translate it yourself",
+}
 
 WORK = "translation.txt"
 SOURCE = "source.txt"
@@ -514,6 +520,11 @@ def _select_candidates(
 
         for tier_type, tier_kind in tiers:
             expected_lane = "dialog" if tier_type == "grp" else tier_kind
+            if kind == "review" and first_kind is not None:
+                if tier_type != "nogrp_other" and expected_lane != first_kind:
+                    continue
+                if tier_type == "nogrp_other" and first_kind in ("dialog", *KIND_ORDER):
+                    continue
             page_size = probe_page if (first_kind is not None and expected_lane != first_kind) else active_page
             if tier_type == "nogrp":
                 row_iter = _iter_nogrp_rows(conn, base_where, base_params, tier_kind, page_size)
@@ -529,6 +540,8 @@ def _select_candidates(
                 if first_kind is None:
                     first_kind = lane
                 if lane != first_kind:
+                    if kind == "review":
+                        continue
                     done = True
                     break
                 lane_rows.append(r)
@@ -576,7 +589,7 @@ def _claim_db(
     min_risk: int = 0,
 ) -> tuple[str, list, set[str]] | None:
     """Atomically claim the next translate/review batch in SQLite without writing workspace files."""
-    if max_attempts is not None and kind == "translate" and max_attempts <= 0:
+    if max_attempts is not None and max_attempts <= 0:
         return None
     if kind == "review" and min_risk > 100:
         return None
@@ -584,14 +597,15 @@ def _claim_db(
     s = project.settings
     max_units = max_units or (s["review_units"] if kind == "review" else s["batch_units"])
     max_chars = max_chars or (s["review_chars"] if kind == "review" else s["batch_chars"])
+    want_status = "translated" if kind == "review" else "new"
     with db.Tx(conn):
         busy = {r[0] for r in conn.execute("SELECT source_hash FROM units WHERE task_id IS NOT NULL")}
-        if max_attempts is not None and kind == "translate":
+        if max_attempts is not None:
             busy |= {
                 r[0]
                 for r in conn.execute(
-                    "SELECT source_hash FROM units WHERE attempts > 0 AND attempts >= ?",
-                    (max_attempts,),
+                    "SELECT source_hash FROM units WHERE +status = ? AND attempts > 0 AND attempts >= ?",
+                    (want_status, max_attempts),
                 )
             }
         picked, hashes, first_kind = _select_candidates(
@@ -961,16 +975,46 @@ def _check_alignment(project: Project, report: dict, items: dict[int, int], unit
         report["done"] -= 1
 
 
+def _merge_blocked_flags(existing_flags_json: str | None, errs: list[dict]) -> str:
+    """Combine validation errors, pre-existing flags, and a blocked warning without duplicates."""
+    merged: list[dict] = []
+    seen: set[tuple[str | None, str | None]] = set()
+
+    def _add(entry: object) -> None:
+        if not isinstance(entry, dict):
+            return
+        key = (entry.get("code"), entry.get("msg"))
+        if key not in seen:
+            seen.add(key)
+            merged.append(entry)
+
+    for e in errs:
+        _add(e)
+    if existing_flags_json:
+        try:
+            parsed = json.loads(existing_flags_json)
+            if isinstance(parsed, list):
+                for entry in parsed:
+                    _add(entry)
+        except (TypeError, ValueError):
+            pass
+    if not any(f.get("code") == "blocked" for f in merged):
+        merged.append(dict(_BLOCKED_FLAG))
+    return json.dumps(merged, ensure_ascii=False)
+
+
 def submit(project: Project, task_id: str | None = None, partial: bool = False, agent: str | None = None,
-           count_untranslated: bool = True) -> dict:
+           count_untranslated: bool = True, blocked: set[int] | None = None) -> dict:
     """Validate and save a batch. With ``partial`` the valid lines are saved and the rest goes back to
     the queue; each returned string counts a failed attempt (strings left untranslated only when
-    ``count_untranslated``, i.e. not when the batch was merely interrupted)."""
+    ``count_untranslated``, i.e. not when the batch was merely interrupted). Line numbers in ``blocked``
+    are excluded from saving, marked with a ``blocked`` warning, and capped at ``STUCK_AFTER`` attempts."""
     task = _task_row(project, task_id)
     if task["status"] != "open":
         raise TaskError(f"task {task['id']} is already {task['status']}")
     report = check(project, task["id"])
-    blocking = report["remaining"] or report["errors"] or report["problems"]
+    blocked_set = set(blocked) if blocked else set()
+    blocking = report["remaining"] or report["errors"] or report["problems"] or blocked_set
     if blocking and not partial:
         report["ok"] = False
         return report
@@ -1035,18 +1079,35 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
             saved = released = 0
             saved_ids: list[int] = []
             release_updates: list[tuple] = []
+            blocked_updates: list[tuple] = []
             save_updates: list[tuple] = []
             history_inserts: list[tuple] = []
             prop_candidates: list[tuple[int, str, str | None, str | None]] = []
+            existing_flags: dict[int, str | None] = {}
+            if blocked_set:
+                blocked_uids = [uid for n, uid in items.items() if n in blocked_set]
+                for i in range(0, len(blocked_uids), 500):
+                    chunk = blocked_uids[i:i + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    for r in conn.execute(f"SELECT id, flags FROM units WHERE id IN ({placeholders})", chunk):
+                        existing_flags[r["id"]] = r["flags"]
             for n, uid in items.items():
+                is_blocked = n in blocked_set
                 line = report["lines"].get(n)
-                ok = line is not None and n not in report["errors"]
+                ok = (not is_blocked) and line is not None and n not in report["errors"]
                 if not ok:
                     back = "translated" if task["kind"] == "review" else "new"
                     errs = report["errors"].get(n, [])
-                    errs_json = json.dumps(errs, ensure_ascii=False) if errs else None
-                    failed = 1 if (errs or count_untranslated) and task["kind"] == "translate" else 0
-                    release_updates.append((back, failed, errs_json, errs_json, uid, task["id"]))
+                    if is_blocked:
+                        flags_json = _merge_blocked_flags(existing_flags.get(uid), errs)
+                        blocked_updates.append((back, STUCK_AFTER, flags_json, uid, task["id"]))
+                    else:
+                        errs_json = json.dumps(errs, ensure_ascii=False) if errs else None
+                        if task["kind"] == "review":
+                            failed = 1 if count_untranslated else 0
+                        else:
+                            failed = 1 if (errs or count_untranslated) else 0
+                        release_updates.append((back, failed, errs_json, errs_json, uid, task["id"]))
                     released += 1
                     continue
                 warns = report["warnings"].get(n, [])
@@ -1063,6 +1124,12 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     "UPDATE units SET task_id=NULL, status=?, attempts=attempts+?, "
                     "flags=CASE WHEN ? IS NULL THEN flags ELSE ? END WHERE id=? AND task_id=?",
                     release_updates,
+                )
+            if blocked_updates:
+                conn.executemany(
+                    "UPDATE units SET task_id=NULL, status=?, attempts=max(attempts+1, ?), "
+                    "flags=? WHERE id=? AND task_id=?",
+                    blocked_updates,
                 )
             if save_updates:
                 conn.executemany(
