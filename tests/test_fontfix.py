@@ -727,3 +727,173 @@ def test_scan_unity_fonts_resolves_cross_file_source_font(tmp_path: Path, monkey
     assert fb_entries[0]["fallback_file_idx"] == 0
     assert fb_entries[0]["settings_file_idx"] == 0
 
+
+def test_save_replacements_rejects_traversal_and_invalid_modes(tmp_path: Path, monkeypatch):
+    import pytest
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    (game_dir / "localization").mkdir(parents=True)
+    (game_dir / "localization" / "en.json").write_text(json.dumps({"k1": "Hello world"}), encoding="utf-8")
+    outside_font = tmp_path / "outside.ttf"
+    outside_font.write_bytes(b"OUTSIDE_SECRET_FONT")
+
+    rep = scanner.scan(game_dir, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("FontContainment", "Greek", "el", str(game_dir),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        # Test lexical validation even when game_dir is NOT configured
+        saved_game_dir = p.settings.get("game_dir")
+        p.settings["game_dir"] = ""
+        p.adapter.manifest["game_dir"] = ""
+
+        # Invalid install mode
+        with pytest.raises(ValueError, match="install"):
+            fontfix.save_replacements(p, {
+                "bad": {"font_id": "noto-sans-regular", "path": "fonts/ui.ttf", "install": "loose"}
+            })
+
+        # Bad paths for replace and unity-font
+        for bad_path in (
+            "",
+            ".",
+            "../outside.ttf",
+            "fonts/../../outside.ttf",
+            "..\\outside.ttf",
+            "/etc/passwd",
+            "\\etc\\passwd",
+            "C:/Windows/win.ini",
+            "C:\\Windows\\win.ini",
+            "c:relative.ttf",
+            "fonts/bad\x00.ttf",
+        ):
+            for install in ("replace", "unity-font"):
+                with pytest.raises(ValueError):
+                    fontfix.save_replacements(p, {
+                        "k": {"font_id": "noto-sans-regular", "path": bad_path, "install": install}
+                    })
+
+        # Bad patch-pak member paths
+        for bad_member in (
+            "",
+            ".",
+            "../evil.ufont",
+            "Game/../../evil.ufont",
+            "/etc/passwd",
+            "C:/evil.ufont",
+            "Game/Fonts/a\x00.ufont",
+        ):
+            with pytest.raises(ValueError):
+                fontfix.save_replacements(p, {
+                    "k": {"font_id": "noto-sans-regular", "path": "", "member": bad_member, "install": "patch-pak"}
+                })
+
+        # Bad non-empty patch-pak path
+        with pytest.raises(ValueError):
+            fontfix.save_replacements(p, {
+                "k": {"font_id": "noto-sans-regular", "path": "../evil.pak",
+                      "member": "Game/Fonts/UI.ufont", "install": "patch-pak"}
+            })
+
+        # Valid patch-pak with empty path succeeds even without game_dir
+        ok = fontfix.save_replacements(p, {
+            "k": {"font_id": "noto-sans-regular", "path": "",
+                  "member": "Game\\Fonts\\UI.ufont", "install": "patch-pak"}
+        })
+        assert ok["k"]["member"] == "Game/Fonts/UI.ufont"
+
+        # Restore game_dir and test canonical symlink containment
+        p.settings["game_dir"] = saved_game_dir
+        p.adapter.manifest["game_dir"] = saved_game_dir
+
+        fonts_dir = game_dir / "fonts"
+        fonts_dir.mkdir(parents=True, exist_ok=True)
+        good_font = fonts_dir / "good.ttf"
+        good_font.write_bytes(b"GOOD_FONT")
+        sym_font = fonts_dir / "sym_escape.ttf"
+        sym_bak = fonts_dir / "good.ttf.localie-original"
+        try:
+            sym_font.symlink_to(outside_font)
+            sym_bak.symlink_to(outside_font)
+        except OSError as exc:
+            pytest.skip(f"symlinks not supported: {exc}")
+
+        # Symlinked live font pointing outside game_dir is rejected (with or without sha1)
+        with pytest.raises(ValueError, match="escapes"):
+            fontfix.save_replacements(p, {
+                "sym": {"font_id": "noto-sans-regular", "path": "fonts/sym_escape.ttf", "install": "replace"}
+            })
+        with pytest.raises(ValueError, match="escapes"):
+            fontfix.save_replacements(p, {
+                "sym": {"font_id": "noto-sans-regular", "path": "fonts/sym_escape.ttf",
+                        "install": "replace", "sha1": "0" * 40}
+            })
+
+        # Symlinked .localie-original backup pointing outside game_dir is rejected
+        with pytest.raises(ValueError, match="escapes"):
+            fontfix.save_replacements(p, {
+                "bak": {"font_id": "noto-sans-regular", "path": "fonts/good.ttf", "install": "replace"}
+            })
+    finally:
+        p.close()
+        db.close_all_pools()
+
+
+def test_put_fonts_api_rejects_traversal_with_400(tmp_path: Path, monkeypatch):
+    from starlette.testclient import TestClient
+
+    from localie.server import app as server_app
+
+    projects_dir = tmp_path / "projects"
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(server_app, "PROJECTS_DIR", projects_dir)
+
+    game_dir = tmp_path / "game"
+    (game_dir / "localization").mkdir(parents=True)
+    (game_dir / "localization" / "en.json").write_text(json.dumps({"k1": "Hello world"}), encoding="utf-8")
+    (game_dir / "fonts").mkdir(parents=True)
+    (game_dir / "fonts" / "ui.ttf").write_bytes(b"UI_FONT")
+
+    rep = scanner.scan(game_dir, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("FontApiTest", "Greek", "el", str(game_dir),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    slug = res["slug"]
+    try:
+        client = TestClient(
+            server_app.app,
+            base_url="http://127.0.0.1:8765",
+            headers={"X-Localie-Token": server_app.API_TOKEN},
+        )
+        for bad_payload in (
+            {"k": {"font_id": "noto-sans-regular", "path": "../outside.ttf", "install": "replace"}},
+            {"k": {"font_id": "noto-sans-regular", "path": "/etc/passwd", "install": "replace"}},
+            {"k": {"font_id": "noto-sans-regular", "path": "C:/Windows/win.ini", "install": "replace"}},
+            {"k": {"font_id": "noto-sans-regular", "path": "fonts/a\x00.ttf", "install": "replace"}},
+            {"k": {"font_id": "noto-sans-regular", "path": "fonts/ui.ttf", "install": "bogus"}},
+            {"k": {"font_id": "noto-sans-regular", "path": "", "member": "../../evil.ufont", "install": "patch-pak"}},
+        ):
+            r = client.put(f"/api/p/{slug}/fonts", json={"replacements": bad_payload})
+            assert r.status_code == 400, (bad_payload, r.status_code, r.text)
+            assert "detail" in r.json(), r.text
+
+        # Valid payload succeeds with 200
+        ok = client.put(f"/api/p/{slug}/fonts", json={
+            "replacements": {
+                "fonts/ui.ttf": {
+                    "font_id": "noto-sans-regular",
+                    "path": "fonts/ui.ttf",
+                    "install": "replace",
+                    "name": "UI",
+                }
+            }
+        })
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["ok"] is True
+        assert ok.json()["replacements"]["fonts/ui.ttf"]["path"] == "fonts/ui.ttf"
+    finally:
+        db.close_all_pools()
+
+

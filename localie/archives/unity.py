@@ -1104,11 +1104,23 @@ _CRC = re.compile(rb'"\x00m\x00_\x00C\x00r\x00c\x00"\x00:\x00((?:[0-9]\x00)+)')
 
 def catalog_for(game_dir: Path, rel: str) -> Path | None:
     """The Addressables catalog that lists a bundle under ``StreamingAssets/aa/``, if there is one."""
-    low = rel.replace("\\", "/").lower()
+    if not isinstance(rel, str) or not rel or "\x00" in rel:
+        raise ValueError(f"invalid catalog path: {rel!r}")
+    cleaned = rel.replace("\\", "/")
+    if cleaned.startswith("/"):
+        raise ValueError(f"catalog path escapes game folder: {rel!r}")
+    if len(cleaned) >= 2 and cleaned[0].isascii() and cleaned[0].isalpha() and cleaned[1] == ":":
+        raise ValueError(f"catalog path escapes game folder: {rel!r}")
+    if any(part == ".." for part in cleaned.split("/")):
+        raise ValueError(f"catalog path escapes game folder: {rel!r}")
+    low = cleaned.lower()
     i = low.find("/aa/")
     if i < 0:
         return None
-    catalog = Path(game_dir) / rel.replace("\\", "/")[:i + 3] / "catalog.json"
+    root = Path(game_dir).resolve()
+    catalog = (root / cleaned[:i + 3] / "catalog.json").resolve()
+    if catalog == root or not catalog.is_relative_to(root):
+        raise ValueError(f"catalog path escapes game folder: {rel!r}")
     return catalog if catalog.is_file() else None
 
 

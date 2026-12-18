@@ -168,11 +168,14 @@ def _patch_pak_fonts(font_map: dict, rel: str, problems: list[str]) -> tuple[dic
         if fentry.get("install") == "patch-pak" and fentry.get("member"):
             fpath = fentry.get("path") or ""
             if not fpath or fpath == rel or Path(fpath).parent == pak_parent:
+                member = archives.base.norm(str(fentry["member"]))
+                if not member:
+                    raise ValueError(f"invalid font member path: {fentry['member']!r}")
                 try:
-                    pak_files[fentry["member"]] = fontfix.font_bytes(fentry["font_id"])
+                    pak_files[member] = fontfix.font_bytes(fentry["font_id"])
                     applied += 1
                 except (KeyError, OSError) as exc:
-                    problems.append(f"font {fentry['member']}: {exc}")
+                    problems.append(f"font {member}: {exc}")
     return pak_files, applied
 
 
@@ -278,6 +281,23 @@ def _write_pak_atomic(out: Path, pak_files: dict[str, bytes], mount: str, versio
         tmp.unlink(missing_ok=True)
         raise GameLocked(f"{out.name} is in use — is the game running?") from None
     return digest
+
+
+def resolve_in_game_dir(game_dir: Path, rel: str) -> Path:
+    if not isinstance(rel, str) or not rel or "\x00" in rel:
+        raise ValueError(f"invalid game path: {rel!r}")
+    cleaned = rel.replace("\\", "/")
+    if cleaned.startswith("/"):
+        raise ValueError(f"game path escapes game folder: {rel!r}")
+    if len(cleaned) >= 2 and cleaned[0].isascii() and cleaned[0].isalpha() and cleaned[1] == ":":
+        raise ValueError(f"game path escapes game folder: {rel!r}")
+    if any(part == ".." for part in cleaned.split("/")):
+        raise ValueError(f"game path escapes game folder: {rel!r}")
+    root = Path(game_dir).resolve()
+    target = (root / cleaned).resolve()
+    if target == root or not target.is_relative_to(root):
+        raise ValueError(f"game path escapes game folder: {rel!r}")
+    return target
 
 
 def _loose_path(game_dir: Path, archive_rel: str, member: str) -> Path:
@@ -723,12 +743,14 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                 raise
             wrote_patch_pak.add(pak_out)
             _checkpoint_commit(pak_key, digest)
+    resolved_game_dir = game_dir.resolve()
     for frel, fpatches in unity_fonts.items():
-        flive = game_dir / frel
+        flive = resolve_in_game_dir(game_dir, frel)
+        frel_norm = str(flive.relative_to(resolved_game_dir)).replace("\\", "/")
+        fbackup = resolve_in_game_dir(game_dir, frel_norm + BACKUP)
         if not flive.is_file():
             problems.append(f"{frel}: not found in the game folder — is the game folder right?")
             continue
-        fbackup = flive.with_name(flive.name + BACKUP)
         expected_sha1 = unity_font_sha1.get(frel)
         if not fbackup.is_file():
             if expected_sha1 and not _original_ok(flive, expected_sha1, None):
@@ -773,7 +795,9 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
     for fentry in font_map.values():
         if fentry.get("install") == "replace" and fentry.get("path"):
             frel = fentry["path"]
-            flive = game_dir / frel
+            flive = resolve_in_game_dir(game_dir, frel)
+            frel_norm = str(flive.relative_to(resolved_game_dir)).replace("\\", "/")
+            fbackup = resolve_in_game_dir(game_dir, frel_norm + BACKUP)
             if not flive.is_file():
                 problems.append(f"font {frel}: not found in the game folder — is the game folder right?")
                 continue
@@ -782,7 +806,6 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             except (KeyError, OSError) as exc:
                 problems.append(f"font {frel}: {exc}")
                 continue
-            fbackup = flive.with_name(flive.name + BACKUP)
             expected_sha1 = fentry.get("sha1")
             if not fbackup.is_file():
                 if expected_sha1 and not _original_ok(flive, expected_sha1, None):
@@ -831,10 +854,11 @@ def _unity_catalog(
     data = catalog.read_bytes()
     patched, n = unity.patch_catalog_crc(data)
     if n:
-        backup = catalog.with_name(catalog.name + BACKUP)
+        resolved_game_dir = game_dir.resolve()
+        key = str(catalog.relative_to(resolved_game_dir)).replace("\\", "/")
+        backup = resolve_in_game_dir(game_dir, key + BACKUP)
         if not backup.is_file():
             atomic_copy(catalog, backup)
-        key = str(catalog.relative_to(game_dir)).replace("\\", "/")
         target_sha1 = hashlib.sha1(patched).hexdigest()
         if on_promote is not None:
             on_promote(key, catalog)
@@ -870,9 +894,11 @@ def restore(p: Project) -> dict:
             updated["pending"] = dict(pending)
             db.set_meta(p.conn, "game_export", updated)
 
+    resolved_game_dir = game_dir.resolve()
     for key in list(dict.fromkeys([*files, *pending])):  # Addressables catalogs, loose replaced fonts, and font-only Unity assets
-        target = game_dir / key
-        backup = target.with_name(target.name + BACKUP)
+        target = resolve_in_game_dir(game_dir, key)
+        key_norm = str(target.relative_to(resolved_game_dir)).replace("\\", "/")
+        backup = resolve_in_game_dir(game_dir, key_norm + BACKUP)
         if backup.is_file():
             atomic_copy(backup, target, f"{target.name} is in use — close the game first.")
             done.append(key)
