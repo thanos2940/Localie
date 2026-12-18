@@ -41,6 +41,7 @@ def _sha1_file(path: Path) -> str:
 # ---- creation ------------------------------------------------------------------------------------
 def create_project(name: str, target_lang: str, target_code: str, game_dir: str, resources: list[dict],
                    title: str, engine: dict, source_lang: str = "en", reference: list[dict] | None = None,
+                   reference_path: str | None = None, import_reference_as_editable: bool = False,
                    progress: Callable[[str], None] = lambda m: None) -> dict:
     """A generic project from scanned resources: copies their originals, writes the manifest, imports."""
     from ..formats import language
@@ -62,14 +63,22 @@ def create_project(name: str, target_lang: str, target_code: str, game_dir: str,
         progress("Importing the strings…")
         res = p.import_source(progress=progress)
         if reference:
-            res["reference"] = import_reference_resources(p, game_dir, reference, progress)
+            res["reference"] = import_reference_resources(
+                p, game_dir, reference, progress, as_editable=import_reference_as_editable
+            )
+        if reference_path:
+            res["reference_file"] = p.import_reference(
+                reference_path, progress=progress, as_editable=import_reference_as_editable
+            )
         return {"slug": slug, **res}
     finally:
         p.close()
 
 
-def import_reference_resources(p: Project, game_dir: str, refs: list[dict], progress=lambda m: None) -> dict:
+def import_reference_resources(p: Project, game_dir: str, refs: list[dict], progress=lambda m: None,
+                               as_editable: bool = False) -> dict:
     """An existing translation found in the game (e.g. a fan translation mod): matched by resource set and key."""
+    from .project import clear_caches
     man = p.adapter.manifest
     by_set = {}
     for r in man["resources"]:
@@ -81,14 +90,48 @@ def import_reference_resources(p: Project, game_dir: str, refs: list[dict], prog
             continue
         try:
             data = generic.read_resource_bytes(Path(game_dir), ref)
-            for e in formats.get(ref["format"]).read(data, ref.get("options") or {}):
+            opts = {**(ref.get("options") or {}), "view": "written"}
+            entries = list(formats.get(ref["format"]).read(data, opts))
+            if not entries:
+                entries = list(formats.get(ref["format"]).read(data, ref.get("options") or {}))
+            for e in entries:
                 texts[f"{target['id']}:{e.key}"] = e.text
         except Exception as exc:
             progress(f"Reference {ref.get('member') or ref['path']} skipped: {exc}")
-    ids = {r["uid"]: r["id"] for r in p.conn.execute("SELECT id, uid FROM units")}
+    rows = {
+        r["uid"]: r
+        for r in p.conn.execute("SELECT id, uid, source, status, kind FROM units WHERE status != 'obsolete'")
+    }
+    matched_pairs = [(t, rows[u]["id"]) for u, t in texts.items() if u in rows]
+    editable_updates = []
+    stamp = db.now()
+    if as_editable:
+        for u, t in texts.items():
+            row = rows.get(u)
+            if row is None or row["status"] in ("skip", "reviewed"):
+                continue
+            val = (t or "").replace("\r\n", "\n")
+            if not val.strip():
+                continue
+            issues = markup.validate(row["source"], val, p.adapter, p.lang, row["kind"])
+            if markup.has_errors(issues):
+                continue
+            editable_updates.append((val, stamp, row["id"]))
     with db.Tx(p.conn):
-        p.conn.executemany("UPDATE units SET ref=? WHERE id=?", [(t, ids[u]) for u, t in texts.items() if u in ids])
-    return {"matched": sum(1 for u in texts if u in ids)}
+        p.conn.executemany("UPDATE units SET ref=? WHERE id=?", matched_pairs)
+        if editable_updates:
+            p.conn.executemany(
+                "UPDATE units SET target=?, status='translated', origin='import:reference', "
+                "updated_at=?, attempts=0, risk=0 WHERE id=?",
+                editable_updates,
+            )
+            p.conn.executemany(
+                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,'import:reference',?)",
+                [(uid_id, val, st) for val, st, uid_id in editable_updates],
+            )
+    if editable_updates:
+        clear_caches(p.folder)
+    return {"matched": len(matched_pairs), "editable_imported": len(editable_updates)}
 
 
 def _tag(r: dict) -> str:

@@ -98,15 +98,67 @@ def build(project: Project, fallback: str | None = None, verify_lslib: bool = Tr
     return report
 
 
+def _find_build_artifact(build_dir: Path) -> Path | None:
+    if not build_dir.is_dir():
+        return None
+    for pat in ("*.pak", "*.loca", "*.xml", "manifest.json"):
+        matches = sorted(build_dir.glob(pat))
+        if matches:
+            return matches[0]
+    files = sorted(f for f in build_dir.iterdir() if f.is_file())
+    return files[0] if files else None
+
+
 def list_builds(project: Project) -> list[dict]:
     root = project.path("build")
     out = []
     if root.is_dir():
         for d in sorted(root.iterdir(), reverse=True):
-            for f in [*d.glob("*.pak"), *d.glob("manifest.json")]:
-                out.append({"name": d.name, "path": str(f), "size": f.stat().st_size,
-                            "at": datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds")})
+            if not d.is_dir():
+                continue
+            f = _find_build_artifact(d)
+            if f is None:
+                continue
+            is_manifest = f.name == "manifest.json"
+            if is_manifest:
+                files_dir = d / "files"
+                total_size = f.stat().st_size + sum(
+                    p.stat().st_size for p in files_dir.rglob("*") if p.is_file()
+                ) if files_dir.is_dir() else f.stat().st_size
+                file_name = f"{project.slug}-{d.name}.zip"
+            else:
+                total_size = f.stat().st_size
+                file_name = f.name
+            out.append({
+                "name": d.name,
+                "file_name": file_name,
+                "path": str(f),
+                "size": total_size,
+                "is_archive": is_manifest,
+                "at": datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds"),
+            })
     return out
+
+
+def resolve_build_artifact(project: Project, build_name: str) -> tuple[Path, str, bool]:
+    """Safely resolve a standalone build directory and primary artifact for download.
+
+    Returns ``(artifact_path, download_filename, is_manifest_bundle)``.
+    Raises ``ValueError`` on invalid/unsafe names and ``FileNotFoundError`` if missing.
+    """
+    import re
+    if not build_name or not re.fullmatch(r"[A-Za-z0-9._-]+", build_name) or build_name in (".", ".."):
+        raise ValueError("invalid build name")
+    root = project.path("build").resolve()
+    target_dir = (root / build_name).resolve()
+    if root not in target_dir.parents or not target_dir.is_dir():
+        raise FileNotFoundError(f"build not found: {build_name}")
+    artifact = _find_build_artifact(target_dir)
+    if artifact is None:
+        raise FileNotFoundError(f"no build artifact in {build_name}")
+    is_manifest = artifact.name == "manifest.json"
+    download_name = f"{project.slug}-{build_name}.zip" if is_manifest else artifact.name
+    return artifact, download_name, is_manifest
 
 
 def install(project: Project, built: str, game_dir: str) -> dict:
