@@ -356,7 +356,7 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
   const sel = h('select');
   const customInput = h('input', {
     value: curVal,
-    placeholder: 'e.g. gemini-4-hydrogen-low',
+    placeholder: 'Enter Antigravity model ID',
     style: { display: 'none', flex: 1, minWidth: '160px' },
   });
   const refreshBtn = h('button', {
@@ -379,13 +379,13 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
   }, 'Refresh models');
 
   const getModels = () => state.meta?.models?.antigravity || [];
-  const getDef = () => defaultLabel || state.meta?.models?.default_antigravity || state.info?.default_models?.antigravity || 'gemini-4-hydrogen-low';
+  const getDef = () => defaultLabel || state.meta?.models?.default_antigravity || state.info?.default_models?.antigravity || getModels()[0]?.id || '';
 
   function populate() {
     const models = getModels();
     const defId = getDef();
     const defEntry = models.find((m) => m.id === defId);
-    const defText = defEntry ? `${defEntry.name} (${defId})` : defId;
+    const defText = defEntry ? `${defEntry.name} (${defId})` : (defId || 'CLI default (auto)');
     const opts = [];
     if (includeDefaultOption) opts.push(['', `Default — ${defText}`]);
     for (const m of models) opts.push([m.id, `${m.name} (${m.id})`]);

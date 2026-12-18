@@ -194,6 +194,14 @@ def _doctor_payload() -> dict:
     }
 
 
+def _default_antigravity_model(models: list[dict] | None = None) -> str:
+    configured = DEFAULT_SETTINGS.get("antigravity_model", "")
+    if configured:
+        return configured
+    live = runner.antigravity_models() if models is None else models
+    return live[0]["id"] if live else ""
+
+
 # ---- meta / projects -----------------------------------------------------------------------
 @app.get("/api/meta")
 def meta():
@@ -203,11 +211,12 @@ def meta():
     from ..archives import base as abase, oodle
     eng["zstd"] = "installed" if abase.has_zstd() else None
     eng["oodle"] = oodle.backend()      # "pyooz", "dll" or None
+    agy_models = runner.antigravity_models()
     return {"version": __version__, "games": adapters.available(),
             "languages": [{"code": c, "name": n} for c, n in TARGET_LANGUAGES],
             "models": {
-                "antigravity": runner.antigravity_models(),
-                "default_antigravity": DEFAULT_SETTINGS["antigravity_model"],
+                "antigravity": agy_models,
+                "default_antigravity": _default_antigravity_model(agy_models),
             },
             "agents_ready": agents_ready,
             "tools": {
@@ -226,9 +235,10 @@ def doctor():
 
 @app.get("/api/models")
 def list_models(refresh: bool = False):
+    agy_models = runner.antigravity_models(force=refresh)
     return {
-        "antigravity": runner.antigravity_models(force=refresh),
-        "default_antigravity": DEFAULT_SETTINGS["antigravity_model"],
+        "antigravity": agy_models,
+        "default_antigravity": _default_antigravity_model(agy_models),
     }
 
 
@@ -443,7 +453,7 @@ def project_info(slug: str):
             "kinds": tasks.KIND_ORDER,
             "kind_labels": tasks.KIND_LABEL,
             "highlight": getattr(p.adapter, "HIGHLIGHT", None) or getattr(getattr(p.adapter, "PROTECTED", None), "pattern", ""),
-            "default_models": {"antigravity": DEFAULT_SETTINGS["antigravity_model"]},
+            "default_models": {"antigravity": _default_antigravity_model()},
             "legacy_model": legacy_model,
             "runner": {"running": r.running(), "status": r.status, "message": r.message},
             "pipeline": pipeline,
@@ -458,7 +468,7 @@ def save_settings(slug: str, body: dict = Body(...)):
 
 @app.post("/api/p/{slug}/migrate-model")
 def migrate_model(slug: str, body: dict = Body(default={})):
-    model = (body or {}).get("model") or DEFAULT_SETTINGS["antigravity_model"]
+    model = (body or {}).get("model") or _default_antigravity_model()
     with opened(slug) as p:
         updated = p.update_settings({"antigravity_model": model})
     r = runner._RUNNERS.get(slug)
@@ -1048,9 +1058,12 @@ def runner_info(slug: str, since: int = 0, quota: bool = False):
         rate = use["lines_per_hour"]
         lanes = max(1, int(r.config.get("lanes") or 1))
         left = s["unique_left"]
+        default_models = {e: p.settings.get(f"{e}_model", "") for e in runner.ENGINES}
+        if not default_models.get("antigravity"):
+            default_models["antigravity"] = _default_antigravity_model()
         info.update(usage=use, unique_left=left, stuck=s["stuck"],
                     eta_hours=round(left / (rate * lanes), 1) if rate else None,
-                    default_models={e: p.settings.get(f"{e}_model", "") for e in runner.ENGINES})
+                    default_models=default_models)
     return info
 
 

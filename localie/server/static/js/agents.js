@@ -46,7 +46,7 @@ export async function agentsPage() {
   // Model & review model controls (dropdown + custom for Antigravity, input for other engines)
   const agyModelPicker = antigravityModelSelect({
     value: cfg.model || '',
-    defaultLabel: info.default_models?.antigravity || s.antigravity_model || 'gemini-4-hydrogen-low',
+    defaultLabel: info.default_models?.antigravity || s.antigravity_model || state.meta?.models?.default_antigravity || '',
   });
   const textModelInput = h('input', {
     value: cfg.model || '',
@@ -67,7 +67,7 @@ export async function agentsPage() {
   // Fallbacks input + clickable model chips
   const fallbacks = h('input', {
     value: (cfg.fallback_models || []).join(', '),
-    placeholder: s[`${cfg.engine}_fallbacks`] ? `default: ${s[`${cfg.engine}_fallbacks`]}` : 'optional, e.g. claude-sonnet-5-5-low',
+    placeholder: s[`${cfg.engine}_fallbacks`] ? `default: ${s[`${cfg.engine}_fallbacks`]}` : 'optional, comma-separated model IDs',
   });
   const fallbackChipsHost = h('div', { class: 'chip-picker' });
 
@@ -104,7 +104,7 @@ export async function agentsPage() {
     fill(modelHost, isAgy ? agyModelPicker.el : textModelInput);
     fill(reviewHost, isAgy ? agyReviewPicker.el : textReviewInput);
     textModelInput.placeholder = info.default_models?.[engine.value] || 'CLI default';
-    fallbacks.placeholder = s[`${engine.value}_fallbacks`] ? `default: ${s[`${engine.value}_fallbacks`]}` : 'optional';
+    fallbacks.placeholder = s[`${engine.value}_fallbacks`] ? `default: ${s[`${engine.value}_fallbacks`]}` : 'optional, comma-separated model IDs';
     renderFallbackChips();
     syncEngineGuard();
   };
@@ -284,6 +284,8 @@ export async function agentsPage() {
     const models = (info.models || []).filter(Boolean);
     const mainEmpty = empty(groupOf(models[0]));
     const otherOk = info.quota.filter((g) => !empty(g) && !models.some((m) => groupOf(m) === g));
+    const otherModel = (state.meta?.models?.antigravity || []).find((m) => otherOk.includes(groupOf(m.id)));
+    const fallbackHint = otherModel ? ` (e.g. ${otherModel.id})` : '';
     fill(quotaEl,
       h('div', { class: 'small muted', style: { marginBottom: '6px' } }, `Antigravity quota (checked ${info.quota_fetched ? info.quota_fetched.slice(11, 16) : ''}) — models in a group share it:`),
       h('div', { class: 'grid g2' }, info.quota.map((g) => h('div', { class: 'card', style: { padding: '10px 12px' } },
@@ -300,7 +302,7 @@ export async function agentsPage() {
       mainEmpty && otherOk.length
         ? h('div', { class: 'issue warning', style: { marginTop: '8px' } },
             `${groupOf(models[0])?.name || 'This group'} is used up, but ${otherOk.map((g) => g.name).join(', ')} still has quota. `
-            + 'Add one of its models as a fallback (e.g. claude-sonnet-5-5-low) to keep translating meanwhile — it costs more quota per string.')
+            + `Add one of its models as a fallback${fallbackHint} to keep translating meanwhile — it costs more quota per string.`)
         : null);
   }
 

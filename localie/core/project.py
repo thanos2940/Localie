@@ -45,8 +45,8 @@ DEFAULT_SETTINGS = {
     "export_min_gap": 3,         # minutes between automatic exports in 'batch' mode
     "export_interval": 15,       # minutes between exports in 'interval' mode
     "claude_model": "",
-    "antigravity_model": "gemini-4-hydrogen-low",
-    "antigravity_fallbacks": "claude-sonnet-5-5-low",  # used while the main model's quota group is used up
+    "antigravity_model": "",
+    "antigravity_fallbacks": "",  # used while the main model's quota group is used up
     "api_fallbacks": "",         # api:<provider>:<model>, comma-separated: used when the CLI models are out of
                                  # quota or their safety filter refuses lines (keys: environment or localie.json)
     "cli_only": False,           # never use an API model, even if one is listed

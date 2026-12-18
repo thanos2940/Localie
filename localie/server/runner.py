@@ -143,8 +143,9 @@ def antigravity_models(force: bool = False) -> list[dict]:
         mid, label = mid.strip(), label.strip()
         if mid:
             out.append({"id": mid, "name": label or mid})
-    with _MODELS_LOCK:
-        _MODELS_CACHE = (time.monotonic(), out)
+    if out:
+        with _MODELS_LOCK:
+            _MODELS_CACHE = (time.monotonic(), out)
     return list(out)
 
 
@@ -583,6 +584,7 @@ class Runner:
         self.draining = threading.Event()   # graceful stop: finish running batches, take no new ones
         self.ready = threading.Event()      # the project's guides are in place: lanes may take batches
         self._settings_cache: tuple[float, dict] | None = None
+        self._model_warnings: set[tuple] = set()
         self.started = 0                    # batches taken this session (for "stop after N batches")
         self.threads: list[threading.Thread] = []
         self.procs: dict[int, subprocess.Popen] = {}
@@ -683,10 +685,12 @@ class Runner:
             if self.running():
                 if config:
                     self.config.update({k: v for k, v in config.items() if k in DEFAULT_CONFIG})
+                    self._model_warnings.clear()
                     self._save()
                 return self.info()
             if config:
                 self.config = {**DEFAULT_CONFIG, **{k: v for k, v in config.items() if k in DEFAULT_CONFIG}}
+            self._model_warnings.clear()
             cfg = self.config
             if cfg["engine"] not in ENGINES:
                 raise ValueError(f"unknown engine {cfg['engine']}")
@@ -800,6 +804,9 @@ class Runner:
         try:
             stamp = path.stat().st_mtime_ns
             if cached is None or cached[0] != stamp:
+                if cached is not None:
+                    with self.lock:
+                        self._model_warnings.clear()
                 cached = self._settings_cache = (stamp, json.loads(path.read_text(encoding="utf-8")).get("settings", {}))
         except (OSError, ValueError):
             return cached[1] if cached else {}
@@ -831,6 +838,13 @@ class Runner:
             )
         return "No usable models are configured for the selected work."
 
+    def _warn_model_once(self, key: tuple, message: str) -> None:
+        with self.lock:
+            if key in self._model_warnings:
+                return
+            self._model_warnings.add(key)
+        self.log(message, "warn")
+
     def _models(self, phase: str, settings: dict | None = None) -> list[str]:
         """Models for ``phase`` in the order they are tried: the main model, its CLI fallbacks, then the
         API fallbacks. With "CLI only", API models are left out even when the user typed one."""
@@ -841,11 +855,37 @@ class Runner:
             or (self.config.get("model") or "").strip()
             or self._default_model(s).strip()
         )
+        live_ids: list[str] = []
+        if self.config.get("engine") == "antigravity":
+            live_ids = [m["id"] for m in antigravity_models() if m.get("id")]
+        live_set = set(live_ids)
+        if live_set:
+            first_live = live_ids[0]
+            if not main:
+                self._warn_model_once(
+                    (phase, "blank", first_live),
+                    f"No Antigravity model configured for {phase}; using live model '{first_live}'.",
+                )
+                main = first_live
+            elif not api_engine.is_api(main) and main not in live_set:
+                retired = main
+                self._warn_model_once(
+                    (phase, retired, first_live),
+                    f"Configured Antigravity model '{retired}' is not in the live model list; falling back to '{first_live}'.",
+                )
+                main = first_live
         out: list[str] = [] if (cli_only and api_engine.is_api(main)) else [main]
         for m in [*(self.config.get("fallback_models") or self._default_fallbacks(s)), *self._api_fallbacks(s)]:
             m = m.strip()
-            if m and m not in out and not (cli_only and api_engine.is_api(m)):
-                out.append(m)
+            if not m or m in out or (cli_only and api_engine.is_api(m)):
+                continue
+            if live_set and not api_engine.is_api(m) and m not in live_set:
+                self._warn_model_once(
+                    (phase, "fallback", m),
+                    f"Ignoring retired Antigravity fallback model '{m}' (not in the live model list).",
+                )
+                continue
+            out.append(m)
         return out
 
     def _pick(self, phase: str, lane: int | None = None, settings: dict | None = None) -> tuple[str | None, float]:
