@@ -145,15 +145,21 @@ def test_xml_validate_and_baseline_gating(projects):
         })
         assert lost_ctrl == {"r01:k2": None}
 
-        lost_amp = p.adapter.stored_as({
+        # Bare ampersands inside inline XML are safely escaped by the writer; unclosed inline tags fail validation
+        assert p.adapter.stored_as({
             "r01:k1": "Γεια <b>Tom & Jerry</b>",
             "r01:k2": "Κανονικό κείμενο",
+        }) == {}
+
+        lost_tag = p.adapter.stored_as({
+            "r01:k1": "Γεια <b>unclosed",
+            "r01:k2": "Κανονικό κείμενο",
         })
-        assert lost_amp == {"r01:k1": None}
+        assert lost_tag == {"r01:k1": None}
 
         # Export preserves valid translation and flags only the offending key
         with db.Tx(p.conn):
-            p.conn.execute("UPDATE units SET target=?, status='translated' WHERE uid=?", ("Γεια <b>Tom & Jerry</b>", "r01:k1"))
+            p.conn.execute("UPDATE units SET target=?, status='translated' WHERE uid=?", ("Γεια <b>unclosed", "r01:k1"))
             p.conn.execute("UPDATE units SET target=?, status='translated' WHERE uid=?", ("Κανονικό κείμενο", "r01:k2"))
         exp = gamefolder.export(p)
         assert exp["not_stored"] == ["r01:k1"]
@@ -196,19 +202,27 @@ def test_yaml_validate_and_baseline_gating(projects, monkeypatch):
     with pytest.raises(FormatError):
         fmt.validate(b"en:\n  greeting: Hello:\n")
 
+    from localie.formats import yamlfile
     p, _ = _make_single_file_project(projects, "yaml_strict", "loc/en.yml", valid_yaml, "yaml")
     try:
-        lost_colon = p.adapter.stored_as({
+        # Writer auto-quotes unsafe plain scalars; if unquoted plain scalars are emitted, validator catches them
+        assert p.adapter.stored_as({
             "r01:en.greeting": "Γεια σου:",
             "r01:en.farewell": "Αντίο",
-        })
-        assert lost_colon == {"r01:en.greeting": None}
+        }) == {}
+        with monkeypatch.context() as mp:
+            mp.setattr(yamlfile, "_is_safe_plain", lambda _: True)
+            lost_colon = p.adapter.stored_as({
+                "r01:en.greeting": "Γεια σου:",
+                "r01:en.farewell": "Αντίο",
+            })
+            assert lost_colon == {"r01:en.greeting": None}
 
-        lost_tab = p.adapter.stored_as({
-            "r01:en.greeting": "Γεια\tσου",
-            "r01:en.farewell": "Αντίο",
-        })
-        assert lost_tab == {"r01:en.greeting": None}
+            lost_tab = p.adapter.stored_as({
+                "r01:en.greeting": "Γεια\tσου",
+                "r01:en.farewell": "Αντίο",
+            })
+            assert lost_tab == {"r01:en.greeting": None}
     finally:
         p.close()
 
