@@ -347,7 +347,9 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
         return
 
     per_file: list[tuple[str, dict]] = []
-    all_fonts_by_file: dict[str, dict[int, float]] = {}
+    all_fonts_by_file: dict[str, dict[tuple[int, int], float]] = {}
+    subfile_fonts_by_file: dict[str, dict[tuple[str, int], tuple[int, float]]] = {}
+    fonts_by_basename: dict[str, dict[int, float]] = {}
     file_sha1: dict[str, str] = {}
     static_missing_names: list[str] = []
     settings_candidates: list[tuple[str, dict]] = []
@@ -382,7 +384,10 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
         finally:
             ar.close()
 
-        cov_map: dict[int, float] = {}
+        multi = bool(inv.get("multi_file"))
+        rel_base = Path(rel).name.lower()
+        cov_map: dict[tuple[int, int], float] = {}
+        subfile_map: dict[tuple[str, int], tuple[int, float]] = {}
         for f in inv["fonts"]:
             cov = fontscan.coverage(f["data"], script)
             if cov is None:
@@ -394,13 +399,19 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
                     path_id=f["path_id"],
                 )
                 continue
-            cov_map[f["path_id"]] = cov
+            fidx = int(f.get("file_idx") or 0)
+            cov_map[(fidx, f["path_id"])] = cov
+            fonts_by_basename.setdefault(rel_base, {})[f["path_id"]] = cov
+            fname = (f.get("file_name") or "").lower()
+            if fname:
+                subfile_map[(fname, f["path_id"])] = (fidx, cov)
+                fonts_by_basename.setdefault(fname, {})[f["path_id"]] = cov
             if cov < COVERAGE_OK:
-                key = f"{rel}::font:{f['path_id']}"
+                key = f"{rel}::font:{fidx}:{f['path_id']}" if multi else f"{rel}::font:{f['path_id']}"
                 if key not in seen:
                     seen.add(key)
                     disp = f["ttf_name"] or f["name"] or Path(rel).stem
-                    found.append({
+                    entry = {
                         "key": key,
                         "path": rel,
                         "member": f"Font/{f['name'] or disp} ({f['path_id']})",
@@ -413,16 +424,51 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
                         "size": f["size"],
                         "sha1": _source_sha1(rel),
                         "engine_fallback": False,
-                    })
+                    }
+                    if multi or fidx:
+                        entry["file_idx"] = fidx
+                    found.append(entry)
         all_fonts_by_file[rel] = cov_map
+        subfile_fonts_by_file[rel] = subfile_map
         per_file.append((rel, inv))
         if inv.get("tmp_settings"):
             settings_candidates.append((rel, inv))
 
     gc.collect()
 
+    def _resolve_src_cov(t: dict, rel: str) -> float | None:
+        src = t["src_font"] or {}
+        src_pid = int(src.get("m_PathID") or 0)
+        if not src_pid:
+            return None
+        src_fid = int(src.get("m_FileID") or 0)
+        if src_fid == 0:
+            return all_fonts_by_file.get(rel, {}).get((int(t.get("file_idx") or 0), src_pid))
+        ext_name = (t.get("src_font_file") or "").lower()
+        if not ext_name:
+            return None
+        hit = subfile_fonts_by_file.get(rel, {}).get((ext_name, src_pid))
+        if hit is not None:
+            return hit[1]
+        return fonts_by_basename.get(ext_name, {}).get(src_pid)
+
+    def _resolve_same_archive_font(t: dict, rel: str) -> tuple[int, int] | None:
+        src = t["src_font"] or {}
+        src_pid = int(src.get("m_PathID") or 0)
+        if not src_pid:
+            return None
+        src_fid = int(src.get("m_FileID") or 0)
+        if src_fid == 0:
+            key = (int(t.get("file_idx") or 0), src_pid)
+            return key if key in all_fonts_by_file.get(rel, {}) else None
+        ext_name = (t.get("src_font_file") or "").lower()
+        if not ext_name:
+            return None
+        hit = subfile_fonts_by_file.get(rel, {}).get((ext_name, src_pid))
+        return (hit[0], src_pid) if hit is not None else None
+
     for rel, inv in per_file:
-        cov_map = all_fonts_by_file.get(rel, {})
+        multi = bool(inv.get("multi_file"))
         has_primary_dynamic = any(
             t["pop_mode"] == 1 and not str(t["name"]).startswith("[Partial Font]")
             for t in inv["tmp_fonts"]
@@ -430,18 +476,17 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
         for t in inv["tmp_fonts"]:
             tname = t["name"] or f"TMP_{t['path_id']}"
             tmp_cov = sum(1 for cp in sample if cp in t["chars"]) / len(sample)
-            src = t["src_font"] or {}
-            src_pid = int(src.get("m_PathID") or 0) if src.get("m_FileID", 0) == 0 else 0
-            src_cov = cov_map.get(src_pid)
+            src_cov = _resolve_src_cov(t, rel)
+            tfidx = int(t.get("file_idx") or 0)
 
             if t["pop_mode"] == 1 and src_cov is not None and src_cov >= COVERAGE_OK and tmp_cov < COVERAGE_OK:
                 if str(tname).startswith("[Partial Font]") and has_primary_dynamic:
                     continue
                 if not t["multi_atlas"] and t["free_big_rects"] < 40:
-                    key = f"{rel}::tmp-multi:{t['path_id']}"
+                    key = f"{rel}::tmp-multi:{tfidx}:{t['path_id']}" if multi else f"{rel}::tmp-multi:{t['path_id']}"
                     if key not in seen:
                         seen.add(key)
-                        found.append({
+                        entry = {
                             "key": key,
                             "path": rel,
                             "member": f"TMP_FontAsset/{tname} ({t['path_id']})",
@@ -455,7 +500,10 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
                             "size": 0,
                             "sha1": _source_sha1(rel),
                             "engine_fallback": False,
-                        })
+                        }
+                        if multi or tfidx:
+                            entry["file_idx"] = tfidx
+                        found.append(entry)
             elif t["pop_mode"] == 0 and tmp_cov < COVERAGE_OK and not t["fallbacks"]:
                 if tname not in static_missing_names:
                     static_missing_names.append(tname)
@@ -465,28 +513,30 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
             st = s_inv["tmp_settings"]
             if not st:
                 continue
-            # Pick a dynamic TMP_FontAsset in the same file backed by a same-file Font object
-            dyn = [
-                t for t in s_inv["tmp_fonts"]
-                if t["pop_mode"] == 1
-                and (t["src_font"] or {}).get("m_FileID", 0) == 0
-                and int((t["src_font"] or {}).get("m_PathID") or 0) in all_fonts_by_file.get(s_rel, {})
-            ]
+            s_multi = bool(s_inv.get("multi_file"))
+            # Pick a dynamic TMP_FontAsset in the same archive backed by a Font object in this archive
+            dyn: list[tuple[dict, tuple[int, int]]] = []
+            for t in s_inv["tmp_fonts"]:
+                if t["pop_mode"] == 1:
+                    fkey = _resolve_same_archive_font(t, s_rel)
+                    if fkey is not None:
+                        dyn.append((t, fkey))
             if not dyn:
                 continue
-            dyn.sort(key=lambda t: (
-                "fallback" not in (t["name"] or "").lower(),
-                len(t["chars"]) > 0,
-                t["path_id"],
+            dyn.sort(key=lambda pair: (
+                "fallback" not in (pair[0]["name"] or "").lower(),
+                len(pair[0]["chars"]) > 0,
+                pair[0]["path_id"],
             ))
-            fb = dyn[0]
+            fb, (font_fidx, font_pid) = dyn[0]
             fb_pid = fb["path_id"]
-            font_pid = int(fb["src_font"]["m_PathID"])
+            fb_fidx = int(fb.get("file_idx") or 0)
+            st_fidx = int(st.get("file_idx") or 0)
             already_wired = any(
                 isinstance(x, dict) and x.get("m_FileID", 0) == 0 and x.get("m_PathID") == fb_pid
                 for x in (st.get("fallbacks") or [])
             )
-            fb_font_cov = all_fonts_by_file.get(s_rel, {}).get(font_pid, 0.0)
+            fb_font_cov = all_fonts_by_file.get(s_rel, {}).get((font_fidx, font_pid), 0.0)
             if already_wired and fb_font_cov >= COVERAGE_OK and fb.get("multi_atlas"):
                 continue
             key = f"{s_rel}::tmp-fallback:{st['path_id']}:{fb_pid}:{font_pid}"
@@ -494,11 +544,11 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
                 continue
             seen.add(key)
             # tmp_global_fallback already turns on multi-atlas on fb_pid; drop any separate tmp-multi entry for it
-            multi_key = f"{s_rel}::tmp-multi:{fb_pid}"
+            multi_key = f"{s_rel}::tmp-multi:{fb_fidx}:{fb_pid}" if s_multi else f"{s_rel}::tmp-multi:{fb_pid}"
             found[:] = [item for item in found if item.get("key") != multi_key]
             seen.discard(multi_key)
             preview = ", ".join(static_missing_names[:4]) + ("…" if len(static_missing_names) > 4 else "")
-            found.append({
+            entry = {
                 "key": key,
                 "path": s_rel,
                 "member": f"TMP_Settings → {fb['name'] or fb_pid}",
@@ -514,7 +564,12 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
                 "size": 0,
                 "sha1": _source_sha1(s_rel),
                 "engine_fallback": True,
-            })
+            }
+            if s_multi or st_fidx or fb_fidx or font_fidx:
+                entry["settings_file_idx"] = st_fidx
+                entry["fallback_file_idx"] = fb_fidx
+                entry["font_file_idx"] = font_fidx
+            found.append(entry)
             break
 
 
@@ -549,7 +604,8 @@ def save_replacements(p: Project, mapping: dict[str, dict]) -> dict[str, dict]:
             "install": str(val.get("install") or ("patch-pak" if val.get("member") else "replace")),
             "name": str(val.get("name") or ""),
         }
-        for extra in ("action", "path_id", "settings_path_id", "fallback_path_id", "font_path_id", "sha1"):
+        for extra in ("action", "path_id", "file_idx", "settings_path_id", "settings_file_idx",
+                      "fallback_path_id", "fallback_file_idx", "font_path_id", "font_file_idx", "sha1"):
             if val.get(extra) not in (None, ""):
                 entry[extra] = val[extra]
         if "sha1" not in entry and entry["install"] in ("replace", "unity-font") and entry["path"]:
@@ -591,7 +647,8 @@ def _entry_from_match(f: dict, fid: str, reason: str) -> dict:
         "install": f["install"],
         "name": f["name"],
     }
-    for extra in ("action", "path_id", "settings_path_id", "fallback_path_id", "font_path_id", "sha1"):
+    for extra in ("action", "path_id", "file_idx", "settings_path_id", "settings_file_idx",
+                  "fallback_path_id", "fallback_file_idx", "font_path_id", "font_file_idx", "sha1"):
         if f.get(extra) not in (None, ""):
             entry[extra] = f[extra]
     return entry
