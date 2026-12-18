@@ -75,12 +75,7 @@ def _host_name(value: str) -> str:
         return host
     return s
 
-TARGET_LANGUAGES = [
-    ("el", "Greek"), ("bg", "Bulgarian"), ("cs", "Czech"), ("da", "Danish"), ("nl", "Dutch"), ("fi", "Finnish"),
-    ("hu", "Hungarian"), ("no", "Norwegian"), ("ro", "Romanian"), ("ru", "Russian"), ("sr", "Serbian"),
-    ("sv", "Swedish"), ("tr", "Turkish"), ("uk", "Ukrainian"), ("ja", "Japanese"), ("ko", "Korean"),
-    ("zh", "Chinese"),
-]
+TARGET_LANGUAGES = langs.target_languages()
 USER_ERRORS = (ValueError, LookupError, FileNotFoundError, FileExistsError, tasks.TaskError, KeyError, db.SchemaError, FormatError)
 
 
