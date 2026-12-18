@@ -314,9 +314,10 @@ def init(conn: sqlite3.Connection) -> None:
                           f"reads up to {SCHEMA_VERSION}) — update Localie to open it")
     if have == SCHEMA_VERSION:
         return
-    for step in MIGRATIONS[have:]:
-        step(conn)
-    set_meta(conn, "schema_version", SCHEMA_VERSION)
+    with Tx(conn):
+        for step in MIGRATIONS[have:]:
+            step(conn)
+        set_meta(conn, "schema_version", SCHEMA_VERSION)
 
 
 class Tx:
@@ -330,5 +331,9 @@ class Tx:
         return self.conn
 
     def __exit__(self, exc_type, *_):
-        self.conn.execute("ROLLBACK" if exc_type else "COMMIT")
+        if exc_type:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+        elif self.conn.in_transaction:
+            self.conn.execute("COMMIT")
         return False
