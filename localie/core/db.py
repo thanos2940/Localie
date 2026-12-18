@@ -477,6 +477,20 @@ def _usage_cost(conn: sqlite3.Connection) -> None:
     _add_column(conn, "usage", "cost_usd", "REAL NOT NULL DEFAULT 0")
 
 
+def _facets_and_saved_filters(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS saved_filters ("
+        "id INTEGER PRIMARY KEY, "
+        "name TEXT NOT NULL UNIQUE, "
+        "filters TEXT NOT NULL, "
+        "created_at TEXT NOT NULL)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_speaker ON units(speaker)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_origin ON units(origin)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_updated ON units(updated_at DESC, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_has_note ON units(id) WHERE note IS NOT NULL AND note != ''")
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -491,6 +505,7 @@ MIGRATIONS = [
     _claim_indexes,
     _folded_fts,
     _usage_cost,
+    _facets_and_saved_filters,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
