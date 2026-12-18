@@ -31,6 +31,8 @@ from ..core.project import (
     STUCK_AFTER,
     TRANSLATED,
     Project,
+    ProjectLoadError,
+    classify_project_error,
     delete_project,
     slugify,
 )
@@ -136,10 +138,67 @@ def index():
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
+_DOCTOR_GROUP_BY_NAME = {
+    "Python": "runtime",
+    "projects_dir": "storage",
+    "antigravity": "agents",
+    "claude": "agents",
+    "gemini": "agents",
+}
+
+
+def _doctor_payload() -> dict:
+    from ..cli import doctor_report
+
+    raw = doctor_report()
+    eng = runner.engine_status()
+    groups: dict[str, list[dict]] = {
+        "runtime": [],
+        "agents": [],
+        "extractors": [],
+        "storage": [],
+    }
+    checks: list[dict] = []
+    for item in raw:
+        entry = {
+            "name": item["name"],
+            "ok": bool(item["ok"]),
+            "detail": item["detail"],
+            "fix": item["fix"],
+        }
+        group = _DOCTOR_GROUP_BY_NAME.get(entry["name"], "extractors")
+        if group == "agents" and not entry["ok"] and eng.get(entry["name"]):
+            entry["ok"] = True
+            entry["detail"] = eng[entry["name"]]
+            entry["fix"] = ""
+        groups[group].append(entry)
+        checks.append(entry)
+
+    agents_ready = any(c["ok"] for c in groups["agents"])
+    runtime_missing = sum(1 for c in groups["runtime"] if not c["ok"])
+    storage_missing = sum(1 for c in groups["storage"] if not c["ok"])
+    missing_required = runtime_missing + storage_missing + (0 if agents_ready else 1)
+    missing_optional = sum(1 for c in groups["extractors"] if not c["ok"])
+    required_ok = missing_required == 0
+
+    return {
+        "runtime": groups["runtime"],
+        "agents": groups["agents"],
+        "extractors": groups["extractors"],
+        "storage": groups["storage"],
+        "checks": checks,
+        "agents_ready": agents_ready,
+        "required_ok": required_ok,
+        "missing_required": missing_required,
+        "missing_optional": missing_optional,
+    }
+
+
 # ---- meta / projects -----------------------------------------------------------------------
 @app.get("/api/meta")
 def meta():
     eng = runner.engine_status()
+    agents_ready = any(bool(eng.get(k)) for k in ("antigravity", "claude", "gemini"))
     from .. import paths
     from ..archives import base as abase, oodle
     eng["zstd"] = "installed" if abase.has_zstd() else None
@@ -150,6 +209,7 @@ def meta():
                 "antigravity": runner.antigravity_models(),
                 "default_antigravity": DEFAULT_SETTINGS["antigravity_model"],
             },
+            "agents_ready": agents_ready,
             "tools": {
                 "lslib": str(LSLIB_DIVINE) if lslib.available() else None,
                 "aesdumpster": paths.aesdumpster_exe(),
@@ -157,6 +217,11 @@ def meta():
                 **eng,
             },
             "projects_dir": str(PROJECTS_DIR)}
+
+
+@app.get("/api/doctor")
+def doctor():
+    return _doctor_payload()
 
 
 @app.get("/api/models")
@@ -170,7 +235,11 @@ def list_models(refresh: bool = False):
 @app.get("/api/projects")
 def list_projects():
     out = []
-    for p in Project.all():
+    for item in Project.all_safe():
+        if isinstance(item, ProjectLoadError):
+            out.append(item.to_dict())
+            continue
+        p = item
         try:
             s = p.stats(max_age=30)
             r = runner.get(p.folder)
@@ -190,6 +259,8 @@ def list_projects():
                     "lanes_total": len(r.lanes),
                 },
             })
+        except Exception as exc:
+            out.append(classify_project_error(p.folder, exc, p.config).to_dict())
         finally:
             p.close()
     return out
@@ -397,17 +468,20 @@ def migrate_model(slug: str, body: dict = Body(default={})):
 
 @app.delete("/api/p/{slug}")
 def delete_one_project(slug: str, restore: bool = False, body: dict | None = Body(default=None)):
-    folder = PROJECTS_DIR / slug
-    if not (folder / "project.json").is_file():
+    if not slug or "/" in slug or "\\" in slug or slug in (".", ".."):
+        raise HTTPException(400, f"invalid project name '{slug}'")
+    projects_root = PROJECTS_DIR.resolve()
+    folder = (PROJECTS_DIR / slug).resolve()
+    if folder.parent != projects_root or not folder.is_dir():
         raise HTTPException(404, f"no project '{slug}'")
     do_restore = bool(restore or (body or {}).get("restore"))
     restored = None
-    if do_restore:
-        with opened(slug) as p:
-            try:
+    if do_restore and (folder / "project.json").is_file():
+        try:
+            with opened(slug) as p:
                 restored = gamefiles.restore_original(p)
-            except (FileNotFoundError, ValueError):
-                restored = None
+        except Exception:
+            restored = None
     # Remove project.json first so /api/events and /api/projects stop re-opening localie.db.
     try:
         (folder / "project.json").unlink(missing_ok=True)
@@ -443,7 +517,7 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
                 payload["slug"] = slug
                 payload["runner"] = info
                 payload["stats"] = stats
-            except (HTTPException, FileNotFoundError, OSError):
+            except Exception:
                 pass
         return json.dumps(payload, ensure_ascii=False, default=str)
 
@@ -578,7 +652,7 @@ def unit_detail(slug: str, uid: int):
         if r is None:
             raise HTTPException(404)
         m = glossary.matcher(p.conn, p.vocab()).find(r["source"])
-        hist = p.conn.execute("SELECT target, origin, at FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
+        hist = p.conn.execute("SELECT id, target, origin, at FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
                               (uid,)).fetchall()
         twins = p.conn.execute("SELECT count(*) FROM units WHERE source_hash=?", (r["source_hash"],)).fetchone()[0]
         similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid] if r["kind"] != "name" else []
@@ -661,6 +735,19 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
         with db.Tx(p.conn):
             if r["task_id"]:
                 raise ValueError(f"this string is part of open task {r['task_id']}; edit it there or release the task")
+            prev_history_id = None
+            if r["target"] and r["target"].strip() and r["target"] != target:
+                prev_row = p.conn.execute(
+                    "SELECT id, target FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1", (uid,)
+                ).fetchone()
+                if prev_row and prev_row["target"] == r["target"]:
+                    prev_history_id = prev_row["id"]
+                else:
+                    cur = p.conn.execute(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        (uid, r["target"], r["origin"] or "human", r["updated_at"] or stamp),
+                    )
+                    prev_history_id = cur.lastrowid
             p.conn.execute("UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
                            "attempts=0, risk=0 WHERE id=?", (target, target_f, status, json.dumps(warns, ensure_ascii=False) if warns else None,
                                          body.get("note", r["note"]), stamp, uid))
@@ -672,7 +759,47 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                     "origin='propagated', updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
                     "AND (status='new' OR origin='propagated')",
                     (target, target_f, stamp, r["source_hash"], uid)).rowcount
-        return {"ok": True, "status": status, "issues": issues, "propagated": propagated}
+        return {"ok": True, "status": status, "issues": issues, "propagated": propagated, "history_id": prev_history_id}
+
+
+@app.post("/api/p/{slug}/units/{uid}/history/{hid}/restore")
+def restore_unit_history(slug: str, uid: int, hid: int):
+    with opened(slug) as p:
+        r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
+        if r is None:
+            raise HTTPException(404)
+        hist = p.conn.execute(
+            "SELECT id, target, origin, at FROM history WHERE id=? AND unit_id=?", (hid, uid)
+        ).fetchone()
+        if hist is None:
+            raise HTTPException(404, "history entry not found")
+        if r["task_id"]:
+            raise HTTPException(
+                400, f"this string is part of open task {r['task_id']}; edit it there or release the task"
+            )
+        restored = hist["target"] or ""
+        issues = _validate(p, r["source"], restored, r["kind"], uid=r["uid"]) if restored else []
+        status = "translated" if r["status"] not in TRANSLATED else r["status"]
+        stamp = db.now()
+        with db.Tx(p.conn):
+            if r["target"] and r["target"].strip() and r["target"] != restored:
+                latest = p.conn.execute(
+                    "SELECT target FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1", (uid,)
+                ).fetchone()
+                if latest is None or latest["target"] != r["target"]:
+                    p.conn.execute(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        (uid, r["target"], r["origin"] or "human", r["updated_at"] or stamp),
+                    )
+            p.conn.execute(
+                "UPDATE units SET target=?, status=?, origin='human', flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
+                (restored, status, json.dumps(issues, ensure_ascii=False) if issues else None, stamp, uid),
+            )
+            cur = p.conn.execute(
+                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                (uid, restored, "human", stamp),
+            )
+        return {"ok": True, "target": restored, "status": status, "issues": issues, "history_id": cur.lastrowid}
 
 
 # ---- glossary -----------------------------------------------------------------------------
@@ -696,12 +823,34 @@ def glossary_list(slug: str, status: str = "", q: str = "", type: str = "", offs
         rows = p.conn.execute(f"SELECT * FROM glossary WHERE {w} ORDER BY {order} LIMIT ? OFFSET ?",
                               (*params, min(limit, 500), offset)).fetchall()
         counts = {r[0]: r[1] for r in p.conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
+        stale_counts = glossary.get_stale_counts(p.conn)
         out = []
         for r in rows:
             d = dict(r)
             d["examples"] = json.loads(d["examples"] or "[]")
+            d["stale_count"] = stale_counts.get(str(d["id"]), 0)
             out.append(d)
-        return {"total": total, "rows": out, "counts": counts, "types": glossary.TYPES, "genders": glossary.GENDERS}
+        return {
+            "total": total, "rows": out, "counts": counts, "types": glossary.TYPES, "genders": glossary.GENDERS,
+            "propagation_job": jobs.active_job(f"glossary_propagate:{slug}"),
+        }
+
+
+_PROPAGATE_FIELDS = ("term", "translation", "status", "keep_original", "case_sensitive", "sense")
+
+
+def _schedule_glossary_propagation(slug: str, terms) -> str | None:
+    clean = [str(t or "").strip() for t in terms if str(t or "").strip()]
+    if not clean:
+        return None
+
+    def work(batch: list[str], progress):
+        if not (PROJECTS_DIR / slug / "project.json").is_file():
+            return {"terms": 0, "checked": 0, "updated": 0, "flagged": 0, "cleared": 0, "stale": {}}
+        with opened(slug) as p:
+            return glossary.propagate(p.conn, p.lang, ordinary=p.vocab(), terms=batch, progress=progress)
+
+    return jobs.coalesce(f"glossary_propagate:{slug}", "glossary-propagate", clean, work)
 
 
 @app.post("/api/p/{slug}/glossary")
@@ -710,14 +859,20 @@ def glossary_add(slug: str, body: dict = Body(...)):
     if not term:
         raise ValueError("term is empty")
     ctype = body.get("type") or ""
+    translation = body.get("translation") or ""
+    status = body.get("status") or "approved"
+    keep_original = int(bool(body.get("keep_original")))
     with opened(slug) as p:
         p.conn.execute(
             "INSERT INTO glossary(term, translation, type, gender, note, sense, status, case_sensitive, keep_original, origin, "
             "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (term, body.get("translation") or "", ctype, body.get("gender") or "", body.get("note") or "", body.get("sense") or "",
-             body.get("status") or "approved", int(body.get("case_sensitive", ctype in glossary.CASE_SENSITIVE_TYPES)),
-             int(bool(body.get("keep_original"))), "human", db.now()))
-        return {"ok": True}
+            (term, translation, ctype, body.get("gender") or "", body.get("note") or "", body.get("sense") or "",
+             status, int(body.get("case_sensitive", ctype in glossary.CASE_SENSITIVE_TYPES)),
+             keep_original, "human", db.now()))
+    job_id = None
+    if status in glossary.USABLE and (translation.strip() or keep_original):
+        job_id = _schedule_glossary_propagation(slug, [term])
+    return {"ok": True, **({"propagation_job": job_id} if job_id else {})}
 
 
 @app.put("/api/p/{slug}/glossary/{gid}")
@@ -729,29 +884,55 @@ def glossary_edit(slug: str, gid: int, body: dict = Body(...)):
     for k in ("case_sensitive", "keep_original"):
         if k in sets:
             sets[k] = int(bool(sets[k]))
+    affected: list[str] = []
     with opened(slug) as p:
+        before = _glossary_row(p, gid)
         p.conn.execute(f"UPDATE glossary SET {', '.join(k + '=?' for k in sets)}, origin='human', updated_at=? WHERE id=?",
                        (*sets.values(), db.now(), gid))
-        return dict(p.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone())
+        after = dict(p.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone())
+        if any(before.get(k) != after.get(k) for k in _PROPAGATE_FIELDS if k in sets):
+            affected = [before["term"], after["term"]]
+    job_id = _schedule_glossary_propagation(slug, affected) if affected else None
+    if job_id:
+        after["propagation_job"] = job_id
+    return after
 
 
 @app.post("/api/p/{slug}/glossary/bulk")
 def glossary_bulk(slug: str, body: dict = Body(...)):
     ids = [int(i) for i in body.get("ids", [])]
     action = body.get("action")
+    affected: list[str] = []
+    count = 0
     with opened(slug) as p:
         if action == "delete":
-            p.conn.executemany("DELETE FROM glossary WHERE id=?", [(i,) for i in ids])
+            if ids:
+                placeholders = ",".join("?" * len(ids))
+                affected = [r[0] for r in p.conn.execute(
+                    f"SELECT term FROM glossary WHERE id IN ({placeholders})", ids)]
+                with db.Tx(p.conn):
+                    p.conn.executemany("DELETE FROM glossary WHERE id=?", [(i,) for i in ids])
+                    glossary.clear_stale_counts(p.conn, ids)
+            count = len(ids)
         elif action in ("approved", "rejected", "candidate", "proposed"):
-            p.conn.executemany("UPDATE glossary SET status=?, updated_at=? WHERE id=?",
-                               [(action, db.now(), i) for i in ids])
+            if ids:
+                placeholders = ",".join("?" * len(ids))
+                affected = [r[0] for r in p.conn.execute(
+                    f"SELECT term FROM glossary WHERE id IN ({placeholders}) AND status != ?", (*ids, action))]
+                stamp = db.now()
+                with db.Tx(p.conn):
+                    p.conn.executemany("UPDATE glossary SET status=?, updated_at=? WHERE id=?",
+                                       [(action, stamp, i) for i in ids])
+            count = len(ids)
         elif action == "approve_all_proposed":
-            n = p.conn.execute("UPDATE glossary SET status='approved', updated_at=? WHERE status='proposed'",
-                               (db.now(),)).rowcount
-            return {"ok": True, "count": n}
+            affected = [r[0] for r in p.conn.execute("SELECT term FROM glossary WHERE status='proposed'")]
+            with db.Tx(p.conn):
+                count = p.conn.execute("UPDATE glossary SET status='approved', updated_at=? WHERE status='proposed'",
+                                       (db.now(),)).rowcount
         else:
             raise ValueError(f"unknown action {action}")
-        return {"ok": True, "count": len(ids)}
+    job_id = _schedule_glossary_propagation(slug, affected) if affected else None
+    return {"ok": True, "count": count, **({"propagation_job": job_id} if job_id else {})}
 
 
 @app.post("/api/p/{slug}/glossary/bootstrap")
@@ -771,9 +952,11 @@ def glossary_requeue(slug: str, gid: int):
     """Lines whose translation does not use the term's rendering go back to the translation queue."""
     with opened(slug) as p:
         row = _glossary_row(p, gid)
-        ids = [r["id"] for r, used in _term_usage(p, row) if used is False]
+        ids = [r["id"] for r, used in glossary.term_usage(p.conn, row, p.lang, p.vocab()) if used is False]
         with db.Tx(p.conn):
-            return {"count": qa.requeue(p.conn, ids)}
+            count = qa.requeue(p.conn, ids)
+            glossary.set_stale_count(p.conn, gid, max(0, len(ids) - count))
+            return {"count": count}
 
 
 def _glossary_row(p: Project, gid: int) -> dict:
@@ -783,36 +966,6 @@ def _glossary_row(p: Project, gid: int) -> dict:
     return dict(g)
 
 
-def _term_usage(p: Project, row: dict):
-    """Every string whose original has this term, with how its translation treats it: True (uses the
-    rendering), False (does not), 'context' (an everyday word there: the translator decides), None (not
-    translated yet). The search index narrows the strings by all the term's words; the glossary matcher decides."""
-    pieces = [x for w in glossary._TOKEN.findall(row["term"]) for x in re.findall(r"\w+", w) if len(x) >= 2]
-    if not pieces:
-        return
-    # the matcher also accepts plurals ("ladies" for "Lady"), so search by each word's beginning
-    stems = [re.sub(r"(ies|es|s|y)$", "", x.lower()) if len(x) > 3 else x for x in pieces]
-    query = "source : (" + " AND ".join(f'"{x}" *' for x in stems if len(x) >= 2) + ")"
-    m = glossary.Matcher([row], p.vocab())
-    try:
-        candidates = p.conn.execute(
-            "SELECT u.id, u.uid, u.source, u.target, u.status FROM units_fts f JOIN units u ON u.id=f.rowid "
-            "WHERE units_fts MATCH ? AND u.status != 'obsolete' ORDER BY u.id", (query,)).fetchall()
-    except sqlite3.OperationalError:
-        return
-    for r in candidates:
-        hits = m.find(r["source"])
-        if not hits:
-            continue
-        used = None
-        if r["target"]:
-            if hits[0]["ambiguous"] and not hits[0]["in_tag"]:
-                used = "context"
-            else:
-                used = not glossary.check_terms(r["target"], hits, p.lang)
-        yield r, used
-
-
 @app.get("/api/p/{slug}/glossary/{gid}/usage")
 def glossary_usage(slug: str, gid: int, limit: int = 200):
     """All uses are counted; the rows shown are the first ``limit``, those that miss the rendering first."""
@@ -820,11 +973,15 @@ def glossary_usage(slug: str, gid: int, limit: int = 200):
         row = _glossary_row(p, gid)
         counts = {"used": 0, "missing": 0, "context": 0, "untranslated": 0}
         missing, others = [], []
-        for r, used in _term_usage(p, row):
+        for r, used in glossary.term_usage(p.conn, row, p.lang, p.vocab()):
             counts["missing" if used is False else "context" if used == "context" else "used" if used else "untranslated"] += 1
             bucket = missing if used is False else others
             if len(bucket) < limit:
                 bucket.append({**dict(r), "uses_term": used})
+        if row["status"] in glossary.USABLE and ((row.get("translation") or "").strip() or row.get("keep_original")):
+            glossary.set_stale_count(p.conn, gid, counts["missing"])
+        else:
+            glossary.set_stale_count(p.conn, gid, 0)
         return {"term": row, "rows": (missing + others)[:limit], "total": sum(counts.values()), "counts": counts}
 
 
@@ -986,11 +1143,13 @@ def project_fonts(slug: str):
     from ..scan import fonts as fontscan
     with opened(slug) as p:
         script = fontscan.script_for(p.config.get("target_code") or "el")
+        diagnostics: list[dict] = []
         return {
             "script": script,
-            "fonts": fontfix.scan_project_fonts(p),
+            "fonts": fontfix.scan_project_fonts(p, diagnostics=diagnostics),
             "library": fontfix.library(script),
             "replacements": fontfix.saved_replacements(p),
+            "diagnostics": diagnostics,
         }
 
 

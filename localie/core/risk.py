@@ -203,6 +203,17 @@ def rescore_with_copies(conn: sqlite3.Connection, ids: list[int]) -> None:
     rescore(conn, ids=ids + twins)
 
 
+def band(risk_score: int) -> str:
+    """Risk band name for a score (0-100), matching summary()."""
+    if risk_score >= 70:
+        return "high"
+    if risk_score >= 40:
+        return "medium"
+    if risk_score >= 1:
+        return "low"
+    return "none"
+
+
 def summary(conn: sqlite3.Connection) -> dict:
     """Band counts over translated strings for the GUI."""
     row = conn.execute(

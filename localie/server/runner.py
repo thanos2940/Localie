@@ -14,6 +14,7 @@ when Localie starts, an enabled runner resumes where it stopped.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shlex
@@ -30,6 +31,8 @@ from ..core.project import STUCK_AFTER as MAX_ATTEMPTS  # failed batches before 
 from ..core.project import Project
 from ..engines import api as api_engine
 from ..paths import PROJECTS_DIR, antigravity_cli, claude_cli, gemini_cli
+
+log = logging.getLogger(__name__)
 
 ENGINES = {"antigravity": "Antigravity", "claude": "Claude Code", "gemini": "Gemini CLI"}
 LOCATORS = {"antigravity": antigravity_cli, "claude": claude_cli, "gemini": gemini_cli}
@@ -48,7 +51,7 @@ def _family(model: str) -> str:
 QUOTA_MARGIN = 30  # seconds added to a reported reset time
 FIX_MIN = 12       # fewer failed lines than this (or 5% of a batch) go back to the queue instead of a fix round
 BATCH_MIN = 40     # a model's batch size is not cut below this many lines
-BATCH_CLEAN = 3    # full batches without a slip before a cut size grows again
+BATCH_CLEAN = 2    # full batches without a slip before a cut size grows again
 CLAUDE_SYSTEM = "You are an expert video-game localizer. Follow the user's instructions exactly. Answer in plain text."
 
 DEFAULT_CONFIG = {
@@ -428,7 +431,11 @@ class Runner:
     # ---- persistence ------------------------------------------------------------------------
     def _conn(self):
         conn = db.connect(self.folder / "localie.db")
-        db.init(conn)
+        try:
+            db.init(conn)
+        except Exception:
+            conn.close()
+            raise
         return conn
 
     def _load(self) -> dict:
@@ -515,13 +522,19 @@ class Runner:
                 raise FileNotFoundError(f"{ENGINES[cfg['engine']]} is not installed")
             cfg["phases"] = [p for p in cfg["phases"] if p in PHASES] or ["translate"]
             cfg["lanes"] = max(1, min(6, int(cfg["lanes"] or 1)))
+            self._settings_cache = None         # settings saved just before Start apply at once
+            phase_models = {p: self._models(p) for p in cfg["phases"]}
+            if not any(phase_models.values()):
+                self.threads = []
+                self.lanes = {}
+                self._finish("error", self._no_models_message(), "error")
+                return self.info()
             self.enabled = True
             self.status = "running"
             self.message = ""
             self.stop_event = threading.Event()
             self.draining = threading.Event()
             self.ready = threading.Event()      # set by lane 0 once the project's guides are in place
-            self._settings_cache = None         # settings saved just before Start apply at once
             self.session = {k: 0 for k in self.session}
             self.started = 0
             self.consecutive_errors = 0
@@ -529,7 +542,8 @@ class Runner:
             self.lanes = {}
             self.threads = [threading.Thread(target=self._lane, args=(i,), name=f"runner-{self.slug}-{i}", daemon=True)
                             for i in range(cfg["lanes"])]
-            models = ", ".join(self._models("translate"))
+            shown = self._models("translate") or next((ms for ms in phase_models.values() if ms), [])
+            models = ", ".join(m or "default" for m in shown)
             limit = int(cfg.get("max_batches") or 0)
             self.log(f"{'Resumed after restart' if resumed else 'Started'}: {ENGINES[cfg['engine']]} ({models}), "
                      f"{cfg['lanes']} lane(s), work: {', '.join(cfg['phases'])}"
@@ -634,12 +648,24 @@ class Runner:
             return []
         return [m.strip() for m in str(s.get("api_fallbacks") or "").split(",") if api_engine.is_api(m.strip())]
 
+    def _no_models_message(self) -> str:
+        if self._settings().get("cli_only"):
+            return (
+                "No usable CLI models are configured for the selected work because 'CLI only' is enabled. "
+                "Choose a CLI model or turn off 'CLI only' in Settings."
+            )
+        return "No usable models are configured for the selected work."
+
     def _models(self, phase: str) -> list[str]:
         """Models for ``phase`` in the order they are tried: the main model, its CLI fallbacks, then the
         API fallbacks. With "CLI only", API models are left out even when the user typed one."""
         cli_only = bool(self._settings().get("cli_only"))
-        main = (self.config.get("review_model") if phase == "review" else "") or self.config.get("model") or self._default_model()
-        out = [main]
+        main = (
+            ((self.config.get("review_model") or "").strip() if phase == "review" else "")
+            or (self.config.get("model") or "").strip()
+            or self._default_model().strip()
+        )
+        out: list[str] = [] if (cli_only and api_engine.is_api(main)) else [main]
         for m in [*(self.config.get("fallback_models") or self._default_fallbacks()), *self._api_fallbacks()]:
             m = m.strip()
             if m and m not in out and not (cli_only and api_engine.is_api(m)):
@@ -653,8 +679,11 @@ class Runner:
             self._check_quota(phase)
         now = time.time()
         with self.lock:
+            models = self._models(phase)
+            if not models:
+                return None, 0.0
             waits = []
-            for m in self._models(phase):
+            for m in models:
                 key = m or "default"
                 until = self.pauses.get(key, 0)
                 if until > now:
@@ -739,27 +768,40 @@ class Runner:
 
     def _adapt_batch_size(self, model: str | None, sent: int, back: int, slipped: bool) -> None:
         """After a translation batch's first answer: ``sent`` lines asked, ``back`` answered, ``slipped`` when
-        the answers had to be moved back to their lines. Halve the size after trouble (not below
-        ``BATCH_MIN``); after ``BATCH_CLEAN`` full batches without any, grow a quarter towards the setting."""
+        the answers had to be moved back to their lines. Halve the size immediately after a slip or severe
+        shortfall (< 80%); for minor shortfalls (80%–95%) shrink by 0.75x after two consecutive misses (not
+        below ``BATCH_MIN``); after ``BATCH_CLEAN`` full batches without any, grow a quarter towards the setting."""
         key = model or "default"
         ceiling = self._batch_ceiling()
         with self.lock:
             rec = self.batch_sizes.get(key) or {"size": ceiling, "clean": 0}
             size = max(1, min(ceiling, int(rec["size"])))
-            new, clean = size, int(rec.get("clean", 0))
-            if slipped or (sent >= 20 and back < 0.95 * sent):
-                new, clean = max(min(BATCH_MIN, size), size // 2), 0
+            prev_strikes = int(rec.get("strikes", 0))
+            new, clean, strikes = size, int(rec.get("clean", 0)), prev_strikes
+            if slipped or (sent >= 20 and back < 0.80 * sent):
+                new, clean, strikes = max(min(BATCH_MIN, size), size // 2), 0, 0
+            elif sent >= 20 and back < 0.95 * sent:
+                clean = 0
+                strikes += 1
+                if strikes >= 2:
+                    new, strikes = max(min(BATCH_MIN, size), size * 3 // 4), 0
             elif sent >= 0.8 * size:      # a short last batch says nothing about the size
+                strikes = 0
                 clean += 1
                 if clean >= BATCH_CLEAN and size < ceiling:
                     new, clean = min(ceiling, -(-size * 5 // 4)), 0
-            if new == ceiling and clean == 0 and key not in self.batch_sizes:
+            if new == ceiling and clean == 0 and strikes == 0 and key not in self.batch_sizes:
                 return                    # nothing learned yet: keep the record empty
-            self.batch_sizes[key] = {"size": new, "clean": clean}
+            entry = {"size": new, "clean": clean}
+            if strikes:
+                entry["strikes"] = strikes
+            self.batch_sizes[key] = entry
         if new != size:
             why = ("a reply lost its place" if slipped else f"a reply answered {back} of {sent} lines") if new < size \
                 else f"{BATCH_CLEAN} clean batches in a row"
             self.log(f"Batch size for {key}: {size} → {new} lines ({why}).", "warn" if new < size else "info")
+            self._save()
+        elif strikes != prev_strikes:
             self._save()
 
     def _review_floor(self, project: Project) -> int:
@@ -876,9 +918,13 @@ class Runner:
                     self.maybe_export()  # 'interval' mode exports on a timer
                 if self._no_new_work():
                     break  # stopping gracefully or batch limit reached; running batches finish in other lanes
+                if not any(self._models(p) for p in self.config["phases"]):
+                    self._finish("error", self._no_models_message(), "error")
+                    break
                 phase_models = [self._pick(p) for p in self.config["phases"]]
                 if all(m is None for m, _ in phase_models):
-                    wait = min(w for _, w in phase_models)
+                    waits = [w for _, w in phase_models if w > 0]
+                    wait = min(waits) if waits else 60.0
                     with self.lock:
                         self.status = "waiting"
                         self.message = f"All models are paused (see the log). Resuming at {datetime.now() + timedelta(seconds=wait):%H:%M}."
@@ -1036,7 +1082,12 @@ class Runner:
         return fixed
 
     def _call(self, lane: int, engine: str, exe: list[str], model: str, prompt: str, folder: Path) -> Reply:
+        model = (model or "").strip()
         if api_engine.is_api(model):       # a fallback model reached over HTTP, not through the agent CLI
+            if bool(self._settings().get("cli_only")):
+                msg = f"Blocked API model {model} because 'CLI only' is enabled."
+                self.log(f"Lane {lane + 1}: {msg}", "warn")
+                return Reply(failure="error", message=msg)
             r = api_engine.call(model, prompt, self.stop_event)
             reply = Reply(text=r.text, tokens_in=r.tokens_in, tokens_out=r.tokens_out, seconds=r.seconds,
                           failure=r.failure, message=r.message, wait=r.wait)
@@ -1073,6 +1124,7 @@ class Runner:
         self.log(f"Lane {lane + 1}: {task_id} — {len(items_all)} {phase} items with {model or 'default model'}.")
         tokens = [0, 0]
         blocked: set[int] = set()
+        producers: dict[int, tuple[str, str]] = {}
         interrupted = False
         first = {"sent": 0, "back": 0, "plain": True}   # the first answer of a translation batch, for the batch size
         for round_no in range(1 + int(cfg.get("fix_rounds", 2))):
@@ -1127,11 +1179,16 @@ class Runner:
                     first["back"] += len(updates)
                 if phase != "glossary":
                     tasks.mark_kept(updates, sources, project.adapter, project.vocab())
+                chunk_engine = "api" if api_engine.is_api(ch["model"]) else engine
                 if phase == "review" and round_no == 0:
                     manifest["reviewed_round"] = True
                     (folder / tasks.MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+                    for n in ch["items"]:
+                        producers[n] = (chunk_engine, ch["model"])
                 if updates:
                     tasks.apply_lines(folder, phase, updates)
+                    for n in updates:
+                        producers[n] = (chunk_engine, ch["model"])
                 added = tasks.append_terms(folder, terms)
                 what = (f"{len(updates)} of {len(ch['items'])} lines corrected" if phase == "review" and round_no == 0
                         else f"{len(updates)}/{len(ch['items'])} lines back")
@@ -1144,7 +1201,14 @@ class Runner:
         stopped = interrupted or self.stop_event.is_set()
         res = tasks.submit(project, task_id, partial=True, agent=f"{engine}/{model or 'default'}",
                            count_untranslated=not stopped)
-        self._usage(engine, model, saved=res["saved"])
+        saved_lines = [n for n in items_all if n in res["lines"] and (phase == "glossary" or n not in res["errors"])]
+        default_producer = ("api" if api_engine.is_api(model) else engine, model)
+        saved_by: dict[tuple[str, str], int] = {}
+        for n in saved_lines:
+            key = producers.get(n, default_producer)
+            saved_by[key] = saved_by.get(key, 0) + 1
+        for (eng, mod), count in saved_by.items():
+            self._usage(eng, mod, saved=count)
         with self.lock:
             self.unexported += res["saved"] if phase != "glossary" else 0
         if blocked:
@@ -1218,21 +1282,13 @@ class Runner:
         1. big request: retry once (passes about a third of the time — answers vary);
         2. pull the lines that usually trigger it (children + harm) into their own small request,
            so the rest goes through in one call;
-        3. a small refused chunk goes to a fallback model of another family (no such filter there);
-        4. otherwise split it in half; a single refused line is left for a person."""
+        3. a small refused chunk goes to a CLI fallback of another family (no such filter there),
+           or to an available API fallback if no CLI fallback can take it;
+        4. otherwise split it in half on the CLI model; a single refused line is left for a person."""
         items = ch["items"]
         if ch["tries"] == 0 and len(items) > SMALL_BLOCK:
             self.log(f"Lane {lane + 1}: the safety filter refused {len(items)} lines; retrying once.", "warn")
             return [{**ch, "tries": 1}]
-        if not api_engine.is_api(ch["model"]):
-            # an API fallback takes the refused lines as they are (its request asks for no safety blocking),
-            # before anything is split: one call instead of a search for the offending line
-            for alt in models:
-                if (api_engine.is_api(alt) and api_engine.available(alt) and self._available(alt)
-                        and alt not in ch.get("tried", ())):
-                    self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
-                    return [{"items": items, "model": alt, "tries": 1, "isolated": True,
-                             "tried": (*ch.get("tried", ()), ch["model"], alt)}]
         if len(items) > 1 and not ch.get("isolated"):
             plain = {n: re.sub(r"<[^>]+>", " ", sources.get(n, "")) for n in items}
             risky = [n for n in items if SENSITIVE.search(plain[n])]
@@ -1245,10 +1301,17 @@ class Runner:
         if len(items) <= SMALL_BLOCK:
             family = _family(ch["model"])
             for alt in models:
-                if alt != ch["model"] and _family(alt) != family and self._available(alt) and alt not in ch.get("tried", ()):
+                if (not api_engine.is_api(alt) and alt != ch["model"] and _family(alt) != family
+                        and self._available(alt) and alt not in ch.get("tried", ())):
                     self.log(f"Lane {lane + 1}: trying {alt} for {len(items)} refused line(s).", "warn")
                     return [{"items": items, "model": alt, "tries": 1, "isolated": True,
                              "tried": (*ch.get("tried", ()), ch["model"])}]
+            for alt in models:
+                if (api_engine.is_api(alt) and alt != ch["model"] and api_engine.available(alt)
+                        and self._available(alt) and alt not in ch.get("tried", ())):
+                    self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
+                    return [{"items": items, "model": alt, "tries": 1, "isolated": True,
+                             "tried": (*ch.get("tried", ()), ch["model"], alt)}]
         if len(items) > 1:
             mid = len(items) // 2
             self.log(f"Lane {lane + 1}: splitting {len(items)} refused lines to find the one the filter objects to.", "warn")
@@ -1388,10 +1451,14 @@ def autostart() -> list[str]:
     started = []
     if not PROJECTS_DIR.is_dir():
         return started
-    for d in PROJECTS_DIR.iterdir():
-        if not (d / "localie.db").is_file():
+    for d in sorted(PROJECTS_DIR.iterdir()):
+        if not d.is_dir() or not (d / "localie.db").is_file():
             continue
-        r = get(d)
+        try:
+            r = get(d)
+        except Exception as exc:
+            log.warning("Skipping project '%s' during autostart: %s", d.name, exc)
+            continue
         if r.enabled and not r.running():
             try:
                 r.start(resumed=True)

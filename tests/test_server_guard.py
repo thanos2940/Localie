@@ -14,15 +14,15 @@ def call(method: str, path: str, headers: dict | None = None, body: bytes = b"")
              "headers": hdrs, "scheme": "http", "server": ("127.0.0.1", 8765), "client": ("127.0.0.1", 50000),
              "http_version": "1.1", "asgi": {"version": "3.0"}, "root_path": ""}
     sent: list[dict] = []
-    done = False
 
     async def _run():
-        response_done = asyncio.Event()
+        done = False
+        finished = asyncio.Event()
 
         async def receive():
             nonlocal done
             if done:
-                await response_done.wait()
+                await finished.wait()
                 return {"type": "http.disconnect"}
             done = True
             return {"type": "http.request", "body": body, "more_body": False}
@@ -30,7 +30,7 @@ def call(method: str, path: str, headers: dict | None = None, body: bytes = b"")
         async def send(message):
             sent.append(message)
             if message["type"] == "http.response.body" and not message.get("more_body", False):
-                response_done.set()
+                finished.set()
 
         await server.app(scope, receive, send)
 

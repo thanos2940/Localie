@@ -33,7 +33,7 @@ def _unquote(lit: str) -> str:
 
 
 def _quote(text: str, q: str) -> str:
-    body = text.replace("\\", "\\\\").replace("\n", "\\n")
+    body = text.replace("\r\n", "\n").replace("\r", "\n").replace("\\", "\\\\").replace("\n", "\\n")
     return q + body.replace(q, "\\" + q) + q
 
 

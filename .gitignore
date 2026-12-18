@@ -8,6 +8,10 @@ projects/
 *.pak
 !tests/**/*.pak
 localie.json
+.stitch.json
+.stitch-context-ids.json
+scripts/stitch_sync.log
+.agents/
 .env
 .DS_Store
 Thumbs.db
