@@ -154,12 +154,12 @@ def test_lowercase_glossary_index_and_fts_update_guard(tmp_path):
     conn.execute("UPDATE units SET target='Καλημέρα' WHERE uid='u1'")
     assert conn.total_changes - before > 1
     assert conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH 'Γεια'").fetchall() == []
-    assert [r[0] for r in conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH 'Καλημέρα'")] == [1]
+    assert [r[0] for r in conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH ?", (db.fts_query("Καλημέρα", ("target",)),))] == [1]
 
     before = conn.total_changes
     conn.execute("UPDATE units SET target='Κείμενο' WHERE uid='u2'")
     assert conn.total_changes - before > 1
-    assert [r[0] for r in conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH 'Κείμενο'")] == [2]
+    assert [r[0] for r in conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH ?", (db.fts_query("Κείμενο", ("target",)),))] == [2]
 
     # Running the migration step again is idempotent.
     db._indexes_and_fts_guard(conn)
