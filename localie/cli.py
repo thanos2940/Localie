@@ -441,10 +441,11 @@ def doctor_report() -> list[dict]:
     ):
         cli_path = locator()
         cli_ok = bool(cli_path)
+        cli_detail = " ".join(cli_path) if isinstance(cli_path, (list, tuple)) else cli_path
         report.append({
             "name": name,
             "ok": cli_ok,
-            "detail": cli_path if cli_ok else "not installed",
+            "detail": cli_detail if cli_ok else "not installed",
             "fix": "" if cli_ok else install_hint,
         })
 

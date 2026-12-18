@@ -43,7 +43,7 @@ from ..core.project import (
 )
 from ..engines import api as api_engine
 from ..paths import LSLIB_DIVINE, PROJECTS_DIR, STATIC_DIR
-from . import jobs, runner
+from . import file_picker, jobs, runner, subprocess_supervisor
 
 
 @asynccontextmanager
@@ -554,24 +554,58 @@ def job_cancel(job_id: str):
     return {"ok": jobs.cancel(job_id)}
 
 
+_PICK_FILE_LOCK = threading.Lock()
+PICK_FILE_TIMEOUT = 120
+
+
 @app.post("/api/pick-file")
 def pick_file(body: dict = Body(default={})):
     """Native file dialog on this computer (Localie runs locally)."""
-    kinds = body.get("types") or [["Localization files", "*.pak *.loca *.xml *.csv *.tsv *.txt *.json *.yml *.po *.mo *.ini *.int "
-                                   "*.lang *.properties *.locres *.loc *.strings *.dlstrings *.ilstrings *.rpy *.resx *.xlf"],
-                                  ["All files", "*.*"]]
-    code = (
-        "import tkinter as t, tkinter.filedialog as f, json, sys\n"
-        "r = t.Tk(); r.withdraw(); r.attributes('-topmost', 1)\n"
-        f"p = f.askopenfilename(title={json.dumps(body.get('title') or 'Choose a file')}, filetypes={json.dumps(kinds)})\n"
-        "sys.stdout.write(p or '')\n"
-    )
-    if body.get("folder"):
-        code = ("import tkinter as t, tkinter.filedialog as f, sys\n"
-                "r = t.Tk(); r.withdraw(); r.attributes('-topmost', 1)\n"
-                "sys.stdout.write(f.askdirectory(title='Choose a folder') or '')\n")
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600)
-    return {"path": str(Path(out.stdout.strip())) if out.stdout.strip() else ""}
+    try:
+        params = file_picker.validate_request(body if body is not None else {})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    if not _PICK_FILE_LOCK.acquire(blocking=False):
+        raise HTTPException(409, "A file picker dialog is already open.")
+
+    payload = {
+        "folder": params["folder"],
+        "title": params["title"],
+        "types": [list(pair) for pair in params["filetypes"]],
+    }
+    try:
+        out = subprocess_supervisor.run_captured(
+            [sys.executable, "-m", "localie.server.file_picker"],
+            stdin_text=json.dumps(payload, ensure_ascii=False),
+            timeout=PICK_FILE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, "File picker timed out before a selection was made.")
+    except OSError as exc:
+        raise HTTPException(500, f"Could not launch file picker: {exc}") from exc
+    finally:
+        _PICK_FILE_LOCK.release()
+
+    if out.returncode != 0:
+        err = (out.stderr or out.stdout or "").strip()[:400] or f"File picker exited with code {out.returncode}"
+        return JSONResponse(
+            status_code=500,
+            content={"error": err, "detail": err, "returncode": out.returncode},
+        )
+
+    raw_out = (out.stdout or "").strip()
+    chosen = ""
+    if raw_out:
+        try:
+            parsed = json.loads(raw_out)
+            if isinstance(parsed, dict) and isinstance(parsed.get("path"), str):
+                chosen = parsed["path"].strip()
+            else:
+                chosen = raw_out
+        except json.JSONDecodeError:
+            chosen = raw_out
+    return {"path": str(Path(chosen)) if chosen else ""}
 
 
 # ---- one project ----------------------------------------------------------------------------

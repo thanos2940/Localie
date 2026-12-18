@@ -32,6 +32,7 @@ from ..core.project import STUCK_AFTER as MAX_ATTEMPTS  # failed batches before 
 from ..core.project import Project
 from ..engines import api as api_engine
 from ..paths import PROJECTS_DIR, antigravity_cli, claude_cli, gemini_cli
+from . import subprocess_supervisor
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +40,9 @@ ENGINES = {"antigravity": "Antigravity", "claude": "Claude Code", "gemini": "Gem
 LOCATORS = {"antigravity": antigravity_cli, "claude": claude_cli, "gemini": gemini_cli}
 PHASES = ("glossary", "translate", "review")
 CALL_TIMEOUT = 30 * 60
+CALL_TIMEOUT_GRACE = 60
+WAIT_GRACE = 5.0
+_MODEL_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}\Z")
 SMALL_BLOCK = 20   # refused chunks this small skip the retry and may go to a fallback of another family
 # Lines that most often make Google's output filter refuse a whole answer: children together with harm.
 SENSITIVE = re.compile(r"\b(child|children|kids?|bab(?:y|ies)|infants?|toddlers?|boys?|girls?|sons?|daughters?|"
@@ -94,13 +98,57 @@ DEFAULT_CONFIG = {
 }
 
 
+def _split_command(raw: str) -> list[str]:
+    """Split a custom command string while preserving Windows backslashes and stripping wrapper quotes."""
+    tokens: list[str] = []
+    cur: list[str] = []
+    quote: str | None = None
+    in_token = False
+    for ch in raw:
+        if quote:
+            if ch == quote:
+                quote = None
+            else:
+                cur.append(ch)
+        elif ch in ('"', "'"):
+            quote = ch
+            in_token = True
+        elif ch.isspace():
+            if in_token:
+                tokens.append("".join(cur))
+                cur.clear()
+                in_token = False
+        else:
+            cur.append(ch)
+            in_token = True
+    if quote is not None:
+        raise ValueError("unterminated quote in command")
+    if in_token:
+        tokens.append("".join(cur))
+    return [t for t in tokens if t]
+
+
+def validate_model_id(model: str) -> str:
+    """Validate a CLI model identifier against a strict allowlist to block flag/shell injection."""
+    if model is None or model == "":
+        return ""
+    if not isinstance(model, str) or not _MODEL_ID_RE.match(model):
+        raise ValueError(f"invalid model identifier: {model!r}")
+    return model
+
+
 def engine_command(engine: str) -> list[str] | None:
     """The CLI to run for an engine: LOCALIE_<ENGINE>_CMD (e.g. a custom install path) or the detected one."""
     custom = os.environ.get(f"LOCALIE_{engine.upper()}_CMD")
     if custom:
-        return shlex.split(custom, posix=False)
+        parts = _split_command(custom)
+        return parts or None
     exe = LOCATORS[engine]()
-    return [exe] if exe else None
+    if not exe:
+        return None
+    if isinstance(exe, (list, tuple)):
+        return [str(p) for p in exe]
+    return [str(exe)]
 
 
 def engine_status() -> dict:
@@ -483,18 +531,11 @@ def _probe_cli_flags(engine: str, exe: list[str]) -> tuple[str, ...]:
         if key in _CLI_FLAGS_CACHE:
             rejected = _CLI_REJECTED_FLAGS.get(key, set())
             return () if rejected and any(f in rejected for f in _CLI_FLAGS_CACHE[key]) else _CLI_FLAGS_CACHE[key]
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     help_text = ""
     try:
-        proc = subprocess.run(
+        proc = subprocess_supervisor.run_captured(
             [*exe, "--help"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            stdin=subprocess.DEVNULL,
             timeout=10,
-            creationflags=flags,
         )
         if proc.returncode == 0:
             help_text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
@@ -671,12 +712,13 @@ def budget_status(conn, settings: dict) -> dict:
 def build_command(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts,
                   system_prompt: str = "",
                   extra_flags: tuple[str, ...] | list[str] | None = None) -> tuple[list[str], str, dict]:
+    model = validate_model_id(model)
     env = dict(os.environ)
     static, batch, combined = _split_prompt(prompt, system_prompt)
     if engine == "antigravity":
         opt = _probe_cli_flags("antigravity", exe) if extra_flags is None else tuple(extra_flags)
         cmd = [*exe, "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
-               *opt, "--print-timeout", f"{CALL_TIMEOUT // 60}m"]
+               *opt, "--print-timeout", f"{max(1, CALL_TIMEOUT // 60)}m"]
         if model:
             cmd += ["--model", model]
         stdin = json.dumps({"event": "user", "message": {"content": combined}}, ensure_ascii=False) + "\n"
@@ -704,92 +746,97 @@ def build_command(engine: str, exe: list[str], model: str, prompt: str | prompts
 def _run_cli_once(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts, cwd: Path,
                   stop: threading.Event, on_proc, system_prompt: str,
                   extra_flags: tuple[str, ...] | list[str] | None) -> tuple[Reply, str]:
-    cmd, stdin, env = build_command(engine, exe, model, prompt, system_prompt=system_prompt, extra_flags=extra_flags)
+    try:
+        cmd, stdin, env = build_command(engine, exe, model, prompt, system_prompt=system_prompt, extra_flags=extra_flags)
+    except ValueError as exc:
+        return Reply(failure="error", message=str(exc)), ""
     started = time.time()
-    flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
     temp_dir = tempfile.TemporaryDirectory(prefix="localie-gemini-") if engine == "gemini" else None
     run_cwd = temp_dir.name if temp_dir is not None else str(cwd)
     try:
-        try:
-            proc = subprocess.Popen(cmd, cwd=run_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, encoding="utf-8", errors="replace", creationflags=flags, env=env)
-        except OSError as exc:
-            return Reply(failure="error", message=f"could not start {ENGINES[engine]}: {exc}"), ""
-        on_proc(proc)
-        timer = threading.Timer(CALL_TIMEOUT + 60, lambda: _kill(proc))
-        timer.start()
         reply = Reply()
         deltas: list[str] = []
         raw: list[str] = []
         status_error = ""
-        try:
+
+        def _handle_line(line: str) -> None:
+            nonlocal status_error
+            line = line.strip()
+            if not line:
+                return
             try:
-                proc.stdin.write(stdin)
-                proc.stdin.close()
-            except OSError:
-                pass
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    raw.append(line[:500])
-                    continue
-                if ev.get("event") == "step_update":                      # Antigravity
-                    su = ev.get("step_update") or {}
-                    if su.get("step_type") == "agent_response" and su.get("text_delta"):
-                        deltas.append(su["text_delta"])
-                    if su.get("step_type") == "tool" and su.get("state") == "ACTIVE":
-                        reply.tools_used.append(su.get("tool_name"))
-                    if su.get("state") == "ERROR":
-                        raw.append(json.dumps(su)[:500])
-                elif ev.get("event") == "result":
-                    r = ev.get("result") or {}
-                    reply.text = r.get("response") or "".join(deltas)
-                    u = r.get("usage") or {}
-                    reply.tokens_in += u.get("input_tokens") or 0
-                    reply.tokens_out += (u.get("output_tokens") or 0) + (u.get("thinking_tokens") or 0)
-                    if str(r.get("status", "")).upper() not in ("SUCCESS", ""):
-                        status_error = str(r.get("error") or r.get("status"))
-                elif ev.get("event") == "error":
-                    status_error = json.dumps(ev)[:800]
-                elif ev.get("type") == "assistant":                        # Claude Code
-                    for c in (ev.get("message") or {}).get("content", []):
-                        if c.get("type") == "text":
-                            deltas.append(c.get("text", ""))
-                        elif c.get("type") == "tool_use":
-                            reply.tools_used.append(c.get("name") or "tool")
-                elif ev.get("type") == "result":
-                    if "result" in ev and isinstance(ev["result"], str):
-                        reply.text = ev["result"]
-                    elif not reply.text:
-                        reply.text = "".join(deltas)
-                    tok_in, tok_out = _extract_usage(ev)
-                    reply.tokens_in += tok_in
-                    reply.tokens_out += tok_out
-                    if ev.get("is_error") or ev.get("status") == "error":
-                        status_error = str(ev.get("result") or ev.get("error") or "error")
-                elif ev.get("type") == "message" and ev.get("role") == "assistant":   # Gemini CLI
-                    deltas.append(ev.get("content") or "")
-                elif ev.get("type") == "tool_use":                                   # Gemini CLI
-                    reply.tools_used.append(ev.get("tool_name") or ev.get("name") or "tool")
-                elif ev.get("type") == "error":
-                    status_error = json.dumps(ev)[:800]
-        finally:
-            timer.cancel()
-            proc.wait()
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                raw.append(line[:500])
+                return
+            if ev.get("event") == "step_update":                      # Antigravity
+                su = ev.get("step_update") or {}
+                if su.get("step_type") == "agent_response" and su.get("text_delta"):
+                    deltas.append(su["text_delta"])
+                if su.get("step_type") == "tool" and su.get("state") == "ACTIVE":
+                    reply.tools_used.append(su.get("tool_name"))
+                if su.get("state") == "ERROR":
+                    raw.append(json.dumps(su)[:500])
+            elif ev.get("event") == "result":
+                r = ev.get("result") or {}
+                reply.text = r.get("response") or "".join(deltas)
+                u = r.get("usage") or {}
+                reply.tokens_in += u.get("input_tokens") or 0
+                reply.tokens_out += (u.get("output_tokens") or 0) + (u.get("thinking_tokens") or 0)
+                if str(r.get("status", "")).upper() not in ("SUCCESS", ""):
+                    status_error = str(r.get("error") or r.get("status"))
+            elif ev.get("event") == "error":
+                status_error = json.dumps(ev)[:800]
+            elif ev.get("type") == "assistant":                        # Claude Code
+                for c in (ev.get("message") or {}).get("content", []):
+                    if c.get("type") == "text":
+                        deltas.append(c.get("text", ""))
+                    elif c.get("type") == "tool_use":
+                        reply.tools_used.append(c.get("name") or "tool")
+            elif ev.get("type") == "result":
+                if "result" in ev and isinstance(ev["result"], str):
+                    reply.text = ev["result"]
+                elif not reply.text:
+                    reply.text = "".join(deltas)
+                tok_in, tok_out = _extract_usage(ev)
+                reply.tokens_in += tok_in
+                reply.tokens_out += tok_out
+                if ev.get("is_error") or ev.get("status") == "error":
+                    status_error = str(ev.get("result") or ev.get("error") or "error")
+            elif ev.get("type") == "message" and ev.get("role") == "assistant":   # Gemini CLI
+                deltas.append(ev.get("content") or "")
+            elif ev.get("type") == "tool_use":                                   # Gemini CLI
+                reply.tools_used.append(ev.get("tool_name") or ev.get("name") or "tool")
+            elif ev.get("type") == "error":
+                status_error = json.dumps(ev)[:800]
+
+        try:
+            returncode, timed_out = subprocess_supervisor.run_streaming(
+                cmd,
+                stdin_text=stdin,
+                cwd=run_cwd,
+                env=env,
+                timeout=CALL_TIMEOUT + CALL_TIMEOUT_GRACE,
+                stop=stop,
+                on_proc=on_proc,
+                on_line=_handle_line,
+                wait_grace=WAIT_GRACE,
+            )
+        except OSError as exc:
+            return Reply(failure="error", message=f"could not start {ENGINES[engine]}: {exc}"), ""
+
         if not reply.text:
             reply.text = "".join(deltas)
         reply.seconds = time.time() - started
-        if stop.is_set() and (proc.returncode != 0 or not reply.text.strip()):
+        if stop.is_set() and (returncode != 0 or not reply.text.strip()):
             reply.failure = "stopped"  # cut off; an answer that did arrive is kept and used
             return reply, ""
+        if timed_out and not status_error:
+            status_error = f"{ENGINES[engine]} timed out after {CALL_TIMEOUT + CALL_TIMEOUT_GRACE}s"
         blob = " ".join([status_error, *raw[-20:]])
-        if proc.returncode != 0 or status_error:
+        if returncode != 0 or status_error:
             reply.failure = classify_failure(blob)
-            reply.message = (status_error or " ".join(raw[-5:]) or f"exit code {proc.returncode}")[:600]
+            reply.message = (status_error or " ".join(raw[-5:]) or f"exit code {returncode}")[:600]
             reply.wait = parse_wait(blob)
         return reply, blob
     finally:
@@ -810,10 +857,7 @@ def call_model(engine: str, exe: list[str], model: str, prompt: str | prompts.Pr
 def _kill(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
-    try:
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=20)
-    except Exception:
-        proc.kill()
+    subprocess_supervisor.terminate_tree(proc)
 
 
 # ---- the runner -----------------------------------------------------------------------------------
@@ -1476,6 +1520,7 @@ class Runner:
             except Exception:
                 with self.lock:
                     self.held.discard(task_id)
+                    self.started = max(0, self.started - 1)
                 self._release_probe(model, lane)
                 raise
             return project.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone(), phase, 0.0, model
@@ -1719,8 +1764,26 @@ class Runner:
         models = self._models(phase)
         task_id = task["id"]
         folder = Path(task["path"])
-        manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
-        sources = {int(k): v for k, v in manifest["sources"].items()}
+        manifest_path = folder / tasks.MANIFEST
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("sources"), dict):
+                raise ValueError("manifest missing 'sources' mapping")
+            sources = {int(k): v for k, v in manifest["sources"].items()}
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            self.log(
+                f"Lane {lane + 1}: {task_id} workspace manifest is missing or corrupted ({exc}); "
+                f"releasing orphaned task back to the queue.",
+                "warn",
+            )
+            try:
+                tasks.release(project, task_id)
+            except Exception as rel_exc:
+                self.log(f"Lane {lane + 1}: failed to release orphaned task {task_id}: {rel_exc}", "warn")
+            with self.lock:
+                self.started = max(0, self.started - 1)
+            self._release_probe(model, lane)
+            return
         items_all = sorted(sources)
         ctx = tasks.batch_context(task)
         self.lanes[lane].update(state="working", task=task_id, phase=phase, model=model, items=len(items_all),
