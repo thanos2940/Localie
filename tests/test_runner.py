@@ -835,3 +835,225 @@ def test_resume_now_wakes_sleeping_lane(project):
     assert info["pauses"] == {}
     assert any("Pauses cleared by you" in e["text"] for e in r.log_lines)
 
+
+def test_resume_now_invalidates_quota_cache_and_probes_immediately(project, monkeypatch):
+    from datetime import timezone
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=[])
+    future = datetime.fromtimestamp(time.time() + 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    r.quota = {
+        "fetched": time.time(),
+        "groups": [{
+            "name": "Gemini Models",
+            "description": "Models within this group: Gemini Flash, Gemini Pro",
+            "buckets": [{"window": "5h", "remaining_fraction": 0.0, "reset_time": future}],
+        }],
+    }
+    r.pauses["gemini-3.7-flash-low"] = time.time() + 3600
+    r.recovering["gemini-3.7-flash-low"] = 0
+
+    probe_calls = 0
+
+    def fake_quota(_exe):
+        nonlocal probe_calls
+        probe_calls += 1
+        return [{
+            "name": "Gemini Models",
+            "description": "Models within this group: Gemini Flash, Gemini Pro",
+            "buckets": [{"window": "5h", "remaining_fraction": 1.0, "reset_time": future}],
+        }]
+
+    monkeypatch.setattr(runner_mod, "antigravity_quota", fake_quota)
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+
+    info = r.resume_now()
+    assert r.quota is None
+    assert r.pauses == {}
+    assert r.recovering == {}
+    assert info["quota"] is None
+
+    model, wait = r._pick("translate", lane=0)
+    assert probe_calls == 1
+    assert model == "gemini-3.7-flash-low"
+    assert wait == 0.0
+    assert r.pauses == {}
+
+
+def test_next_does_not_hold_claim_lock_during_quota_probe(project, monkeypatch):
+    import threading
+    from datetime import timezone
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=[],
+                    phases=["translate"], lanes=2, batch_units=5)
+    future = datetime.fromtimestamp(time.time() + 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+    probe_entered = threading.Event()
+    probe_release = threading.Event()
+    claim_lock_states: list[bool] = []
+
+    def blocking_quota(_exe):
+        claim_lock_states.append(r.claim_lock.locked())
+        probe_entered.set()
+        probe_release.wait(timeout=5.0)
+        return [{
+            "name": "Gemini Models",
+            "description": "Models within this group: Gemini Flash, Gemini Pro",
+            "buckets": [{"window": "5h", "remaining_fraction": 1.0, "reset_time": future}],
+        }]
+
+    monkeypatch.setattr(runner_mod, "antigravity_quota", blocking_quota)
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+
+    lane0_res: list[tuple] = []
+    lane1_res: list[tuple] = []
+
+    def run_lane0():
+        p0 = Project(project.folder)
+        try:
+            lane0_res.append(r._next(p0, lane=0))
+        finally:
+            p0.close()
+
+    def run_lane1():
+        p1 = Project(project.folder)
+        try:
+            lane1_res.append(r._next(p1, lane=1))
+        finally:
+            p1.close()
+
+    t0 = threading.Thread(target=run_lane0, daemon=True)
+    t0.start()
+    assert probe_entered.wait(timeout=3.0), "lane 0 did not enter antigravity_quota()"
+    assert claim_lock_states == [False]
+    assert not r.claim_lock.locked()
+
+    # Lane 1 must claim work immediately without waiting for lane 0's quota probe to finish.
+    t1 = threading.Thread(target=run_lane1, daemon=True)
+    t1.start()
+    t1.join(timeout=3.0)
+    assert not t1.is_alive(), "lane 1 blocked waiting on lane 0's quota probe"
+    assert len(lane1_res) == 1
+    task1, phase1, wait1, model1 = lane1_res[0]
+    assert task1 is not None and phase1 == "translate" and wait1 == 0.0 and model1 == "gemini-3.7-flash-low"
+
+    probe_release.set()
+    t0.join(timeout=3.0)
+    assert not t0.is_alive()
+    assert len(lane0_res) == 1
+    task0, phase0, wait0, model0 = lane0_res[0]
+    assert task0 is not None and phase0 == "translate" and wait0 == 0.0 and model0 == "gemini-3.7-flash-low"
+    assert task0["id"] != task1["id"]
+
+
+def test_batch_releases_probe_on_empty_todo_and_after_block_model_switch(project, monkeypatch):
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low",
+                    fallback_models=["claude-sonnet-4-6"], fix_rounds=0)
+    r.lanes[0] = {"state": "starting", "task": None}
+
+    # Case 1: empty todo list releases recovery probe ownership.
+    info1 = tasks.claim(project, kind="translate", agent="runner:antigravity/gemini-3.7-flash-low",
+                        max_units=2, commands=False)
+    task1 = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info1["id"],)).fetchone()
+    r.recovering["gemini-3.7-flash-low"] = 0
+    calls_case1 = 0
+
+    def fail_if_called(*_args, **_kwargs):
+        nonlocal calls_case1
+        calls_case1 += 1
+        raise AssertionError("_call should not run when todo is empty")
+
+    orig_check = tasks.check
+    monkeypatch.setattr(tasks, "check", lambda p, tid: {**orig_check(p, tid), "remaining": [], "errors": {}})
+    monkeypatch.setattr(r, "_call", fail_if_called)
+    r._batch(project, 0, task1, "translate", "gemini-3.7-flash-low")
+    assert calls_case1 == 0
+    assert r.recovering.get("gemini-3.7-flash-low") is None
+
+    # Case 2: _after_block() switches to fallback model which succeeds -> primary probe is still released.
+    monkeypatch.setattr(tasks, "check", orig_check)
+    info2 = tasks.claim(project, kind="translate", agent="runner:antigravity/gemini-3.7-flash-low",
+                        max_units=2, commands=False)
+    task2 = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info2["id"],)).fetchone()
+    r.recovering["gemini-3.7-flash-low"] = 0
+
+    def fake_call(_lane, _engine, _exe, model, _prompt, _folder):
+        if model == "gemini-3.7-flash-low":
+            return runner_mod.Reply(failure="blocked", message="safety filter")
+        return runner_mod.Reply(text="1| Πρώτη γραμμή\n2| Δεύτερη γραμμή\n")
+
+    monkeypatch.setattr(r, "_call", fake_call)
+    r._batch(project, 0, task2, "translate", "gemini-3.7-flash-low")
+    assert r.recovering.get("gemini-3.7-flash-low") is None
+
+    # Case 3: exception inside _batch() still releases recovery probe ownership.
+    r.recovering["gemini-3.7-flash-low"] = 0
+    bad_task = {"id": "t-missing", "path": str(project.folder / "work" / "does-not-exist")}
+    with pytest.raises(FileNotFoundError):
+        r._batch(project, 0, bad_task, "translate", "gemini-3.7-flash-low")
+    assert r.recovering.get("gemini-3.7-flash-low") is None
+
+
+def test_stop_now_kills_subprocess_racing_with_popen(project, monkeypatch, tmp_path):
+    import subprocess
+    import threading
+
+    sleeper = tmp_path / "sleeper_cli.py"
+    sleeper.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    exe = [sys.executable, str(sleeper)]
+
+    r = Runner(project.folder, exe_override={"antigravity": exe})
+    r.config.update(engine="antigravity", model="fake-1")
+
+    popen_returned = threading.Event()
+    stop_done = threading.Event()
+    spawned: list[subprocess.Popen] = []
+    real_popen = subprocess.Popen
+
+    def racing_popen(cmd, *args, **kwargs):
+        proc = real_popen(cmd, *args, **kwargs)
+        if any(str(sleeper) in str(a) for a in cmd):
+            spawned.append(proc)
+            popen_returned.set()
+            # Pause right between Popen() returning and _run_cli_once calling on_proc(proc)
+            stop_done.wait(timeout=5.0)
+        return proc
+
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", racing_popen)
+    monkeypatch.setattr(runner_mod, "_probe_cli_flags", lambda _engine, _exe: ())
+
+    replies: list[runner_mod.Reply] = []
+
+    def run_call():
+        replies.append(r._call(0, "antigravity", exe, "fake-1", "1| Hello", tmp_path))
+
+    t = threading.Thread(target=run_call, daemon=True)
+    t.start()
+    assert popen_returned.wait(timeout=3.0), "Popen did not run"
+
+    # stop(now=True) runs before on_proc(proc) can register the process in r.procs
+    r.stop(now=True)
+    stop_done.set()
+
+    t.join(timeout=5.0)
+    assert not t.is_alive(), "CLI call did not terminate promptly after stop(now=True)"
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None, "spawned CLI subprocess was left alive"
+    assert r.procs == {}
+    assert len(replies) == 1 and replies[0].failure == "stopped"
+
+
+def test_parse_wait_ignores_past_iso_prefix_and_keeps_future_iso():
+    from datetime import timezone
+
+    assert parse_wait("2020-01-01T00:00:00Z WARN rate limit reached, retry in 120s") == 120.0
+    assert parse_wait("2020-01-01T00:00:00Z ERROR quota exceeded, try again later") is None
+
+    future = datetime.fromtimestamp(time.time() + 600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    assert parse_wait(f"Quota exhausted, resets at {future}") == pytest.approx(600, abs=5)
+    assert parse_wait(f"2020-01-01T00:00:00Z WARN quota exhausted, resets at {future}") == pytest.approx(600, abs=5)
+
+
