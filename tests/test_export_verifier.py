@@ -145,15 +145,22 @@ def test_xml_validate_and_baseline_gating(projects):
         })
         assert lost_ctrl == {"r01:k2": None}
 
-        lost_amp = p.adapter.stored_as({
+        # Bare & inside inline tags is now safely escaped by xml_table.write
+        assert p.adapter.stored_as({
             "r01:k1": "Γεια <b>Tom & Jerry</b>",
             "r01:k2": "Κανονικό κείμενο",
+        }) == {}
+
+        # Unclosed inline XML tag is caught by strict XML validation; valid sibling is kept
+        lost_tag = p.adapter.stored_as({
+            "r01:k1": "Γεια <b>Tom",
+            "r01:k2": "Κανονικό κείμενο",
         })
-        assert lost_amp == {"r01:k1": None}
+        assert lost_tag == {"r01:k1": None}
 
         # Export preserves valid translation and flags only the offending key
         with db.Tx(p.conn):
-            p.conn.execute("UPDATE units SET target=?, status='translated' WHERE uid=?", ("Γεια <b>Tom & Jerry</b>", "r01:k1"))
+            p.conn.execute("UPDATE units SET target=?, status='translated' WHERE uid=?", ("Γεια <b>Tom", "r01:k1"))
             p.conn.execute("UPDATE units SET target=?, status='translated' WHERE uid=?", ("Κανονικό κείμενο", "r01:k2"))
         exp = gamefolder.export(p)
         assert exp["not_stored"] == ["r01:k1"]
@@ -198,17 +205,31 @@ def test_yaml_validate_and_baseline_gating(projects, monkeypatch):
 
     p, _ = _make_single_file_project(projects, "yaml_strict", "loc/en.yml", valid_yaml, "yaml")
     try:
+        # Hardened yaml writer auto-quotes unsafe plain scalars (trailing ':' and tabs)
+        assert p.adapter.stored_as({
+            "r01:en.greeting": "Γεια σου:",
+            "r01:en.farewell": "Αντίο",
+        }) == {}
+        assert p.adapter.stored_as({
+            "r01:en.greeting": "Γεια\tσου",
+            "r01:en.farewell": "Αντίο",
+        }) == {}
+
+        # Baseline-gated validation still isolates a key whose written YAML is invalid
+        orig_write = fmt.write
+
+        def _unquoted_write(data: bytes, texts: dict[str, str], opts: dict | None = None) -> bytes:
+            if "en.greeting" in texts and texts["en.greeting"].endswith(":"):
+                return data.replace(b"greeting: Hello", f"greeting: {texts['en.greeting']}".encode("utf-8"))
+            return orig_write(data, texts, opts)
+
+        monkeypatch.setattr(fmt, "write", _unquoted_write)
         lost_colon = p.adapter.stored_as({
             "r01:en.greeting": "Γεια σου:",
             "r01:en.farewell": "Αντίο",
         })
         assert lost_colon == {"r01:en.greeting": None}
-
-        lost_tab = p.adapter.stored_as({
-            "r01:en.greeting": "Γεια\tσου",
-            "r01:en.farewell": "Αντίο",
-        })
-        assert lost_tab == {"r01:en.greeting": None}
+        monkeypatch.setattr(fmt, "write", orig_write)
     finally:
         p.close()
 

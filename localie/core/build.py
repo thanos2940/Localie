@@ -1,6 +1,7 @@
 """Write translations back into the game's file format."""
 from __future__ import annotations
 
+import inspect
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -70,10 +71,11 @@ def build(project: Project, fallback: str | None = None, verify_lslib: bool = Tr
     progress(f"Writing {out.name} ({counts['translated']:,} translated strings)…")
     report = project.adapter.build(source, out, kept_texts)
     progress("Verifying the new file…")
-    if project.config.get("game") == "generic":
-        orig_entries = project.adapter.extract(source, written=True)
+    extract_fn = project.adapter.extract
+    if "written" in inspect.signature(extract_fn).parameters:
+        orig_entries = extract_fn(source, written=True)
     else:
-        orig_entries = project.adapter.extract(source)
+        orig_entries = extract_fn(source)
     back_entries = project.adapter.extract(out)
     mismatches = verify_entries(orig_entries, back_entries, kept_texts)
     problems: list[str] = []
