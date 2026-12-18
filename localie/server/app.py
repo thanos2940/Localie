@@ -6,6 +6,7 @@ import base64
 import concurrent.futures
 import hmac
 import io
+import ipaddress
 import json
 import os
 import re
@@ -62,20 +63,83 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 API_TOKEN = secrets.token_urlsafe(24)                 # new on every start; the page carries it to the API
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
 LOCAL_HOSTS |= {h.strip().lower() for h in os.environ.get("LOCALIE_ALLOWED_HOSTS", "").split(",") if h.strip()}
+BOUND_PORT: int | None = None
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self'; "
+        "connect-src 'self'; "
+        "img-src 'self' data:; "
+        "frame-ancestors 'none'"
+    ),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
+
+def _host_and_port(value: str) -> tuple[str, int | None]:
+    """'127.0.0.1:8765' -> ('127.0.0.1', 8765); '[::1]:8765' -> ('[::1]', 8765); lower case."""
+    s = (value or "").strip().lower()
+    if not s:
+        return "", None
+    if s.startswith("["):
+        end = s.find("]")
+        if end == -1:
+            return s, None
+        host = s[: end + 1]
+        rest = s[end + 1 :]
+        if not rest:
+            return host, None
+        if rest.startswith(":") and rest[1:].isdigit():
+            port = int(rest[1:])
+            if 1 <= port <= 65535:
+                return host, port
+        return s, None
+    host, sep, port_str = s.rpartition(":")
+    if sep and port_str.isdigit():
+        port = int(port_str)
+        if 1 <= port <= 65535:
+            return host, port
+    return s, None
 
 
 def _host_name(value: str) -> str:
     """'127.0.0.1:8765' -> '127.0.0.1'; '[::1]:8765' -> '[::1]'; lower case."""
-    s = (value or "").strip().lower()
-    if not s:
-        return ""
-    if s.startswith("["):
-        end = s.find("]")
-        return s[: end + 1] if end != -1 else s
-    host, sep, port = s.rpartition(":")
-    if sep and port.isdigit():
-        return host
-    return s
+    return _host_and_port(value)[0]
+
+
+def _default_port(scheme: str) -> int:
+    return 443 if scheme == "https" else 80
+
+
+def _expected_port(request: Request) -> int | None:
+    if BOUND_PORT is not None:
+        return BOUND_PORT
+    server_info = request.scope.get("server")
+    if isinstance(server_info, (tuple, list)) and len(server_info) >= 2 and isinstance(server_info[1], int):
+        return server_info[1]
+    return None
+
+
+def _is_loopback_host(host: str) -> bool:
+    clean = (host or "").strip().lower()
+    if clean.startswith("[") and clean.endswith("]"):
+        clean = clean[1:-1]
+    if clean == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(clean).is_loopback
+    except ValueError:
+        return False
+
+
+def _with_security_headers(response: Response) -> Response:
+    for key, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(key, value)
+    return response
 
 TARGET_LANGUAGES = langs.target_languages()
 USER_ERRORS = (ValueError, LookupError, FileNotFoundError, FileExistsError, tasks.TaskError, KeyError, db.SchemaError, FormatError)
@@ -90,23 +154,52 @@ async def _errors(request: Request, exc: Exception):
 @app.middleware("http")
 async def _guard(request: Request, call_next):
     """Serve only this computer's own page: a local Host, and for the API the page's token and origin."""
-    host = _host_name(request.headers.get("host", ""))
-    if host not in LOCAL_HOSTS:
-        return JSONResponse({"error": "Localie only answers requests made to this computer."}, status_code=400)
+    expected_scheme = (request.scope.get("scheme") or "http").lower()
+    expected_port = _expected_port(request)
+    host, host_port = _host_and_port(request.headers.get("host", ""))
+    effective_host_port = host_port if host_port is not None else _default_port(expected_scheme)
+    if host not in LOCAL_HOSTS or (expected_port is not None and effective_host_port != expected_port):
+        return _with_security_headers(
+            JSONResponse({"error": "Localie only answers requests made to this computer."}, status_code=400)
+        )
     if request.url.path.startswith("/api/"):
         origin = request.headers.get("origin")
         if origin is not None:
-            raw_host = (urlsplit(origin).hostname or "").lower()
-            orig_host = f"[{raw_host}]" if ":" in raw_host and not raw_host.startswith("[") else raw_host
-            if origin == "null" or (orig_host not in LOCAL_HOSTS and raw_host not in LOCAL_HOSTS):
-                return JSONResponse({"error": "This request did not come from the Localie page."}, status_code=403)
+            origin_valid = False
+            if origin != "null" and origin.strip():
+                parsed = urlsplit(origin)
+                orig_scheme = (parsed.scheme or "").lower()
+                raw_host = (parsed.hostname or "").lower()
+                orig_host = f"[{raw_host}]" if ":" in raw_host and not raw_host.startswith("[") else raw_host
+                try:
+                    orig_port = parsed.port if parsed.port is not None else _default_port(orig_scheme)
+                except ValueError:
+                    orig_port = None
+                no_extra = (
+                    parsed.username is None
+                    and parsed.password is None
+                    and not parsed.path
+                    and not parsed.query
+                    and not parsed.fragment
+                )
+                host_ok = bool(raw_host) and (orig_host in LOCAL_HOSTS or raw_host in LOCAL_HOSTS)
+                scheme_ok = orig_scheme in ("http", "https") and orig_scheme == expected_scheme
+                port_ok = orig_port is not None and (expected_port is None or orig_port == expected_port)
+                origin_valid = no_extra and host_ok and scheme_ok and port_ok
+            if not origin_valid:
+                return _with_security_headers(
+                    JSONResponse({"error": "This request did not come from the Localie page."}, status_code=403)
+                )
         token = request.headers.get("x-localie-token", "")
         if not hmac.compare_digest(token.encode(), API_TOKEN.encode()):
-            return JSONResponse(
-                {"error": "Reload the Localie page (its session token is missing or out of date)."},
-                status_code=403,
+            return _with_security_headers(
+                JSONResponse(
+                    {"error": "Reload the Localie page (its session token is missing or out of date)."},
+                    status_code=403,
+                )
             )
-    return await call_next(request)
+    response = await call_next(request)
+    return _with_security_headers(response)
 
 
 def proj(slug: str) -> Project:
@@ -137,7 +230,7 @@ def index():
         stamp = int((STATIC_DIR / name).stat().st_mtime)
         html = html.replace(f"/static/{name}", f"/static/{name}?v={stamp}")
     html = html.replace("</head>", f'  <meta name="localie-token" content="{API_TOKEN}">\n</head>', 1)
-    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 
 _DOCTOR_GROUP_BY_NAME = {
@@ -1930,10 +2023,31 @@ def install(slug: str, body: dict = Body(...)):
 
 
 # ---- run --------------------------------------------------------------------------------------
-def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
+def serve(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    open_browser: bool = True,
+    allow_non_loopback: bool = False,
+) -> None:
+    global BOUND_PORT
+    if not _is_loopback_host(host) and not allow_non_loopback:
+        raise ValueError(
+            f"Refusing to bind Localie to non-loopback host '{host}'. "
+            "Pass allow_non_loopback=True to override."
+        )
+
     import uvicorn
 
-    LOCAL_HOSTS.add(host.lower())
+    clean_host = host.strip().lower()
+    if clean_host.startswith("[") and clean_host.endswith("]"):
+        LOCAL_HOSTS.add(clean_host)
+        LOCAL_HOSTS.add(clean_host[1:-1])
+    elif ":" in clean_host:
+        LOCAL_HOSTS.add(clean_host)
+        LOCAL_HOSTS.add(f"[{clean_host}]")
+    else:
+        LOCAL_HOSTS.add(clean_host)
+    BOUND_PORT = port
     PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
     url = f"http://{host}:{port}/"
     if open_browser:
