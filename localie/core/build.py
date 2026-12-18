@@ -29,6 +29,28 @@ def collect_texts(project: Project, fallback: str | None = None) -> tuple[dict[s
     return texts, counts
 
 
+def _norm_nl(text: str) -> str:
+    return text.replace("\r\n", "\n")
+
+
+def verify_entries(orig_entries, back_entries, texts: dict[str, str]) -> int:
+    """Count mismatches between ``back_entries`` and ``orig_entries`` with ``texts`` applied.
+
+    Verifies total entry count, entry order/keys, duplicate keys, translated entries, and
+    untranslated entries using CRLF-normalized text comparison.
+    """
+    expected = [(e.uid, _norm_nl(texts[e.uid] if e.uid in texts else e.text)) for e in orig_entries]
+    actual = [(e.uid, _norm_nl(e.text)) for e in back_entries]
+    if actual == expected:
+        exp_keys = {k for k, _ in expected}
+        return sum(1 for uid in texts if uid not in exp_keys)
+    mismatches = abs(len(actual) - len(expected))
+    for exp_item, act_item in zip(expected, actual):
+        if exp_item != act_item:
+            mismatches += 1
+    return max(mismatches, 1)
+
+
 def build(project: Project, fallback: str | None = None, verify_lslib: bool = True,
           progress: Callable[[str], None] = lambda m: None) -> dict:
     source = project.config.get("source_path")
@@ -36,17 +58,35 @@ def build(project: Project, fallback: str | None = None, verify_lslib: bool = Tr
         raise FileNotFoundError(f"source file not found: {source}")
     texts, counts = collect_texts(project, fallback)
     fallback = counts["fallback"]
+    not_stored: dict[str, str | None] = {}
+    if hasattr(project.adapter, "filter_texts"):
+        kept_texts, not_stored = project.adapter.filter_texts(texts)
+    else:
+        kept_texts = texts
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir = project.path("build", stamp)
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / Path(source).name
     progress(f"Writing {out.name} ({counts['translated']:,} translated strings)…")
-    report = project.adapter.build(source, out, texts)
+    report = project.adapter.build(source, out, kept_texts)
     progress("Verifying the new file…")
-    back = {e.uid: e.text for e in project.adapter.extract(out)}
-    mismatches = sum(1 for uid, t in texts.items() if back.get(uid) != t)
+    if project.config.get("game") == "generic":
+        orig_entries = project.adapter.extract(source, written=True)
+    else:
+        orig_entries = project.adapter.extract(source)
+    back_entries = project.adapter.extract(out)
+    mismatches = verify_entries(orig_entries, back_entries, kept_texts)
+    problems: list[str] = []
+    if not_stored:
+        from . import gamefolder
+        problems.append(
+            f"{len(not_stored)} strings could not be stored as written in the game's file format; "
+            f"they were left in the original language (see Quality checks: “{gamefolder.FORMAT_LABEL}”)"
+        )
+        gamefolder._flag_not_stored(project, not_stored)
     report.update(counts=counts, path=str(out), size=out.stat().st_size, verified=mismatches == 0,
-                  mismatches=mismatches, fallback=fallback, at=db.now())
+                  mismatches=mismatches, fallback=fallback, at=db.now(),
+                  not_stored=sorted(not_stored)[:500], problems=problems)
     verify = getattr(project.adapter, "verify_build", None)
     if verify_lslib and callable(verify):
         try:
@@ -58,15 +98,67 @@ def build(project: Project, fallback: str | None = None, verify_lslib: bool = Tr
     return report
 
 
+def _find_build_artifact(build_dir: Path) -> Path | None:
+    if not build_dir.is_dir():
+        return None
+    for pat in ("*.pak", "*.loca", "*.xml", "manifest.json"):
+        matches = sorted(build_dir.glob(pat))
+        if matches:
+            return matches[0]
+    files = sorted(f for f in build_dir.iterdir() if f.is_file())
+    return files[0] if files else None
+
+
 def list_builds(project: Project) -> list[dict]:
     root = project.path("build")
     out = []
     if root.is_dir():
         for d in sorted(root.iterdir(), reverse=True):
-            for f in [*d.glob("*.pak"), *d.glob("manifest.json")]:
-                out.append({"name": d.name, "path": str(f), "size": f.stat().st_size,
-                            "at": datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds")})
+            if not d.is_dir():
+                continue
+            f = _find_build_artifact(d)
+            if f is None:
+                continue
+            is_manifest = f.name == "manifest.json"
+            if is_manifest:
+                files_dir = d / "files"
+                total_size = f.stat().st_size + sum(
+                    p.stat().st_size for p in files_dir.rglob("*") if p.is_file()
+                ) if files_dir.is_dir() else f.stat().st_size
+                file_name = f"{project.slug}-{d.name}.zip"
+            else:
+                total_size = f.stat().st_size
+                file_name = f.name
+            out.append({
+                "name": d.name,
+                "file_name": file_name,
+                "path": str(f),
+                "size": total_size,
+                "is_archive": is_manifest,
+                "at": datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds"),
+            })
     return out
+
+
+def resolve_build_artifact(project: Project, build_name: str) -> tuple[Path, str, bool]:
+    """Safely resolve a standalone build directory and primary artifact for download.
+
+    Returns ``(artifact_path, download_filename, is_manifest_bundle)``.
+    Raises ``ValueError`` on invalid/unsafe names and ``FileNotFoundError`` if missing.
+    """
+    import re
+    if not build_name or not re.fullmatch(r"[A-Za-z0-9._-]+", build_name) or build_name in (".", ".."):
+        raise ValueError("invalid build name")
+    root = project.path("build").resolve()
+    target_dir = (root / build_name).resolve()
+    if root not in target_dir.parents or not target_dir.is_dir():
+        raise FileNotFoundError(f"build not found: {build_name}")
+    artifact = _find_build_artifact(target_dir)
+    if artifact is None:
+        raise FileNotFoundError(f"no build artifact in {build_name}")
+    is_manifest = artifact.name == "manifest.json"
+    download_name = f"{project.slug}-{build_name}.zip" if is_manifest else artifact.name
+    return artifact, download_name, is_manifest
 
 
 def install(project: Project, built: str, game_dir: str) -> dict:

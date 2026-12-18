@@ -1,5 +1,5 @@
 import {
-  api, fail, field, fmt, h, head, main, modal, pill, rich, runJob, select, sleep, state, toast,
+  api, apiDownload, apiUpload, fail, field, fmt, h, head, main, modal, pill, rich, runJob, select, sleep, state, toast,
 } from './core.js';
 
 export async function glossaryPage(params = {}) {
@@ -266,6 +266,66 @@ export async function glossaryPage(params = {}) {
       }, 'Add (approved)'))));
   }
 
+  function exportGlossaryModal() {
+    const fmtSel = select([['csv', 'CSV (.csv)'], ['tsv', 'TSV (.tsv)'], ['tbx', 'TBX (.tbx)']], 'csv');
+    const stSel = select([
+      ['', 'All terms'],
+      ['approved', 'Approved only'],
+      ['proposed', 'Proposed only'],
+      ['candidate', 'Candidates only'],
+      ['rejected', 'Rejected only'],
+    ], g.status || '');
+    const close = modal('Export glossary', h('div', { class: 'stack' },
+      h('div', { class: 'grid g2' }, field('Format', fmtSel), field('Terms to include', stSel)),
+      h('div', { class: 'row' }, h('button', {
+        class: 'primary',
+        onclick: async (e) => {
+          const btn = e.target;
+          btn.disabled = true;
+          try {
+            const qs = new URLSearchParams({ format: fmtSel.value, status: stSel.value });
+            const name = await apiDownload(`/p/${state.slug}/glossary/export?${qs}`, `${state.slug}-glossary.${fmtSel.value}`);
+            close();
+            toast(`Downloaded ${name}.`, 'ok');
+          } catch (err) {
+            fail(err);
+            btn.disabled = false;
+          }
+        },
+      }, 'Download'))), [], { narrow: true });
+  }
+
+  function importGlossaryModal() {
+    const fileInput = h('input', { type: 'file', accept: '.csv,.tsv,.tbx,.xml' });
+    const statusSel = select([['proposed', 'Proposed (review before approving)'], ['approved', 'Approved']], 'proposed');
+    const close = modal('Import glossary', h('div', { class: 'stack' },
+      field('Glossary file (CSV, TSV, or TBX)', fileInput, 'Existing source terms are updated in place without creating duplicates.'),
+      field('Imported term status', statusSel),
+      h('div', { class: 'row' }, h('button', {
+        class: 'primary',
+        onclick: async (e) => {
+          const file = fileInput.files?.[0];
+          if (!file) return toast('Choose a CSV, TSV, or TBX file first.');
+          const btn = e.target;
+          btn.disabled = true;
+          try {
+            const fd = new FormData();
+            fd.append('file', file);
+            fd.append('target_status', statusSel.value);
+            const res = await apiUpload(`/p/${state.slug}/glossary/import`, fd);
+            close();
+            toast(`Glossary imported (${res.format.toUpperCase()}): ${fmt(res.created)} created, ${fmt(res.updated)} updated.`, 'ok');
+            g.status = statusSel.value;
+            resetNav();
+            load(true);
+          } catch (err) {
+            fail(err);
+            btn.disabled = false;
+          }
+        },
+      }, 'Import glossary'))), [], { narrow: true });
+  }
+
   q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { resetNav(); load(true).catch(fail); } });
   [typeSel, sortSel].forEach((el) => el.addEventListener('change', () => { resetNav(); load(true).catch(fail); }));
 
@@ -273,6 +333,8 @@ export async function glossaryPage(params = {}) {
     head('Glossary', 'Every agent batch is told how to render the terms it contains. Approve what is right; edit what is not.',
       h('button', { onclick: bootstrap }, 'Find candidates in the source'),
       h('button', { onclick: addTerm }, 'Add term'),
+      h('button', { onclick: importGlossaryModal }, 'Import glossary…'),
+      h('button', { onclick: exportGlossaryModal }, 'Export glossary'),
       h('button', {
         onclick: async () => {
           if (!confirm('Approve every proposed term?')) return;
