@@ -637,6 +637,12 @@ def test_unreal_multi_iostore_export_merges_chunks_and_resolves_missing_cids(pro
                 return cid1.upper()
             raise AssertionError(f"unexpected lookup: {self.path} {member}")
 
+        def read(self, member: str) -> bytes:
+            for m, data in write_calls[-1]["chunks"].values():
+                if m == member:
+                    return data
+            raise KeyError(member)
+
     real_open = archives.open_archive
 
     def fake_open(path, kind=None, **kw):
@@ -681,7 +687,8 @@ def test_unreal_multi_iostore_export_merges_chunks_and_resolves_missing_cids(pro
         assert not out["problems"], out["problems"]
         assert len(write_calls) == 1
         call = write_calls[0]
-        assert call["out_utoc"] == paks / "~mods" / "Localie_el_P.utoc"
+        assert call["out_utoc"].name == "Localie_el_P.utoc"
+        assert (paks / "~mods" / "Localie_el_P.utoc").is_file()
         assert set(call["chunks"].keys()) == {cid0, cid1}
         assert call["chunks"][cid0][0] == member0
         assert call["chunks"][cid1][0] == member1
@@ -704,13 +711,35 @@ def test_unreal_mixed_patch_pak_and_iostore_preserves_pak_members(projects, monk
     dt_member = "MyGame/Content/Data/DT_Main.uasset"
     dt_cid = "c1c2c3d4e5f6070800000001"
 
+    staged_chunks: dict[str, bytes] = {}
+
     def fake_write_iostore(out_utoc, chunks, mount="../../../", toc_version="PerfectHashWithOverflow", game_dir=None):
         out_utoc = Path(out_utoc)
         out_utoc.parent.mkdir(parents=True, exist_ok=True)
         out_utoc.write_bytes(b"IO_UTOC")
         out_utoc.with_suffix(".ucas").write_bytes(b"IO_UCAS")
+        for m, data in chunks.values():
+            staged_chunks[m] = data
         return {"path": str(out_utoc), "chunks": len(chunks), "mount": mount}
 
+    real_open = archives.open_archive
+
+    class FakeStagedIoStore:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, member: str) -> bytes:
+            return staged_chunks[member]
+
+    def fake_open(path, kind=None, **kw):
+        if kind == "ue_iostore":
+            return FakeStagedIoStore()
+        return real_open(path, kind, **kw)
+
+    monkeypatch.setattr(archives, "open_archive", fake_open)
     monkeypatch.setattr(archives, "write_patch_iostore", fake_write_iostore)
 
     # Put patch-iostore FIRST in manifest to verify companion .pak never overwrites patch-pak members
