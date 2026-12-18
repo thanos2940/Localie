@@ -482,6 +482,10 @@ def test_unreal_multipak_export_merges_containers_and_fonts(projects):
 
         gamefolder.restore(p)
         assert not patch.is_file()
+    finally:
+        p.close()
+
+
 def test_flag_not_stored_chunks_and_skips_existing_format_flags(projects):
     root = renpy_like(projects / "vn_flags")
     rep = scanner.scan(root, "en", "el")
@@ -847,6 +851,8 @@ def test_write_patch_iostore_readback_failure_keeps_live_files_intact(tmp_path: 
 
     assert utoc_out.read_bytes() == b"PRIOR_LIVE_UTOC"
     assert ucas_out.read_bytes() == b"PRIOR_LIVE_UCAS"
+
+
 def test_generic_import_source_writes_metadata_once_and_updates_only_changes(projects):
     root = renpy_like(projects / "vn_import")
     rep = scanner.scan(root, "en", "el")

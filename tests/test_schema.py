@@ -91,7 +91,7 @@ def test_usage_cached_in_migration_and_summary(tmp_path):
     conn.executescript(old_schema)
     conn.execute("INSERT INTO usage(day, engine, model, calls, tokens_in, tokens_out, saved) "
                  "VALUES (date('now','localtime'), 'api', 'api:anthropic:claude', 1, 500, 100, 10)")
-    db.set_meta(conn, "schema_version", db.SCHEMA_VERSION - 1)
+    db.set_meta(conn, "schema_version", 5)  # right before the cached_in migration (step 6)
     assert "cached_in" not in columns(conn, "usage")
 
     db.init(conn)
