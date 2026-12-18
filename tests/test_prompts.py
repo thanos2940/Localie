@@ -1,12 +1,14 @@
 """Unit tests for cache-aligned prompt layout, lossless speaker header compaction, and TM char budgets."""
 from __future__ import annotations
 
+import json
 import re
 
 import pytest
 
 from localie.core import db, glossary, project as project_mod, prompts, tasks
 from localie.core.project import DEFAULT_SETTINGS, Project
+from localie.server.runner import Runner
 
 from .fixtures import make_english_pak
 
@@ -289,3 +291,160 @@ def test_qa_and_alignment_unaffected_on_dialogue_batch(project):
     assert report["warnings"] == {}
     assert report["remaining"] == []
     assert report["done"] == 2
+
+
+def test_similar_examples_deduplicates_source_hash_and_excludes_propagated(project):
+    """similar_examples skips propagated twins, deduplicates by source_hash keeping highest score, and skips batch hashes."""
+    conn = project.conn
+    stamp = db.now()
+    dup_src = "Ancient citadel guardians protect the obsidian vault."
+    dup_hash = project_mod.text_hash(dup_src)
+    other_src = "Ancient citadel guardians patrol the obsidian gate."
+    other_hash = project_mod.text_hash(other_src)
+    batch_src = "Ancient citadel guardians defend the obsidian hall."
+    batch_hash = project_mod.text_hash(batch_src)
+
+    rows = [
+        # Two non-propagated rows with identical source_hash; reviewed should win over translated
+        ("dup_t", 1, dup_src, dup_hash, "dialogue", "translated", "agent:test", "Μετάφραση θόλου.", stamp),
+        ("dup_r", 1, dup_src, dup_hash, "dialogue", "reviewed", "human", "Ελεγμένη μετάφραση θόλου.", stamp),
+        # Four propagated twins that would previously fill LIMIT 4 FTS slots
+        ("prop_1", 1, dup_src, dup_hash, "dialogue", "translated", "propagated", "Δίδυμο 1.", stamp),
+        ("prop_2", 1, dup_src, dup_hash, "dialogue", "translated", "propagated", "Δίδυμο 2.", stamp),
+        ("prop_3", 1, dup_src, dup_hash, "dialogue", "translated", "propagated", "Δίδυμο 3.", stamp),
+        ("prop_4", 1, dup_src, dup_hash, "dialogue", "translated", "propagated", "Δίδυμο 4.", stamp),
+        # A propagated-only distinct source should also be excluded
+        ("prop_only", 1, "Ancient citadel guardians watch the obsidian bridge.",
+         project_mod.text_hash("Ancient citadel guardians watch the obsidian bridge."),
+         "dialogue", "translated", "propagated", "Γέφυρα.", stamp),
+        # A distinct non-propagated example
+        ("other_1", 1, other_src, other_hash, "dialogue", "translated", "agent:test", "Πύλη οψιδιανού.", stamp),
+        # A non-propagated row with the exact same source_hash as the query/batch unit
+        ("same_batch", 1, batch_src, batch_hash, "dialogue", "reviewed", "human", "Αίθουσα οψιδιανού.", stamp),
+    ]
+    with db.Tx(conn):
+        conn.executemany(
+            "INSERT INTO units(uid, version, source, source_hash, kind, status, origin, target, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+
+    query_unit = {"id": -1, "kind": "dialogue", "source": batch_src, "source_hash": batch_hash}
+    picked = tasks.similar_examples(project, [query_unit], limit=10)
+
+    picked_hashes = [e["source_hash"] for e in picked]
+    # No duplicate source_hashes, no propagated rows, no match for batch_hash
+    assert len(picked_hashes) == len(set(picked_hashes))
+    assert batch_hash not in picked_hashes
+    assert dup_hash in picked_hashes
+    assert other_hash in picked_hashes
+    assert all("Δίδυμο" not in e["target"] and e["target"] != "Γέφυρα." for e in picked)
+    # Highest-scoring (reviewed) row won for dup_hash
+    dup_entry = next(e for e in picked if e["source_hash"] == dup_hash)
+    assert dup_entry["status"] == "reviewed"
+    assert dup_entry["target"] == "Ελεγμένη μετάφραση θόλου."
+
+
+def test_write_workspace_excludes_around_neighbors_from_similar_examples(project):
+    """_write_workspace computes _around first and excludes shown neighbor IDs from similar_examples."""
+    conn = project.conn
+    stamp = db.now()
+    neighbor_before = "Crimson lantern flickers inside the cavern passage."
+    batch_line = "Crimson lantern flickers inside the cavern chamber."
+    neighbor_after = "Crimson lantern flickers inside the cavern tunnel."
+    distant_similar = "Crimson lantern flickers inside the cavern vault."
+
+    with db.Tx(conn):
+        conn.execute("UPDATE units SET status='skip'")
+        conn.executemany(
+            "INSERT INTO units(uid, version, source, source_hash, kind, grp, ord, speaker, status, origin, target, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("nb_1", 1, neighbor_before, project_mod.text_hash(neighbor_before), "dialogue",
+                 "dlg_cavern", 1, "Guide", "translated", "agent:test", "Πέρασμα σπηλιάς.", stamp),
+                ("nb_2", 1, batch_line, project_mod.text_hash(batch_line), "dialogue",
+                 "dlg_cavern", 2, "Guide", "new", None, None, stamp),
+                ("nb_3", 1, neighbor_after, project_mod.text_hash(neighbor_after), "dialogue",
+                 "dlg_cavern", 3, "Guide", "translated", "agent:test", "Σήραγγα σπηλιάς.", stamp),
+                ("dist_1", 1, distant_similar, project_mod.text_hash(distant_similar), "dialogue",
+                 "dlg_other", 1, "Scout", "translated", "agent:test", "Θόλος σπηλιάς.", stamp),
+            ],
+        )
+
+    info = tasks.claim(project, kind="translate", agent="test", commands=False)
+    assert info is not None and info["unit_count"] == 1
+    ctx = json.loads((project.path("work", info["id"]) / tasks.CONTEXT).read_text(encoding="utf-8"))
+
+    # _around output format is unchanged and includes both neighbors
+    assert "1" in ctx["around"]
+    assert ctx["around"]["1"]["before"] == [["Guide", neighbor_before, "Πέρασμα σπηλιάς."]]
+    assert ctx["around"]["1"]["after"] == [["Guide", neighbor_after, "Σήραγγα σπηλιάς."]]
+
+    # Neighbors shown in _around must not be duplicated in examples, while distant similar line is kept
+    example_sources = {e["source"] for e in ctx["examples"]}
+    assert neighbor_before not in example_sources
+    assert neighbor_after not in example_sources
+    assert distant_similar in example_sources
+
+    # Direct exclude_ids parameter also works on similar_examples
+    dist_id = conn.execute("SELECT id FROM units WHERE uid='dist_1'").fetchone()["id"]
+    nb2_row = conn.execute("SELECT * FROM units WHERE uid='nb_2'").fetchone()
+    direct = tasks.similar_examples(project, [nb2_row], limit=10, exclude_ids={dist_id})
+    assert all(e["id"] != dist_id for e in direct)
+
+
+def test_content_words_and_filtering_reject_stopwords_and_placeholders(project):
+    """Stopwords and tag/bracket/brace placeholders are stripped so unrelated lines do not match."""
+    assert tasks._content_words("The and you for are not that this with have") == set()
+    assert tasks._content_words("<LSTag Type='Image'>[PlayerName]</LSTag> {speaker} [1]") == set()
+    assert tasks._content_words("The [PlayerName] forged {weapon} <i/> silver blade!") == {"forged", "silver", "blade"}
+
+    conn = project.conn
+    stamp = db.now()
+    stop_src = "You are not the ones for this and that with them, apples orchard."
+    placeholder_src = "[PlayerName] {target_name} [ActionValue] <LSTag Info='Combat'/> forge anvil."
+    unrelated_stop = "You are not the ones for this and that with her, bananas jungle."
+    unrelated_placeholder = "[PlayerName] {target_name} [ActionValue] <LSTag Info='Combat'/> sleep pillow."
+    related_src = "Silver blade glows beneath moonlight."
+
+    with db.Tx(conn):
+        conn.execute("UPDATE units SET status='skip'")
+        conn.executemany(
+            "INSERT INTO units(uid, version, source, source_hash, kind, status, origin, target, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                ("sw_1", 1, stop_src, project_mod.text_hash(stop_src), "dialogue",
+                 "translated", "agent:test", "Άσχετο 1.", stamp),
+                ("ph_1", 1, placeholder_src, project_mod.text_hash(placeholder_src), "dialogue",
+                 "translated", "agent:test", "Άσχετο 2.", stamp),
+                ("rel_1", 1, related_src, project_mod.text_hash(related_src), "dialogue",
+                 "translated", "agent:test", "Ασημένια λεπίδα λάμπει.", stamp),
+            ],
+        )
+
+    # Stopword-only and placeholder-heavy queries must not return false positives or divide by zero
+    assert tasks.similar_examples(project, [{"id": -1, "kind": "dialogue", "source": unrelated_stop}], limit=5) == []
+    assert tasks.similar_examples(project, [{"id": -2, "kind": "dialogue", "source": unrelated_placeholder}], limit=5) == []
+    assert tasks.similar_examples(project, [{"id": -3, "kind": "dialogue", "source": "[PlayerName] {0} the and"}], limit=5) == []
+
+    # Real content-word match still succeeds
+    rel = tasks.similar_examples(
+        project,
+        [{"id": -4, "kind": "dialogue", "source": "The silver blade glows brightly."}],
+        limit=5,
+    )
+    assert [e["source"] for e in rel] == [related_src]
+
+    # Runner._filter_examples also rejects stopword/placeholder-only overlap and handles empty sets safely
+    examples = [
+        {"source": stop_src, "target": "Άσχετο 1."},
+        {"source": placeholder_src, "target": "Άσχετο 2."},
+        {"source": "[PlayerName] {0} the and", "target": "Κενό."},
+        {"source": related_src, "target": "Ασημένια λεπίδα λάμπει."},
+    ]
+    assert Runner._filter_examples(examples, [1], {1: unrelated_stop}) == []
+    assert Runner._filter_examples(examples, [1], {1: unrelated_placeholder}) == []
+    assert Runner._filter_examples(examples, [1], {1: "The and you [1] {x}"}) == []
+    kept = Runner._filter_examples(examples, [1], {1: "The silver blade glows brightly."})
+    assert kept == [{"source": related_src, "target": "Ασημένια λεπίδα λάμπει."}]
+
