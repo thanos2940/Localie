@@ -183,7 +183,17 @@ def _write_pak_atomic(out: Path, pak_files: dict[str, bytes], mount: str, versio
 
 
 def _loose_path(game_dir: Path, archive_rel: str, member: str) -> Path:
-    return game_dir / Path(archive_rel).parent / member
+    if "\x00" in archive_rel or "\x00" in member:
+        raise ValueError(f"invalid loose path: {member!r}")
+    root = game_dir.resolve()
+    rel_archive = archive_rel.replace("\\", "/")
+    rel_member = member.replace("\\", "/")
+    if len(rel_member) >= 2 and rel_member[0].isascii() and rel_member[0].isalpha() and rel_member[1] == ":":
+        raise ValueError(f"loose path escapes game folder: {member!r}")
+    target = (root / Path(rel_archive).parent / rel_member).resolve()
+    if target == root or not target.is_relative_to(root):
+        raise ValueError(f"loose path escapes game folder: {member!r}")
+    return target
 
 
 def status(p: Project) -> dict:
@@ -206,8 +216,10 @@ def status(p: Project) -> dict:
             info["writes"] = str(utoc_out.relative_to(game_dir))
             info["installed"] = utoc_out.is_file() and ucas_out.is_file() and pak_out.is_file()
         if install == "loose":
-            info["writes"] = [str(_loose_path(game_dir, rel, r["member"]).relative_to(game_dir)) for r in res]
-            info["installed"] = all(_loose_path(game_dir, rel, r["member"]).is_file() for r in res)
+            resolved_game_dir = game_dir.resolve()
+            loose_paths = [_loose_path(game_dir, rel, r["member"]) for r in res]
+            info["writes"] = [str(p_out.relative_to(resolved_game_dir)) for p_out in loose_paths]
+            info["installed"] = all(p_out.is_file() for p_out in loose_paths)
         info["exported"] = any(k.startswith(rel) for k in last.get("files", {}))
         files.append(info)
     return {"generic": True, "game_dir": str(game_dir), "game_exists": game_dir.is_dir(), "files": files,
@@ -393,9 +405,10 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                     wrote_patch_pak.add(pak_out)
                     written[str(pak_out.relative_to(game_dir)).replace("\\", "/")] = _sha1_file(pak_out)
             elif install == "loose":
+                resolved_game_dir = game_dir.resolve()
                 for r in res:
                     out = _loose_path(game_dir, rel, r["member"])
-                    key = str(out.relative_to(game_dir)).replace("\\", "/")
+                    key = str(out.relative_to(resolved_game_dir)).replace("\\", "/")
                     if out.is_file() and _sha1_file(out) != written.get(key):
                         problems.append(f"{key}: a file Localie did not write is already there — not overwritten")
                         continue
@@ -436,6 +449,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             frel = fentry["path"]
             flive = game_dir / frel
             if not flive.is_file():
+                problems.append(f"font {frel}: not found in the game folder — is the game folder right?")
                 continue
             try:
                 fdata = fontfix.font_bytes(fentry["font_id"])
@@ -514,9 +528,10 @@ def restore(p: Project) -> dict:
                         p_out.unlink()
                         done.append(str(p_out.relative_to(game_dir)))
             elif install == "loose":
+                resolved_game_dir = game_dir.resolve()
                 for r in res:
                     out = _loose_path(game_dir, rel, r["member"])
-                    key = str(out.relative_to(game_dir)).replace("\\", "/")
+                    key = str(out.relative_to(resolved_game_dir)).replace("\\", "/")
                     if out.is_file():
                         if _sha1_file(out) == last.get("files", {}).get(key):
                             out.unlink()
