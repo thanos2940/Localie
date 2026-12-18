@@ -5,13 +5,15 @@ streamed through and recompressed the same way).
 """
 from __future__ import annotations
 
+import lzma
 import os
 import shutil
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 
-from .base import Archive, ArchiveError, Member, norm
+from .base import Archive, ArchiveCorruptError, ArchiveError, Member, norm
 
 _SUPPORTED_COMPRESS = (
     zipfile.ZIP_STORED,
@@ -63,7 +65,9 @@ class ZipArchive(Archive):
             raise ArchiveError(f"{name} is not in {self.path.name}")
         try:
             return self.zf.read(info)
-        except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+        except (zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError) as exc:
+            raise ArchiveCorruptError(f"{self.path.name}: {name}: {exc}") from None
+        except (NotImplementedError, RuntimeError, OSError) as exc:
             raise ArchiveError(f"{self.path.name}: {name}: {exc}") from None
 
     def rebuild(self, out_path, replace: dict[str, bytes]) -> dict:
@@ -122,10 +126,15 @@ class ZipArchive(Archive):
                 out.writestr(_clone_info(info), b"")
                 return
             raise ArchiveError(f"{info.filename} is encrypted")
-        with self.zf.open(info) as src:
-            new = _clone_info(info)
-            with out.open(new, "w", force_zip64=info.file_size > 0xFFFFFFFF) as dst:
-                shutil.copyfileobj(src, dst, 1 << 20)
+        try:
+            with self.zf.open(info) as src:
+                new = _clone_info(info)
+                with out.open(new, "w", force_zip64=info.file_size > 0xFFFFFFFF) as dst:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+        except (zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError) as exc:
+            raise ArchiveCorruptError(f"{self.path.name}: {info.filename}: {exc}") from None
+        except (NotImplementedError, RuntimeError, OSError) as exc:
+            raise ArchiveError(f"{self.path.name}: {info.filename}: {exc}") from None
 
     def close(self) -> None:
         self.zf.close()

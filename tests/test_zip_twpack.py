@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from localie.archives.base import ArchiveError
+from localie.archives.base import ArchiveCorruptError, ArchiveError
 from localie.archives.twpack import F_BIG_HEADER, F_TIMESTAMPS, TotalWarPack
 from localie.archives.zipfmt import ZipArchive
 
@@ -224,6 +224,113 @@ def test_zip_rebuild_cleans_up_temp_file_on_replace_failure(tmp_path: Path, monk
         assert [p.name for p in tmp_path.iterdir()] == ["replace_fail.zip"]
         # Archive reopened cleanly after failed in-place replace
         assert ar.read("dir/stored.txt") == b"stored payload " * 10
+
+
+def _corrupt_zip_member_payload(path: Path, member: str, replacement_byte: int = 0xFF) -> None:
+    """Overwrite the compressed payload bytes of a member in-place inside a ZIP file."""
+    with zipfile.ZipFile(path, "r") as zf:
+        info = zf.getinfo(member)
+        hdr_off = info.header_offset
+        comp_size = info.compress_size
+    raw = bytearray(path.read_bytes())
+    fname_len, extra_len = struct.unpack_from("<HH", raw, hdr_off + 26)
+    data_off = hdr_off + 30 + fname_len + extra_len
+    raw[data_off:data_off + comp_size] = bytes([replacement_byte]) * comp_size
+    path.write_bytes(bytes(raw))
+
+
+def _patch_zip_member_method(path: Path, member: str, method: int) -> None:
+    """Patch the compression method in both the local header and central directory for a member."""
+    with zipfile.ZipFile(path, "r") as zf:
+        info = zf.getinfo(member)
+        hdr_off = info.header_offset
+    raw = bytearray(path.read_bytes())
+    # Local file header compression method at +8
+    struct.pack_into("<H", raw, hdr_off + 8, method)
+    # Central directory header for this member
+    fname_bytes = member.encode("utf-8")
+    pos = raw.find(b"PK\x01\x02")
+    while pos != -1:
+        fn_len, ex_len, cm_len = struct.unpack_from("<HHH", raw, pos + 28)
+        if raw[pos + 46:pos + 46 + fn_len] == fname_bytes:
+            struct.pack_into("<H", raw, pos + 10, method)
+            break
+        pos = raw.find(b"PK\x01\x02", pos + 46 + fn_len + ex_len + cm_len)
+    path.write_bytes(bytes(raw))
+
+
+def test_zip_read_wraps_corrupt_deflate_lzma_and_eof_as_corrupt_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    zp = tmp_path / "corrupt.zip"
+    with zipfile.ZipFile(zp, "w") as zf:
+        zi_d = zipfile.ZipInfo("deflate.txt")
+        zi_d.compress_type = zipfile.ZIP_DEFLATED
+        zf.writestr(zi_d, b"deflate test payload " * 30)
+
+        zi_l = zipfile.ZipInfo("lzma.txt")
+        zi_l.compress_type = zipfile.ZIP_LZMA
+        zf.writestr(zi_l, b"lzma test payload " * 30)
+
+        zf.writestr("ok.txt", b"valid")
+
+    _corrupt_zip_member_payload(zp, "deflate.txt", 0xFF)
+    _corrupt_zip_member_payload(zp, "lzma.txt", 0xFF)
+
+    with ZipArchive(zp) as ar:
+        with pytest.raises(ArchiveCorruptError, match="deflate.txt"):
+            ar.read("deflate.txt")
+        with pytest.raises(ArchiveCorruptError, match="lzma.txt"):
+            ar.read("lzma.txt")
+
+        # EOFError is also wrapped as ArchiveCorruptError
+        monkeypatch.setattr(ar.zf, "read", lambda _info: (_ for _ in ()).throw(EOFError("unexpected eof")))
+        with pytest.raises(ArchiveCorruptError, match="unexpected eof"):
+            ar.read("ok.txt")
+
+
+def test_zip_deflate64_read_and_rebuild_wrap_not_implemented_error(tmp_path: Path):
+    zp = tmp_path / "deflate64.zip"
+    with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("keep.txt", b"unchanged deflate64 member " * 10)
+        zf.writestr("replace.txt", b"replaceable member")
+
+    # Compression method 9 = Deflate64 (unsupported by Python's zipfile -> NotImplementedError)
+    _patch_zip_member_method(zp, "keep.txt", 9)
+    original_bytes = zp.read_bytes()
+
+    with ZipArchive(zp) as ar:
+        with pytest.raises(ArchiveError, match="keep.txt") as exc_read:
+            ar.read("keep.txt")
+        assert not isinstance(exc_read.value, ArchiveCorruptError)
+
+        # Rebuilding in-place while copying the Deflate64 member must raise ArchiveError,
+        # clean up the temp file, and leave the original archive intact.
+        with pytest.raises(ArchiveError, match="keep.txt") as exc_rebuild:
+            ar.rebuild(zp, {"replace.txt": b"updated"})
+        assert not isinstance(exc_rebuild.value, ArchiveCorruptError)
+
+        assert zp.read_bytes() == original_bytes
+        assert [p.name for p in tmp_path.iterdir()] == ["deflate64.zip"]
+        assert ar.read("replace.txt") == b"replaceable member"
+
+
+def test_zip_rebuild_wraps_corrupt_member_as_corrupt_error_and_cleans_up(tmp_path: Path):
+    zp = tmp_path / "corrupt_rebuild.zip"
+    with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("bad.txt", b"corrupt deflate stream " * 20)
+        zf.writestr("good.txt", b"good member")
+
+    _corrupt_zip_member_payload(zp, "bad.txt", 0xFF)
+    original_bytes = zp.read_bytes()
+
+    with ZipArchive(zp) as ar:
+        with pytest.raises(ArchiveCorruptError, match="bad.txt"):
+            ar.rebuild(zp, {"good.txt": b"updated"})
+
+        assert zp.read_bytes() == original_bytes
+        assert [p.name for p in tmp_path.iterdir()] == ["corrupt_rebuild.zip"]
+        assert ar.read("good.txt") == b"good member"
 
 
 # ---------------------------------------------------------------------------

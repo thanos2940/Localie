@@ -247,7 +247,12 @@ class IoStore:
         if name == "oodle":
             return oodle.decompress(data, size, [self.game_dir] if self.game_dir else None)
         if name == "zlib":
-            return inflate(data)
+            out = inflate(data)
+            if len(out) != size:
+                raise ArchiveCorruptError(
+                    f"{self.path.name}: zlib block {n} decompressed to {len(out)} bytes (expected {size})"
+                )
+            return out
         raise ArchiveError(f"{self.path.name}: {name or 'unknown'} compression is not supported")
 
     def read(self, chunk: int, limit: int | None = None) -> bytes:
