@@ -110,6 +110,7 @@ CREATE TABLE IF NOT EXISTS usage (
     model       TEXT NOT NULL,
     calls       INTEGER NOT NULL DEFAULT 0,
     tokens_in   INTEGER NOT NULL DEFAULT 0,
+    cached_in   INTEGER NOT NULL DEFAULT 0,
     tokens_out  INTEGER NOT NULL DEFAULT 0,
     saved       INTEGER NOT NULL DEFAULT 0,   -- strings saved by batches this model worked on
     failures    INTEGER NOT NULL DEFAULT 0,
@@ -134,7 +135,7 @@ def set_meta(conn: sqlite3.Connection, key: str, value) -> None:
 
 
 def add_usage(conn: sqlite3.Connection, engine: str, model: str, **counts) -> None:
-    cols = ("calls", "tokens_in", "tokens_out", "saved", "failures", "quota_hits", "seconds")
+    cols = ("calls", "tokens_in", "cached_in", "tokens_out", "saved", "failures", "quota_hits", "seconds")
     vals = [counts.get(c, 0) for c in cols]
     conn.execute(
         f"INSERT INTO usage(day, engine, model, {', '.join(cols)}) VALUES (date('now','localtime'), ?, ?, {', '.join('?' * len(cols))}) "
@@ -236,6 +237,7 @@ MIGRATIONS = [
     lambda conn: _add_column(conn, "glossary", "sense", "TEXT"),   # the sense in which an ambiguous word is this term
     _risk,
     _unit_flags,
+    lambda conn: _add_column(conn, "usage", "cached_in", "INTEGER NOT NULL DEFAULT 0"),
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

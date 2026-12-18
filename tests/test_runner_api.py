@@ -10,9 +10,10 @@ import pytest
 
 from localie.core import glossary
 from localie.core.project import Project
+from localie.core.prompts import PromptParts
 from localie.engines.api import ApiReply
 from localie.server import runner as runner_mod
-from localie.server.runner import Reply, Runner
+from localie.server.runner import Reply, Runner, usage_summary
 
 from .fake_agy import greekify
 from .fixtures import make_english_pak
@@ -41,10 +42,13 @@ def api(monkeypatch):
     calls: list[str] = []
 
     def call(model, prompt, stop=None, timeout=600.0):
+        assert isinstance(prompt, PromptParts)
+        assert prompt.static and prompt.dynamic
         calls.append(model)
+        text = prompt.dynamic
         lines = [f"{m.group(1)}| {greekify(m.group(2))}"
-                 for m in re.finditer(r"^(\d+)\| (.*)$", prompt.split("## Lines to", 1)[-1], re.M)]
-        return ApiReply(text="\n".join(lines) + "\n", tokens_in=100, tokens_out=50, seconds=0.01)
+                 for m in re.finditer(r"^(\d+)\| (.*)$", text.split("## Lines to", 1)[-1], re.M)]
+        return ApiReply(text="\n".join(lines) + "\n", tokens_in=100, cached_tokens=60, tokens_out=50, seconds=0.01)
 
     monkeypatch.setattr(runner_mod.api_engine, "call", call)
     monkeypatch.setattr(runner_mod.api_engine, "available", lambda model: True)
@@ -85,6 +89,8 @@ def test_refused_lines_go_to_the_api_model(project, monkeypatch, api):
     }
     assert usage[("antigravity", "fake-1")][1] == len(rows) - 1
     assert usage[("api", API)] == (1, 1)
+    assert project.conn.execute("SELECT sum(cached_in) FROM usage WHERE engine='api'").fetchone()[0] == 60
+    assert usage_summary(project)["week"]["cached_in"] == 60
 
 
 def _make_batch_project(tmp_path, monkeypatch, strings: list[tuple[str, str]], name: str) -> Project:

@@ -6,6 +6,7 @@ specific part (glossary hits, examples, lines) comes last. Fix rounds resend onl
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import re
 from dataclasses import dataclass
@@ -19,15 +20,28 @@ ROLES = {"translate": "translating", "review": "reviewing the translation of", "
 
 @dataclass(frozen=True)
 class PromptParts:
-    """A prompt split into its cacheable static block and batch-specific block."""
+    """Split prompt: byte-identical project-level static prefix and batch-specific dynamic content."""
 
     static: str
-    batch: str
+    batch: str = ""
+    dynamic: str = ""
+
+    def __post_init__(self) -> None:
+        if self.batch and not self.dynamic:
+            object.__setattr__(self, "dynamic", self.batch + ("\n" if not self.batch.endswith("\n") else ""))
+        elif self.dynamic and not self.batch:
+            object.__setattr__(self, "batch", self.dynamic.rstrip("\n"))
 
     @property
     def combined(self) -> str:
         parts = [p for p in (self.static, self.batch) if p]
         return "\n\n".join(parts) + "\n"
+
+    def joined(self) -> str:
+        return self.combined
+
+    def __str__(self) -> str:
+        return self.combined
 
 
 def _static(project: Project, kind: str) -> str:

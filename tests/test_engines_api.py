@@ -8,6 +8,7 @@ from collections import deque
 
 import pytest
 
+from localie.core.prompts import PromptParts
 from localie.engines import api
 from localie.engines.api import available, call, is_api, parse
 
@@ -265,3 +266,102 @@ def test_stop_and_network_error(fake_server, monkeypatch):
 
 def test_malformed_name():
     assert call("gemini-3.8-flash", "hi").failure == "error"
+
+
+def test_prompt_parts_native_caching_payloads(fake_server):
+    _, recorded, queue = fake_server
+    parts = PromptParts(static="Static instructions", dynamic="1| Hello\n")
+
+    queue.append((
+        200,
+        {},
+        {
+            "content": [{"type": "text", "text": "1| Γειά"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 20, "cache_read_input_tokens": 80, "output_tokens": 10},
+        },
+    ))
+    r_ant = call("api:anthropic:claude-sonnet-5-5", parts)
+    assert r_ant.failure == ""
+    assert r_ant.tokens_in == 100
+    assert r_ant.cached_tokens == 80
+    _, _, ant_body = recorded[0]
+    assert ant_body["system"] == [
+        {"type": "text", "text": "Static instructions", "cache_control": {"type": "ephemeral"}}
+    ]
+    assert ant_body["messages"] == [{"role": "user", "content": "1| Hello\n"}]
+
+    queue.append((
+        200,
+        {},
+        {
+            "candidates": [{"content": {"parts": [{"text": "1| Γειά"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 120, "cachedContentTokenCount": 75, "candidatesTokenCount": 15},
+        },
+    ))
+    r_gem = call("api:gemini:gemini-3.8-flash", parts)
+    assert r_gem.failure == ""
+    assert r_gem.tokens_in == 120
+    assert r_gem.cached_tokens == 75
+    _, _, gem_body = recorded[1]
+    assert gem_body["systemInstruction"] == {"parts": [{"text": "Static instructions"}]}
+    assert gem_body["contents"] == [{"role": "user", "parts": [{"text": "1| Hello\n"}]}]
+
+    queue.append((
+        200,
+        {},
+        {
+            "choices": [{"message": {"content": "1| Γειά"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 110,
+                "completion_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 64},
+            },
+        },
+    ))
+    r_oai = call("api:openai:gpt-oss-120b", parts)
+    assert r_oai.failure == ""
+    assert r_oai.tokens_in == 110
+    assert r_oai.cached_tokens == 64
+    _, _, oai_body = recorded[2]
+    assert oai_body["messages"] == [
+        {"role": "system", "content": "Static instructions"},
+        {"role": "user", "content": "1| Hello\n"},
+    ]
+
+
+def test_plain_str_and_empty_static_omit_system_fields(fake_server):
+    _, recorded, queue = fake_server
+    for prompt in ("Plain user prompt", PromptParts(static="", dynamic="Plain user prompt")):
+        queue.append((
+            200,
+            {},
+            {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 2}},
+        ))
+        r_ant = call("api:anthropic:claude-sonnet-5-5", prompt)
+        assert r_ant.cached_tokens == 0
+        _, _, ant_body = recorded[-1]
+        assert "system" not in ant_body
+        assert ant_body["messages"] == [{"role": "user", "content": "Plain user prompt"}]
+
+        queue.append((
+            200,
+            {},
+            {"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2}},
+        ))
+        r_gem = call("api:gemini:gemini-3.8-flash", prompt)
+        assert r_gem.cached_tokens == 0
+        _, _, gem_body = recorded[-1]
+        assert "systemInstruction" not in gem_body
+        assert gem_body["contents"] == [{"role": "user", "parts": [{"text": "Plain user prompt"}]}]
+
+        queue.append((
+            200,
+            {},
+            {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}},
+        ))
+        r_oai = call("api:openai:gpt-oss-120b", prompt)
+        assert r_oai.cached_tokens == 0
+        _, _, oai_body = recorded[-1]
+        assert oai_body["messages"] == [{"role": "user", "content": "Plain user prompt"}]
+

@@ -287,6 +287,7 @@ def exhausted_until(group: dict | None, limit: float = 0.001) -> float | None:
 class Reply:
     text: str = ""
     tokens_in: int = 0
+    cached_tokens: int = 0
     tokens_out: int = 0
     seconds: float = 0.0
     failure: str = ""        # "", quota, rate, auth, error, stopped
@@ -592,7 +593,7 @@ class Runner:
         self.held: set[str] = set()
         self.log_lines: deque = deque(maxlen=1500)
         self.seq = 0
-        self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "tokens_out": 0, "calls": 0, "quota_hits": 0}
+        self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "cached_in": 0, "tokens_out": 0, "calls": 0, "quota_hits": 0}
         self.consecutive_errors = 0
         state = self._load()
         self.enabled = bool(state.get("enabled"))
@@ -1283,9 +1284,9 @@ class Runner:
                 msg = f"Blocked API model {model} because 'CLI only' is enabled."
                 self.log(f"Lane {lane + 1}: {msg}", "warn")
                 return Reply(failure="error", message=msg)
-            text_prompt = prompt.combined if isinstance(prompt, prompts.PromptParts) else prompt
-            r = api_engine.call(model, text_prompt, self.stop_event)
-            reply = Reply(text=r.text, tokens_in=r.tokens_in, tokens_out=r.tokens_out, seconds=r.seconds,
+            r = api_engine.call(model, prompt, self.stop_event)
+            reply = Reply(text=r.text, tokens_in=r.tokens_in, cached_tokens=r.cached_tokens,
+                          tokens_out=r.tokens_out, seconds=r.seconds,
                           failure=r.failure, message=r.message, wait=r.wait)
             engine = "api"
         else:
@@ -1295,8 +1296,10 @@ class Runner:
         with self.lock:
             self.session["calls"] += 1
             self.session["tokens_in"] += reply.tokens_in
+            self.session["cached_in"] += reply.cached_tokens
             self.session["tokens_out"] += reply.tokens_out
-        self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, tokens_out=reply.tokens_out, seconds=reply.seconds,
+        self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, cached_in=reply.cached_tokens,
+                    tokens_out=reply.tokens_out, seconds=reply.seconds,
                     failures=int(bool(reply.failure) and reply.failure not in ("stopped", "blocked")),
                     quota_hits=int(reply.failure == "quota"))
         if reply.tools_used:
@@ -1713,12 +1716,12 @@ def stop_all() -> None:
 def usage_summary(project: Project) -> dict:
     conn = project.conn
     today = [dict(r) for r in conn.execute("SELECT * FROM usage WHERE day=date('now','localtime') ORDER BY tokens_in DESC")]
-    week = conn.execute("SELECT sum(calls), sum(tokens_in), sum(tokens_out), sum(saved), sum(seconds), sum(quota_hits) "
+    week = conn.execute("SELECT sum(calls), sum(tokens_in), sum(cached_in), sum(tokens_out), sum(saved), sum(seconds), sum(quota_hits) "
                         "FROM usage WHERE day >= date('now','localtime','-6 days')").fetchone()
-    calls, tin, tout, saved, secs, qh = (week[i] or 0 for i in range(6))
+    calls, tin, cin, tout, saved, secs, qh = (week[i] or 0 for i in range(7))
     per_line_in = tin / saved if saved else None
     per_line_out = tout / saved if saved else None
     rate = saved / secs * 3600 if secs else None   # strings per hour of model time (one lane)
-    return {"today": today, "week": {"calls": calls, "tokens_in": tin, "tokens_out": tout, "saved": saved,
+    return {"today": today, "week": {"calls": calls, "tokens_in": tin, "cached_in": cin, "tokens_out": tout, "saved": saved,
                                      "seconds": secs, "quota_hits": qh},
             "per_line_in": per_line_in, "per_line_out": per_line_out, "lines_per_hour": rate}
