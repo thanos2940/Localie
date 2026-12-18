@@ -89,6 +89,8 @@ def test_usage_cached_in_migration_and_summary(tmp_path):
     conn = db.connect(tmp_path / "pre_cached.db")
     old_schema = db.SCHEMA.replace("    cached_in   INTEGER NOT NULL DEFAULT 0,\n", "")
     conn.executescript(old_schema)
+    for step in db.MIGRATIONS[:5]:
+        step(conn)
     conn.execute("INSERT INTO usage(day, engine, model, calls, tokens_in, tokens_out, saved) "
                  "VALUES (date('now','localtime'), 'api', 'api:anthropic:claude', 1, 500, 100, 10)")
     db.set_meta(conn, "schema_version", 5)  # right before the cached_in migration (step 6)
