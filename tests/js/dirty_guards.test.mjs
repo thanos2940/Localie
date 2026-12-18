@@ -482,9 +482,29 @@ test('strings.js: dirty guards, in-place Ctrl+S, Approve & next, cross-page move
   fetchHandler = async (url, opts) => {
     if (url.startsWith('/api/p/demo/units?')) {
       const qs = new URLSearchParams(url.split('?')[1]);
-      const offset = Number(qs.get('offset') || 0);
       const limit = Number(qs.get('limit') || 50);
-      return { json: { total: units.length, rows: units.slice(offset, offset + limit) } };
+      const cursor = qs.get('cursor') || '';
+      const direction = qs.get('direction') || 'next';
+      let start = 0;
+      if (cursor) {
+        const curId = Number(cursor);
+        if (direction === 'prev') {
+          start = Math.max(0, curId - 1 - limit);
+        } else {
+          start = curId;
+        }
+      }
+      const slice = units.slice(start, start + limit);
+      const hasPrev = start > 0;
+      const hasNext = start + limit < units.length;
+      return {
+        json: {
+          total: units.length,
+          rows: slice,
+          prev_cursor: hasPrev && slice.length ? String(slice[0].id) : null,
+          next_cursor: hasNext && slice.length ? String(slice[slice.length - 1].id) : null,
+        },
+      };
     }
     const unitMatch = url.match(/^\/api\/p\/demo\/units\/(\d+)$/);
     if (unitMatch && (!opts.method || opts.method === 'GET')) {

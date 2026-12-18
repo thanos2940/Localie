@@ -4,6 +4,7 @@ export const main = $('#main');
 
 export const state = {
   meta: null,
+  doctor: null,
   slug: null,
   info: null,
   projects: [],
@@ -11,6 +12,8 @@ export const state = {
   sseAbort: null,
   sseConnected: false,
   onStateChange: null,
+  onDoctorRefresh: null,
+  onSidebarDoctorRefresh: null,
 };
 
 let dirtyCheck = null;
@@ -28,12 +31,16 @@ export function confirmLeaveIfDirty(msg = 'You have unsaved changes. Leave witho
   return confirm(msg);
 }
 
-window.addEventListener('beforeunload', (e) => {
-  if (dirtyCheck && dirtyCheck()) {
-    e.preventDefault();
-    e.returnValue = '';
-  }
-});
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('beforeunload', (e) => {
+    if (dirtyCheck && dirtyCheck()) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+}
+
+export const isBrokenProject = (p) => Boolean(p && (p.status === 'error' || p.error));
 
 export const fmt = (n) => (n ?? 0).toLocaleString();
 export const mb = (n) => `${((n ?? 0) / 1048576).toFixed((n ?? 0) > 10485760 ? 0 : 1)} MB`;
@@ -80,10 +87,66 @@ export async function api(path, { method = 'GET', body } = {}) {
   return data;
 }
 
-export function toast(msg, kind = '') {
-  const t = h('div', { class: `toast ${kind}` }, msg);
+export async function apiUpload(path, formData) {
+  const res = await fetch('/api' + path, {
+    method: 'POST',
+    headers: { 'X-Localie-Token': API_TOKEN },
+    body: formData,
+  });
+  let data = null;
+  try { data = await res.json(); } catch { /* empty */ }
+  if (!res.ok) throw new Error((data && (data.error || data.detail)) || res.statusText);
+  return data;
+}
+
+export async function apiDownload(path, fallbackName = 'download') {
+  const res = await fetch('/api' + path, {
+    headers: { 'X-Localie-Token': API_TOKEN },
+  });
+  if (!res.ok) {
+    let data = null;
+    try { data = await res.json(); } catch { /* empty */ }
+    throw new Error((data && (data.error || data.detail)) || res.statusText);
+  }
+  const cd = res.headers.get('content-disposition') || '';
+  const match = cd.match(/filename="?([^";]+)"?/i);
+  const filename = match ? match[1] : fallbackName;
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return filename;
+}
+
+export function toast(msg, kind = '', opts = null) {
+  const action = opts?.action;
+  const t = h('div', { class: `toast ${kind}${action ? ' with-action' : ''}`, role: 'status' },
+    h('span', { class: 'toast-msg' }, msg));
+  const ms = opts?.duration ?? (kind === 'error' ? 9000 : (action ? 7000 : 4500));
+  const timer = setTimeout(() => t.remove(), ms);
+  if (action) {
+    const btn = h('button', {
+      type: 'button',
+      class: 'toast-action',
+      onclick: async () => {
+        clearTimeout(timer);
+        btn.disabled = true;
+        try {
+          await action.onClick();
+        } finally {
+          t.remove();
+        }
+      },
+    }, action.label);
+    t.append(btn);
+  }
   $('#toasts').append(t);
-  setTimeout(() => t.remove(), kind === 'error' ? 9000 : 4500);
+  return t;
 }
 
 export const fail = (e) => toast(e?.message || String(e), 'error');
@@ -115,15 +178,37 @@ export async function runJob(jobId, statusEl) {
   }
 }
 
-const TOKEN = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]/g;
-export function rich(text) {
+const FALLBACK_TOKEN = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]/g;
+let _tokSource = null;
+let _tokRegex = FALLBACK_TOKEN;
+
+export function tokenRegex(pattern = state.info?.highlight) {
+  const src = typeof pattern === 'string' && pattern ? pattern : null;
+  if (src === _tokSource) return _tokRegex;
+  _tokSource = src;
+  if (!src) {
+    _tokRegex = FALLBACK_TOKEN;
+    return _tokRegex;
+  }
+  try {
+    _tokRegex = new RegExp(src, 'g');
+  } catch {
+    _tokRegex = FALLBACK_TOKEN;
+  }
+  return _tokRegex;
+}
+
+export function rich(text, pattern) {
+  const str = text || '';
+  const rx = pattern !== undefined ? tokenRegex(pattern) : tokenRegex();
   const frag = document.createDocumentFragment();
   let last = 0;
-  for (const m of (text || '').matchAll(TOKEN)) {
-    frag.append(text.slice(last, m.index), h('span', { class: 'tok' }, m[0]));
+  for (const m of str.matchAll(rx)) {
+    if (!m[0]) continue;
+    frag.append(str.slice(last, m.index), h('span', { class: 'tok' }, m[0]));
     last = m.index + m[0].length;
   }
-  frag.append((text || '').slice(last));
+  frag.append(str.slice(last));
   return frag;
 }
 
@@ -151,14 +236,103 @@ export function every(ms, fn) {
   return id;
 }
 
+let modalSeq = 0;
+
 export function modal(title, body, actions = [], opts = {}) {
-  const back = h('div', { class: 'modal-back', onclick: (e) => { if (e.target === back) back.remove(); } });
-  const close = () => back.remove();
-  back.append(h('div', { class: `modal${opts.narrow ? ' narrow' : ''}` },
-    h('header', {}, h('h2', { style: { margin: 0 } }, title), h('div', { class: 'spacer' }), actions, h('button', { onclick: close }, 'Close')),
-    h('div', { class: 'body' }, body)));
-  document.body.append(back);
+  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const titleId = `localie-modal-title-${++modalSeq}`;
+  let backdropDown = false;
+  let closed = false;
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    if (dlg.open) dlg.close();
+    else {
+      dlg.remove();
+      if (prevFocus && prevFocus.isConnected) prevFocus.focus();
+      opts.onClose?.();
+    }
+  };
+
+  const dlg = h('dialog', {
+    class: `modal${opts.narrow ? ' narrow' : ''}`,
+    'aria-labelledby': titleId,
+    onpointerdown: (e) => { backdropDown = e.target === dlg; },
+    onclick: (e) => {
+      if (e.target !== dlg) return;
+      const r = dlg.getBoundingClientRect();
+      const outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      if (backdropDown || outside) close();
+    },
+  },
+  h('header', {},
+    h('h2', { id: titleId, style: { margin: 0 } }, title),
+    h('div', { class: 'spacer' }),
+    actions,
+    h('button', { type: 'button', class: 'ghost small', onclick: close }, 'Close')),
+  h('div', { class: 'body' }, body),
+  opts.footer ? h('footer', {}, opts.footer) : null);
+
+  dlg.addEventListener('close', () => {
+    closed = true;
+    dlg.remove();
+    if (prevFocus && prevFocus.isConnected) prevFocus.focus();
+    opts.onClose?.();
+  });
+
+  document.body.append(dlg);
+  dlg.showModal();
+  if (opts.initialFocus && typeof opts.initialFocus.focus === 'function') {
+    opts.initialFocus.focus();
+  }
   return close;
+}
+
+export function confirmDialog({
+  title = 'Confirm',
+  message = '',
+  confirmLabel = 'Confirm',
+  cancelLabel = 'Cancel',
+  danger = false,
+} = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let closeFn = () => {};
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    const cancelBtn = h('button', {
+      type: 'button',
+      onclick: () => {
+        finish(false);
+        closeFn();
+      },
+    }, cancelLabel);
+
+    const confirmBtn = h('button', {
+      type: 'button',
+      class: danger ? 'danger' : 'primary',
+      onclick: () => {
+        finish(true);
+        closeFn();
+      },
+    }, confirmLabel);
+
+    const body = h('div', { class: 'stack' },
+      typeof message === 'string' ? h('p', { style: { margin: 0 } }, message) : message,
+      h('p', { class: 'modal-hint' }, 'Press Esc to cancel'));
+
+    closeFn = modal(title, body, [], {
+      narrow: true,
+      footer: [cancelBtn, confirmBtn],
+      initialFocus: danger ? cancelBtn : confirmBtn,
+      onClose: () => finish(false),
+    });
+  });
 }
 
 export async function pickFile(input, opts = {}) {
@@ -184,13 +358,15 @@ export const INSTALL_LABEL = {
 };
 
 const LANG_NAMES = {
-  en: 'English', fr: 'French', de: 'German', es: 'Spanish', 'es-419': 'Spanish (LatAm)', it: 'Italian', pt: 'Portuguese',
-  'pt-br': 'Portuguese (BR)', ru: 'Russian', pl: 'Polish', cs: 'Czech', tr: 'Turkish', ja: 'Japanese', ko: 'Korean',
-  'zh-hans': 'Chinese (S)', 'zh-hant': 'Chinese (T)', uk: 'Ukrainian', hu: 'Hungarian', el: 'Greek', nl: 'Dutch',
-  sv: 'Swedish', no: 'Norwegian', da: 'Danish', fi: 'Finnish', vi: 'Vietnamese', th: 'Thai', ar: 'Arabic',
-  id: 'Indonesian', ro: 'Romanian', bg: 'Bulgarian', sk: 'Slovak', he: 'Hebrew', sr: 'Serbian', hr: 'Croatian',
+  en: 'English', ar: 'Arabic', bg: 'Bulgarian', ca: 'Catalan', cs: 'Czech', da: 'Danish', de: 'German', el: 'Greek',
+  es: 'Spanish', 'es-419': 'Spanish (Latin America)', et: 'Estonian', fa: 'Persian', fi: 'Finnish', fr: 'French',
+  he: 'Hebrew', hi: 'Hindi', hr: 'Croatian', hu: 'Hungarian', id: 'Indonesian', it: 'Italian', ja: 'Japanese',
+  ko: 'Korean', lt: 'Lithuanian', lv: 'Latvian', ms: 'Malay', nl: 'Dutch', no: 'Norwegian', pl: 'Polish',
+  pt: 'Portuguese', 'pt-br': 'Portuguese (Brazil)', ro: 'Romanian', ru: 'Russian', sk: 'Slovak', sl: 'Slovenian',
+  sr: 'Serbian', sv: 'Swedish', th: 'Thai', tr: 'Turkish', uk: 'Ukrainian', vi: 'Vietnamese',
+  zh: 'Chinese (Simplified)', 'zh-hans': 'Chinese (Simplified)', 'zh-hant': 'Chinese (Traditional)',
 };
-export const langName = (c) => LANG_NAMES[c] || c || '?';
+export const langName = (c) => LANG_NAMES[c] || state.meta?.languages?.find((l) => l.code === c)?.name || c || '?';
 
 // ---- Theme switcher (Light / Dark / System) ---------------------------------------------------
 const THEME_KEY = 'localie-theme';
@@ -331,7 +507,7 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
   const sel = h('select');
   const customInput = h('input', {
     value: curVal,
-    placeholder: 'e.g. gemini-4-hydrogen-low',
+    placeholder: 'Enter Antigravity model ID',
     style: { display: 'none', flex: 1, minWidth: '160px' },
   });
   const refreshBtn = h('button', {
@@ -354,13 +530,13 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
   }, 'Refresh models');
 
   const getModels = () => state.meta?.models?.antigravity || [];
-  const getDef = () => defaultLabel || state.meta?.models?.default_antigravity || state.info?.default_models?.antigravity || 'gemini-4-hydrogen-low';
+  const getDef = () => defaultLabel || state.meta?.models?.default_antigravity || state.info?.default_models?.antigravity || getModels()[0]?.id || '';
 
   function populate() {
     const models = getModels();
     const defId = getDef();
     const defEntry = models.find((m) => m.id === defId);
-    const defText = defEntry ? `${defEntry.name} (${defId})` : defId;
+    const defText = defEntry ? `${defEntry.name} (${defId})` : (defId || 'CLI default (auto)');
     const opts = [];
     if (includeDefaultOption) opts.push(['', `Default — ${defText}`]);
     for (const m of models) opts.push([m.id, `${m.name} (${m.id})`]);
@@ -412,20 +588,42 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
 export function openDeleteProjectModal(project, onDeleted) {
   const slug = project.slug;
   const name = project.name || slug;
-  const totalStrings = project.total ?? project.stats?.total ?? project.active ?? 0;
-  const hasGameDir = Boolean(project.game_dir || project.settings?.game_dir);
+  const broken = isBrokenProject(project);
+  const totalStrings = broken ? 0 : (project.total ?? project.stats?.total ?? project.active ?? 0);
+  const hasGameDir = !broken && Boolean(project.game_dir || project.settings?.game_dir);
 
   const restoreBox = h('input', { type: 'checkbox', checked: hasGameDir });
+  const confirmId = `confirm-delete-${++modalSeq}`;
+  const confirmInput = h('input', {
+    id: confirmId,
+    type: 'text',
+    placeholder: slug,
+    autocomplete: 'off',
+    spellcheck: 'false',
+  });
   const statusEl = h('span', { class: 'progress-msgs' });
   let closeFn = () => {};
 
+  const matches = () => {
+    const val = confirmInput.value.trim();
+    return val === slug || val === name;
+  };
+
+  const cancelBtn = h('button', {
+    type: 'button',
+    onclick: () => closeFn(),
+  }, 'Cancel');
+
   const delBtn = h('button', {
+    type: 'button',
     class: 'danger',
+    disabled: true,
     onclick: async () => {
+      if (!matches()) return;
       delBtn.disabled = true;
       statusEl.textContent = 'Deleting project…';
       try {
-        const restore = restoreBox.checked;
+        const restore = !broken && restoreBox.checked;
         const res = await api(`/p/${encodeURIComponent(slug)}?restore=${restore ? '1' : '0'}`, {
           method: 'DELETE',
           body: { restore },
@@ -437,22 +635,34 @@ export function openDeleteProjectModal(project, onDeleted) {
       } catch (e) {
         fail(e);
         statusEl.textContent = '';
-        delBtn.disabled = false;
+        delBtn.disabled = !matches();
       }
     },
   }, 'Delete project permanently');
 
-  const body = h('div', { class: 'stack' },
+  confirmInput.addEventListener('input', () => {
+    delBtn.disabled = !matches();
+  });
+
+  const body = h('div', { class: 'stack', style: { gap: '12px' } },
     h('div', { class: 'danger-box' },
-      h('b', {}, 'This permanently deletes the project folder '),
+      h('b', {}, broken ? 'This permanently deletes the broken project folder ' : 'This permanently deletes the project folder '),
       h('code', {}, slug),
       totalStrings > 0
         ? ` including its database (${fmt(totalStrings)} strings), translations, glossary, batch logs, and builds.`
         : ' and all of its local data.'),
-    h('label', { class: 'check' }, restoreBox, 'Put original game files back into the game first (if exported/backed up)'),
-    h('div', { class: 'row', style: { marginTop: '6px' } }, delBtn, statusEl));
+    broken ? null : h('label', { class: 'check' }, restoreBox, 'Put original game files back into the game first (if exported/backed up)'),
+    h('div', { class: 'stack', style: { gap: '5px' } },
+      h('label', { for: confirmId, class: 'small' }, 'Type ', h('code', {}, slug), ' to confirm'),
+      confirmInput,
+      h('p', { class: 'modal-hint' }, 'Press Esc to cancel')),
+    statusEl);
 
-  closeFn = modal(`Delete "${name}"?`, body, [], { narrow: true });
+  closeFn = modal(`Delete "${name}"?`, body, [], {
+    narrow: true,
+    footer: [cancelBtn, delBtn],
+    initialFocus: cancelBtn,
+  });
 }
 
 export async function openRescanModal(info) {

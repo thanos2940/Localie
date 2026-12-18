@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+import xml.etree.ElementTree as ET
 from collections import Counter
 
 from . import language, xmlspan
@@ -37,7 +38,7 @@ class XmlTableFormat(Format):
         low = name.lower()
         if not low.endswith(self.extensions):
             return 0.0
-        text = decode(head).text[:8000]
+        text = decode(head, lenient=True).text[:8000]
         if low.endswith(".resx") or "<xliff" in text:
             return 0.9
         if re.search(r"<Row\b", text) and re.search(r"<Cell\b", text):
@@ -238,11 +239,12 @@ class XmlTableFormat(Format):
                 edits.append(self._xliff_target(doc.text, node, new, raw, newline))
                 continue
             if kind == "attr":
-                edits.append((start, end, xmlspan.escape(new.replace("\n", "&#10;"), quote=True)))
+                escaped_attr = xmlspan.escape(new.replace("\r\n", "\n"), quote=True).replace("\n", "&#10;")
+                edits.append((start, end, escaped_attr))
                 continue
             old_raw = doc.text[start:end]
             if raw:
-                body = with_newlines(new, newline)
+                body = _escape_raw_xml(with_newlines(new, newline))
             elif old_raw.lstrip().startswith("<![CDATA[") and "]]>" not in new:
                 body = "<![CDATA[" + with_newlines(new, newline) + "]]>"
             else:
@@ -251,9 +253,16 @@ class XmlTableFormat(Format):
                 edits.append((start, end, body))
         return encode(doc, splice(doc.text, edits))[0]
 
+    def validate(self, data: bytes, opts: dict | None = None) -> None:
+        doc = decode(data, (opts or {}).get("encoding"))
+        try:
+            ET.fromstring(doc.text)
+        except ET.ParseError as exc:
+            raise FormatError(f"invalid XML: {exc}") from exc
+
     @staticmethod
     def _xliff_target(text: str, seg, new: str, raw: bool, newline: str):
-        body = with_newlines(new, newline) if raw else xmlspan.escape(with_newlines(new, newline))
+        body = _escape_raw_xml(with_newlines(new, newline)) if raw else xmlspan.escape(with_newlines(new, newline))
         target = seg.child("target")
         if target is not None:
             if target.cend == target.cstart and text[target.start:target.end].endswith("/>"):
@@ -262,6 +271,23 @@ class XmlTableFormat(Format):
         src = seg.child("source")
         prefix = re.match(r"([A-Za-z_][\w.-]*:)?", src.tag).group(0) or ""
         return (src.end, src.end, f"<{prefix}target>{body}</{prefix}target>")
+
+
+_BARE_AMP = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
+
+
+def _escape_raw_xml(raw: str) -> str:
+    """Escape bare ampersands in text segments while preserving inline XML tags, comments, CDATA, and valid entities."""
+    out: list[str] = []
+    pos = 0
+    for m in xmlspan._TOKEN.finditer(raw):
+        if m.start() > pos:
+            out.append(_BARE_AMP.sub("&amp;", raw[pos:m.start()]))
+        out.append(m.group(0))
+        pos = m.end()
+    if pos < len(raw):
+        out.append(_BARE_AMP.sub("&amp;", raw[pos:]))
+    return "".join(out)
 
 
 def _iter(node):

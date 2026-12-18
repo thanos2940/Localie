@@ -166,29 +166,24 @@ def tag(path: str) -> str:
 
 
 # ---- from the text itself --------------------------------------------------------------------
+from .. import lang as _lang_profiles
+
+_KANA = re.compile(r"[\u3040-\u30ff]")
 _SCRIPTS = [
-    ("el", re.compile(r"[Ͱ-Ͽἀ-῿]")),
-    ("ru", re.compile(r"[Ѐ-ӿ]")),
-    ("ja", re.compile(r"[぀-ヿ]")),
-    ("ko", re.compile(r"[가-힯]")),
-    ("zh-hans", re.compile(r"[一-鿿]")),
-    ("ar", re.compile(r"[؀-ۿ]")),
-    ("th", re.compile(r"[฀-๿]")),
-    ("he", re.compile(r"[֐-׿]")),
+    ("el", _lang_profiles.get("el").script),
+    ("ru", _lang_profiles.get("ru").script),
+    ("ja", _KANA),  # Kana only here so pure-Han Chinese is not misdetected as Japanese
+    ("ko", _lang_profiles.get("ko").script),
+    ("zh-hans", _lang_profiles.get("zh-hans").script),
+    ("ar", _lang_profiles.get("ar").script),
+    ("th", _lang_profiles.get("th").script),
+    ("he", _lang_profiles.get("he").script),
 ]
-_STOP = {
-    "en": "the and you of to is that it for with this are have not your on be what was can will all we they",
-    "fr": "le la les et des est une pour que vous pas dans qui sur avec il ce sont elle nous",
-    "de": "der die und das ist nicht ich sie du ein eine zu mit den auf für dem sich auch",
-    "es": "el la los las que y de es en un una por con para no se su al lo",
-    "it": "il la di che e non un una per sono con mi ti gli le del della questo",
-    "pt": "o a os as que de não um uma para com é do da em você seu",
-    "pl": "nie i w na się jest to z że do jak czy tak ale",
-    "cs": "a se je na že to ne v s jsem jak ale do pro",
-    "tr": "bir ve bu da için ne ile değil ben sen çok gibi",
-    "nl": "de het een en van is niet je ik dat op te met",
+_STOPWORDS = {
+    code: set(profile.stopwords)
+    for code, profile in _lang_profiles.all_profiles().items()
+    if profile.script is None and profile.stopwords
 }
-_STOPWORDS = {lang: set(w.split()) for lang, w in _STOP.items()}
 
 
 def detect(texts: list[str]) -> str | None:

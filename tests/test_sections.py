@@ -94,3 +94,48 @@ def test_the_api_lists_and_switches(project, monkeypatch):
     status, body = call("POST", f"/api/p/{project.slug}/sections", {**GOOD, **TOKEN, "Content-Type": "application/json"},
                         json.dumps({"ids": [target["id"]], "skip": True}).encode())
     assert status == 200 and json.loads(body) == {"changed": len(PRESETS)}
+
+
+def test_sections_uses_shared_prose_helper_without_local_duplicate():
+    from localie.core import langs
+
+    assert not hasattr(sections, "_is_sentence")
+    assert sections.is_prose is langs.is_prose
+
+
+def test_cjk_asset_section_counts_sentences_and_is_not_suggested_for_skip(tmp_path, monkeypatch):
+    from localie.formats import uetext
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    cjk_story = [f"第{i}章の物語がここから始まる。" for i in range(1, 36)]
+    texts = (
+        [{"ns": "", "key": f"{i:032X}", "text": line, "file": "Chapter01"} for i, line in enumerate(cjk_story, 1)]
+        + [{"ns": "", "key": f"{1000 + i:032X}", "text": label, "file": "EditorPresets"} for i, label in enumerate(PRESETS, 1)]
+    )
+    src = tmp_path / "project_source"
+    (src / "originals").mkdir(parents=True)
+    (src / "originals" / "Game.uetext").write_bytes(uetext.dump(texts, culture="ja"))
+    manifest = {
+        "title": "CJKParts",
+        "resources": [{
+            "id": "r01",
+            "path": "MyGame/Content/Localization/Game/ja/Game.locres",
+            "format": "uetext",
+            "original": "originals/Game.uetext",
+            "options": {},
+        }],
+    }
+    (src / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    p = Project.create("CJKParts", "generic", "Greek", "el", source_path=str(src / "manifest.json"))
+    try:
+        p.import_source()
+        found = by_total(p)
+        assert len(cjk_story) in found and len(PRESETS) in found
+        cjk_sec = found[len(cjk_story)]
+        assert cjk_sec["sentences"] == len(cjk_story)
+        assert not cjk_sec["suggest_skip"]
+        presets_sec = found[len(PRESETS)]
+        assert presets_sec["sentences"] == 0
+        assert presets_sec["suggest_skip"]
+    finally:
+        p.close()

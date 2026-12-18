@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import db
-from .build import collect_texts
+from .build import collect_texts, verify_entries
 from .project import Project
 
 _LOCKS: dict[str, threading.Lock] = {}
@@ -20,6 +20,21 @@ _LANG_CACHE: dict[tuple, str] = {}
 
 class GameLocked(Exception):
     """The game holds the file open (it is running)."""
+
+
+def atomic_copy(src: Path, dst: Path, locked_msg: str | None = None) -> None:
+    """Copy ``src`` to ``dst`` atomically via a ``.localie-tmp`` sibling and ``os.replace``."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".localie-tmp")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except PermissionError:
+        tmp.unlink(missing_ok=True)
+        raise GameLocked(locked_msg or f"{dst.name} is in use — close the game first.") from None
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _lock(project: Project) -> threading.Lock:
@@ -176,8 +191,7 @@ def export_to_game(project: Project, fallback: str | None = None, reason: str = 
         tmp = live.with_name(live.name + ".localie-tmp")
         progress(f"Writing {live.name} ({counts['translated']:,} translated strings)…")
         report = project.adapter.build(backup, tmp, texts, fast=True)
-        back = {e.uid: e.text for e in project.adapter.extract(tmp)}
-        bad = sum(1 for uid, t in texts.items() if back.get(uid) != t)
+        bad = verify_entries(project.adapter.extract(backup), project.adapter.extract(tmp), texts)
         if bad:
             tmp.unlink(missing_ok=True)
             raise RuntimeError(f"the new file did not verify ({bad} strings differ); the game's file was not touched")
@@ -203,9 +217,6 @@ def restore_original(project: Project) -> dict:
     p = paths(project)
     if not p or not p["backup"].is_file():
         raise FileNotFoundError("no backup of the original next to the game's file")
-    try:
-        shutil.copy2(p["backup"], p["source"])
-    except PermissionError:
-        raise GameLocked(f"{p['source'].name} is in use — close the game first.") from None
+    atomic_copy(p["backup"], p["source"], f"{p['source'].name} is in use — close the game first.")
     db.set_meta(project.conn, "last_export", None)
     return {"restored": str(p["source"])}
