@@ -1,6 +1,7 @@
 import {
   antigravityModelSelect, api, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, runJob, state, toast,
 } from './core.js';
+import { refreshEnvironment } from './doctor.js';
 
 export async function settings(params = {}) {
   const i = state.info;
@@ -279,6 +280,7 @@ export async function settings(params = {}) {
         providerData.cli = providerData.cli.map((c) => (c.id === id
           ? { ...c, status: res.status, message: res.message, ok: Boolean(res.ok), last_test: res }
           : c));
+        refreshEnvironment().catch(() => {});
       }
       if (!silent) {
         if (res.ok) toast(`${res.name || id}: connected.`, 'ok');
@@ -300,6 +302,7 @@ export async function settings(params = {}) {
     try {
       const res = await api('/providers/test', { method: 'POST', body: { provider: 'all' } });
       if (res.providers) providerData = res.providers;
+      refreshEnvironment().catch(() => {});
       toast('Connection checks completed.', 'ok');
     } catch (e) {
       fail(e);

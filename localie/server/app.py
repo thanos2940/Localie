@@ -148,12 +148,40 @@ _DOCTOR_GROUP_BY_NAME = {
     "gemini": "agents",
 }
 
+_CLI_LOGIN_COMMANDS = {
+    "antigravity": "agy login",
+    "claude": "claude login",
+    "gemini": "gemini",
+}
+
+
+def _provider_cache_snapshot() -> dict[tuple[str, str], dict]:
+    with _PROVIDER_CACHE_LOCK:
+        return dict(_PROVIDER_TEST_CACHE)
+
+
+def _cli_auth_status(name: str, installed: bool, cache_snap: dict[tuple[str, str], dict]) -> str:
+    if not installed:
+        return "not_installed"
+    last = cache_snap.get(("cli", name))
+    if not last:
+        return "unverified"
+    status = last.get("status")
+    if status == "ok" or last.get("ok") is True:
+        return "ready"
+    if status == "auth_error":
+        return "auth_error"
+    if status == "unreachable":
+        return "unreachable"
+    return "unverified"
+
 
 def _doctor_payload() -> dict:
     from ..cli import doctor_report
 
     raw = doctor_report()
     eng = runner.engine_status()
+    cache_snap = _provider_cache_snapshot()
     groups: dict[str, list[dict]] = {
         "runtime": [],
         "agents": [],
@@ -167,16 +195,27 @@ def _doctor_payload() -> dict:
             "ok": bool(item["ok"]),
             "detail": item["detail"],
             "fix": item["fix"],
+            "fix_command": item.get("fix_command"),
+            "fix_instruction": item.get("fix_instruction"),
         }
         group = _DOCTOR_GROUP_BY_NAME.get(entry["name"], "extractors")
-        if group == "agents" and not entry["ok"] and eng.get(entry["name"]):
-            entry["ok"] = True
-            entry["detail"] = eng[entry["name"]]
-            entry["fix"] = ""
+        if group == "agents":
+            if not entry["ok"] and eng.get(entry["name"]):
+                entry["ok"] = True
+                entry["detail"] = eng[entry["name"]]
+                entry["fix"] = ""
+                entry["fix_command"] = None
+                entry["fix_instruction"] = None
+            auth_status = _cli_auth_status(entry["name"], entry["ok"], cache_snap)
+            entry["auth_status"] = auth_status
+            entry["login_command"] = _CLI_LOGIN_COMMANDS.get(entry["name"])
+            if auth_status in ("auth_error", "unreachable"):
+                entry["ok"] = False
         groups[group].append(entry)
         checks.append(entry)
 
-    agents_ready = any(c["ok"] for c in groups["agents"])
+    agents_ready = any(c["auth_status"] in ("ready", "unverified") for c in groups["agents"])
+    agents_verified = any(c["auth_status"] == "ready" for c in groups["agents"])
     runtime_missing = sum(1 for c in groups["runtime"] if not c["ok"])
     storage_missing = sum(1 for c in groups["storage"] if not c["ok"])
     missing_required = runtime_missing + storage_missing + (0 if agents_ready else 1)
@@ -190,6 +229,7 @@ def _doctor_payload() -> dict:
         "storage": groups["storage"],
         "checks": checks,
         "agents_ready": agents_ready,
+        "agents_verified": agents_verified,
         "required_ok": required_ok,
         "missing_required": missing_required,
         "missing_optional": missing_optional,
@@ -208,7 +248,13 @@ def _default_antigravity_model(models: list[dict] | None = None) -> str:
 @app.get("/api/meta")
 def meta():
     eng = runner.engine_status()
-    agents_ready = any(bool(eng.get(k)) for k in ("antigravity", "claude", "gemini"))
+    cache_snap = _provider_cache_snapshot()
+    cli_auth_states = [
+        _cli_auth_status(k, bool(eng.get(k)), cache_snap)
+        for k in ("antigravity", "claude", "gemini")
+    ]
+    agents_ready = any(st in ("ready", "unverified") for st in cli_auth_states)
+    agents_verified = any(st == "ready" for st in cli_auth_states)
     from .. import paths
     from ..archives import base as abase, oodle
     eng["zstd"] = "installed" if abase.has_zstd() else None
@@ -221,6 +267,7 @@ def meta():
                 "default_antigravity": _default_antigravity_model(agy_models),
             },
             "agents_ready": agents_ready,
+            "agents_verified": agents_verified,
             "tools": {
                 "lslib": str(LSLIB_DIVINE) if lslib.available() else None,
                 "aesdumpster": paths.aesdumpster_exe(),
