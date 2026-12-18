@@ -334,13 +334,15 @@ export const INSTALL_LABEL = {
 };
 
 const LANG_NAMES = {
-  en: 'English', fr: 'French', de: 'German', es: 'Spanish', 'es-419': 'Spanish (LatAm)', it: 'Italian', pt: 'Portuguese',
-  'pt-br': 'Portuguese (BR)', ru: 'Russian', pl: 'Polish', cs: 'Czech', tr: 'Turkish', ja: 'Japanese', ko: 'Korean',
-  'zh-hans': 'Chinese (S)', 'zh-hant': 'Chinese (T)', uk: 'Ukrainian', hu: 'Hungarian', el: 'Greek', nl: 'Dutch',
-  sv: 'Swedish', no: 'Norwegian', da: 'Danish', fi: 'Finnish', vi: 'Vietnamese', th: 'Thai', ar: 'Arabic',
-  id: 'Indonesian', ro: 'Romanian', bg: 'Bulgarian', sk: 'Slovak', he: 'Hebrew', sr: 'Serbian', hr: 'Croatian',
+  en: 'English', ar: 'Arabic', bg: 'Bulgarian', ca: 'Catalan', cs: 'Czech', da: 'Danish', de: 'German', el: 'Greek',
+  es: 'Spanish', 'es-419': 'Spanish (Latin America)', et: 'Estonian', fa: 'Persian', fi: 'Finnish', fr: 'French',
+  he: 'Hebrew', hi: 'Hindi', hr: 'Croatian', hu: 'Hungarian', id: 'Indonesian', it: 'Italian', ja: 'Japanese',
+  ko: 'Korean', lt: 'Lithuanian', lv: 'Latvian', ms: 'Malay', nl: 'Dutch', no: 'Norwegian', pl: 'Polish',
+  pt: 'Portuguese', 'pt-br': 'Portuguese (Brazil)', ro: 'Romanian', ru: 'Russian', sk: 'Slovak', sl: 'Slovenian',
+  sr: 'Serbian', sv: 'Swedish', th: 'Thai', tr: 'Turkish', uk: 'Ukrainian', vi: 'Vietnamese',
+  zh: 'Chinese (Simplified)', 'zh-hans': 'Chinese (Simplified)', 'zh-hant': 'Chinese (Traditional)',
 };
-export const langName = (c) => LANG_NAMES[c] || c || '?';
+export const langName = (c) => LANG_NAMES[c] || state.meta?.languages?.find((l) => l.code === c)?.name || c || '?';
 
 // ---- Theme switcher (Light / Dark / System) ---------------------------------------------------
 const THEME_KEY = 'localie-theme';
