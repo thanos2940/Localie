@@ -483,3 +483,146 @@ def test_project_cost_budget_blocks_api_and_stops_cleanly_when_only_api(project,
     wait_done(r2)
     assert api == []
     assert project.conn.execute("SELECT count(*) FROM units WHERE kind='rules' AND status='translated'").fetchone()[0] > 0
+
+
+def test_unpriced_model_blocked_when_usd_cap_active(project, monkeypatch, api):
+    unpriced = "api:openai:deepseek-chat"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": unpriced,
+        "budget_cost_project": 0.50,
+    })
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+
+    # Direct _call must fail closed before invoking api_engine.call
+    rep = r._call(0, "antigravity", FAKE, unpriced, "prompt", project.folder)
+    assert rep.failure == "budget"
+    assert "deepseek-chat" in rep.message
+    assert "Settings" in rep.message
+    assert api == []
+    assert any("Blocked unpriced API model" in e["text"] for e in r.log_lines)
+    assert project.conn.execute("SELECT count(*) FROM usage WHERE engine='api'").fetchone()[0] == 0
+
+    # CLI model remains unaffected
+    picked, wait = r._pick("translate")
+    assert picked == "fake-1" and wait == 0.0
+
+    # _after_block must skip unpriced API fallback while USD cap is active
+    ch = {"items": [1, 2], "model": "fake-1", "tries": 1}
+    nxt = r._after_block(ch, ["fake-1", unpriced], 0, {1: "a", 2: "b"})
+    assert all(not runner_mod.api_engine.is_api(c["model"]) for c in nxt)
+
+    # Full runner with only an unpriced API model stops cleanly without calling HTTP
+    r2 = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r2.start({"engine": "antigravity", "model": unpriced, "phases": ["translate"], "unit_kind": "rules"})
+    wait_done(r2)
+    assert r2.status == "stopped"
+    assert "Blocked unpriced API model" in r2.message
+    assert api == []
+
+
+def test_prefixed_api_model_tracks_real_cost_and_hits_usd_cap(project, monkeypatch):
+    prefixed = "api:gemini:models/gemini-2.5-flash"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": prefixed,
+        "budget_cost_project": 0.50,
+    })
+
+    calls: list[str] = []
+
+    def fake_call(model, prompt, stop=None, timeout=600.0):
+        calls.append(model)
+        provider, model_name = runner_mod.api_engine.parse(model)
+        cost = runner_mod.api_engine.calculate_cost(provider, model_name, 1_000_000, 700_000, 0)
+        assert cost is not None and cost > 0.50
+        return ApiReply(
+            text="1| Γειά\n",
+            tokens_in=1_000_000,
+            cached_in=0,
+            tokens_out=700_000,
+            cost_usd=cost,
+            cost_unknown=False,
+            seconds=0.01,
+        )
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", fake_call)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda model: True)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=prefixed, fallback_models=[])
+
+    # First call succeeds and records real USD cost > $0.50
+    rep1 = r._call(0, "antigravity", FAKE, prefixed, "prompt", project.folder)
+    assert rep1.failure == ""
+    assert len(calls) == 1
+
+    # Second call is blocked by budget_cost_project
+    rep2 = r._call(0, "antigravity", FAKE, prefixed, "prompt", project.folder)
+    assert rep2.failure == "budget"
+    assert "Project API cost budget reached" in rep2.message
+    assert len(calls) == 1
+
+    summary = usage_summary(project)
+    assert summary["budget"]["blocked"] is True
+    assert summary["budget"]["has_unknown_cost"] is False
+    assert summary["api"]["project_unpriced_tokens"] == 0
+    assert summary["api"]["project_cost"] >= 0.50
+    row = next(x for x in summary["today"] if x["model"] == prefixed)
+    assert row["cost_unknown"] is False
+
+
+def test_unpriced_api_call_without_usd_cap_tracks_unpriced_tokens_and_flags_unknown_cost(project, monkeypatch):
+    unpriced = "api:openai:deepseek-chat"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": unpriced,
+        "budget_cost_project": 0.0,
+    })
+
+    calls: list[str] = []
+
+    def fake_call(model, prompt, stop=None, timeout=600.0):
+        calls.append(model)
+        return ApiReply(
+            text="1| Γειά\n",
+            tokens_in=400,
+            cached_in=100,
+            tokens_out=200,
+            cost_usd=None,
+            cost_unknown=True,
+            seconds=0.01,
+        )
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", fake_call)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda model: True)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=unpriced, fallback_models=[])
+
+    # With budget_cost_project == 0, unpriced model is allowed and unpriced_tokens are persisted
+    rep = r._call(0, "antigravity", FAKE, unpriced, "prompt", project.folder)
+    assert rep.failure == ""
+    assert calls == [unpriced]
+
+    status_uncapped = runner_mod.budget_status(project.conn, project.settings)
+    assert status_uncapped["blocked"] is False
+    assert status_uncapped["has_unknown_cost"] is True
+    assert status_uncapped["spend"]["today_unpriced_tokens"] == 700
+    assert status_uncapped["spend"]["project_unpriced_tokens"] == 700
+    assert status_uncapped["spend"]["project_cost"] == 0.0
+
+    summary = usage_summary(project)
+    assert summary["budget"]["has_unknown_cost"] is True
+    assert summary["api"]["project_unpriced_tokens"] == 700
+    assert summary["today"][0]["cost_unknown"] is True
+
+    # Enabling budget_cost_project later fails closed because unpriced tokens were recorded
+    project.update_settings({"budget_cost_project": 0.50})
+    status_capped = runner_mod.budget_status(project.conn, project.settings)
+    assert status_capped["blocked"] is True
+    assert status_capped["scope"] == "project"
+    assert status_capped["has_unknown_cost"] is True
+    assert "cannot be verified" in status_capped["reason"]
+

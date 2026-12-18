@@ -69,3 +69,19 @@ def test_history_estimate_stays_within_factor_of_recorded_cost(project):
     assert est_cost is not None
     ratio = est_cost / expected_cost
     assert 1 / 1.5 <= ratio <= 1.5
+
+
+def test_estimate_canonicalizes_prefixed_api_models(project):
+    project.update_settings({
+        "api_fallbacks": (
+            "api:gemini:gemini-2.5-flash, api:gemini:models/gemini-2.5-flash, "
+            "api:openai:gpt-4o-mini, api:openai:openai/gpt-4o-mini"
+        ),
+    })
+    est = estimate.estimate_project(project)
+    by_model = {m["model"]: m for m in est["models"]}
+    assert by_model["api:gemini:models/gemini-2.5-flash"]["known"] is True
+    assert by_model["api:gemini:models/gemini-2.5-flash"]["cost_usd"] == by_model["api:gemini:gemini-2.5-flash"]["cost_usd"]
+    assert by_model["api:openai:openai/gpt-4o-mini"]["known"] is True
+    assert by_model["api:openai:openai/gpt-4o-mini"]["cost_usd"] == by_model["api:openai:gpt-4o-mini"]["cost_usd"]
+
