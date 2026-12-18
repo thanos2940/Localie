@@ -1,0 +1,380 @@
+"""Regression tests for ZipArchive and TotalWarPack atomic rebuilds, metadata preservation, and error handling."""
+from __future__ import annotations
+
+import lzma
+import os
+import struct
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from localie.archives.base import ArchiveError
+from localie.archives.twpack import F_BIG_HEADER, F_TIMESTAMPS, TotalWarPack
+from localie.archives.zipfmt import ZipArchive
+
+
+def _make_twpack(
+    path: Path,
+    entries: list[tuple[str, bytes, int, int | None]],
+    *,
+    magic: bytes = b"PFH5",
+    flags: int = 0,
+    pack_index: bytes = b"",
+    pf_count: int = 0,
+    timestamp: int = 123456,
+    truncate_by: int = 0,
+) -> Path:
+    """Build a synthetic PFH4/PFH5 Total War .pack file.
+
+    entries: list of (name, payload_bytes, compressed_flag, entry_timestamp)
+    """
+    index = bytearray()
+    for name, data, compressed, ts in entries:
+        index += struct.pack("<I", len(data))
+        if flags & F_TIMESTAMPS:
+            index += struct.pack("<I", ts or 0)
+        if magic == b"PFH5":
+            index += bytes([compressed])
+        index += name.encode("utf-8") + b"\0"
+
+    header = bytearray(
+        magic + struct.pack("<6I", flags, pf_count, len(pack_index), len(entries), len(index), timestamp)
+    )
+    if flags & F_BIG_HEADER:
+        header += b"\x00" * 20
+
+    blob = bytearray(header)
+    blob += pack_index
+    blob += index
+    for _, data, _, _ in entries:
+        blob += data
+    if truncate_by:
+        blob = blob[:-truncate_by]
+    path.write_bytes(bytes(blob))
+    return path
+
+
+def _make_zip_with_metadata(path: Path) -> Path:
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.comment = b"archive-comment"
+
+        zi_dir = zipfile.ZipInfo("dir/", date_time=(2024, 1, 2, 3, 4, 6))
+        zi_dir.external_attr = 0o755 << 16
+        zf.writestr(zi_dir, b"")
+
+        specs = [
+            ("dir/stored.txt", b"stored payload " * 10, zipfile.ZIP_STORED, b"\x55\x54\x05\x00\x01\x01\x01\x01\x01", 1, 20, 20, b"c-stored"),
+            ("dir/deflated.txt", b"deflated payload " * 20, zipfile.ZIP_DEFLATED, b"\x55\x54\x05\x00\x02\x02\x02\x02\x02", 1, 20, 20, b"c-deflated"),
+            ("dir/bzip2.txt", b"bzip2 payload " * 20, zipfile.ZIP_BZIP2, b"\x55\x54\x05\x00\x03\x03\x03\x03\x03", 1, 46, 46, b"c-bz2"),
+            ("dir/lzma.txt", b"lzma payload " * 20, zipfile.ZIP_LZMA, b"\x55\x54\x05\x00\x04\x04\x04\x04\x04", 1, 63, 63, b"c-lzma"),
+            ("dir/unchanged_lzma.txt", b"unchanged lzma " * 20, zipfile.ZIP_LZMA, b"\x55\x54\x05\x00\x05\x05\x05\x05\x05", 1, 63, 63, b"c-keep"),
+        ]
+        for fname, data, ctype, extra, iattr, cver, ever, comment in specs:
+            zi = zipfile.ZipInfo(fname, date_time=(2024, 6, 7, 8, 9, 10))
+            zi.compress_type = ctype
+            zi.extra = extra
+            zi.internal_attr = iattr
+            zi.external_attr = 0o644 << 16
+            zi.create_system = 3
+            zi.create_version = cver
+            zi.extract_version = ever
+            zi.comment = comment
+            zf.writestr(zi, data)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# ZipArchive tests
+# ---------------------------------------------------------------------------
+
+
+def test_zip_rebuild_in_place_preserves_entries_and_reopens(tmp_path: Path):
+    zp = _make_zip_with_metadata(tmp_path / "game.pak")
+    with ZipArchive(zp) as ar:
+        res = ar.rebuild(zp, {"dir/deflated.txt": b"translated text!"})
+        assert res == {"members": 5, "replaced": 1}
+        # Same ZipArchive instance remains usable after in-place rebuild
+        assert ar.read("dir/deflated.txt") == b"translated text!"
+        assert ar.read("dir/stored.txt") == b"stored payload " * 10
+        assert ar.read("dir/bzip2.txt") == b"bzip2 payload " * 20
+        assert ar.read("dir/lzma.txt") == b"lzma payload " * 20
+        assert ar.read("dir/unchanged_lzma.txt") == b"unchanged lzma " * 20
+
+    # No leftover temporary files
+    assert [p.name for p in tmp_path.iterdir()] == ["game.pak"]
+
+    with zipfile.ZipFile(zp, "r") as zf:
+        assert zf.testzip() is None
+        assert zf.comment == b"archive-comment"
+        assert [i.filename for i in zf.infolist()] == [
+            "dir/",
+            "dir/stored.txt",
+            "dir/deflated.txt",
+            "dir/bzip2.txt",
+            "dir/lzma.txt",
+            "dir/unchanged_lzma.txt",
+        ]
+
+
+def test_zip_rebuild_preserves_compression_and_metadata(tmp_path: Path):
+    zp = _make_zip_with_metadata(tmp_path / "meta.zip")
+    out_path = tmp_path / "out.zip"
+    with ZipArchive(zp) as ar:
+        res = ar.rebuild(
+            out_path,
+            {
+                "dir/stored.txt": b"new stored",
+                "dir/deflated.txt": b"new deflated " * 15,
+                "dir/bzip2.txt": b"new bzip2 " * 15,
+                "dir/lzma.txt": b"new lzma " * 15,
+            },
+        )
+        assert res == {"members": 5, "replaced": 4}
+
+    with zipfile.ZipFile(zp, "r") as orig_zf, zipfile.ZipFile(out_path, "r") as new_zf:
+        assert new_zf.testzip() is None
+        assert new_zf.comment == orig_zf.comment
+        orig_by = {i.filename: i for i in orig_zf.infolist()}
+        new_by = {i.filename: i for i in new_zf.infolist()}
+        assert list(new_by.keys()) == list(orig_by.keys())
+
+        assert new_by["dir/stored.txt"].compress_type == zipfile.ZIP_STORED
+        assert new_by["dir/deflated.txt"].compress_type == zipfile.ZIP_DEFLATED
+        assert new_by["dir/bzip2.txt"].compress_type == zipfile.ZIP_BZIP2
+        assert new_by["dir/lzma.txt"].compress_type == zipfile.ZIP_LZMA
+        assert new_by["dir/unchanged_lzma.txt"].compress_type == zipfile.ZIP_LZMA
+
+        for fname in ("dir/stored.txt", "dir/deflated.txt", "dir/bzip2.txt", "dir/lzma.txt", "dir/unchanged_lzma.txt"):
+            oi, ni = orig_by[fname], new_by[fname]
+            assert ni.extra == oi.extra
+            assert ni.internal_attr == oi.internal_attr
+            assert ni.external_attr == oi.external_attr
+            assert ni.create_system == oi.create_system
+            assert ni.create_version == oi.create_version
+            assert ni.extract_version == oi.extract_version
+            assert ni.comment == oi.comment
+            assert ni.date_time == oi.date_time
+            assert not (ni.flag_bits & 0x1)
+            assert not (ni.flag_bits & 0x8)
+
+
+def test_zip_rebuild_clears_data_descriptor_flag_bit(tmp_path: Path):
+    zp = tmp_path / "dd.zip"
+    with zipfile.ZipFile(zp, "w") as zf:
+        zf.writestr("a.txt", b"hello")
+        zf.writestr("b.txt", b"world")
+
+    with ZipArchive(zp) as ar:
+        # Simulate source entries carrying data-descriptor bit 0x8
+        for info in ar.zf.infolist():
+            info.flag_bits |= 0x8
+        out_path = tmp_path / "rebuilt.zip"
+        ar.rebuild(out_path, {"a.txt": b"updated"})
+
+    with zipfile.ZipFile(out_path, "r") as zf:
+        assert zf.testzip() is None
+        for info in zf.infolist():
+            assert not (info.flag_bits & 0x8)
+            assert not (info.flag_bits & 0x1)
+        assert zf.read("a.txt") == b"updated"
+        assert zf.read("b.txt") == b"world"
+
+
+def test_zip_read_wraps_errors_as_archive_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    zp = tmp_path / "err.zip"
+    with zipfile.ZipFile(zp, "w") as zf:
+        zf.writestr("a.txt", b"hello")
+
+    with ZipArchive(zp) as ar:
+        for exc_cls in (zipfile.BadZipFile, RuntimeError, OSError):
+            monkeypatch.setattr(ar.zf, "read", lambda _info, e=exc_cls: (_ for _ in ()).throw(e("boom")))
+            with pytest.raises(ArchiveError, match="boom"):
+                ar.read("a.txt")
+
+
+def test_zip_rebuild_cleans_up_temp_file_on_write_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    zp = _make_zip_with_metadata(tmp_path / "fail.zip")
+    original_bytes = zp.read_bytes()
+
+    with ZipArchive(zp) as ar:
+        def boom(_self, _info, _out):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(ZipArchive, "_copy_raw", boom)
+        with pytest.raises(OSError, match="disk full"):
+            ar.rebuild(zp, {"dir/stored.txt": b"x"})
+
+        # Original file is intact and no temp file remains
+        assert zp.read_bytes() == original_bytes
+        assert [p.name for p in tmp_path.iterdir()] == ["fail.zip"]
+        assert ar.read("dir/stored.txt") == b"stored payload " * 10
+
+
+def test_zip_rebuild_cleans_up_temp_file_on_replace_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    zp = _make_zip_with_metadata(tmp_path / "replace_fail.zip")
+    original_bytes = zp.read_bytes()
+
+    with ZipArchive(zp) as ar:
+        monkeypatch.setattr(os, "replace", lambda _src, _dst: (_ for _ in ()).throw(PermissionError("locked")))
+        with pytest.raises(PermissionError, match="locked"):
+            ar.rebuild(zp, {"dir/stored.txt": b"x"})
+
+        assert zp.read_bytes() == original_bytes
+        assert [p.name for p in tmp_path.iterdir()] == ["replace_fail.zip"]
+        # Archive reopened cleanly after failed in-place replace
+        assert ar.read("dir/stored.txt") == b"stored payload " * 10
+
+
+# ---------------------------------------------------------------------------
+# TotalWarPack tests
+# ---------------------------------------------------------------------------
+
+
+def test_twpack_rebuild_in_place_pfh5(tmp_path: Path):
+    pack_path = _make_twpack(
+        tmp_path / "mod.pack",
+        [
+            ("text/a.loc", b"original-a", 0, None),
+            ("text/b.loc", b"original-b-longer-content", 0, None),
+            ("text/c.loc", b"original-c", 0, None),
+        ],
+        magic=b"PFH5",
+        flags=F_BIG_HEADER,
+        pack_index=b"dep.pack\0",
+        pf_count=1,
+    )
+
+    pack = TotalWarPack(pack_path)
+    res = pack.rebuild(pack_path, {"text/a.loc": b"replaced-with-much-longer-payload"})
+    assert res == {"members": 3, "replaced": 1}
+
+    # No leftover temp files
+    assert [p.name for p in tmp_path.iterdir()] == ["mod.pack"]
+
+    # Same instance and freshly opened instance both read updated data
+    assert pack.read("text/a.loc") == b"replaced-with-much-longer-payload"
+    assert pack.read("text/b.loc") == b"original-b-longer-content"
+    assert pack.read("text/c.loc") == b"original-c"
+
+    reopened = TotalWarPack(pack_path)
+    assert reopened.read("text/a.loc") == b"replaced-with-much-longer-payload"
+    assert reopened.read("text/b.loc") == b"original-b-longer-content"
+    assert reopened.read("text/c.loc") == b"original-c"
+
+
+def test_twpack_rebuild_in_place_pfh4_with_timestamps(tmp_path: Path):
+    pack_path = _make_twpack(
+        tmp_path / "old.pack",
+        [
+            ("a.txt", b"hello world", 0, 111),
+            ("b.txt", b"second entry", 0, 222),
+        ],
+        magic=b"PFH4",
+        flags=F_TIMESTAMPS,
+    )
+
+    pack = TotalWarPack(pack_path)
+    res = pack.rebuild(pack_path, {"a.txt": b"hi"})
+    assert res == {"members": 2, "replaced": 1}
+    assert pack.read("a.txt") == b"hi"
+    assert pack.read("b.txt") == b"second entry"
+
+    reopened = TotalWarPack(pack_path)
+    assert reopened.read("a.txt") == b"hi"
+    assert reopened.read("b.txt") == b"second entry"
+
+
+def test_twpack_read_raises_archive_error_on_short_read(tmp_path: Path):
+    pack_path = _make_twpack(
+        tmp_path / "truncated.pack",
+        [("data.bin", b"A" * 50, 0, None)],
+        truncate_by=40,
+    )
+    pack = TotalWarPack(pack_path)
+    with pytest.raises(ArchiveError, match="truncated"):
+        pack.read("data.bin")
+
+
+def test_twpack_init_wraps_parse_and_os_errors(tmp_path: Path):
+    # Missing file -> OSError wrapped as ArchiveError
+    with pytest.raises(ArchiveError):
+        TotalWarPack(tmp_path / "missing.pack")
+
+    # Truncated header -> struct.error wrapped as ArchiveError
+    short_hdr = tmp_path / "short_hdr.pack"
+    short_hdr.write_bytes(b"PFH5\x00\x00")
+    with pytest.raises(ArchiveError):
+        TotalWarPack(short_hdr)
+
+    # Index missing null terminator -> ValueError wrapped as ArchiveError
+    bad_idx = tmp_path / "bad_idx.pack"
+    index_bytes = struct.pack("<I", 4) + b"\x00" + b"no_null_terminator"
+    header = b"PFH5" + struct.pack("<6I", 0, 0, 0, 1, len(index_bytes), 0)
+    bad_idx.write_bytes(header + index_bytes)
+    with pytest.raises(ArchiveError):
+        TotalWarPack(bad_idx)
+
+    # Index truncated before PFH5 compressed byte -> IndexError wrapped as ArchiveError
+    short_idx = tmp_path / "short_idx.pack"
+    index_bytes = struct.pack("<I", 4)
+    header = b"PFH5" + struct.pack("<6I", 0, 0, 0, 1, len(index_bytes), 0)
+    short_idx.write_bytes(header + index_bytes)
+    with pytest.raises(ArchiveError):
+        TotalWarPack(short_idx)
+
+
+def test_twpack_read_wraps_codec_and_struct_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Compressed entry with fewer than 4 bytes -> struct.error wrapped as ArchiveError
+    p_short = _make_twpack(tmp_path / "short_comp.pack", [("c.bin", b"\x01\x02", 1, None)])
+    with pytest.raises(ArchiveError):
+        TotalWarPack(p_short).read("c.bin")
+
+    # LZ4 frame entry when lz4 module is missing -> ModuleNotFoundError wrapped as ArchiveError
+    lz4_payload = struct.pack("<I", 5) + b"\x04\x22\x4d\x18" + b"\x00" * 8
+    p_lz4 = _make_twpack(tmp_path / "lz4.pack", [("c.bin", lz4_payload, 1, None)])
+    import localie.archives.twpack as twpack_mod
+
+    monkeypatch.setattr(
+        twpack_mod,
+        "lz4_frame_decompress",
+        lambda _b: (_ for _ in ()).throw(ModuleNotFoundError("No module named 'lz4'")),
+    )
+    with pytest.raises(ArchiveError, match="lz4"):
+        TotalWarPack(p_lz4).read("c.bin")
+
+    # Corrupt LZMA1 stream -> lzma.LZMAError wrapped as ArchiveError
+    bad_lzma = struct.pack("<I", 10) + b"\x5d\x00\x00\x80\x00" + b"not-valid-lzma"
+    p_lzma = _make_twpack(tmp_path / "lzma.pack", [("c.bin", bad_lzma, 1, None)])
+    with pytest.raises(ArchiveError):
+        TotalWarPack(p_lzma).read("c.bin")
+
+
+def test_twpack_rebuild_cleans_up_temp_file_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Truncated source triggers ArchiveError mid-rebuild -> temp file cleaned up, original intact
+    pack_path = _make_twpack(
+        tmp_path / "fail.pack",
+        [("a.txt", b"aaa", 0, None), ("b.txt", b"B" * 50, 0, None)],
+        truncate_by=20,
+    )
+    original_bytes = pack_path.read_bytes()
+    pack = TotalWarPack(pack_path)
+    with pytest.raises(ArchiveError, match="ended early"):
+        pack.rebuild(pack_path, {"a.txt": b"new"})
+
+    assert pack_path.read_bytes() == original_bytes
+    assert [p.name for p in tmp_path.iterdir()] == ["fail.pack"]
+
+    # Simulated os.replace failure -> temp file cleaned up, original intact
+    good_path = _make_twpack(
+        tmp_path / "good.pack",
+        [("a.txt", b"aaa", 0, None), ("b.txt", b"bbb", 0, None)],
+    )
+    good_orig = good_path.read_bytes()
+    good_pack = TotalWarPack(good_path)
+    monkeypatch.setattr(os, "replace", lambda _src, _dst: (_ for _ in ()).throw(PermissionError("locked")))
+    with pytest.raises(PermissionError, match="locked"):
+        good_pack.rebuild(good_path, {"a.txt": b"ccc"})
+
+    assert good_path.read_bytes() == good_orig
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["fail.pack", "good.pack"]
