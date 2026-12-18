@@ -1716,7 +1716,6 @@ class Runner:
         cfg = self.config
         engine = cfg["engine"]
         exe = self.exe_override.get(engine) or engine_command(engine)
-        models = self._models(phase)
         task_id = task["id"]
         folder = Path(task["path"])
         manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
@@ -1758,7 +1757,7 @@ class Runner:
                     break
                 if reply.failure == "blocked":
                     first["plain"] = False      # a refused answer says nothing about how long a batch may be
-                    nxt = self._after_block(ch, models, lane, sources, project=project, ctx=ctx)
+                    nxt = self._after_block(ch, self._models(phase), lane, sources, project=project, ctx=ctx)
                     if nxt:
                         chunks[:0] = nxt
                     else:
@@ -1913,11 +1912,23 @@ class Runner:
            or to an available API fallback if no CLI fallback can take it;
         4. otherwise split it in half on the CLI model; a single refused line is left for a person."""
         items = ch["items"]
+        settings = self._settings()
+        cli_only = bool(settings.get("cli_only"))
+        budget = self._check_budget(settings)
+
+        def usable(m: str) -> bool:
+            if not self._available(m):
+                return False
+            if api_engine.is_api(m):
+                return not cli_only and not budget["blocked"] and api_engine.available(m)
+            return True
+
+        first = next((m for m in models if usable(m)), ch["model"])
+        active = ch["model"] if usable(ch["model"]) else first
         if ch["tries"] == 0 and len(items) > SMALL_BLOCK:
             self.log(f"Lane {lane + 1}: the safety filter refused {len(items)} lines; retrying once.", "warn")
-            return [{**ch, "tries": 1}]
+            return [{**ch, "model": active, "tries": 1}]
         base_ctx = ch.get("ctx") if ch.get("ctx") is not None else ctx
-        budget = self._check_budget()
         if len(items) > 1 and not ch.get("isolated"):
             plain = {n: re.sub(r"<[^>]+>", " ", sources.get(n, "")) for n in items}
             risky = [n for n in items if SENSITIVE.search(plain[n])]
@@ -1925,8 +1936,8 @@ class Runner:
             if risky and rest:
                 self.log(f"Lane {lane + 1}: setting aside {len(risky)} line(s) that usually trip the filter; "
                          f"sending the other {len(rest)} on their own.", "warn")
-                out = [{"items": rest, "model": ch["model"], "tries": 1, "isolated": True},
-                       {"items": risky, "model": ch["model"], "tries": 1, "isolated": True}]
+                out = [{"items": rest, "model": active, "tries": 1, "isolated": True},
+                       {"items": risky, "model": active, "tries": 1, "isolated": True}]
                 if project is not None and base_ctx is not None:
                     for sub in out:
                         sub["ctx"] = self._chunk_ctx(project, base_ctx, sub["items"], sources)
@@ -1935,17 +1946,17 @@ class Runner:
             family = _family(ch["model"])
             for alt in models:
                 if (not api_engine.is_api(alt) and alt != ch["model"] and _family(alt) != family
-                        and self._available(alt) and alt not in ch.get("tried", ())):
+                        and usable(alt) and alt not in ch.get("tried", ())):
                     self.log(f"Lane {lane + 1}: trying {alt} for {len(items)} refused line(s).", "warn")
                     nxt = {"items": items, "model": alt, "tries": 1, "isolated": True,
                            "tried": (*ch.get("tried", ()), ch["model"])}
                     if "ctx" in ch:
                         nxt["ctx"] = ch["ctx"]
                     return [nxt]
-            if not budget["blocked"]:
+            if not cli_only and not budget["blocked"]:
                 for alt in models:
-                    if (api_engine.is_api(alt) and alt != ch["model"] and api_engine.available(alt)
-                            and self._available(alt) and alt not in ch.get("tried", ())):
+                    if (api_engine.is_api(alt) and alt != ch["model"] and usable(alt)
+                            and alt not in ch.get("tried", ())):
                         self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
                         nxt = {"items": items, "model": alt, "tries": 1, "isolated": True,
                                "tried": (*ch.get("tried", ()), ch["model"], alt)}
@@ -1955,7 +1966,6 @@ class Runner:
         if len(items) > 1:
             mid = len(items) // 2
             self.log(f"Lane {lane + 1}: splitting {len(items)} refused lines to find the one the filter objects to.", "warn")
-            first = models[0] if models else ch["model"]
             tried = tuple(m for m in (*ch.get("tried", ()), ch["model"]) if m != first)  # don't ask a refuser twice
             out = [{"items": items[:mid], "model": first, "tries": 1, "isolated": True, "tried": tried},
                    {"items": items[mid:], "model": first, "tries": 1, "isolated": True, "tried": tried}]

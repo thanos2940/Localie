@@ -835,3 +835,45 @@ def test_resume_now_wakes_sleeping_lane(project):
     assert info["pauses"] == {}
     assert any("Pauses cleared by you" in e["text"] for e in r.log_lines)
 
+
+def test_after_block_skips_paused_primary_during_bisection_and_retries(project):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    models = ["gemini-3.7-flash-low", "claude-sonnet-4-6"]
+    r.pauses["gemini-3.7-flash-low"] = time.time() + 3600
+
+    sources = {n: f"Plain tactical note {n}." for n in range(1, 41)}
+    sources[7] = "Get that kid out of here!"
+
+    # Bisection from fallback model skips paused models[0] and excludes selected model from tried
+    ch = {"items": [1, 2, 3, 4], "model": "claude-sonnet-4-6", "tries": 1, "isolated": True}
+    halves = r._after_block(ch, models, 0, sources)
+    assert [h["items"] for h in halves] == [[1, 2], [3, 4]]
+    assert all(h["model"] == "claude-sonnet-4-6" for h in halves)
+    assert all("claude-sonnet-4-6" not in h["tried"] for h in halves)
+
+    # Large-chunk retry switches away from a paused ch["model"] to the first usable model
+    big = {"items": list(range(1, 41)), "model": "gemini-3.7-flash-low", "tries": 0}
+    retried = r._after_block(big, models, 0, sources)
+    assert len(retried) == 1 and retried[0]["model"] == "claude-sonnet-4-6" and retried[0]["tries"] == 1
+
+    # Sensitive isolation split also switches away from a paused ch["model"]
+    parts = r._after_block({**big, "tries": 1}, models, 0, sources)
+    assert len(parts) == 2 and all(p["model"] == "claude-sonnet-4-6" for p in parts)
+
+
+def test_after_block_keeps_chunk_model_when_all_models_paused(project):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    models = ["gemini-3.7-flash-low", "claude-sonnet-4-6"]
+    r.pauses["gemini-3.7-flash-low"] = time.time() + 3600
+    r.pauses["claude-sonnet-4-6"] = time.time() + 3600
+
+    sources = {1: "Plain line 1.", 2: "Plain line 2.", 3: "Plain line 3.", 4: "Plain line 4."}
+    ch = {"items": [1, 2, 3, 4], "model": "claude-sonnet-4-6", "tries": 1, "isolated": True}
+    halves = r._after_block(ch, models, 0, sources)
+    assert [h["items"] for h in halves] == [[1, 2], [3, 4]]
+    assert all(h["model"] == "claude-sonnet-4-6" for h in halves)
+    assert all("claude-sonnet-4-6" not in h["tried"] for h in halves)
+
+
