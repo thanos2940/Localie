@@ -6,14 +6,15 @@ export async function settings() {
   const i = state.info;
   const s = i.settings;
   const slug = state.slug;
-  const defaultAgy = i.default_models?.antigravity || state.meta?.models?.default_antigravity || 'gemini-4-hydrogen-low';
-  const defaultEntry = (state.meta?.models?.antigravity || []).find((m) => m.id === defaultAgy);
-  const defaultAgyLabel = defaultEntry ? `${defaultEntry.name}` : 'Gemini 4 Hydrogen (Low)';
+  const agyModels = state.meta?.models?.antigravity || [];
+  const defaultAgy = i.default_models?.antigravity || state.meta?.models?.default_antigravity || agyModels[0]?.id || '';
+  const defaultEntry = agyModels.find((m) => m.id === defaultAgy);
+  const defaultAgyLabel = defaultEntry ? `${defaultEntry.name}` : (defaultAgy || 'the CLI default model');
 
   const agyPicker = antigravityModelSelect({
     value: s.antigravity_model || '',
     defaultLabel: defaultAgy,
-    includeDefaultOption: false,
+    includeDefaultOption: true,
   });
 
   const inputs = {
@@ -26,9 +27,9 @@ export async function settings() {
     include_reference: h('input', { type: 'checkbox', checked: s.include_reference }),
     stage_notes: h('input', { type: 'checkbox', checked: s.stage_notes }),
     claude_model: h('input', { value: s.claude_model || '', placeholder: 'e.g. opus, sonnet' }),
-    antigravity_fallbacks: h('input', { value: s.antigravity_fallbacks || '', placeholder: 'e.g. claude-sonnet-5-5-low' }),
+    antigravity_fallbacks: h('input', { value: s.antigravity_fallbacks || '', placeholder: 'optional, comma-separated model IDs' }),
     gemini_model: h('input', { value: s.gemini_model || '', placeholder: 'empty = the CLI default' }),
-    api_fallbacks: h('input', { value: s.api_fallbacks || '', placeholder: 'e.g. api:gemini:gemini-3.8-flash, api:anthropic:claude-sonnet-5-5' }),
+    api_fallbacks: h('input', { value: s.api_fallbacks || '', placeholder: 'e.g. api:<provider>:<model>' }),
     cli_only: h('input', { type: 'checkbox', checked: !!s.cli_only }),
     budget_tokens_day: h('input', { type: 'number', min: 0, step: 1000, value: s.budget_tokens_day ?? 0 }),
     budget_tokens_project: h('input', { type: 'number', min: 0, step: 1000, value: s.budget_tokens_project ?? 0 }),
@@ -147,7 +148,7 @@ export async function settings() {
       if (budgetKeys.has(k) && el.value === '') return [k, 0];
       return [k, el.value];
     }));
-    body.antigravity_model = agyPicker.value() || defaultAgy;
+    body.antigravity_model = agyPicker.value();
     try {
       const updated = await api(`/p/${slug}/settings`, { method: 'PUT', body });
       state.info.settings = updated;
@@ -183,7 +184,9 @@ export async function settings() {
     fill(bannerHost, h('div', { class: 'upgrade-banner' },
       h('div', { class: 'stack', style: { gap: '2px' } },
         h('b', {}, `Legacy model configured: ${state.info.legacy_model}`),
-        h('span', { class: 'small muted' }, `Upgrade to the recommended default (${defaultAgy}) for better quality and quota reliability.`)),
+        h('span', { class: 'small muted' }, defaultAgy
+          ? `Upgrade to the recommended default (${defaultAgy}) for better quality and quota reliability.`
+          : 'Switch to the live CLI default model for better quality and quota reliability.')),
       upgradeBtn));
   };
   renderBanner();

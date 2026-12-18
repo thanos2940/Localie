@@ -351,8 +351,8 @@ def send_back(project: Project, codes: list[str]) -> dict:
         return {"count": 0}
     conn = project.conn
     ids = [r[0] for r in conn.execute(
-        "SELECT id FROM units WHERE (" + " OR ".join("flags LIKE ?" for _ in codes) + ")",
-        [f'%"code": "{c}"%' for c in codes])]
+        f"SELECT DISTINCT unit_id FROM unit_flags WHERE code IN ({','.join('?' * len(codes))})",
+        codes)]
     with db.Tx(conn):
         count = requeue(conn, ids)
         last = db.get_meta(conn, "qa_last")

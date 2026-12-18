@@ -103,3 +103,88 @@ def test_tx_exit_does_not_mask_sqlite_auto_abort(tmp_path):
         assert conn.execute("SELECT count(*) FROM t").fetchone()[0] == 1
     finally:
         conn.close()
+
+
+def test_usage_cached_in_migration_and_summary(tmp_path):
+    from localie.server.runner import usage_summary
+
+    # Simulate a pre-migration database whose usage table lacks cached_in.
+    conn = db.connect(tmp_path / "pre_cached.db")
+    old_schema = db.SCHEMA.replace("    cached_in   INTEGER NOT NULL DEFAULT 0,\n", "")
+    conn.executescript(old_schema)
+    for step in db.MIGRATIONS[:5]:
+        step(conn)
+    conn.execute("INSERT INTO usage(day, engine, model, calls, tokens_in, tokens_out, saved) "
+                 "VALUES (date('now','localtime'), 'api', 'api:anthropic:claude', 1, 500, 100, 10)")
+    db.set_meta(conn, "schema_version", 5)  # right before the cached_in migration (step 6)
+    assert "cached_in" not in columns(conn, "usage")
+
+    db.init(conn)
+    assert db.schema_version(conn) == db.SCHEMA_VERSION
+    assert "cached_in" in columns(conn, "usage")
+    row = conn.execute("SELECT cached_in FROM usage WHERE model='api:anthropic:claude'").fetchone()
+    assert row["cached_in"] == 0
+
+    db.add_usage(conn, "api", "api:anthropic:claude", calls=1, tokens_in=500, cached_in=320, tokens_out=80, saved=10)
+    db.add_usage(conn, "api", "api:gemini:flash", calls=1, tokens_in=400, cached_in=180, tokens_out=70, saved=10)
+
+    class _DummyProject:
+        def __init__(self, c):
+            self.conn = c
+
+    summary = usage_summary(_DummyProject(conn))
+    assert summary["week"]["tokens_in"] == 1400
+    assert summary["week"]["cached_in"] == 500
+    by_model = {r["model"]: r for r in summary["today"]}
+    assert by_model["api:anthropic:claude"]["cached_in"] == 320
+    assert by_model["api:gemini:flash"]["cached_in"] == 180
+def test_lowercase_glossary_index_and_fts_update_guard(tmp_path):
+    conn = db.connect(tmp_path / "idx.db")
+    db.init(conn)
+
+    indexes = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert "ix_glossary_term_lower" in indexes
+    plan = " ".join(
+        r["detail"]
+        for r in conn.execute("EXPLAIN QUERY PLAN SELECT * FROM glossary WHERE lower(term) = ?", ("shadowheart",))
+    )
+    assert "ix_glossary_term_lower" in plan
+
+    trigger_sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='units_au'"
+    ).fetchone()["sql"]
+    assert "old.source IS NOT new.source OR old.target IS NOT new.target" in trigger_sql
+
+    conn.execute(
+        "INSERT INTO units(uid, source, source_hash, kind, target) VALUES ('u1', 'Hello world', 'h1', 'dialogue', 'Γεια')"
+    )
+    conn.execute(
+        "INSERT INTO units(uid, source, source_hash, kind, target) VALUES ('u2', 'Null target', 'h2', 'dialogue', NULL)"
+    )
+    assert [r[0] for r in conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH 'Γεια'")] == [1]
+
+    # No-op updates on target must not fire units_au (only 1 change, not 1 + 2 FTS writes).
+    before = conn.total_changes
+    conn.execute("UPDATE units SET target='Γεια' WHERE uid='u1'")
+    assert conn.total_changes - before == 1
+
+    before = conn.total_changes
+    conn.execute("UPDATE units SET target=NULL WHERE uid='u2'")
+    assert conn.total_changes - before == 1
+
+    # Real target changes still fire units_au and keep FTS5 in sync.
+    before = conn.total_changes
+    conn.execute("UPDATE units SET target='Καλημέρα' WHERE uid='u1'")
+    assert conn.total_changes - before > 1
+    assert conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH 'Γεια'").fetchall() == []
+    assert [r[0] for r in conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH ?", (db.fts_query("Καλημέρα", ("target",)),))] == [1]
+
+    before = conn.total_changes
+    conn.execute("UPDATE units SET target='Κείμενο' WHERE uid='u2'")
+    assert conn.total_changes - before > 1
+    assert [r[0] for r in conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH ?", (db.fts_query("Κείμενο", ("target",)),))] == [2]
+
+    # Running the migration step again is idempotent.
+    db._indexes_and_fts_guard(conn)
+    assert "ix_glossary_term_lower" in {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    conn.close()

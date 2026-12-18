@@ -46,8 +46,8 @@ DEFAULT_SETTINGS = {
     "export_min_gap": 3,         # minutes between automatic exports in 'batch' mode
     "export_interval": 15,       # minutes between exports in 'interval' mode
     "claude_model": "",
-    "antigravity_model": "gemini-4-hydrogen-low",
-    "antigravity_fallbacks": "claude-sonnet-5-5-low",  # used while the main model's quota group is used up
+    "antigravity_model": "",
+    "antigravity_fallbacks": "",  # used while the main model's quota group is used up
     "api_fallbacks": "",         # api:<provider>:<model>, comma-separated: used when the CLI models are out of
                                  # quota or their safety filter refuses lines (keys: environment or localie.json)
     "cli_only": False,           # never use an API model, even if one is listed
@@ -80,18 +80,22 @@ def delete_project(folder: Path) -> None:
     """
     folder = Path(folder)
     clear_caches(folder)
+    db_path = folder / "localie.db"
     if not folder.exists():
+        db.close_pool(db_path)
         return
     try:
         (folder / "project.json").unlink(missing_ok=True)
     except OSError:
         pass
+    db.close_pool(db_path)
     for attempt in range(25):
         gc.collect()
         try:
             shutil.rmtree(folder)
             return
         except PermissionError:
+            db.close_pool(db_path)
             if attempt == 24:
                 raise
             time.sleep(0.1)
@@ -248,19 +252,13 @@ class Project:
     @property
     def conn(self) -> sqlite3.Connection:
         if self._conn is None:
-            conn = db.connect(self.folder / "localie.db")
-            try:
-                db.init(conn)
-            except Exception:
-                conn.close()
-                raise
-            self._conn = conn
+            self._conn = db.acquire(self.folder / "localie.db")
         return self._conn
 
     def close(self) -> None:
         if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+            conn, self._conn = self._conn, None
+            db.release(conn)
 
     @staticmethod
     def delete(folder: Path) -> None:
@@ -412,7 +410,12 @@ class Project:
         entries = list(latest.values())
         progress(f"Syncing {len(entries):,} strings…")
         conn = self.conn
-        existing = {r["uid"]: r for r in conn.execute("SELECT id, uid, version, source_hash, status, kind, grp FROM units")}
+        existing = {
+            r["uid"]: r
+            for r in conn.execute(
+                "SELECT id, uid, version, source_hash, status, kind, context, grp, ord, speaker FROM units"
+            )
+        }
         seen = set()
         stamp = db.now()
         inserts, changes, versions, reclass, extras = [], [], [], [], []
@@ -423,31 +426,38 @@ class Project:
             # generic projects: the reader already judged the kind and knows context, group and speaker
             kind = getattr(e, "kind", "") or self.adapter.classify(e.text)
             status = "skip" if kind in SKIP_KINDS else "new"
-            if hasattr(e, "note"):
-                extras.append((e.note or None, e.group or None, e.order, e.speaker or None, e.uid))
+            has_extra = hasattr(e, "note")
+            ctx = (e.note or None) if has_extra else None
+            grp = (e.group or None) if has_extra else None
+            ord_val = e.order if has_extra else None
+            speaker = (e.speaker or None) if has_extra else None
             if row is None:
-                inserts.append((e.uid, e.version, e.text, h, kind, status, stamp))
-            elif row["source_hash"] != h:
-                changes.append((e.version, e.text, h, kind, status, stamp[:10], stamp, row["id"]))
+                inserts.append((e.uid, e.version, e.text, h, kind, status, stamp, ctx, grp, ord_val, speaker))
             else:
-                if row["version"] != e.version:
-                    versions.append((e.version, row["id"]))
-                # classification rules improve over time: re-sort strings nobody has worked on yet.
-                # Lines placed in a conversation keep the kind the conversation gave them (unless they are
-                # developer text) — the game's own data knows better than text heuristics.
-                if row["kind"] != kind and row["status"] in ("new", "skip") and (not row["grp"] or kind in SKIP_KINDS):
-                    reclass.append((kind, status, row["id"]))
+                if has_extra and (row["context"], row["grp"], row["ord"], row["speaker"]) != (ctx, grp, ord_val, speaker):
+                    extras.append((ctx, grp, ord_val, speaker, row["id"]))
+                if row["source_hash"] != h:
+                    changes.append((e.version, e.text, h, kind, status, stamp[:10], stamp, row["id"]))
+                else:
+                    if row["version"] != e.version:
+                        versions.append((e.version, row["id"]))
+                    # classification rules improve over time: re-sort strings nobody has worked on yet.
+                    # Lines placed in a conversation keep the kind the conversation gave them (unless they are
+                    # developer text) — the game's own data knows better than text heuristics.
+                    if row["kind"] != kind and row["status"] in ("new", "skip") and (not row["grp"] or kind in SKIP_KINDS):
+                        reclass.append((kind, status, row["id"]))
         gone = [r["id"] for uid, r in existing.items() if uid not in seen and r["status"] != "obsolete"]
         bulk = len(inserts) > 5000
         with db.Tx(conn):
             if bulk:  # indexing row by row is slow; rebuild the search index once instead
                 conn.execute("DROP TRIGGER IF EXISTS units_ai")
             conn.executemany(
-                "INSERT INTO units(uid, version, source, source_hash, kind, status, updated_at) VALUES (?,?,?,?,?,?,?)",
+                "INSERT INTO units(uid, version, source, source_hash, kind, status, updated_at, context, grp, ord, speaker) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 inserts)
             if bulk:
                 progress("Building the search index…")
-                conn.execute("INSERT INTO units_fts(units_fts) VALUES ('rebuild')")
+                db.rebuild_units_fts(conn)
             conn.executemany(
                 "UPDATE units SET version=?, source=?, source_hash=?, kind=?, status=?, task_id=NULL, "
                 "note=trim(coalesce(note,'') || ' [source changed ' || ? || ']'), updated_at=? WHERE id=?", changes)
@@ -455,9 +465,9 @@ class Project:
             conn.executemany("UPDATE units SET kind=?, status=? WHERE id=? AND task_id IS NULL", reclass)
             conn.executemany("UPDATE units SET status='obsolete' WHERE id=?", [(i,) for i in gone])
             if extras:
-                conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=? WHERE uid=?", extras)
+                conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=? WHERE id=?", extras)
         if bulk:
-            db.init(conn)  # restores the insert trigger
+            db.create_units_fts_triggers(conn)  # restores the insert trigger
         added, changed = len(inserts), len(changes)
         self.config["source_path"] = str(path)
         self.config["imported_at"] = db.now()
@@ -530,7 +540,7 @@ class Project:
             "SELECT count(DISTINCT source_hash) FROM units WHERE status IN ('new','claimed')").fetchone()[0]
         gloss = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
         tasks = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
-        flagged = conn.execute("SELECT count(*) FROM units WHERE flags IS NOT NULL AND flags != '[]'").fetchone()[0]
+        flagged = conn.execute("SELECT count(DISTINCT unit_id) FROM unit_flags").fetchone()[0]
         stuck = conn.execute(f"SELECT count(*) FROM units WHERE status='new' AND attempts >= {STUCK_AFTER}").fetchone()[0]
         return {"total": total, "active": active, "done": done, "by_status": by_status, "by_kind": by_kind,
                 "words": words, "unique_left": unique_left, "glossary": gloss, "tasks": tasks, "flagged": flagged,
