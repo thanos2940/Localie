@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import struct
@@ -357,6 +358,81 @@ def _run_retoc(retoc: str, args: list[str]) -> str:
     return proc.stdout
 
 
+class IoStoreRollbackError(RuntimeError):
+    """Rolling back a partially replaced IoStore ``.ucas`` failed; ``.localie-prev`` is preserved."""
+
+    def __init__(self, message: str, *, original_error: OSError, rollback_error: OSError):
+        super().__init__(message)
+        self.original_error = original_error
+        self.rollback_error = rollback_error
+
+
+def replace_iostore_pair(
+    stage_ucas: str | Path,
+    stage_utoc: str | Path,
+    out_ucas: str | Path,
+    out_utoc: str | Path,
+) -> None:
+    """Atomically replace a ``.ucas`` + ``.utoc`` pair with rollback if ``.utoc`` fails.
+
+    Both staged files must already reside on the same filesystem as ``out_ucas`` / ``out_utoc``.
+    Any existing ``out_ucas`` is snapshotted to a same-directory ``.localie-prev`` file before
+    replacement so a failed ``.utoc`` replace can restore ``out_ucas`` atomically.
+    """
+    stage_ucas = Path(stage_ucas)
+    stage_utoc = Path(stage_utoc)
+    out_ucas = Path(out_ucas)
+    out_utoc = Path(out_utoc)
+    prev_ucas = out_ucas.with_name(out_ucas.name + ".localie-prev")
+    had_prev_ucas = out_ucas.is_file()
+    try:
+        if had_prev_ucas:
+            shutil.copy2(out_ucas, prev_ucas)
+        else:
+            prev_ucas.unlink(missing_ok=True)
+    except BaseException:
+        prev_ucas.unlink(missing_ok=True)
+        stage_ucas.unlink(missing_ok=True)
+        stage_utoc.unlink(missing_ok=True)
+        raise
+
+    try:
+        os.replace(stage_ucas, out_ucas)
+    except OSError:
+        stage_ucas.unlink(missing_ok=True)
+        stage_utoc.unlink(missing_ok=True)
+        if had_prev_ucas:
+            prev_ucas.unlink(missing_ok=True)
+        raise
+
+    try:
+        os.replace(stage_utoc, out_utoc)
+    except OSError as exc:
+        stage_utoc.unlink(missing_ok=True)
+        stage_ucas.unlink(missing_ok=True)
+        try:
+            if had_prev_ucas:
+                os.replace(prev_ucas, out_ucas)
+            else:
+                out_ucas.unlink(missing_ok=True)
+        except OSError as rollback_exc:
+            if had_prev_ucas:
+                msg = (
+                    f"failed to replace {out_utoc.name} ({exc}) and failed to roll back {out_ucas.name} "
+                    f"({rollback_exc}); previous snapshot preserved at {prev_ucas.name}"
+                )
+            else:
+                msg = (
+                    f"failed to replace {out_utoc.name} ({exc}) and failed to remove partial {out_ucas.name} "
+                    f"({rollback_exc})"
+                )
+            raise IoStoreRollbackError(msg, original_error=exc, rollback_error=rollback_exc) from exc
+        raise
+
+    if had_prev_ucas:
+        prev_ucas.unlink(missing_ok=True)
+
+
 def write_patch_iostore(
     out_utoc: str | Path,
     chunks: dict[str, tuple[str, bytes]],
@@ -424,13 +500,12 @@ def write_patch_iostore(
         out_utoc.parent.mkdir(parents=True, exist_ok=True)
         stage_utoc = out_utoc.with_name(out_utoc.name + ".localie-tmp")
         stage_ucas = out_ucas.with_name(out_ucas.name + ".localie-tmp")
-        shutil.copy2(tmp_utoc, stage_utoc)
-        shutil.copy2(tmp_ucas, stage_ucas)
         try:
-            stage_ucas.replace(out_ucas)
-            stage_utoc.replace(out_utoc)
-        except PermissionError:
+            shutil.copy2(tmp_utoc, stage_utoc)
+            shutil.copy2(tmp_ucas, stage_ucas)
+        except BaseException:
             stage_ucas.unlink(missing_ok=True)
             stage_utoc.unlink(missing_ok=True)
             raise
+        replace_iostore_pair(stage_ucas, stage_utoc, out_ucas, out_utoc)
     return {"path": str(out_utoc), "chunks": len(chunks), "mount": manifest["mount_point"]}

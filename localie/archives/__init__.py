@@ -12,7 +12,7 @@ from .base import (Archive, ArchiveCorruptError, ArchiveError, ArchiveMissingCod
 from .bethesda import Ba2Archive, BsaArchive
 from .godot import GodotPack
 from .iostore import MAGIC as IOSTORE_MAGIC  # noqa: F401
-from .iostore import IoStoreArchive, write_patch_iostore  # noqa: F401
+from .iostore import IoStoreArchive, IoStoreRollbackError, replace_iostore_pair, write_patch_iostore  # noqa: F401
 from .rpa import RenpyArchive
 from .twpack import TotalWarPack
 from .uepak import MAGIC as UE_MAGIC
