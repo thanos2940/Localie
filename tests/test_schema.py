@@ -17,6 +17,7 @@ def test_a_new_database_is_at_the_current_version(tmp_path):
     assert {"attempts", "context", "risk"} <= columns(conn, "units")
     assert "sense" in columns(conn, "glossary")
     assert {"cached_in", "cost_usd"} <= columns(conn, "usage")
+    assert {"target_f", "status", "batch_id"} <= columns(conn, "history")
     db.init(conn)                                    # opening again changes nothing
     assert db.schema_version(conn) == db.SCHEMA_VERSION
 
@@ -34,6 +35,7 @@ def test_a_database_from_before_versions_is_upgraded(tmp_path):
     assert db.schema_version(conn) == db.SCHEMA_VERSION
     assert tuple(conn.execute("SELECT risk, attempts FROM units").fetchone()) == (0, 0)
     assert {"cached_in", "cost_usd"} <= columns(conn, "usage")
+    assert {"target_f", "status", "batch_id"} <= columns(conn, "history")
     row = conn.execute("SELECT calls, tokens_in, tokens_out, cached_in, cost_usd FROM usage").fetchone()
     assert tuple(row) == (2, 1000, 200, 0, 0.0)
 
