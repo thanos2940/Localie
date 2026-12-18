@@ -301,12 +301,13 @@ class Project:
     def conn(self) -> sqlite3.Connection:
         if self._conn is None:
             self._conn = db.acquire(self.folder / "localie.db")
+            self._conn_changes = self._conn.total_changes
         return self._conn
 
     def close(self) -> None:
         if self._conn is not None:
             conn, self._conn = self._conn, None
-            dirty = conn.total_changes > 0
+            dirty = conn.total_changes != getattr(self, "_conn_changes", 0)
             db.release(conn)
             if dirty:
                 with _STATS_LOCK:
