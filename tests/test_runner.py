@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from localie.core import glossary, tasks
+from localie.core import glossary, prompts, tasks
 from localie.core.project import Project
 from localie.server import runner as runner_mod
 from localie.server.runner import Runner, classify_failure, parse_wait
@@ -440,4 +440,112 @@ def test_maybe_export_triggers_with_cached_settings_and_reloads_on_change(tmp_pa
         assert exported == [(5, False)]
     finally:
         p.close()
+
+
+def test_fix_prompt_filters_glossary_and_preserves_static_prefix(project):
+    # Include both DB-shaped entries (with id) and synthetic entries without id.
+    entries = [
+        {**({"id": i} if i % 2 else {}), "term": f"EldritchRelic{i}", "translation": f"Κειμήλιο{i}",
+         "type": "item", "gender": "neuter", "status": "approved", "case_sensitive": 0, "keep_original": 0}
+        for i in range(1, 26)
+    ]
+    sources = {i: f"Carry the EldritchRelic{i} across the bridge." for i in range(1, 26)}
+    sources[26] = "A quiet evening by the campfire."
+    ctx = {"glossary": entries}
+    report = {
+        "remaining": [2, 5],
+        "errors": {9: [{"msg": "missing tag"}], 14: [{"msg": "wrong glossary term"}]},
+    }
+    current = {9: "Μετέφερε το Κειμήλιο9.", 14: "Λάθος όρος."}
+
+    prompt = prompts.fix_prompt(project, "translate", ctx, report, sources, current)
+    static = prompts._static(project, "translate")
+    assert prompt.startswith(static)
+
+    # All terms in target lines (remaining | errors) are preserved; unrelated terms are dropped.
+    for n in (2, 5, 9, 14):
+        assert f"- EldritchRelic{n} → Κειμήλιο{n}" in prompt
+    for n in range(1, 26):
+        if n not in (2, 5, 9, 14):
+            assert f"- EldritchRelic{n} →" not in prompt
+
+    # Significant character reduction compared to sending the full batch glossary.
+    full_section = prompts._glossary_section(entries)
+    filtered_section = prompts._glossary_section(prompts.filter_glossary(project, entries, [2, 5, 9, 14], sources))
+    assert len(filtered_section) < len(full_section) * 0.3
+
+    # When zero glossary terms match the target lines, the glossary section is cleanly omitted.
+    empty_prompt = prompts.fix_prompt(project, "translate", ctx, {"remaining": [26], "errors": {}}, sources, {})
+    assert empty_prompt.startswith(static)
+    assert "## Glossary terms in these lines" not in empty_prompt
+
+
+def test_after_block_filters_chunk_ctx_and_preserves_static_prefix(project):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    models = r._models("translate")
+
+    entries = [
+        {"id": i, "term": f"MoonstoneArtifact{i}", "translation": f"Τεχνούργημα{i}",
+         "type": "item", "gender": "neuter", "status": "approved", "case_sensitive": 0, "keep_original": 0}
+        for i in range(1, 31)
+    ]
+    sources = {i: f"Inspect the MoonstoneArtifact{i} inside the vault." for i in range(1, 31)}
+    sources[7] = "Get that kid away from the MoonstoneArtifact7!"
+    sources[22] = "Protect the child near the campfire."
+    examples = [
+        {"source": f"Inspect the MoonstoneArtifact{i} inside the old vault.", "target": f"Εξέτασε το Τεχνούργημα{i}."}
+        for i in range(1, 31)
+    ]
+    examples.append({"source": "Get that kid away from the MoonstoneArtifact7 now!", "target": "Πάρε αυτό το παιδί μακριά!"})
+    ctx = {
+        "glossary": entries,
+        "examples": examples,
+        "kinds": ["dialog"] * 30,
+        "speakers": ["Narrator"] * 30,
+        "groups": [""] * 30,
+    }
+    orig_glossary_len = len(ctx["glossary"])
+    orig_examples_len = len(ctx["examples"])
+
+    # Step 2: sensitive-line isolation splits rest and risky [7, 22] with filtered ctx.
+    big = {"items": list(range(1, 31)), "model": models[0], "tries": 1}
+    parts = r._after_block(big, models, 0, sources, project=project, ctx=ctx)
+    assert [p["items"] for p in parts] == [[n for n in range(1, 31) if n not in (7, 22)], [7, 22]]
+    assert len(ctx["glossary"]) == orig_glossary_len and len(ctx["examples"]) == orig_examples_len  # original ctx untouched
+
+    risky_chunk = parts[1]
+    assert [g["term"] for g in risky_chunk["ctx"]["glossary"]] == ["MoonstoneArtifact7"]
+    assert all("MoonstoneArtifact7" in ex["source"] for ex in risky_chunk["ctx"]["examples"])
+    assert len(risky_chunk["ctx"]["examples"]) >= 1
+
+    # Step 3: cross-family fallback preserves the already-filtered chunk ctx.
+    alt = r._after_block(risky_chunk, models, 0, sources, project=project, ctx=ctx)
+    assert alt[0]["model"] == "claude-sonnet-4-6" and alt[0]["ctx"] is risky_chunk["ctx"]
+
+    # Step 4: binary halving down to 1-line chunks re-filters glossary and TM examples per chunk.
+    halves = r._after_block(alt[0], models, 0, sources, project=project, ctx=ctx)
+    assert [h["items"] for h in halves] == [[7], [22]]
+
+    chunk_7, chunk_22 = halves
+    assert [g["term"] for g in chunk_7["ctx"]["glossary"]] == ["MoonstoneArtifact7"]
+    assert len(chunk_7["ctx"]["examples"]) >= 1
+    assert chunk_22["ctx"]["glossary"] == []
+    assert chunk_22["ctx"]["examples"] == []
+
+    # Compare 1-line translate_prompt with filtered ctx vs unfiltered full-batch ctx.
+    static = prompts._static(project, "translate")
+    p7_filtered = prompts.translate_prompt(project, chunk_7["ctx"], chunk_7["items"], sources)
+    p7_full = prompts.translate_prompt(project, ctx, chunk_7["items"], sources)
+    assert p7_filtered.startswith(static) and p7_full.startswith(static)
+    assert "- MoonstoneArtifact7 → Τεχνούργημα7" in p7_filtered
+    assert "Get that kid away from the MoonstoneArtifact7 now!" in p7_filtered
+    assert len(p7_filtered) < len(p7_full)
+    assert len(p7_filtered) - len(static) < (len(p7_full) - len(static)) * 0.25
+
+    # Line 22 matches no glossary terms or TM examples: both sections are omitted cleanly.
+    p22_filtered = prompts.translate_prompt(project, chunk_22["ctx"], chunk_22["items"], sources)
+    assert p22_filtered.startswith(static)
+    assert "## Glossary terms in these lines" not in p22_filtered
+    assert "## Lines translated earlier" not in p22_filtered
 

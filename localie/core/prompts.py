@@ -97,6 +97,25 @@ def _glossary_section(matches: list[dict]) -> str:
     return "## Glossary terms in these lines\n" + "\n".join(glossary.brief_lines(matches))
 
 
+def filter_glossary(project: Project, entries: list[dict], items: list[int], sources: dict[int, str]) -> list[dict]:
+    """Return the deduplicated subset of ``entries`` that match any line in ``items``."""
+    if not entries or not items:
+        return []
+    rows = [e if e.get("id") is not None else {**e, "id": -(i + 1)} for i, e in enumerate(entries)]
+    m = glossary.Matcher(rows, project.vocab())
+    matches: dict[int, dict] = {}
+    for n in items:
+        src = sources.get(n)
+        if not src:
+            continue
+        for hit in m.find(src):
+            prev = matches.get(hit["id"])
+            if prev and prev.get("in_tag") and not hit.get("in_tag"):
+                continue
+            matches[hit["id"]] = hit
+    return list(matches.values())
+
+
 def translate_prompt(project: Project, ctx: dict, items: list[int], sources: dict[int, str]) -> str:
     kinds = ctx.get("kinds") or []
     present = []
@@ -214,13 +233,14 @@ def fix_prompt(project: Project, kind: str, ctx: dict, report: dict, sources: di
                current: dict[int, str]) -> str:
     """Only the lines that are missing or failed validation, with the reason."""
     parts = [_static(project, "translate" if kind == "translate" else kind)]
-    g = _glossary_section(ctx.get("glossary") or [])
+    target = sorted(set(report["remaining"]) | set(report["errors"]))
+    g = _glossary_section(filter_glossary(project, ctx.get("glossary") or [], target, sources))
     if g:
         parts.append(g)
     lines = ["## Lines to fix",
              "Your previous answer left these lines missing or wrong. Answer with the corrected lines only, in the "
              "same format."]
-    for n in sorted(set(report["remaining"]) | set(report["errors"])):
+    for n in target:
         lines.append(f"{n}| {escape(sources[n])}")
         prev = current.get(n)
         if n in report["errors"] and prev is not None:

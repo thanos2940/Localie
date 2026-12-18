@@ -1115,7 +1115,7 @@ class Runner:
             chunks = [{"items": todo, "model": model, "tries": 0}]
             while chunks and not self.stop_event.is_set():
                 ch = chunks.pop(0)
-                prompt = self._prompt(project, phase, round_no, ch["items"], ctx, sources, report, manifest, folder)
+                prompt = self._prompt(project, phase, round_no, ch["items"], ch.get("ctx") or ctx, sources, report, manifest, folder)
                 self.lanes[lane].update(state=f"round {round_no + 1}: {len(ch['items'])} lines", model=ch["model"])
                 reply = self._call(lane, engine, exe, ch["model"], prompt, folder)
                 tokens[0] += reply.tokens_in
@@ -1125,7 +1125,7 @@ class Runner:
                     break
                 if reply.failure == "blocked":
                     first["plain"] = False      # a refused answer says nothing about how long a batch may be
-                    nxt = self._after_block(ch, models, lane, sources)
+                    nxt = self._after_block(ch, models, lane, sources, project=project, ctx=ctx)
                     if nxt:
                         chunks[:0] = nxt
                     else:
@@ -1243,7 +1243,35 @@ class Runner:
         finally:
             p.close()
 
-    def _after_block(self, ch: dict, models: list[str], lane: int, sources: dict[int, str]) -> list[dict]:
+    @staticmethod
+    def _filter_examples(examples: list[dict], items: list[int], sources: dict[int, str]) -> list[dict]:
+        """Keep only translation-memory examples that overlap with at least one line in ``items``."""
+        if not examples or not items:
+            return []
+        line_words = [w for n in items if (w := tasks._plain_words(sources.get(n, "")))]
+        if not line_words:
+            return []
+        kept = []
+        for ex in examples:
+            theirs = tasks._plain_words(ex.get("source", ""))
+            if not theirs:
+                continue
+            if any(len(mine & theirs) / max(1, len(mine | theirs)) >= 0.3 for mine in line_words):
+                kept.append(ex)
+        return kept
+
+    @classmethod
+    def _chunk_ctx(cls, project: Project, ctx: dict, items: list[int], sources: dict[int, str]) -> dict:
+        """Shallow-copy ``ctx`` with glossary entries and TM examples filtered to ``items``."""
+        out = dict(ctx)
+        if "glossary" in ctx:
+            out["glossary"] = prompts.filter_glossary(project, ctx.get("glossary") or [], items, sources)
+        if "examples" in ctx:
+            out["examples"] = cls._filter_examples(ctx.get("examples") or [], items, sources)
+        return out
+
+    def _after_block(self, ch: dict, models: list[str], lane: int, sources: dict[int, str],
+                     project: Project | None = None, ctx: dict | None = None) -> list[dict]:
         """A provider's safety filter refused a whole answer because of one or a few lines.
         1. big request: retry once (passes about a third of the time — answers vary);
         2. pull the lines that usually trigger it (children + harm) into their own small request,
@@ -1255,6 +1283,7 @@ class Runner:
         if ch["tries"] == 0 and len(items) > SMALL_BLOCK:
             self.log(f"Lane {lane + 1}: the safety filter refused {len(items)} lines; retrying once.", "warn")
             return [{**ch, "tries": 1}]
+        base_ctx = ch.get("ctx") if ch.get("ctx") is not None else ctx
         if len(items) > 1 and not ch.get("isolated"):
             plain = {n: re.sub(r"<[^>]+>", " ", sources.get(n, "")) for n in items}
             risky = [n for n in items if SENSITIVE.search(plain[n])]
@@ -1262,29 +1291,43 @@ class Runner:
             if risky and rest:
                 self.log(f"Lane {lane + 1}: setting aside {len(risky)} line(s) that usually trip the filter; "
                          f"sending the other {len(rest)} on their own.", "warn")
-                return [{"items": rest, "model": ch["model"], "tries": 1, "isolated": True},
-                        {"items": risky, "model": ch["model"], "tries": 1, "isolated": True}]
+                out = [{"items": rest, "model": ch["model"], "tries": 1, "isolated": True},
+                       {"items": risky, "model": ch["model"], "tries": 1, "isolated": True}]
+                if project is not None and base_ctx is not None:
+                    for sub in out:
+                        sub["ctx"] = self._chunk_ctx(project, base_ctx, sub["items"], sources)
+                return out
         if len(items) <= SMALL_BLOCK:
             family = _family(ch["model"])
             for alt in models:
                 if (not api_engine.is_api(alt) and alt != ch["model"] and _family(alt) != family
                         and self._available(alt) and alt not in ch.get("tried", ())):
                     self.log(f"Lane {lane + 1}: trying {alt} for {len(items)} refused line(s).", "warn")
-                    return [{"items": items, "model": alt, "tries": 1, "isolated": True,
-                             "tried": (*ch.get("tried", ()), ch["model"])}]
+                    nxt = {"items": items, "model": alt, "tries": 1, "isolated": True,
+                           "tried": (*ch.get("tried", ()), ch["model"])}
+                    if "ctx" in ch:
+                        nxt["ctx"] = ch["ctx"]
+                    return [nxt]
             for alt in models:
                 if (api_engine.is_api(alt) and alt != ch["model"] and api_engine.available(alt)
                         and self._available(alt) and alt not in ch.get("tried", ())):
                     self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
-                    return [{"items": items, "model": alt, "tries": 1, "isolated": True,
-                             "tried": (*ch.get("tried", ()), ch["model"], alt)}]
+                    nxt = {"items": items, "model": alt, "tries": 1, "isolated": True,
+                           "tried": (*ch.get("tried", ()), ch["model"], alt)}
+                    if "ctx" in ch:
+                        nxt["ctx"] = ch["ctx"]
+                    return [nxt]
         if len(items) > 1:
             mid = len(items) // 2
             self.log(f"Lane {lane + 1}: splitting {len(items)} refused lines to find the one the filter objects to.", "warn")
             first = models[0] if models else ch["model"]
             tried = tuple(m for m in (*ch.get("tried", ()), ch["model"]) if m != first)  # don't ask a refuser twice
-            return [{"items": items[:mid], "model": first, "tries": 1, "isolated": True, "tried": tried},
-                    {"items": items[mid:], "model": first, "tries": 1, "isolated": True, "tried": tried}]
+            out = [{"items": items[:mid], "model": first, "tries": 1, "isolated": True, "tried": tried},
+                   {"items": items[mid:], "model": first, "tries": 1, "isolated": True, "tried": tried}]
+            if project is not None and base_ctx is not None:
+                for sub in out:
+                    sub["ctx"] = self._chunk_ctx(project, base_ctx, sub["items"], sources)
+            return out
         return []
 
     def _available(self, model: str) -> bool:
