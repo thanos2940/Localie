@@ -373,20 +373,31 @@ def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda
             "DELETE FROM glossary WHERE status='candidate' AND origin='bootstrap' AND id NOT IN ("
             " SELECT ti.ref_id FROM task_items ti JOIN tasks t ON t.id = ti.task_id"
             " WHERE t.kind='glossary' AND t.status='open')").rowcount
-        existing = {r["term"].lower() for r in conn.execute("SELECT term FROM glossary")}
+        existing: dict[str, list[tuple[int, str]]] = defaultdict(list)
+        for r in conn.execute("SELECT id, term, status FROM glossary"):
+            existing[r["term"].lower()].append((r["id"], r["status"]))
+        to_update: list[tuple[int, str, int]] = []
+        to_insert: list[tuple] = []
         for f, term, ctype, note, cs, ex in scored:
             ex_json = json.dumps(ex, ensure_ascii=False)
-            if term.lower() in existing:
-                conn.execute("UPDATE glossary SET freq=?, examples=? WHERE lower(term)=? AND status='candidate'",
-                             (f, ex_json, term.lower()))
+            key = term.lower()
+            if key in existing:
+                for gid, status in existing[key]:
+                    if status == "candidate":
+                        to_update.append((f, ex_json, gid))
                 updated += 1
                 continue
-            conn.execute(
+            to_insert.append((term, ctype, note, "candidate", cs, f, ex_json, "bootstrap", stamp))
+            existing[key] = []
+            added += 1
+        if to_update:
+            conn.executemany("UPDATE glossary SET freq=?, examples=? WHERE id=?", to_update)
+        if to_insert:
+            conn.executemany(
                 "INSERT INTO glossary(term, type, note, status, case_sensitive, freq, examples, origin, updated_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?)",
-                (term, ctype, note, "candidate", cs, f, ex_json, "bootstrap", stamp))
-            existing.add(term.lower())
-            added += 1
+                to_insert,
+            )
     return {"candidates": len(scored), "added": added, "updated": updated, "keywords": len(tags),
             "replaced_old": removed}
 
@@ -657,45 +668,105 @@ def ingest_new_terms(
     added = changed = conflicts = skipped = 0
     touched: list[str] = []
     stamp = db.now()
+    parsed: list[tuple[str, str, str, str, str, str, bool]] = []
     for it in items:
         term = str(it.get("term", "")).strip()
         tr = str(it.get("translation", "")).strip()
         if not term or not tr:
             continue
-        ctype = str(it.get("type", "") or "").strip().lower()
-        gender = str(it.get("gender", "") or "").strip().lower()
-        note = str(it.get("note", "") or "").strip()
-        sense = str(it.get("sense", "") or "").strip()
-        row = conn.execute("SELECT * FROM glossary WHERE lower(term)=lower(?)", (term,)).fetchone()
+        parsed.append((
+            term,
+            tr,
+            str(it.get("type", "") or "").strip().lower(),
+            str(it.get("gender", "") or "").strip().lower(),
+            str(it.get("note", "") or "").strip(),
+            str(it.get("sense", "") or "").strip(),
+            bool(it.get("update")),
+        ))
+    if not parsed:
+        return {"added": 0, "changed": 0, "conflicts": 0, "skipped": 0}
+
+    keys = list(dict.fromkeys(term.lower() for term, *_ in parsed))
+    existing: dict[str, dict] = {}
+    for i in range(0, len(keys), 500):
+        chunk = keys[i:i + 500]
+        placeholders = ",".join("?" * len(chunk))
+        for r in conn.execute(f"SELECT * FROM glossary WHERE lower(term) IN ({placeholders})", chunk):
+            existing.setdefault(r["term"].lower(), dict(r))
+
+    new_rows: list[dict] = []
+    dirty_existing: dict[int, dict] = {}
+    for term, tr, ctype, gender, note, sense, want_update in parsed:
+        key = term.lower()
+        row = existing.get(key)
         cs = int(ctype in CASE_SENSITIVE_TYPES)
         if row is None:
             words = _TOKEN.findall(term)
             if ordinary and len(words) == 1 and words[0].lower() in ordinary and not sense:
                 skipped += 1  # "Hold", "Light", "petal": a rendering that fitted one scene, not a term
                 continue
-            conn.execute(
-                "INSERT INTO glossary(term, translation, type, gender, note, sense, status, case_sensitive, origin, updated_at) "
-                "VALUES (?,?,?,?,?,?,'proposed',?,?,?)", (term, tr, ctype, gender, note, sense, cs, origin, stamp))
+            row = {
+                "id": None,
+                "term": term,
+                "translation": tr,
+                "type": ctype,
+                "gender": gender,
+                "note": note,
+                "sense": sense,
+                "status": "proposed",
+                "case_sensitive": cs,
+                "origin": origin,
+                "updated_at": stamp,
+            }
+            existing[key] = row
+            new_rows.append(row)
             added += 1
             touched.append(term)
         elif row["status"] == "rejected":
             skipped += 1
         elif row["status"] == "candidate" or not row["translation"]:
-            conn.execute("UPDATE glossary SET translation=?, type=coalesce(nullif(?,''), type), gender=coalesce(nullif(?,''), gender), "
-                         "status='proposed', origin=?, updated_at=? WHERE id=?", (tr, ctype, gender, origin, stamp, row["id"]))
+            row["translation"] = tr
+            if ctype:
+                row["type"] = ctype
+            if gender:
+                row["gender"] = gender
+            row["status"] = "proposed"
+            row["origin"] = origin
+            row["updated_at"] = stamp
+            if row["id"] is not None:
+                dirty_existing[row["id"]] = row
             changed += 1
             touched.append(row["term"])
         elif langs.fold(row["translation"]) != langs.fold(tr):
-            if it.get("update") and row["status"] != "approved":
-                conn.execute("UPDATE glossary SET translation=?, note=?, origin=?, updated_at=? WHERE id=?",
-                             (tr, f"{row['note'] or ''} (was: {row['translation']})".strip(), origin, stamp, row["id"]))
+            if want_update and row["status"] != "approved":
+                row["note"] = f"{row['note'] or ''} (was: {row['translation']})".strip()
+                row["translation"] = tr
+                row["origin"] = origin
+                row["updated_at"] = stamp
+                if row["id"] is not None:
+                    dirty_existing[row["id"]] = row
                 changed += 1
                 touched.append(row["term"])
             else:
                 suggestion = f"{origin} suggested: {tr}"
                 if suggestion not in (row["note"] or ""):
-                    conn.execute("UPDATE glossary SET note=trim(coalesce(note,'') || ' | ' || ?) WHERE id=?", (suggestion, row["id"]))
+                    row["note"] = f"{row['note'] or ''} | {suggestion}".strip()
+                    if row["id"] is not None:
+                        dirty_existing[row["id"]] = row
                 conflicts += 1
+    if new_rows:
+        conn.executemany(
+            "INSERT INTO glossary(term, translation, type, gender, note, sense, status, case_sensitive, origin, updated_at) "
+            "VALUES (?,?,?,?,?,?,'proposed',?,?,?)",
+            [(r["term"], r["translation"], r["type"], r["gender"], r["note"], r["sense"],
+              r["case_sensitive"], r["origin"], r["updated_at"]) for r in new_rows],
+        )
+    if dirty_existing:
+        conn.executemany(
+            "UPDATE glossary SET translation=?, type=?, gender=?, note=?, status=?, origin=?, updated_at=? WHERE id=?",
+            [(r["translation"], r["type"], r["gender"], r["note"], r["status"], r["origin"], r["updated_at"], r["id"])
+             for r in dirty_existing.values()],
+        )
     if touched:
         if _changed_terms is not None:
             _changed_terms.extend(touched)

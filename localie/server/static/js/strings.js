@@ -118,7 +118,10 @@ export async function strings(params = {}) {
   ];
   const labelFor = (opts, val) => (opts.find(([v]) => v === val)?.[1] || val);
 
-  let rows = [], total = 0, selected = params.id ? Number(params.id) : null, historyOpen = false, showDiff = false;
+  const parsedPage = Math.max(1, Number.parseInt(params.page, 10) || (parsedOffset > 0 ? Math.floor(parsedOffset / f.limit) + 1 : 1));
+  let rows = [], total = null, selected = params.id ? Number(params.id) : null, historyOpen = false, showDiff = false;
+  let nav = { cursor: params.cursor || '', direction: params.direction === 'prev' ? 'prev' : 'next', page: parsedPage };
+  let nextCursor = null, prevCursor = null;
   const checkedIds = new Set();
   let selectAllMatching = false;
   const q = h('input', { placeholder: 'Search text or handle…', value: f.q, style: { flex: 1, minWidth: '200px' } });
@@ -158,7 +161,13 @@ export async function strings(params = {}) {
     if (f.flagged) qs.set('flagged', '1');
     if (f.code) qs.set('code', f.code);
     if (f.sort) qs.set('sort', f.sort);
-    if (f.offset > 0) qs.set('offset', String(f.offset));
+    if (nav.cursor) {
+      qs.set('cursor', nav.cursor);
+      if (nav.direction !== 'next') qs.set('direction', nav.direction);
+      if (nav.page > 1) qs.set('page', String(nav.page));
+    } else if (f.offset > 0) {
+      qs.set('offset', String(f.offset));
+    }
     if (selected) qs.set('id', String(selected));
     const qstr = qs.toString();
     const nextHash = `#/p/${state.slug}/strings${qstr ? '?' + qstr : ''}`;
@@ -189,7 +198,7 @@ export async function strings(params = {}) {
   }
 
   function selectedCount() {
-    return selectAllMatching ? total : checkedIds.size;
+    return selectAllMatching ? (total ?? rows.length) : checkedIds.size;
   }
 
   function renderChips() {
@@ -202,9 +211,11 @@ export async function strings(params = {}) {
           'aria-label': `Remove ${label} filter`,
           onclick: () => {
             onRemove();
+            nav = { cursor: '', direction: 'next', page: 1 };
             f.offset = 0;
+            total = null;
             clearSelection();
-            load().catch(fail);
+            load(true).catch(fail);
           },
         }, '×')));
     };
@@ -229,9 +240,11 @@ export async function strings(params = {}) {
           f.flagged = false; flagged.checked = false;
           f.code = '';
           f.sort = ''; byRisk.checked = false;
+          nav = { cursor: '', direction: 'next', page: 1 };
           f.offset = 0;
+          total = null;
           clearSelection();
-          load().catch(fail);
+          load(true).catch(fail);
         },
       }, 'Clear all'));
     }
@@ -240,6 +253,7 @@ export async function strings(params = {}) {
 
   function updateSelectionUI() {
     let pageChecked = 0;
+    const totalCount = total ?? rows.length;
     [...tbody.children].forEach((tr, idx) => {
       const u = rows[idx];
       if (!u) return;
@@ -254,22 +268,22 @@ export async function strings(params = {}) {
     headerCb.indeterminate = !selectAllMatching && pageChecked > 0 && pageChecked < rows.length;
 
     // Cross-page selection banner
-    if (selectAllMatching && total > 0) {
+    if (selectAllMatching && totalCount > 0) {
       fill(bannerEl,
-        h('span', {}, `All ${fmt(total)} matching strings are selected.`),
+        h('span', {}, `All ${fmt(totalCount)} matching strings are selected.`),
         h('button', {
           type: 'button',
           class: 'link-btn',
           onclick: () => { clearSelection(); updateSelectionUI(); },
         }, 'Clear selection'));
-    } else if (!selectAllMatching && rows.length > 0 && pageChecked === rows.length && total > rows.length) {
+    } else if (!selectAllMatching && rows.length > 0 && pageChecked === rows.length && totalCount > rows.length) {
       fill(bannerEl,
         h('span', {}, `${fmt(pageChecked)} selected on this page.`),
         h('button', {
           type: 'button',
           class: 'link-btn',
           onclick: () => { selectAllMatching = true; updateSelectionUI(); },
-        }, `Select all ${fmt(total)} matching strings`));
+        }, `Select all ${fmt(totalCount)} matching strings`));
     } else {
       fill(bannerEl);
     }
@@ -282,7 +296,7 @@ export async function strings(params = {}) {
       return;
     }
 
-    const countLabel = selectAllMatching ? `All ${fmt(total)} selected` : `${fmt(count)} selected`;
+    const countLabel = selectAllMatching ? `All ${fmt(totalCount)} selected` : `${fmt(count)} selected`;
     fill(bulkBar,
       h('div', { class: 'row', style: { gap: '8px' } },
         h('span', { class: 'bulk-count' }, countLabel),
@@ -530,7 +544,7 @@ export async function strings(params = {}) {
     findInput.focus();
   }
 
-  async function load() {
+  async function load(fetchTotal = true) {
     Object.assign(f, {
       q: q.value,
       field: fieldSel.value,
@@ -541,18 +555,30 @@ export async function strings(params = {}) {
     });
     renderChips();
     syncHash();
+    const needTotal = fetchTotal || total === null;
     const qs = new URLSearchParams({
       q: f.q, field: f.field, status: f.status, kind: f.kind,
-      flagged: f.flagged, code: f.code, sort: f.sort, offset: f.offset, limit: f.limit,
+      flagged: f.flagged, code: f.code, sort: f.sort, limit: f.limit,
+      include_total: needTotal ? '1' : '0',
     });
+    if (nav.cursor) {
+      qs.set('cursor', nav.cursor);
+      qs.set('direction', nav.direction);
+    } else if (f.offset > 0) {
+      qs.set('offset', String(f.offset));
+    }
     const r = await api(`/p/${state.slug}/units?${qs}`);
-    if (f.offset > 0 && f.offset >= r.total) {
-      f.offset = r.total > 0 ? Math.floor((r.total - 1) / f.limit) * f.limit : 0;
-      return load();
+    if (!r.rows.length && (nav.cursor || f.offset > 0)) {
+      nav = { cursor: '', direction: 'next', page: 1 };
+      f.offset = 0;
+      return load(true);
     }
     rows = r.rows;
-    total = r.total;
-    info.textContent = `${fmt(total)} strings`;
+    if (r.total !== null && r.total !== undefined) total = r.total;
+    nextCursor = r.next_cursor || null;
+    prevCursor = r.prev_cursor || null;
+    if (!prevCursor) nav.page = 1;
+    info.textContent = `${fmt(total ?? rows.length)} strings`;
     tbody.replaceChildren(...rows.map((u) => {
       const isChecked = selectAllMatching || checkedIds.has(u.id);
       const cb = h('input', {
@@ -595,12 +621,25 @@ export async function strings(params = {}) {
           : null));
     }));
     updateSelectionUI();
-    const page = Math.floor(f.offset / f.limit) + 1;
-    const pages = Math.max(1, Math.ceil(total / f.limit));
+    const pages = Math.max(1, Math.ceil((total ?? rows.length) / f.limit));
     pager.replaceChildren(
-      h('span', { class: 'muted small' }, `Page ${page} of ${fmt(pages)}`),
-      h('button', { disabled: f.offset === 0, onclick: () => { f.offset = Math.max(0, f.offset - f.limit); load().catch(fail); } }, '‹ Prev'),
-      h('button', { disabled: f.offset + f.limit >= total, onclick: () => { f.offset += f.limit; load().catch(fail); } }, 'Next ›'));
+      h('span', { class: 'muted small' }, `Page ${nav.page} of ${fmt(pages)}`),
+      h('button', {
+        disabled: !prevCursor,
+        onclick: () => {
+          nav = { cursor: prevCursor, direction: 'prev', page: Math.max(1, nav.page - 1) };
+          f.offset = 0;
+          load(false).catch(fail);
+        },
+      }, '‹ Prev'),
+      h('button', {
+        disabled: !nextCursor,
+        onclick: () => {
+          nav = { cursor: nextCursor, direction: 'next', page: nav.page + 1 };
+          f.offset = 0;
+          load(false).catch(fail);
+        },
+      }, 'Next ›'));
   }
 
   async function open(id) {
@@ -838,9 +877,11 @@ export async function strings(params = {}) {
   }
 
   const go = () => {
+    nav = { cursor: '', direction: 'next', page: 1 };
     f.offset = 0;
+    total = null;
     clearSelection();
-    load().catch(fail);
+    load(true).catch(fail);
   };
   q.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
   [fieldSel, statusSel, kindSel, flagged, byRisk].forEach((el) => el.addEventListener('change', go));

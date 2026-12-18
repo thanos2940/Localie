@@ -14,6 +14,7 @@ _WS = re.compile(r"(?:\s+|//[^\n]*|/\*.*?\*/)*", re.S)
 _NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|NaN|-?Infinity")
 _STRING = re.compile(r'"(?:[^"\\\x00-\x1f]|\\.)*"', re.S)
 _ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+_HEX4 = re.compile(r"[0-9a-fA-F]{4}")
 
 
 class Value:
@@ -55,15 +56,28 @@ def unquote(raw: str) -> str:
             out.append(c)
             i += 1
             continue
-        e = body[i + 1] if i + 1 < n else ""
+        if i + 1 >= n:
+            raise FormatError("incomplete escape sequence in JSON string")
+        e = body[i + 1]
         if e == "u":
-            code = int(body[i + 2:i + 6], 16)
+            hex_digits = body[i + 2:i + 6]
+            if not _HEX4.fullmatch(hex_digits):
+                raise FormatError(f"invalid \\u escape {body[i:i + 6]!r} in JSON string")
+            code = int(hex_digits, 16)
             i += 6
-            if 0xD800 <= code < 0xDC00 and body[i:i + 2] == "\\u":   # surrogate pair
-                low = int(body[i + 2:i + 6], 16)
-                if 0xDC00 <= low < 0xE000:
-                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
-                    i += 6
+            if 0xD800 <= code < 0xDC00:   # high surrogate: must be followed by a low surrogate
+                if body[i:i + 2] != "\\u":
+                    raise FormatError(f"unpaired high surrogate \\u{code:04x} in JSON string")
+                low_hex = body[i + 2:i + 6]
+                if not _HEX4.fullmatch(low_hex):
+                    raise FormatError(f"invalid \\u escape {body[i:i + 6]!r} in JSON string")
+                low = int(low_hex, 16)
+                if not (0xDC00 <= low < 0xE000):
+                    raise FormatError(f"invalid surrogate pair \\u{code:04x}\\u{low:04x} in JSON string")
+                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                i += 6
+            elif 0xDC00 <= code < 0xE000:
+                raise FormatError(f"unpaired low surrogate \\u{code:04x} in JSON string")
             out.append(chr(code))
             continue
         out.append(_ESCAPES.get(e, e))
