@@ -2039,7 +2039,7 @@ class Runner:
         with self.lock:
             pauses = {m: datetime.fromtimestamp(t).isoformat(timespec="seconds") for m, t in self.pauses.items() if t > now}
             out = {"enabled": self.enabled, "running": self.running(), "status": self.status, "message": self.message,
-                   "config": self.config, "lanes": [{"lane": i + 1, **v} for i, v in sorted(self.lanes.items())],
+                   "config": dict(self.config), "lanes": [{"lane": i + 1, **v} for i, v in sorted(self.lanes.items())],
                    "pauses": pauses, "session": dict(self.session), "models": self._models("translate"),
                    "unexported": self.unexported,
                    "quota": [{"name": g.get("name"), "buckets": [
@@ -2048,7 +2048,7 @@ class Runner:
                        for g in (self.quota or {}).get("groups", [])] if self.quota else None,
                    "quota_fetched": datetime.fromtimestamp(self.quota["fetched"]).isoformat(timespec="seconds") if self.quota else None,
                    "exporting": bool(self.export_thread and self.export_thread.is_alive()),
-                   "log": [e for e in self.log_lines if e["seq"] > log_since]}
+                   "log": [] if log_since >= self.seq else [e for e in self.log_lines if e["seq"] > log_since]}
         return out
 
 

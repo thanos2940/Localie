@@ -9,6 +9,8 @@ import math
 import re
 import shutil
 import sqlite3
+import struct
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -21,7 +23,52 @@ from . import db, langs
 
 STUCK_AFTER = 3  # failed batches after which the runner leaves a string to a person
 _VOCAB: dict[tuple, set[str]] = {}
-_STATS: dict[str, tuple[float, dict]] = {}   # project folder -> (when counted, the counts)
+_STATS: dict[str, tuple[float, object, dict]] = {}   # project folder -> (when counted, db version, the counts)
+_STATS_LOCK = threading.Lock()
+_STATS_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _db_version(db_path: Path) -> tuple | None:
+    """Lightweight SQLite write-version fingerprint (no queries or persistent handles).
+
+    Combines main DB inode/size + file change counter (bytes 24..28) with the WAL-index
+    header when active WAL frames exist (mxFrame > 0), falling back to WAL file metadata.
+    Returns ``None`` if the database is missing or cannot be read so callers recompute safely.
+    """
+    try:
+        st = db_path.stat()
+    except OSError:
+        return None
+    db_hdr = b""
+    if st.st_size >= 28:
+        try:
+            with open(db_path, "rb") as f:
+                f.seek(24)
+                db_hdr = f.read(4)
+        except OSError:
+            return None
+    wal_sig: bytes | tuple[int, int] = b""
+    shm_path = Path(f"{db_path}-shm")
+    wal_path = Path(f"{db_path}-wal")
+    try:
+        with open(shm_path, "rb") as f:
+            hdr = f.read(48)
+        if len(hdr) >= 20:
+            mx_frame = struct.unpack_from("<I", hdr, 16)[0]
+            if mx_frame > 0:
+                wal_sig = hdr
+    except FileNotFoundError:
+        try:
+            wst = wal_path.stat()
+            if wst.st_size > 0:
+                wal_sig = (wst.st_size, wst.st_mtime_ns)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns, db_hdr, wal_sig)
 
 DEFAULT_SETTINGS = {
     "batch_units": 300,          # max strings per translation batch (bigger = less fixed overhead per string)
@@ -66,7 +113,8 @@ LEGACY_ANTIGRAVITY_MODELS = ("gemini-3.8-flash-low", "gemini-hydrogen-low")
 def clear_caches(folder: Path) -> None:
     """Drop in-memory stats and vocab caches for a project folder."""
     key = str(Path(folder))
-    _STATS.pop(key, None)
+    with _STATS_LOCK:
+        _STATS.pop(key, None)
     for k in [k for k in _VOCAB if k[0] == key]:
         _VOCAB.pop(k, None)
 
@@ -258,7 +306,11 @@ class Project:
     def close(self) -> None:
         if self._conn is not None:
             conn, self._conn = self._conn, None
+            dirty = conn.total_changes > 0
             db.release(conn)
+            if dirty:
+                with _STATS_LOCK:
+                    _STATS.pop(str(self.folder), None)
 
     @staticmethod
     def delete(folder: Path) -> None:
@@ -573,39 +625,77 @@ class Project:
 
     # ---- stats --------------------------------------------------------------
     def stats(self, max_age: float = 0) -> dict:
-        """Counts for the overview. They take about ten passes over every string, so pages that only show
-        progress (the project list, the runner's status poll) pass ``max_age`` seconds and get a recent copy."""
+        """Counts for the overview, cached per project with thread-safe single-flight recomputation.
+
+        Cache entries stay valid while the SQLite database write version is unchanged. Callers that
+        only show progress (project list, runner status poll, SSE) may also pass ``max_age`` seconds
+        to throttle recomputation while the database is actively being written.
+        """
+        if self._conn is not None and self._conn.in_transaction:
+            return self._count()
+
         key = str(self.folder)
-        if max_age > 0:
+        db_path = self.folder / "localie.db"
+        version = _db_version(db_path)
+        now = time.time()
+
+        with _STATS_LOCK:
             hit = _STATS.get(key)
-            if hit and time.time() - hit[0] <= max_age:
-                return hit[1]
-        out = self._count()
-        _STATS[key] = (time.time(), out)
-        return out
+            if hit is not None:
+                ts, cached_ver, cached_stats = hit
+                if (version is not None and cached_ver == version) or (max_age > 0 and now - ts <= max_age):
+                    return cached_stats
+            proj_lock = _STATS_LOCKS.setdefault(key, threading.Lock())
+
+        with proj_lock:
+            version = _db_version(db_path)
+            now = time.time()
+            with _STATS_LOCK:
+                hit = _STATS.get(key)
+                if hit is not None:
+                    ts, cached_ver, cached_stats = hit
+                    if (version is not None and cached_ver == version) or (max_age > 0 and now - ts <= max_age):
+                        return cached_stats
+
+            if version is None:
+                _ = self.conn
+                version = _db_version(db_path)
+            out = self._count()
+            with _STATS_LOCK:
+                _STATS[key] = (time.time(), version, out)
+            return out
 
     def _count(self) -> dict:
         conn = self.conn
-        by_status = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM units GROUP BY status")}
+        by_status: dict[str, int] = {}
         by_kind: dict[str, dict] = {}
-        for kind, status, n, chars in conn.execute(
-                "SELECT kind, status, count(*), sum(length(source)) FROM units GROUP BY kind, status"):
+        words = 0
+        flagged = 0
+        stuck = 0
+        for kind, status, n, chars, w, fl, st in conn.execute(
+            "SELECT kind, status, count(*), sum(length(source)), "
+            "sum(CASE WHEN status NOT IN ('skip','obsolete') "
+            "THEN length(source) - length(replace(source, ' ', '')) + 1 ELSE 0 END), "
+            "sum(CASE WHEN flags IS NOT NULL AND flags != '[]' THEN 1 ELSE 0 END), "
+            "sum(CASE WHEN status = 'new' AND attempts >= ? THEN 1 ELSE 0 END) "
+            "FROM units GROUP BY kind, status",
+            (STUCK_AFTER,),
+        ):
+            by_status[status] = by_status.get(status, 0) + n
             k = by_kind.setdefault(kind, {"total": 0, "chars": 0})
             k[status] = n
             k["total"] += n
             k["chars"] += chars or 0
+            words += w or 0
+            flagged += fl or 0
+            stuck += st or 0
         total = sum(v for k, v in by_status.items() if k != "obsolete")
         active = total - by_status.get("skip", 0)
         done = sum(by_status.get(s, 0) for s in TRANSLATED)
-        words = conn.execute(
-            "SELECT sum(length(source) - length(replace(source, ' ', '')) + 1) FROM units "
-            "WHERE status NOT IN ('skip','obsolete')").fetchone()[0] or 0
         unique_left = conn.execute(
             "SELECT count(DISTINCT source_hash) FROM units WHERE status IN ('new','claimed')").fetchone()[0]
         gloss = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
         tasks = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
-        flagged = conn.execute("SELECT count(DISTINCT unit_id) FROM unit_flags").fetchone()[0]
-        stuck = conn.execute(f"SELECT count(*) FROM units WHERE status='new' AND attempts >= {STUCK_AFTER}").fetchone()[0]
         return {"total": total, "active": active, "done": done, "by_status": by_status, "by_kind": by_kind,
                 "words": words, "unique_left": unique_left, "glossary": gloss, "tasks": tasks, "flagged": flagged,
                 "stuck": stuck, "percent": round(100 * done / active, 2) if active else 0.0}
