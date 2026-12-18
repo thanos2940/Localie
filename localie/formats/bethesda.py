@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import struct
 
-from .base import PH_TAGS, Entry, Format, FormatError
+from .base import PH_TAGS, BinaryReader, Entry, Format, FormatError
 
 KIND_BY_EXT = {"strings": "name", "dlstrings": "description", "ilstrings": "dialogue"}
 
@@ -36,23 +36,21 @@ class BethesdaStringsFormat(Format):
         return 0.95 if 0 < count < 2_000_000 and size < 1 << 31 else 0.0
 
     def _parse(self, data: bytes, name: str):
-        if len(data) < 8:
-            raise FormatError("too short for a strings file")
-        count, size = struct.unpack_from("<2I", data)
+        r = BinaryReader(data, "bethesda_strings")
+        count, size = r.unpack("<2I", "header")
         base = 8 + 8 * count
-        if base + size > len(data) + 4:
-            raise FormatError("damaged strings file (size mismatch)")
+        if base > r.size or base + size > r.size + 4:
+            r.fail("damaged strings file (size mismatch)", offset=0)
         lengthed = _ext(name) in ("dlstrings", "ilstrings")
         out = []
-        for i in range(count):
-            sid, off = struct.unpack_from("<2I", data, 8 + 8 * i)
+        for _ in range(count):
+            sid, off = r.unpack("<2I", "directory entry")
             p = base + off
             if lengthed:
-                (n,) = struct.unpack_from("<I", data, p)
-                raw = data[p + 4:p + 4 + n].rstrip(b"\x00")
+                (n,) = r.unpack_at("<I", p, "string length")
+                raw = r.slice_at(p + 4, n, "string data").rstrip(b"\x00")
             else:
-                end = data.find(b"\x00", p)
-                raw = data[p:end if end >= 0 else len(data)]
+                raw = r.read_cstr_at(p, "string")
             out.append((sid, raw))
         return out, lengthed
 
@@ -91,6 +89,9 @@ class BethesdaStringsFormat(Format):
         raws, lengthed = self._parse(data, "x." + variant)
         enc = opts.get("encoding") or self._encoding(raws)
         strings = [(sid, raw.decode(enc, "replace"), texts.get(f"{sid:08X}")) for sid, raw in raws]
+        for sid, _, new in strings:
+            if new is not None and "\x00" in new:
+                raise FormatError(f"bethesda_strings: translation for {sid:08X} contains embedded NUL byte")
         if not any(new is not None and new != old for _, old, new in strings):
             return data
         # one encoding for the whole file: the old one if every text fits, else UTF-8
@@ -105,6 +106,8 @@ class BethesdaStringsFormat(Format):
         directory = []
         for sid, old, new in strings:
             raw = (new if new is not None else old).encode(out_enc)
+            if b"\x00" in raw:
+                raise FormatError(f"bethesda_strings: encoded text for {sid:08X} contains embedded NUL byte")
             if raw not in blobs:
                 blobs[raw] = len(body)
                 body += (struct.pack("<I", len(raw) + 1) if lengthed else b"") + raw + b"\x00"

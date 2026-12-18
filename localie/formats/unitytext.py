@@ -17,7 +17,7 @@ import re
 
 from . import base as fbase
 from . import language
-from .base import Entry, Format, FormatError
+from .base import Entry, Format, FormatError, parse_json_object, require_field, validate_schema
 
 _IDENT = re.compile(r"^[A-Za-z0-9_./\\:#@$\-\[\]]+$")
 _TEXT_FIELD = re.compile(r"text|message|dialog|subtitle|caption|descri|title|tooltip|label|sentence|story|lore|hint"
@@ -61,12 +61,17 @@ class UnityTextFormat(Format):
 
     @staticmethod
     def _load(data: bytes) -> dict:
-        try:
-            doc = json.loads(data)
-        except ValueError as exc:
-            raise FormatError(f"not a Unity text document: {exc}") from None
-        if not isinstance(doc, dict) or doc.get("unity") != 1 or not isinstance(doc.get("rows"), list):
-            raise FormatError("not a Unity text document")
+        doc = parse_json_object(data, "unitytext")
+        if require_field(doc, "unity", int, "unitytext") != 1:
+            raise FormatError("unitytext: unsupported document version")
+        validate_schema(doc, {"type": str, "rows": list}, "unitytext",
+                        optional={"lang": str, "languages": list})
+        for idx, lang_item in enumerate(doc.get("languages", [])):
+            validate_schema(lang_item, {}, "unitytext", optional={"code": str, "name": str},
+                            context=f"languages[{idx}]")
+        for idx, row in enumerate(doc["rows"]):
+            validate_schema(row, {"o": int, "p": str, "v": str}, "unitytext",
+                            optional={"l": str, "n": str}, context=f"rows[{idx}]")
         return doc
 
     def detect(self, data: bytes, name: str, source_lang: str = "en") -> dict:
@@ -114,7 +119,7 @@ class UnityTextFormat(Format):
             if fields is not None and pattern(r["p"]) not in fields:
                 continue
             chosen.append(r)
-            keys.append(f"{r['o']}:{r['p']}")
+            keys.append(f"{r['f']}:{r['o']}:{r['p']}" if "f" in r else f"{r['o']}:{r['p']}")
         return list(zip(chosen, fbase.unique_keys(keys)))
 
     def read(self, data: bytes, opts: dict | None = None) -> list[Entry]:
@@ -122,20 +127,22 @@ class UnityTextFormat(Format):
         doc = self._load(data)
         out = []
         selected = self._selected(doc, opts)
-        per_object: dict[int, int] = {}
+        per_object: dict[tuple, int] = {}
         for r, _ in selected:
-            per_object[r["o"]] = per_object.get(r["o"], 0) + 1
-        counters: dict[int, int] = {}
+            oid = (r.get("f"), r["o"])
+            per_object[oid] = per_object.get(oid, 0) + 1
+        counters: dict[tuple, int] = {}
         for r, key in selected:
+            oid = (r.get("f"), r["o"])
             note = ""
             group = ""
             order = None
             if doc["type"] == "mono":
                 field = r["p"].rsplit(".", 1)[-1]
                 note = " · ".join(x for x in (r.get("n", ""), "" if r.get("l") else field) if x)
-                if per_object[r["o"]] > 1:      # an object with several lines: keep them together, in order
-                    group = str(r["o"])
-                    order = counters[r["o"]] = counters.get(r["o"], 0) + 1
+                if per_object[oid] > 1:      # an object with several lines: keep them together, in order
+                    group = f"{r['f']}:{r['o']}" if "f" in r else str(r["o"])
+                    order = counters[oid] = counters.get(oid, 0) + 1
             elif doc["type"] == "i2":
                 note = fbase.informative_key(r["p"]) or (r["p"] if "/" in r["p"] and len(r["p"]) <= 80 else "")
             out.append(Entry(key, r["v"].replace("\r\n", "\n"), note, "", group, order))

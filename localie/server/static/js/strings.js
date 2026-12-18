@@ -1,6 +1,82 @@
 import {
-  api, fail, field, fill, fmt, h, head, main, modal, pill, rich, select, state, toast,
+  api, confirmDialog, fail, field, fill, fmt, h, head, main, modal, pill, rich, select, state, toast,
 } from './core.js';
+
+const DIFF_TOKEN = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]|\{[^{}\s]+\}|%(?:\d+\$)?[sdif]|[\p{L}\p{N}_'-]+|\s+|./gu;
+
+function tokenizeForDiff(text) {
+  return (text || '').match(DIFF_TOKEN) || [];
+}
+
+function diffTokens(oldText, newText) {
+  const a = tokenizeForDiff(oldText);
+  const b = tokenizeForDiff(newText);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  const midA = a.slice(start, endA);
+  const midB = b.slice(start, endB);
+  const ops = [];
+  if (start > 0) ops.push({ type: 'eq', text: a.slice(0, start).join('') });
+
+  if (!midA.length && !midB.length) {
+    // identical
+  } else if (midA.length * midB.length > 250000) {
+    if (midA.length) ops.push({ type: 'del', text: midA.join('') });
+    if (midB.length) ops.push({ type: 'add', text: midB.join('') });
+  } else {
+    const m = midA.length;
+    const n = midB.length;
+    const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i][j] = midA[i] === midB[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0, j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        ops.push({ type: 'eq', text: midA[i] });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ type: 'del', text: midA[i] });
+        i++;
+      } else {
+        ops.push({ type: 'add', text: midB[j] });
+        j++;
+      }
+    }
+    while (i < m) ops.push({ type: 'del', text: midA[i++] });
+    while (j < n) ops.push({ type: 'add', text: midB[j++] });
+  }
+
+  if (endA < a.length) ops.push({ type: 'eq', text: a.slice(endA).join('') });
+
+  const merged = [];
+  for (const op of ops) {
+    if (!op.text) continue;
+    const last = merged[merged.length - 1];
+    if (last && last.type === op.type) last.text += op.text;
+    else merged.push({ ...op });
+  }
+  return merged;
+}
+
+function renderDiff(oldText, newText) {
+  const frag = document.createDocumentFragment();
+  for (const seg of diffTokens(oldText, newText)) {
+    if (seg.type === 'del') frag.append(h('span', { class: 'diff-del' }, seg.text));
+    else if (seg.type === 'add') frag.append(h('span', { class: 'diff-add' }, seg.text));
+    else frag.append(document.createTextNode(seg.text));
+  }
+  return frag;
+}
 
 function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -62,67 +138,103 @@ function highlightAfterDiff(before, after, re, replacement, isRegex) {
 
 export async function strings(params = {}) {
   const i = state.info;
+  const parsedOffset = Math.max(0, Number.parseInt(params.offset, 10) || 0);
   const f = {
     q: params.q || '',
     field: params.field || 'both',
     status: params.status || '',
     kind: params.kind || '',
-    flagged: params.flagged === '1',
+    flagged: params.flagged === '1' || params.flagged === 'true',
     code: params.code || '',
     sort: params.sort || '',
-    offset: 0,
+    offset: parsedOffset,
     limit: 50,
   };
-  let rows = [], total = 0, activeId = null;
-  const checked = new Set();
-  const excluded = new Set();
-  let selectAllMatching = false;
 
+  const FIELD_OPTS = [
+    ['both', 'Source + translation'],
+    ['source', 'Source'],
+    ['target', 'Translation'],
+    ['ref', 'Reference'],
+    ['uid', 'Handle'],
+  ];
+  const STATUS_OPTS = [
+    ['', 'Any status'],
+    ['todo', 'To do'],
+    ['done', 'Translated (any)'],
+    ['translated', 'Translated by agent'],
+    ['checked', 'Checked by review agent'],
+    ['reviewed', 'Approved by you'],
+    ['claimed', 'In a task'],
+    ['stuck', 'Needs a person (agents gave up)'],
+    ['skip', 'Skipped'],
+  ];
+  const KIND_OPTS = [
+    ['', 'Any kind'],
+    ...i.kinds.map((k) => [k, i.kind_labels[k]]),
+    ['dev', 'Developer notes'],
+    ['empty', 'Symbols / numbers'],
+  ];
+  const labelFor = (opts, val) => (opts.find(([v]) => v === val)?.[1] || val);
+
+  let rows = [], total = null, selected = params.id ? Number(params.id) : null, historyOpen = false, showDiff = false;
+  let nav = { cursor: '', direction: 'next', page: 1 };
+  let nextCursor = null, prevCursor = null;
+  const checkedIds = new Set();
+  let selectAllMatching = false;
   const q = h('input', { placeholder: 'Search text or handle…', value: f.q, style: { flex: 1, minWidth: '200px' } });
-  const fieldSel = select([['both', 'Source + translation'], ['source', 'Source'], ['target', 'Translation'], ['ref', 'Reference'], ['uid', 'Handle']], f.field);
-  const statusSel = select([
-    ['', 'Any status'], ['todo', 'To do'], ['done', 'Translated (any)'],
-    ['translated', 'Translated by agent'], ['checked', 'Checked by review agent'],
-    ['reviewed', 'Approved by you'], ['claimed', 'In a task'],
-    ['stuck', 'Needs a person (agents gave up)'], ['skip', 'Skipped'],
-  ], f.status);
-  const kindSel = select([['', 'Any kind'], ...i.kinds.map((k) => [k, i.kind_labels[k]]), ['dev', 'Developer notes'], ['empty', 'Symbols / numbers']], f.kind);
+  const fieldSel = select(FIELD_OPTS, f.field);
+  const statusSel = select(STATUS_OPTS, f.status);
+  const kindSel = select(KIND_OPTS, f.kind);
   const flagged = h('input', { type: 'checkbox', checked: f.flagged });
   const byRisk = h('input', { type: 'checkbox', checked: f.sort === 'risk' });
+
+  const chipsEl = h('div', { class: 'filter-chips', 'data-purpose': 'active-filter-chips' });
+  const info = h('span', { class: 'muted small' });
+  const bannerEl = h('div', { class: 'select-banner', 'data-purpose': 'selection-banner' });
   const headerCb = h('input', {
     type: 'checkbox',
     'aria-label': 'Select all strings on this page',
-    onchange: () => {
-      if (headerCb.checked) {
-        rows.forEach((u) => {
-          if (selectAllMatching) excluded.delete(u.id);
-          else checked.add(u.id);
-        });
-      } else if (selectAllMatching) {
-        clearSelection();
-        return;
+    onchange: (e) => {
+      if (e.target.checked) {
+        rows.forEach((u) => checkedIds.add(u.id));
       } else {
-        rows.forEach((u) => checked.delete(u.id));
+        rows.forEach((u) => checkedIds.delete(u.id));
+        selectAllMatching = false;
       }
-      syncSelectionUI();
+      updateSelectionUI();
     },
   });
   const tbody = h('tbody');
-  const info = h('span', { class: 'muted small' });
-  const selBanner = h('div');
-  const bulkBar = h('div', { class: 'bulk-bar', role: 'region', 'aria-label': 'Bulk actions', hidden: true });
   const editor = h('div', { class: 'card editor' }, h('div', { class: 'empty' }, 'Select a string to edit it.'));
+  const backdrop = h('div', { class: 'editor-backdrop', onclick: () => closeDrawer() });
   const pager = h('div', { class: 'pager' });
+  const bulkBar = h('div', { class: 'bulk-bar hidden', 'data-purpose': 'bulk-action-bar' });
 
-  function isRowChecked(id) {
-    return selectAllMatching ? !excluded.has(id) : checked.has(id);
+  function syncHash() {
+    const qs = new URLSearchParams();
+    if (f.q) qs.set('q', f.q);
+    if (f.field && f.field !== 'both') qs.set('field', f.field);
+    if (f.status) qs.set('status', f.status);
+    if (f.kind) qs.set('kind', f.kind);
+    if (f.flagged) qs.set('flagged', '1');
+    if (f.code) qs.set('code', f.code);
+    if (f.sort) qs.set('sort', f.sort);
+    if (f.offset > 0) qs.set('offset', String(f.offset));
+    if (selected) qs.set('id', String(selected));
+    const qstr = qs.toString();
+    const nextHash = `#/p/${state.slug}/strings${qstr ? '?' + qstr : ''}`;
+    if (location.hash !== nextHash) {
+      history.replaceState(null, '', nextHash);
+    }
   }
 
-  function selectedCount() {
-    return selectAllMatching ? Math.max(0, total - excluded.size) : checked.size;
+  function clearSelection() {
+    checkedIds.clear();
+    selectAllMatching = false;
   }
 
-  function activeFilterPayload() {
+  function currentFilterObj() {
     return {
       q: f.q,
       field: f.field,
@@ -134,121 +246,169 @@ export async function strings(params = {}) {
     };
   }
 
-  function selectionScopePayload() {
-    if (selectAllMatching) {
-      return { filter: activeFilterPayload(), exclude_ids: [...excluded] };
+  function bulkTargetPayload() {
+    return selectAllMatching ? { filter: currentFilterObj() } : { ids: [...checkedIds] };
+  }
+
+  function selectedCount() {
+    return selectAllMatching ? total : checkedIds.size;
+  }
+
+  function renderChips() {
+    const chips = [];
+    const addChip = (label, onRemove) => {
+      chips.push(h('span', { class: 'filter-chip' },
+        h('span', {}, label),
+        h('button', {
+          type: 'button',
+          'aria-label': `Remove ${label} filter`,
+          onclick: () => {
+            onRemove();
+            f.offset = 0;
+            clearSelection();
+            load().catch(fail);
+          },
+        }, '×')));
+    };
+
+    if (f.code) addChip(`issue: ${f.code}`, () => { f.code = ''; });
+    if (f.flagged) addChip('With issues', () => { f.flagged = false; flagged.checked = false; });
+    if (f.sort === 'risk') addChip('Riskiest first', () => { f.sort = ''; byRisk.checked = false; });
+    if (f.status) addChip(`status: ${labelFor(STATUS_OPTS, f.status)}`, () => { f.status = ''; statusSel.value = ''; });
+    if (f.kind) addChip(`kind: ${labelFor(KIND_OPTS, f.kind)}`, () => { f.kind = ''; kindSel.value = ''; });
+    if (f.q.trim()) addChip(`search: “${f.q.trim()}”`, () => { f.q = ''; q.value = ''; });
+    if (f.field && f.field !== 'both') addChip(`in: ${labelFor(FIELD_OPTS, f.field)}`, () => { f.field = 'both'; fieldSel.value = 'both'; });
+
+    if (chips.length) {
+      chips.push(h('button', {
+        type: 'button',
+        class: 'filter-clear',
+        onclick: () => {
+          f.q = ''; q.value = '';
+          f.field = 'both'; fieldSel.value = 'both';
+          f.status = ''; statusSel.value = '';
+          f.kind = ''; kindSel.value = '';
+          f.flagged = false; flagged.checked = false;
+          f.code = '';
+          f.sort = ''; byRisk.checked = false;
+          f.offset = 0;
+          clearSelection();
+          load().catch(fail);
+        },
+      }, 'Clear all'));
     }
-    return { ids: [...checked] };
+    chipsEl.replaceChildren(...chips);
   }
 
-  function clearSelection() {
-    checked.clear();
-    excluded.clear();
-    selectAllMatching = false;
-    syncSelectionUI();
-  }
-
-  function syncSelectionUI() {
-    const count = selectedCount();
-    const pageCheckedCount = rows.filter((u) => isRowChecked(u.id)).length;
-    headerCb.checked = rows.length > 0 && pageCheckedCount === rows.length;
-    headerCb.indeterminate = pageCheckedCount > 0 && pageCheckedCount < rows.length;
-
+  function updateSelectionUI() {
+    let pageChecked = 0;
     [...tbody.children].forEach((tr, idx) => {
       const u = rows[idx];
       if (!u) return;
-      const isChk = isRowChecked(u.id);
-      tr.classList.toggle('bulk-selected', isChk);
-      const cb = tr.querySelector('td.cb-col input[type="checkbox"]');
-      if (cb) cb.checked = isChk;
+      const isChecked = selectAllMatching || checkedIds.has(u.id);
+      if (isChecked) pageChecked += 1;
+      tr.classList.toggle('row-checked', isChecked);
+      const cb = tr.querySelector('input[type="checkbox"]');
+      if (cb) cb.checked = isChecked;
     });
 
+    headerCb.checked = rows.length > 0 && (selectAllMatching || pageChecked === rows.length);
+    headerCb.indeterminate = !selectAllMatching && pageChecked > 0 && pageChecked < rows.length;
+
     // Cross-page selection banner
-    if (selectAllMatching) {
-      fill(selBanner, h('div', { class: 'selection-banner' },
-        h('span', {}, `All ${fmt(count)} matching strings selected`),
-        h('span', {}, '·'),
-        h('button', { type: 'button', class: 'link-btn', onclick: clearSelection }, 'Clear selection')));
-    } else if (count > 0 && count < total) {
-      const pageLabel = pageCheckedCount === count
-        ? `${fmt(count)} selected on this page`
-        : `${fmt(count)} selected`;
-      fill(selBanner, h('div', { class: 'selection-banner' },
-        h('span', {}, pageLabel),
-        h('span', {}, '·'),
+    if (selectAllMatching && total > 0) {
+      fill(bannerEl,
+        h('span', {}, `All ${fmt(total)} matching strings are selected.`),
         h('button', {
           type: 'button',
           class: 'link-btn',
-          onclick: () => {
-            selectAllMatching = true;
-            checked.clear();
-            excluded.clear();
-            syncSelectionUI();
-          },
-        }, `Select all ${fmt(total)} matching strings`)));
+          onclick: () => { clearSelection(); updateSelectionUI(); },
+        }, 'Clear selection'));
+    } else if (!selectAllMatching && rows.length > 0 && pageChecked === rows.length && total > rows.length) {
+      fill(bannerEl,
+        h('span', {}, `${fmt(pageChecked)} selected on this page.`),
+        h('button', {
+          type: 'button',
+          class: 'link-btn',
+          onclick: () => { selectAllMatching = true; updateSelectionUI(); },
+        }, `Select all ${fmt(total)} matching strings`));
     } else {
-      fill(selBanner);
+      fill(bannerEl);
     }
 
-    // Floating bulk actions bar
-    bulkBar.hidden = count === 0;
-    if (count > 0) {
-      fill(bulkBar,
-        h('div', { class: 'row', style: { gap: '6px' } },
-          h('span', { class: 'bulk-count' }, `${fmt(count)} selected`),
-          h('button', { type: 'button', class: 'primary small', onclick: () => runBulk('approve') }, 'Approve'),
-          h('button', { type: 'button', class: 'small', onclick: () => runBulk('skip') }, 'Skip'),
-          h('button', { type: 'button', class: 'small', onclick: () => runBulk('unskip') }, 'Un-skip'),
-          h('button', { type: 'button', class: 'small', onclick: () => openFindReplace('selected') }, 'Find & replace'),
-          h('button', { type: 'button', class: 'danger small', onclick: () => runBulk('reset') }, 'Reset')),
-        h('button', { type: 'button', class: 'bulk-clear', onclick: clearSelection }, 'Clear'));
-    } else {
+    // Sticky bulk-action bar
+    const count = selectedCount();
+    bulkBar.classList.toggle('hidden', count === 0);
+    if (count === 0) {
       fill(bulkBar);
+      return;
     }
+
+    const countLabel = selectAllMatching ? `All ${fmt(total)} selected` : `${fmt(count)} selected`;
+    fill(bulkBar,
+      h('div', { class: 'row', style: { gap: '8px' } },
+        h('span', { class: 'bulk-count' }, countLabel),
+        h('button', {
+          type: 'button',
+          class: 'ghost small',
+          onclick: () => { clearSelection(); updateSelectionUI(); },
+        }, 'Clear')),
+      h('div', { class: 'bulk-actions' },
+        h('button', { type: 'button', onclick: () => runBulkAction('approve') }, 'Approve'),
+        h('button', { type: 'button', onclick: () => runBulkAction('reset') }, 'Send back'),
+        f.status === 'skip'
+          ? h('button', { type: 'button', onclick: () => runBulkAction('unskip') }, 'Un-skip')
+          : h('button', { type: 'button', onclick: () => runBulkAction('skip') }, 'Skip'),
+        h('button', { type: 'button', class: 'primary', onclick: () => openFindReplaceModal('selected') }, 'Find & Replace')));
   }
 
-  async function runBulk(action) {
+  async function runBulkAction(action) {
     const count = selectedCount();
     if (!count) return;
     if (action === 'reset') {
-      if (!confirm(`Reset ${fmt(count)} selected string${count === 1 ? '' : 's'}? This clears their translations and sends them back to the queue.`)) {
+      if (!(await confirmDialog({
+        title: 'Send strings back to queue?',
+        message: `Send ${fmt(count)} string${count === 1 ? '' : 's'} back to the translation queue? Existing translations will be saved in history and cleared.`,
+        confirmLabel: 'Send back',
+        danger: true,
+      }))) {
         return;
       }
     }
     try {
       const res = await api(`/p/${state.slug}/units/bulk`, {
         method: 'POST',
-        body: { action, ...selectionScopePayload() },
+        body: { ...bulkTargetPayload(), action },
       });
-      const verb = { approve: 'Approved', skip: 'Skipped', unskip: 'Un-skipped', reset: 'Reset' }[action] || 'Updated';
-      const skipNotes = [];
-      if (res.skipped_locked) skipNotes.push(`${fmt(res.skipped_locked)} locked in open task${res.skipped_locked === 1 ? '' : 's'}`);
-      if (res.skipped_other) {
-        const reason = action === 'approve' ? 'untranslated' : 'unchanged';
-        skipNotes.push(`${fmt(res.skipped_other)} ${reason}`);
-      }
-      const suffix = skipNotes.length ? ` (skipped: ${skipNotes.join(', ')})` : '';
-      toast(`${verb} ${fmt(res.updated)} string${res.updated === 1 ? '' : 's'}${suffix}.`, res.updated ? 'ok' : 'warn');
+      const verb = {
+        approve: 'Approved',
+        reset: 'Sent back',
+        skip: 'Skipped',
+        unskip: 'Un-skipped',
+      }[action] || 'Updated';
+      const parts = [`${verb} ${fmt(res.updated)} string${res.updated === 1 ? '' : 's'}.`];
+      if (res.skipped_locked) parts.push(`${fmt(res.skipped_locked)} skipped (locked in open task).`);
+      if (res.skipped_untranslated) parts.push(`${fmt(res.skipped_untranslated)} skipped (no translation).`);
+      toast(parts.join(' '), res.updated > 0 ? 'ok' : 'warn');
       clearSelection();
       await load();
-      if (activeId) open(activeId).catch(fail);
+      if (selected) open(selected).catch(() => {});
       state.onSidebarRefresh?.();
     } catch (e) {
       fail(e);
     }
   }
 
-  function openFindReplace(initialScope) {
+  function openFindReplaceModal(defaultScope = selectedCount() > 0 ? 'selected' : 'filtered') {
     const selCnt = selectedCount();
-    const defaultScope = initialScope === 'selected' && selCnt > 0 ? 'selected' : (selCnt > 0 && initialScope !== 'filtered' ? 'selected' : 'filtered');
-    const findInput = h('input', { placeholder: 'Text or pattern to find…', style: { width: '100%' } });
-    const replaceInput = h('input', { placeholder: 'Replacement text (leave empty to remove)…', style: { width: '100%' } });
-    const caseCb = h('input', { type: 'checkbox' });
-    const wordCb = h('input', { type: 'checkbox' });
-    const regexCb = h('input', { type: 'checkbox' });
+    const findInput = h('input', { placeholder: 'Text to find in translations…' });
+    const replaceInput = h('input', { placeholder: 'Replacement text…' });
+    const caseCb = h('input', { type: 'checkbox', checked: false });
+    const wordCb = h('input', { type: 'checkbox', checked: false });
+    const regexCb = h('input', { type: 'checkbox', checked: false });
     const scopeOptions = [];
     if (selCnt > 0) scopeOptions.push(['selected', `Selected strings (${fmt(selCnt)})`]);
-    scopeOptions.push(['filtered', `Active filter (${fmt(total)} strings)`]);
+    scopeOptions.push(['filtered', `Active filter (${fmt(total ?? rows.length)} strings)`]);
     const scopeSel = select(scopeOptions, selCnt > 0 ? defaultScope : 'filtered');
     const targetSel = select([
       ['target', `Translation (${i.target_lang})`],
@@ -256,11 +416,11 @@ export async function strings(params = {}) {
     ], 'target');
 
     const previewArea = h('div', { class: 'stack' });
-    const summaryEl = h('div', { class: 'small muted' }, 'Enter search text and click Preview to inspect changes before applying.');
+    const summaryEl = h('div', { class: 'small muted' }, 'Enter text to find and click Preview to inspect changes and validation checks before applying.');
+    let closeFn = () => {};
     let previewData = null;
     let previewOffset = 0;
     const previewExcluded = new Set();
-    let closeModal = () => {};
 
     const previewBtn = h('button', { type: 'button', onclick: () => runPreview(0) }, 'Preview');
     const applyBtn = h('button', { type: 'button', class: 'primary', disabled: true, onclick: () => runApply(false) }, 'Apply replacements');
@@ -283,9 +443,8 @@ export async function strings(params = {}) {
 
     function buildPayload(extra = {}) {
       const baseScope = scopeSel.value === 'selected' && selCnt > 0
-        ? selectionScopePayload()
-        : { filter: activeFilterPayload(), exclude_ids: [] };
-      const combinedExclude = [...new Set([...(baseScope.exclude_ids || []), ...previewExcluded])];
+        ? bulkTargetPayload()
+        : { filter: currentFilterObj() };
       return {
         find: findInput.value,
         replace: replaceInput.value,
@@ -293,8 +452,8 @@ export async function strings(params = {}) {
         whole_word: wordCb.checked,
         regex: regexCb.checked,
         target_field: targetSel.value,
-        ...(baseScope.ids !== undefined ? { ids: baseScope.ids } : { filter: baseScope.filter }),
-        exclude_ids: combinedExclude,
+        ...baseScope,
+        exclude_ids: [...previewExcluded],
         ...extra,
       };
     }
@@ -320,7 +479,7 @@ export async function strings(params = {}) {
       summaryEl.textContent = parts.join(' · ');
 
       if (!d.rows.length) {
-        fill(previewArea, h('div', { class: 'empty' }, d.skipped_locked
+        fill(previewArea, h('div', { class: 'empty', style: { padding: '18px' } }, d.skipped_locked
           ? 'All matching strings are currently locked in open tasks.'
           : 'No matching translations found.'));
         updateApplyButton();
@@ -347,7 +506,7 @@ export async function strings(params = {}) {
       const previewTable = h('div', { class: 'replace-preview-wrap' },
         h('table', { class: 'fixed' },
           h('thead', {}, h('tr', {},
-            h('th', { class: 'cb-col' }, visHeaderCb),
+            h('th', { class: 'col-check' }, visHeaderCb),
             h('th', { style: { width: '24%' } }, i.source_lang),
             h('th', {}, 'Before → After'),
             h('th', { style: { width: '200px' } }, 'Checks'))),
@@ -364,10 +523,10 @@ export async function strings(params = {}) {
               },
             });
             const issuesNode = r.issues.length
-              ? h('div', { class: 'issues' }, r.issues.map((x) => h('div', { class: `issue ${x.level}`, style: { fontSize: '11.5px', padding: '3px 6px' } }, x.msg)))
+              ? h('div', { class: 'issues' }, r.issues.map((x) => h('div', { class: `issue ${x.level} small` }, x.msg)))
               : h('span', { class: 'pill approved' }, 'OK');
             return h('tr', { style: included ? {} : { opacity: 0.55 } },
-              h('td', { class: 'cb-col' }, rowCb),
+              h('td', { class: 'col-check' }, rowCb),
               h('td', {}, h('div', { class: 'small muted cell-text' }, rich(r.source))),
               h('td', {},
                 h('div', { class: 'diff-line' }, h('span', { class: 'diff-label' }, 'Before'), highlightMatches(r.before, re, 'diff-del')),
@@ -396,12 +555,7 @@ export async function strings(params = {}) {
       previewBtn.textContent = 'Previewing…';
       try {
         previewOffset = offset;
-        const payload = buildPayload({ dry_run: true, offset: previewOffset, limit: 200 });
-        // Do not exclude previewExcluded during preview fetch so unchecked rows stay visible and toggleable
-        const baseScope = scopeSel.value === 'selected' && selCnt > 0
-          ? selectionScopePayload()
-          : { filter: activeFilterPayload(), exclude_ids: [] };
-        payload.exclude_ids = baseScope.exclude_ids || [];
+        const payload = buildPayload({ dry_run: true, offset: previewOffset, limit: 200, exclude_ids: [] });
         previewData = await api(`/p/${state.slug}/units/replace`, { method: 'POST', body: payload });
         renderPreview();
       } catch (e) {
@@ -416,7 +570,12 @@ export async function strings(params = {}) {
       if (!previewData) return;
       const includedPreviewErrors = previewData.rows.filter((r) => !previewExcluded.has(r.id) && r.has_errors).length;
       if (includedPreviewErrors > 0 && !force) {
-        if (!confirm(`${includedPreviewErrors} replacement${includedPreviewErrors === 1 ? '' : 's'} have validation errors. Apply them anyway?`)) {
+        if (!(await confirmDialog({
+          title: 'Apply replacements with errors?',
+          message: `${includedPreviewErrors} replacement${includedPreviewErrors === 1 ? '' : 's'} have validation errors. Apply them anyway?`,
+          confirmLabel: 'Apply anyway',
+          danger: true,
+        }))) {
           return;
         }
         force = true;
@@ -428,17 +587,23 @@ export async function strings(params = {}) {
           body: buildPayload({ dry_run: false, force }),
         });
         if (!res.ok && res.error_count > 0 && !force) {
-          if (confirm(`${fmt(res.error_count)} replacement${res.error_count === 1 ? '' : 's'} have validation errors. Apply them anyway?`)) {
+          if (await confirmDialog({
+            title: 'Apply replacements with errors?',
+            message: `${fmt(res.error_count)} replacement${res.error_count === 1 ? '' : 's'} have validation errors. Apply them anyway?`,
+            confirmLabel: 'Apply anyway',
+            danger: true,
+          })) {
             return runApply(true);
           }
           updateApplyButton();
           return;
         }
-        closeModal();
+        closeFn();
         const lockNote = res.skipped_locked ? ` (${fmt(res.skipped_locked)} skipped: locked in open task)` : '';
         toast(`Updated ${fmt(res.updated)} string${res.updated === 1 ? '' : 's'}${lockNote}.`, res.updated ? 'ok' : 'warn');
+        clearSelection();
         await load();
-        if (activeId) open(activeId).catch(fail);
+        if (selected) open(selected).catch(() => {});
         state.onSidebarRefresh?.();
       } catch (e) {
         fail(e);
@@ -463,11 +628,54 @@ export async function strings(params = {}) {
         h('div', { class: 'row' }, previewBtn, applyBtn)),
       previewArea);
 
-    closeModal = modal('Find & replace', body);
+    closeFn = modal('Find & replace', body);
     findInput.focus();
   }
 
-  async function load() {
+  function openDrawer() {
+    if (window.innerWidth <= 1200) {
+      editor.classList.add('drawer-open');
+      backdrop.classList.add('drawer-open');
+    }
+  }
+
+  function closeDrawer() {
+    editor.classList.remove('drawer-open');
+    backdrop.classList.remove('drawer-open');
+  }
+
+  const onKeyDown = (e) => {
+    if (!editor.isConnected) {
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onResize);
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'h') {
+      e.preventDefault();
+      if (!document.querySelector('dialog[open], .modal-back')) openFindReplaceModal();
+      return;
+    }
+    if (e.key === 'Escape' && editor.classList.contains('drawer-open') && !document.querySelector('dialog[open], .modal-back')) {
+      e.preventDefault();
+      closeDrawer();
+    }
+  };
+
+  const onResize = () => {
+    if (!editor.isConnected) {
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onResize);
+      return;
+    }
+    if (window.innerWidth > 1200 && editor.classList.contains('drawer-open')) {
+      closeDrawer();
+    }
+  };
+
+  document.addEventListener('keydown', onKeyDown);
+  window.addEventListener('resize', onResize);
+
+  async function load(fetchTotal = true) {
     Object.assign(f, {
       q: q.value,
       field: fieldSel.value,
@@ -476,37 +684,56 @@ export async function strings(params = {}) {
       flagged: flagged.checked,
       sort: byRisk.checked ? 'risk' : '',
     });
+    const needTotal = fetchTotal || total === null;
+    renderChips();
+    syncHash();
     const qs = new URLSearchParams({
       q: f.q, field: f.field, status: f.status, kind: f.kind,
-      flagged: f.flagged, code: f.code, sort: f.sort, offset: f.offset, limit: f.limit,
+      flagged: f.flagged, code: f.code, sort: f.sort, limit: f.limit,
+      include_total: needTotal ? '1' : '0',
     });
+    if (nav.cursor) {
+      qs.set('cursor', nav.cursor);
+      qs.set('direction', nav.direction);
+    }
     const r = await api(`/p/${state.slug}/units?${qs}`);
+    if (!r.rows.length && nav.cursor) {
+      nav = { cursor: '', direction: 'next', page: 1 };
+      return load(true);
+    }
     rows = r.rows;
-    total = r.total;
-    info.textContent = `${fmt(total)} strings${f.code ? ` · issue: ${f.code}` : ''}`;
-    tbody.replaceChildren(...rows.map((u, idx) => {
-      const isChk = isRowChecked(u.id);
+    if (r.total !== null && r.total !== undefined) total = r.total;
+    nextCursor = r.next_cursor || null;
+    prevCursor = r.prev_cursor || null;
+    if (!prevCursor) nav.page = 1;
+    info.textContent = `${fmt(total ?? rows.length)} strings${f.code ? ` · issue: ${f.code}` : ''}`;
+    tbody.replaceChildren(...rows.map((u) => {
+      const isChecked = selectAllMatching || checkedIds.has(u.id);
       const cb = h('input', {
         type: 'checkbox',
-        checked: isChk,
-        'aria-label': `Select row ${idx + 1}`,
+        checked: isChecked,
+        'aria-label': `Select string ${u.uid}`,
         onclick: (e) => e.stopPropagation(),
-        onchange: () => {
-          if (selectAllMatching) {
-            if (cb.checked) excluded.delete(u.id);
-            else excluded.add(u.id);
+        onchange: (e) => {
+          if (e.target.checked) {
+            checkedIds.add(u.id);
           } else {
-            if (cb.checked) checked.add(u.id);
-            else checked.delete(u.id);
+            if (selectAllMatching) {
+              selectAllMatching = false;
+              checkedIds.clear();
+              rows.forEach((row) => { if (row.id !== u.id) checkedIds.add(row.id); });
+            } else {
+              checkedIds.delete(u.id);
+            }
           }
-          syncSelectionUI();
+          updateSelectionUI();
         },
       });
       return h('tr', {
-        class: `clickable${activeId === u.id ? ' selected' : ''}${isChk ? ' bulk-selected' : ''}`,
+        class: `clickable${selected === u.id ? ' selected' : ''}${isChecked ? ' row-checked' : ''}`,
         onclick: () => open(u.id),
       },
-      h('td', { class: 'cb-col', onclick: (e) => e.stopPropagation() }, cb),
+      h('td', { class: 'col-check', onclick: (e) => e.stopPropagation() }, cb),
       h('td', {}, h('div', { class: 'cell-text' }, rich(u.source))),
       h('td', {}, u.target
         ? h('div', { class: 'cell-text' }, rich(u.target))
@@ -521,24 +748,37 @@ export async function strings(params = {}) {
           ? h('div', { class: 'small muted', title: 'How likely this translation needs a change (0–100), from its warnings, failed attempts, earlier re-translations and length' }, `risk ${u.risk}`)
           : null));
     }));
-    syncSelectionUI();
-    const page = Math.floor(f.offset / f.limit) + 1;
-    const pages = Math.max(1, Math.ceil(total / f.limit));
+    updateSelectionUI();
+    const pages = Math.max(1, Math.ceil((total ?? rows.length) / f.limit));
     pager.replaceChildren(
-      h('span', { class: 'muted small' }, `Page ${page} of ${fmt(pages)}`),
-      h('button', { disabled: f.offset === 0, onclick: () => { f.offset = Math.max(0, f.offset - f.limit); load().catch(fail); } }, '‹ Prev'),
-      h('button', { disabled: f.offset + f.limit >= total, onclick: () => { f.offset += f.limit; load().catch(fail); } }, 'Next ›'));
+      h('span', { class: 'muted small' }, `Page ${nav.page} of ${fmt(pages)}`),
+      h('button', {
+        disabled: !prevCursor,
+        onclick: () => {
+          nav = { cursor: prevCursor, direction: 'prev', page: Math.max(1, nav.page - 1) };
+          load(false).catch(fail);
+        },
+      }, '‹ Prev'),
+      h('button', {
+        disabled: !nextCursor,
+        onclick: () => {
+          nav = { cursor: nextCursor, direction: 'next', page: nav.page + 1 };
+          load(false).catch(fail);
+        },
+      }, 'Next ›'));
   }
 
   async function open(id) {
-    activeId = id;
+    selected = id;
+    syncHash();
     [...tbody.children].forEach((tr, idx) => tr.classList.toggle('selected', rows[idx]?.id === id));
     const u = await api(`/p/${state.slug}/units/${id}`);
     renderEditor(u);
+    openDrawer();
   }
 
   function move(delta) {
-    const idx = rows.findIndex((r) => r.id === activeId);
+    const idx = rows.findIndex((r) => r.id === selected);
     const next = rows[idx + delta];
     if (next) open(next.id).catch(fail);
   }
@@ -585,10 +825,32 @@ export async function strings(params = {}) {
         });
         if (!r.ok) {
           showIssues(r.issues);
-          if (confirm('This translation has errors (see the list). Save it anyway?')) return save(approve, true);
+          if (await confirmDialog({
+            title: 'Save translation with errors?',
+            message: 'This translation has errors (see the list). Save it anyway?',
+            confirmLabel: 'Save anyway',
+            danger: true,
+          })) return save(approve, true);
           return;
         }
-        toast(`Saved${r.propagated ? ` (+${r.propagated} identical strings)` : ''}.`, 'ok');
+        const savedId = u.id;
+        const msg = `Saved${r.propagated ? ` (+${r.propagated} identical strings)` : ''}.`;
+        const toastOpts = r.history_id
+          ? {
+              action: {
+                label: 'Undo',
+                onClick: async () => {
+                  try {
+                    await api(`/p/${state.slug}/units/${savedId}/history/${r.history_id}/restore`, { method: 'POST' });
+                    toast('Restored previous version.', 'ok');
+                    await load();
+                    await open(savedId);
+                  } catch (e) { fail(e); }
+                },
+              },
+            }
+          : null;
+        toast(msg, 'ok', toastOpts);
         await load();
         move(1);
       } catch (e) { fail(e); }
@@ -609,6 +871,76 @@ export async function strings(params = {}) {
       else if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
     });
 
+    function buildHistory() {
+      if (!u.history.length) return null;
+      const listEl = h('div', { class: 'history-list' });
+      const arrow = h('span', { class: 'history-arrow' }, historyOpen ? '▼' : '▶');
+      const toggleBtn = h('button', {
+        type: 'button',
+        class: 'history-toggle-btn',
+        'aria-expanded': String(historyOpen),
+        onclick: () => {
+          historyOpen = !historyOpen;
+          arrow.textContent = historyOpen ? '▼' : '▶';
+          toggleBtn.setAttribute('aria-expanded', String(historyOpen));
+          listEl.style.display = historyOpen ? '' : 'none';
+        },
+      }, arrow, h('span', {}, `History (${u.history.length})`));
+      const diffInput = h('input', {
+        type: 'checkbox',
+        checked: showDiff,
+        onchange: () => {
+          showDiff = diffInput.checked;
+          if (showDiff && !historyOpen) {
+            historyOpen = true;
+            arrow.textContent = '▼';
+            toggleBtn.setAttribute('aria-expanded', 'true');
+            listEl.style.display = '';
+          }
+          renderHistoryRows();
+        },
+      });
+
+      function renderHistoryRows() {
+        fill(listEl, u.history.map((x) => {
+          const restoreBtn = h('button', {
+            type: 'button',
+            class: 'small history-restore',
+            onclick: async () => {
+              restoreBtn.disabled = true;
+              try {
+                await api(`/p/${state.slug}/units/${u.id}/history/${x.id}/restore`, { method: 'POST' });
+                toast('Restored.', 'ok');
+                await load();
+                await open(u.id);
+              } catch (e) {
+                fail(e);
+                restoreBtn.disabled = false;
+              }
+            },
+          }, 'Restore');
+          return h('div', { class: 'history-row' },
+            h('div', { class: 'history-row-head' },
+              h('span', { class: 'small muted' }, `${x.at} · ${x.origin || 'unknown'}`),
+              restoreBtn),
+            h('div', { class: 'history-text' },
+              showDiff ? renderDiff(x.target || '', u.target || '') : (x.target || '')));
+        }));
+      }
+
+      listEl.style.display = historyOpen ? '' : 'none';
+      renderHistoryRows();
+
+      return h('section', { class: 'history-section' },
+        h('div', { class: 'history-head' },
+          toggleBtn,
+          h('label', { class: 'diff-switch' },
+            h('span', { class: 'small muted' }, 'Show diff'),
+            diffInput,
+            h('span', { class: 'diff-switch-track', 'aria-hidden': 'true' }))),
+        listEl);
+    }
+
     fill(editor,
       h('div', { class: 'row between' },
         h('div', { class: 'row' },
@@ -616,7 +948,8 @@ export async function strings(params = {}) {
           h('span', { class: 'muted small' }, `${i.kind_labels[u.kind] || u.kind}${u.speaker ? ' · ' + u.speaker : ''} · ${u.uid}`)),
         h('div', { class: 'row' },
           h('button', { class: 'small', onclick: () => move(-1) }, '↑'),
-          h('button', { class: 'small', onclick: () => move(1) }, '↓'))),
+          h('button', { class: 'small', onclick: () => move(1) }, '↓'),
+          h('button', { type: 'button', class: 'small editor-close', 'aria-label': 'Close editor', title: 'Close (Esc)', onclick: closeDrawer }, '✕'))),
       h('h3', {}, `Source (${i.source_lang})`),
       h('div', { class: 'text-block' }, rich(u.source)),
       u.twins > 1 ? h('div', { class: 'small muted', style: { marginTop: '4px' } }, `Identical text appears ${u.twins}× in the game — saving updates the untranslated copies too.`) : null,
@@ -636,7 +969,17 @@ export async function strings(params = {}) {
           ? h('button', { onclick: () => act('unskip') }, 'Un-skip')
           : h('button', { onclick: () => act('skip') }, 'Skip'),
         u.target
-          ? h('button', { class: 'danger', onclick: () => confirm('Clear this translation and send it back to the queue?') && act('reset') }, 'Reset')
+          ? h('button', {
+              class: 'danger',
+              onclick: async () => {
+                if (await confirmDialog({
+                  title: 'Reset translation?',
+                  message: 'Clear this translation and send it back to the queue?',
+                  confirmLabel: 'Reset',
+                  danger: true,
+                })) act('reset');
+              },
+            }, 'Reset')
           : null),
       h('div', { class: 'small muted', style: { marginTop: '6px' } },
         h('kbd', {}, 'Ctrl'), '+', h('kbd', {}, 'Enter'), ' save + mark approved, next · ',
@@ -672,51 +1015,44 @@ export async function strings(params = {}) {
             h('h3', {}, 'Similar translated lines'),
             u.similar.map((s) => h('div', { class: 'small', style: { marginBottom: '6px' } }, h('div', { class: 'muted' }, s.source), h('div', {}, s.target))))
         : null,
-      u.history.length
-        ? h('details', {},
-            h('summary', { class: 'small muted', style: { cursor: 'pointer', marginTop: '10px' } }, `History (${u.history.length})`),
-            u.history.map((x) => h('div', { class: 'small', style: { marginTop: '4px' } }, h('span', { class: 'muted' }, `${x.at} · ${x.origin}: `), x.target)))
-        : null);
+      buildHistory());
     ta.focus();
   }
 
-  const go = () => { f.offset = 0; f.code = ''; clearSelection(); load().catch(fail); };
+  const go = () => {
+    nav = { cursor: '', direction: 'next', page: 1 };
+    total = null;
+    f.offset = 0;
+    clearSelection();
+    load(true).catch(fail);
+  };
   q.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
   [fieldSel, statusSel, kindSel, flagged, byRisk].forEach((el) => el.addEventListener('change', go));
-
-  const onShortcut = (e) => {
-    if (!document.body.contains(tbody)) {
-      window.removeEventListener('keydown', onShortcut);
-      return;
-    }
-    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'h') {
-      e.preventDefault();
-      if (!document.querySelector('.modal-back')) openFindReplace();
-    }
-  };
-  window.addEventListener('keydown', onShortcut);
 
   main.append(
     head('Strings', `${i.source_lang} → ${i.target_lang}`),
     h('div', { class: 'split' },
-      h('div', { class: 'card' },
+      h('div', { class: 'card strings-card' },
         h('div', { class: 'row', style: { marginBottom: '10px' } },
           q, fieldSel, statusSel, kindSel,
           h('label', { class: 'check small' }, flagged, 'With issues'),
           h('label', { class: 'check small', title: 'Model translations that show a warning sign, the most doubtful first' }, byRisk, 'Riskiest first'),
           h('button', { type: 'button', onclick: go }, 'Search'),
-          h('button', { type: 'button', title: 'Find & replace across selected or filtered strings (Ctrl+Shift+H)', onclick: () => openFindReplace() }, 'Find & replace')),
-        h('div', { class: 'row between', style: { marginBottom: '6px' } }, info, selBanner),
+          h('button', { type: 'button', title: 'Find & replace across selected or filtered strings (Ctrl+Shift+H)', onclick: () => openFindReplaceModal() }, 'Find & replace')),
+        chipsEl,
+        h('div', { class: 'row between' }, info),
+        bannerEl,
         h('table', { class: 'fixed' },
           h('thead', {}, h('tr', {},
-            h('th', { class: 'cb-col' }, headerCb),
+            h('th', { class: 'col-check' }, headerCb),
             h('th', {}, i.source_lang),
             h('th', {}, i.target_lang),
             h('th', { style: { width: '96px' } }, 'Status'))),
           tbody),
         pager,
         bulkBar),
-      editor));
+      editor),
+    backdrop);
   await load();
   if (params.id) open(Number(params.id)).catch(fail);
 }
