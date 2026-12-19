@@ -5,7 +5,6 @@ import asyncio
 import base64
 import concurrent.futures
 import hmac
-import io
 import ipaddress
 import json
 import ntpath
@@ -18,15 +17,15 @@ import sys
 import threading
 import time
 import webbrowser
-import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import regex as _regex
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 from .. import __version__, adapters, paths
 from ..adapters.bg3 import lslib
@@ -160,6 +159,67 @@ USER_ERRORS = (
 @app.exception_handler(tasks.TaskNotFoundError)
 async def _task_not_found(request: Request, exc: tasks.TaskNotFoundError):
     return JSONResponse({"error": str(exc) or "task not found"}, status_code=404)
+
+
+DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+_UPLOAD_CHUNK_SIZE = 1024 * 1024
+_CD_UNSAFE = re.compile(r'[\x00-\x1f\x7f"\\/;]+')
+
+
+def _max_upload_bytes() -> int:
+    raw = os.environ.get("LOCALIE_MAX_UPLOAD_BYTES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_MAX_UPLOAD_BYTES
+
+
+async def _read_upload_bounded(file: UploadFile, max_bytes: int | None = None) -> bytes:
+    """Read an uploaded file in chunks up to ``max_bytes``, raising HTTP 413 as soon as exceeded."""
+    limit = _max_upload_bytes() if max_bytes is None else max_bytes
+    buf = bytearray()
+    try:
+        while True:
+            remaining = limit - len(buf)
+            chunk = await file.read(min(_UPLOAD_CHUNK_SIZE, remaining + 1))
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > limit:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded file exceeds maximum allowed size of {limit} bytes.",
+                )
+    finally:
+        await file.close()
+    return bytes(buf)
+
+
+def _safe_download_filename(filename: str, fallback: str = "download") -> str:
+    clean = _CD_UNSAFE.sub("", filename or "").strip(". ")
+    return clean or fallback
+
+
+def _content_disposition(filename: str) -> str:
+    safe = _safe_download_filename(filename)
+    try:
+        safe.encode("ascii")
+        return f'attachment; filename="{safe}"'
+    except UnicodeEncodeError:
+        ascii_fallback = _safe_download_filename(safe.encode("ascii", "ignore").decode("ascii"))
+        encoded = quote(safe, safe="")
+        return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 @app.exception_handler(Exception)
@@ -1808,7 +1868,7 @@ def glossary_export(slug: str, format: str = "csv", status: str = ""):
     return Response(
         content=data,
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": _content_disposition(filename)},
     )
 
 
@@ -1819,7 +1879,7 @@ async def glossary_import(
     target_status: str = Form("proposed"),
     format: str = Form(""),
 ):
-    data = await file.read()
+    data = await _read_upload_bounded(file)
     with opened(slug) as p:
         return interchange.import_glossary(
             p,
@@ -2109,7 +2169,7 @@ def interchange_export(slug: str, format: str = "csv", scope: str = "active"):
     return Response(
         content=data,
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": _content_disposition(filename)},
     )
 
 
@@ -2121,7 +2181,7 @@ async def interchange_import(
     dry_run: bool = Form(True),
     format: str = Form(""),
 ):
-    data = await file.read()
+    data = await _read_upload_bounded(file)
     with opened(slug) as p:
         return interchange.import_strings(
             p,
@@ -2147,24 +2207,21 @@ def build_download(slug: str, build_name: str):
         except FileNotFoundError:
             raise HTTPException(404, f"build '{build_name}' not found")
         if is_manifest:
-            buf = io.BytesIO()
-            build_dir = artifact.parent
-            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                zf.write(artifact, arcname="manifest.json")
-                files_dir = build_dir / "files"
-                if files_dir.is_dir():
-                    for f in sorted(files_dir.rglob("*")):
-                        if f.is_file():
-                            zf.write(f, arcname=f.relative_to(build_dir).as_posix())
-            return Response(
-                content=buf.getvalue(),
-                media_type="application/zip",
-                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-            )
+            tmp_zip = builder.build_manifest_archive(artifact)
+            try:
+                return FileResponse(
+                    path=str(tmp_zip),
+                    media_type="application/zip",
+                    headers={"Content-Disposition": _content_disposition(filename)},
+                    background=BackgroundTask(_unlink_quietly, tmp_zip),
+                )
+            except Exception:
+                _unlink_quietly(tmp_zip)
+                raise
         return FileResponse(
             path=str(artifact),
-            filename=filename,
             media_type="application/octet-stream",
+            headers={"Content-Disposition": _content_disposition(filename)},
         )
 
 

@@ -1,6 +1,9 @@
 """Write translations back into the game's file format."""
 from __future__ import annotations
 
+import shutil
+import tempfile
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -97,33 +100,73 @@ def build(project: Project, fallback: str | None = None, verify_lslib: bool = Tr
     return report
 
 
+def _is_contained_file(path: Path, base_dir: Path) -> bool:
+    """Return True iff ``path`` is a regular non-symlink file resolving within ``base_dir``."""
+    if path.is_symlink():
+        return False
+    base_resolved = base_dir.resolve()
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    if not resolved.is_relative_to(base_resolved) or not resolved.is_file():
+        return False
+    cur = path.parent
+    while True:
+        try:
+            if cur == base_dir or cur.resolve() == base_resolved:
+                break
+        except OSError:
+            return False
+        if cur.is_symlink():
+            return False
+        if cur.parent == cur:
+            return False
+        cur = cur.parent
+    return True
+
+
 def _find_build_artifact(build_dir: Path) -> Path | None:
-    if not build_dir.is_dir():
+    if build_dir.is_symlink() or not build_dir.is_dir():
         return None
+    base = build_dir.resolve()
     for pat in ("*.pak", "*.loca", "*.xml", "manifest.json"):
-        matches = sorted(build_dir.glob(pat))
+        matches = sorted(p for p in build_dir.glob(pat) if _is_contained_file(p, base))
         if matches:
             return matches[0]
-    files = sorted(f for f in build_dir.iterdir() if f.is_file())
+    files = sorted(f for f in build_dir.iterdir() if _is_contained_file(f, base))
     return files[0] if files else None
 
 
 def list_builds(project: Project) -> list[dict]:
     root = project.path("build")
     out = []
-    if root.is_dir():
+    if root.is_dir() and not root.is_symlink():
+        root_resolved = root.resolve()
         for d in sorted(root.iterdir(), reverse=True):
-            if not d.is_dir():
+            if d.is_symlink() or not d.is_dir():
                 continue
-            f = _find_build_artifact(d)
+            try:
+                d_resolved = d.resolve(strict=True)
+            except OSError:
+                continue
+            if not d_resolved.is_relative_to(root_resolved) or d_resolved == root_resolved:
+                continue
+            f = _find_build_artifact(d_resolved)
             if f is None:
                 continue
             is_manifest = f.name == "manifest.json"
             if is_manifest:
-                files_dir = d / "files"
-                total_size = f.stat().st_size + sum(
-                    p.stat().st_size for p in files_dir.rglob("*") if p.is_file()
-                ) if files_dir.is_dir() else f.stat().st_size
+                files_dir = d_resolved / "files"
+                if files_dir.is_dir() and not files_dir.is_symlink():
+                    extra_size = sum(
+                        p.stat().st_size
+                        for p in files_dir.rglob("*")
+                        if _is_contained_file(p, d_resolved)
+                    )
+                else:
+                    extra_size = 0
+                total_size = f.stat().st_size + extra_size
                 file_name = f"{project.slug}-{d.name}.zip"
             else:
                 total_size = f.stat().st_size
@@ -143,21 +186,63 @@ def resolve_build_artifact(project: Project, build_name: str) -> tuple[Path, str
     """Safely resolve a standalone build directory and primary artifact for download.
 
     Returns ``(artifact_path, download_filename, is_manifest_bundle)``.
-    Raises ``ValueError`` on invalid/unsafe names and ``FileNotFoundError`` if missing.
+    Raises ``ValueError`` on invalid/unsafe names or symlinks and ``FileNotFoundError`` if missing.
     """
     import re
     if not build_name or not re.fullmatch(r"[A-Za-z0-9._-]+", build_name) or build_name in (".", ".."):
         raise ValueError("invalid build name")
     root = project.path("build").resolve()
-    target_dir = (root / build_name).resolve()
-    if root not in target_dir.parents or not target_dir.is_dir():
+    raw_target = root / build_name
+    if raw_target.is_symlink():
+        raise ValueError(f"build directory cannot be a symlink: {build_name}")
+    target_dir = raw_target.resolve()
+    if not target_dir.is_relative_to(root) or target_dir == root or not target_dir.is_dir():
         raise FileNotFoundError(f"build not found: {build_name}")
     artifact = _find_build_artifact(target_dir)
     if artifact is None:
         raise FileNotFoundError(f"no build artifact in {build_name}")
+    if artifact.is_symlink() or not artifact.resolve().is_relative_to(target_dir):
+        raise ValueError(f"build artifact escapes build directory: {build_name}")
     is_manifest = artifact.name == "manifest.json"
     download_name = f"{project.slug}-{build_name}.zip" if is_manifest else artifact.name
     return artifact, download_name, is_manifest
+
+
+def build_manifest_archive(artifact: Path) -> Path:
+    """Create a disk-backed temporary ZIP archive for a manifest build directory.
+
+    Validates that ``artifact`` and every entry under ``files/`` are non-symlink paths
+    resolving inside ``artifact.parent.resolve()``. Deletes the temporary file on error.
+    """
+    if artifact.is_symlink() or not artifact.is_file():
+        raise ValueError("build manifest artifact is missing or unsafe")
+    build_dir = artifact.parent.resolve()
+    resolved_artifact = artifact.resolve(strict=True)
+    if not resolved_artifact.is_relative_to(build_dir):
+        raise ValueError("build manifest artifact escapes build directory")
+
+    tmp = tempfile.NamedTemporaryFile(prefix="localie-build-", suffix=".zip", delete=False)
+    tmp_path = Path(tmp.name)
+    tmp.close()
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(resolved_artifact, arcname="manifest.json")
+            files_dir = build_dir / "files"
+            if files_dir.is_symlink():
+                raise ValueError("build files directory cannot be a symlink")
+            if files_dir.is_dir():
+                for entry in sorted(files_dir.rglob("*")):
+                    if entry.is_symlink():
+                        raise ValueError(f"build contains unsafe symlink: {entry.name}")
+                    resolved = entry.resolve(strict=True)
+                    if not resolved.is_relative_to(build_dir):
+                        raise ValueError(f"build entry escapes build directory: {entry.name}")
+                    if resolved.is_file():
+                        zf.write(resolved, arcname=entry.relative_to(build_dir).as_posix())
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return tmp_path
 
 
 def install(project: Project, built: str, game_dir: str) -> dict:
