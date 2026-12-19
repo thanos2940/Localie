@@ -416,11 +416,35 @@ tr.selected td { background: var(--accent-2); }
 .pill.skip, .pill.rejected, .pill.released { text-decoration: line-through; }
 .pill.error { background: var(--err-bg); color: var(--err); }
 
-.issues { display: flex; flex-direction: column; gap: 4px; }
-.issue { padding: 5px 9px; border-radius: 7px; font-size: 13px; }
-.issue.error { background: var(--err-bg); color: var(--err); }
-.issue.warning { background: var(--warn-bg); color: var(--warn); }
+.issues { display: flex; flex-direction: column; gap: 6px; }
+.issues-head { font-size: 12px; font-weight: 600; color: var(--muted); }
+.issue { padding: 7px 10px; border-radius: 8px; font-size: 13px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.issue-main { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.issue-icon { flex: none; font-size: 14px; line-height: 1; }
+.issue-msg { min-width: 0; overflow-wrap: anywhere; }
+.issue.error { background: var(--err-bg); color: var(--err); border: 1px solid color-mix(in srgb, var(--err) 30%, transparent); }
+.issue.warning { background: var(--warn-bg); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); }
 .issue.ok { background: var(--ok-bg); color: var(--ok); }
+.issue-ignore-btn { flex: none; padding: 2px 8px; font-size: 11.5px; font-weight: 600; border-radius: 6px;
+  background: var(--panel); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border)); }
+.issue-ignore-btn:hover { background: color-mix(in srgb, var(--warn-bg) 80%, var(--panel)); border-color: var(--warn); }
+
+.ignored-section { margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
+.ignored-toggle { border: none; background: transparent; padding: 2px 0; font-size: 12px; font-weight: 600;
+  color: var(--muted); justify-content: flex-start; width: fit-content; }
+.ignored-toggle:hover { color: var(--text); border-color: transparent; }
+.ignored-list { display: flex; flex-direction: column; gap: 5px; }
+.ignored-item { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 10px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--border);
+  font-size: 12.5px; color: var(--muted); }
+.ignored-item-msg { text-decoration: line-through; min-width: 0; overflow-wrap: anywhere; }
+.ignored-restore-btn { flex: none; border: none; background: transparent; padding: 2px 4px; font-size: 12px;
+  font-weight: 600; color: var(--accent); border-radius: 4px; }
+.ignored-restore-btn:hover { text-decoration: underline; border-color: transparent; }
+
+button.warn-btn { background: var(--warn-bg); color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); font-weight: 500; }
+button.warn-btn:hover { border-color: var(--warn); filter: brightness(0.98); }
 
 .tok { color: var(--tok); background: var(--tok-bg); border-radius: 4px; padding: 0 2px; font-family: var(--mono); font-size: 12px; }
 .text-block { white-space: pre-wrap; word-break: break-word; background: var(--panel-2); border-radius: 8px; padding: 9px 11px; }

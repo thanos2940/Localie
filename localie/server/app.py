@@ -33,8 +33,7 @@ from starlette.background import BackgroundTask
 from .. import __version__, adapters, paths
 from ..adapters.bg3 import lslib
 from ..core import build as builder
-from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, prompts, qa, retention, sections, tasks
-from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, qa, retention, sections, tasks, tm
+from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, prompts, qa, retention, risk, sections, tasks, tm
 from ..formats.base import FormatError
 from ..core.project import (
     DEFAULT_SETTINGS,
@@ -1145,7 +1144,8 @@ def _decode_cursor(cursor: str, expected_len: int) -> list | None:
 
 
 def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "both",
-                 flagged: bool = False, code: str = "", sort: str = "") -> tuple[str, list[str], list]:
+                 flagged: bool = False, code: str = "", sort: str = "",
+                 ignored: bool = False) -> tuple[str, list[str], list]:
     where, params = ["u.status != 'obsolete'"], []
     from_sql = "units u"
     if sort == "risk":       # the review queue for people: what a model translated, most doubtful first
@@ -1161,7 +1161,21 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
     if kind:
         where.append("u.kind = ?")
         params.append(kind)
-    if code:
+    if ignored:
+        if code:
+            where.append(
+                "u.id IN (SELECT df.unit_id FROM dismissed_flags df JOIN units u2 ON u2.id = df.unit_id "
+                "WHERE df.code = ? AND u2.target IS NOT NULL AND df.target_hash = target_hash(u2.target))"
+            )
+            params.append(code)
+        else:
+            where.append(
+                "u.id IN (SELECT df.unit_id FROM dismissed_flags df JOIN units u2 ON u2.id = df.unit_id "
+                "WHERE u2.target IS NOT NULL AND df.target_hash = target_hash(u2.target))"
+            )
+        if flagged:
+            where.append("u.id IN (SELECT unit_id FROM unit_flags)")
+    elif code:
         where.append("u.id IN (SELECT unit_id FROM unit_flags WHERE code = ?)")
         params.append(code)
     elif flagged:
@@ -1197,11 +1211,11 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
 @app.get("/api/p/{slug}/units")
 def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str = "both", flagged: bool = False,
           code: str = "", offset: int = 0, limit: int = 50, sort: str = "",
-          cursor: str = "", direction: str = "next", include_total: bool = True):
+          cursor: str = "", direction: str = "next", include_total: bool = True, ignored: bool = False):
     if direction not in ("next", "prev"):
         raise HTTPException(400, "invalid direction")
     from_sql, where, params = _units_query(
-        status=status, kind=kind, q=q, field=field, flagged=flagged, code=code, sort=sort
+        status=status, kind=kind, q=q, field=field, flagged=flagged, code=code, sort=sort, ignored=ignored
     )
     page_limit = max(1, min(limit, 500))
     base_where = " AND ".join(where)
@@ -1282,6 +1296,42 @@ def _row(r) -> dict:
     return d
 
 
+def _unit_raw_issues(
+    p: Project, r, matches=None, *, keep: set[str] | None = None, matcher=None
+) -> list[dict]:
+    """Compute raw QA issues for a saved unit row, including kept-unchanged conversion and stored QA-only flags."""
+    target = r["target"] or ""
+    if not target:
+        return []
+    issues = _validate(p, r["source"], target, r["kind"], matches, uid=r["uid"], keep=keep, matcher=matcher)
+    src_stripped = (r["source"] or "").strip()
+    tgt_stripped = target.strip()
+    if tgt_stripped == src_stripped and any(i["code"] == "untranslated" for i in issues):
+        issues = [i for i in issues if i["code"] not in ("untranslated", "kept", "glossary")]
+        issues.append(markup.issue(markup.WARNING, "kept", "left unchanged — check that it should stay in the original language"))
+    stored = risk._parse_flags(r["flags"]) or []
+    have_codes = {i["code"] for i in issues}
+    for s in stored:
+        if isinstance(s, dict) and s.get("code") in ("inconsistent", "shifted") and s["code"] not in have_codes:
+            issues.append(s)
+            have_codes.add(s["code"])
+    return issues
+
+
+def _partition_unit_issues(
+    conn, unit_id: int, target: str | None, raw_issues: list[dict]
+) -> tuple[list[dict], list[dict]]:
+    """Split raw_issues into (active, dismissed) and include any hash-matching dismissed QA-only codes."""
+    dismissed_codes = qa.active_dismissed_codes(conn, unit_id, target)
+    active, dismissed = qa.partition_issues(raw_issues, dismissed_codes)
+    present_dismissed = {i["code"] for i in dismissed}
+    active_error_codes = {i["code"] for i in active if i.get("level") == markup.ERROR}
+    for code in sorted(dismissed_codes):
+        if code not in present_dismissed and code not in active_error_codes and code not in qa.ERROR_CODES:
+            dismissed.append(markup.issue(markup.WARNING, code, qa.CODES.get(code, code)))
+    return active, dismissed
+
+
 @app.get("/api/p/{slug}/units/{uid}")
 def unit_detail(slug: str, uid: int):
     with opened(slug) as p:
@@ -1293,7 +1343,8 @@ def unit_detail(slug: str, uid: int):
                               (uid,)).fetchall()
         twins = p.conn.execute("SELECT count(*) FROM units WHERE source_hash=?", (r["source_hash"],)).fetchone()[0]
         similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid] if r["kind"] != "name" else []
-        issues = _validate(p, r["source"], r["target"], r["kind"], m, uid=r["uid"]) if r["target"] else []
+        raw_issues = _unit_raw_issues(p, r, m) if r["target"] else []
+        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, r["target"], raw_issues)
         conversation = None
         if r["grp"]:
             d = p.conn.execute("SELECT synopsis, trigger FROM dialogs WHERE grp=?", (r["grp"],)).fetchone()
@@ -1303,7 +1354,7 @@ def unit_detail(slug: str, uid: int):
             conversation = {"group": r["grp"], "synopsis": d["synopsis"] if d else None, "trigger": d["trigger"] if d else None,
                             "lines": sorted((dict(x) for x in around), key=lambda x: (x["ord"] or 0, x["id"]))}
         return {**_row(r), "glossary": m, "history": [dict(h) for h in hist], "twins": twins,
-                "similar": similar, "issues": issues, "conversation": conversation}
+                "similar": similar, "issues": issues, "dismissed_issues": dismissed_issues, "conversation": conversation}
 
 
 def _trim_breaks(text: str, source: str) -> str:
@@ -1350,11 +1401,90 @@ def validate_unit(slug: str, uid: int, body: dict = Body(...)):
         r = p.conn.execute("SELECT uid, source, kind FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
             raise HTTPException(404, f"unit {uid} not found")
-        issues = _validate(p, r["source"], body.get("target", ""), r["kind"], uid=r["uid"])
+        target = body.get("target", "")
+        raw_issues = _validate(p, r["source"], target, r["kind"], uid=r["uid"])
         if body.get("target_f"):
-            issues += [dict(i, msg="feminine: " + i["msg"]) for i in
-                       markup.validate(r["source"], body["target_f"], p.adapter, p.lang, r["kind"]) if i["level"] == "error"]
-        return {"issues": issues}
+            raw_issues += [dict(i, msg="feminine: " + i["msg"]) for i in
+                           markup.validate(r["source"], body["target_f"], p.adapter, p.lang, r["kind"]) if i["level"] == "error"]
+        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, target, raw_issues)
+        return {"issues": issues, "dismissed_issues": dismissed_issues}
+
+
+@app.post("/api/p/{slug}/units/{uid}/dismissals")
+def dismiss_unit_warning(slug: str, uid: int, body: dict = Body(...)):
+    code = str(body.get("code") or "").strip()
+    if not code or code not in qa.CODES:
+        raise HTTPException(400, f"unknown warning code '{code}'")
+    if code in qa.ERROR_CODES:
+        raise HTTPException(400, f"cannot dismiss error-level issue '{code}'")
+    with opened(slug) as p:
+        r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
+        if r is None:
+            raise HTTPException(404)
+        if r["task_id"]:
+            raise HTTPException(400, f"this string is part of open task {r['task_id']}; release the task first")
+        target = r["target"] or ""
+        if not target.strip():
+            raise HTTPException(400, "cannot dismiss warnings on an untranslated string")
+        raw_issues = _unit_raw_issues(p, r)
+        if any(i["code"] == code and i["level"] == markup.ERROR for i in raw_issues):
+            raise HTTPException(400, f"cannot dismiss error-level issue '{code}'")
+        th = db.target_hash(target)
+        stamp = db.now()
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT OR IGNORE INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                (uid, code, th, stamp),
+            )
+            active_issues, dismissed_issues = _partition_unit_issues(p.conn, uid, target, raw_issues)
+            p.conn.execute(
+                "UPDATE units SET flags=? WHERE id=?",
+                (qa._dump_flags(active_issues), uid),
+            )
+            risk.rescore(p.conn, [uid])
+            new_risk = int(p.conn.execute("SELECT risk FROM units WHERE id=?", (uid,)).fetchone()[0])
+        return {
+            "ok": True,
+            "code": code,
+            "issues": active_issues,
+            "dismissed_issues": dismissed_issues,
+            "flags": active_issues,
+            "risk": new_risk,
+        }
+
+
+@app.delete("/api/p/{slug}/units/{uid}/dismissals")
+def restore_unit_warning(slug: str, uid: int, code: str = "", body: dict | None = Body(default=None)):
+    target_code = (code or (body.get("code") if isinstance(body, dict) else "") or "").strip()
+    if not target_code:
+        raise HTTPException(400, "warning code is required")
+    with opened(slug) as p:
+        r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
+        if r is None:
+            raise HTTPException(404)
+        if r["task_id"]:
+            raise HTTPException(400, f"this string is part of open task {r['task_id']}; release the task first")
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "DELETE FROM dismissed_flags WHERE unit_id=? AND code=?",
+                (uid, target_code),
+            )
+            raw_issues = _unit_raw_issues(p, r) if r["target"] else []
+            active_issues, dismissed_issues = _partition_unit_issues(p.conn, uid, r["target"], raw_issues)
+            p.conn.execute(
+                "UPDATE units SET flags=? WHERE id=?",
+                (qa._dump_flags(active_issues), uid),
+            )
+            risk.rescore(p.conn, [uid])
+            new_risk = int(p.conn.execute("SELECT risk FROM units WHERE id=?", (uid,)).fetchone()[0])
+        return {
+            "ok": True,
+            "code": target_code,
+            "issues": active_issues,
+            "dismissed_issues": dismissed_issues,
+            "flags": active_issues,
+            "risk": new_risk,
+        }
 
 
 def _pick_suggest_model(rn: runner.Runner, settings: dict) -> tuple[str, str, list[str] | None]:
@@ -1497,21 +1627,25 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
             status = {"skip": "skip", "unskip": "new", "reset": "new"}[action]
             if r["task_id"]:
                 raise ValueError(f"this string is part of open task {r['task_id']}; release the task first")
-            p.conn.execute("UPDATE units SET status=?, target=CASE WHEN ?='reset' THEN NULL ELSE target END, "
-                           "target_f=CASE WHEN ?='reset' THEN NULL ELSE target_f END, flags=NULL, risk=0, updated_at=? WHERE id=?",
-                           (status, action, action, stamp, uid))
+            with db.Tx(p.conn):
+                p.conn.execute("UPDATE units SET status=?, target=CASE WHEN ?='reset' THEN NULL ELSE target END, "
+                               "target_f=CASE WHEN ?='reset' THEN NULL ELSE target_f END, flags=NULL, risk=0, updated_at=? WHERE id=?",
+                               (status, action, action, stamp, uid))
+                p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=?", (uid,))
             return {"ok": True, "status": status}
         target = _trim_breaks(body.get("target", ""), r["source"])
         if body.get("target_f"):
             body["target_f"] = _trim_breaks(body["target_f"], r["source"])
         target_f = body.get("target_f") or None
-        issues = _validate(p, r["source"], target, r["kind"], uid=r["uid"])
-        if markup.has_errors(issues) and not body.get("force"):
-            return {"ok": False, "issues": issues}
+        raw_issues = _validate(p, r["source"], target, r["kind"], uid=r["uid"])
+        if markup.has_errors(raw_issues) and not body.get("force"):
+            return {"ok": False, "issues": raw_issues}
+        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, target, raw_issues)
         status = "reviewed" if body.get("approve") else ("translated" if r["status"] not in TRANSLATED else r["status"])
         if body.get("approve") is False and r["status"] == "reviewed":
             status = "translated"
         warns = [i for i in issues if i["level"] != "error"] or None
+        th = db.target_hash(target)
         with db.Tx(p.conn):
             if r["task_id"]:
                 raise ValueError(f"this string is part of open task {r['task_id']}; edit it there or release the task")
@@ -1528,6 +1662,7 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                         (uid, r["target"], r["origin"] or "human", r["updated_at"] or stamp),
                     )
                     prev_history_id = cur.lastrowid
+            p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (uid, th))
             p.conn.execute("UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
                            "attempts=0, risk=0 WHERE id=?", (target, target_f, status, json.dumps(warns, ensure_ascii=False) if warns else None,
                                          body.get("note", r["note"]), stamp, uid))
@@ -1551,7 +1686,8 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                 }])
             except Exception:
                 pass
-        return {"ok": True, "status": status, "issues": issues, "propagated": propagated, "history_id": prev_history_id}
+        return {"ok": True, "status": status, "issues": issues, "dismissed_issues": dismissed_issues,
+                "propagated": propagated, "history_id": prev_history_id}
 
 
 @app.post("/api/p/{slug}/units/{uid}/history/{hid}/restore")
@@ -1570,9 +1706,11 @@ def restore_unit_history(slug: str, uid: int, hid: int):
                 400, f"this string is part of open task {r['task_id']}; edit it there or release the task"
             )
         restored = hist["target"] or ""
-        issues = _validate(p, r["source"], restored, r["kind"], uid=r["uid"]) if restored else []
+        raw_issues = _validate(p, r["source"], restored, r["kind"], uid=r["uid"]) if restored else []
+        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, restored, raw_issues)
         status = "translated" if r["status"] not in TRANSLATED else r["status"]
         stamp = db.now()
+        th = db.target_hash(restored)
         with db.Tx(p.conn):
             if r["target"] and r["target"].strip() and r["target"] != restored:
                 latest = p.conn.execute(
@@ -1583,6 +1721,7 @@ def restore_unit_history(slug: str, uid: int, hid: int):
                         "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
                         (uid, r["target"], r["origin"] or "human", r["updated_at"] or stamp),
                     )
+            p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (uid, th))
             p.conn.execute(
                 "UPDATE units SET target=?, status=?, origin='human', flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
                 (restored, status, json.dumps(issues, ensure_ascii=False) if issues else None, stamp, uid),
@@ -1591,7 +1730,8 @@ def restore_unit_history(slug: str, uid: int, hid: int):
                 "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
                 (uid, restored, "human", stamp),
             )
-        return {"ok": True, "target": restored, "status": status, "issues": issues, "history_id": cur.lastrowid}
+        return {"ok": True, "target": restored, "status": status, "issues": issues,
+                "dismissed_issues": dismissed_issues, "history_id": cur.lastrowid}
 
 
 BULK_REGEX_MAX_LEN = 500
@@ -1678,6 +1818,12 @@ def _select_bulk_units(
     if flt is not None:
         pf = _parse_bulk_filter(flt)
         sort = pf["sort"]
+        raw_ignored = flt.get("ignored", False)
+        ignored = (
+            raw_ignored.lower() in ("1", "true", "yes")
+            if isinstance(raw_ignored, str)
+            else bool(raw_ignored)
+        )
         from_sql, where, params = _units_query(
             status=pf["status"],
             kind=pf["kind"],
@@ -1686,6 +1832,7 @@ def _select_bulk_units(
             flagged=pf["flagged"],
             code=pf["code"],
             sort=sort,
+            ignored=ignored,
         )
         use_risk_order = sort == "risk" and action == "replace" and dry_run
         sel_cols = cols + (("risk",) if use_risk_order and "risk" not in cols else ())
@@ -1787,7 +1934,7 @@ def _make_replacer(find: str, replace: str, *, case_sensitive: bool = True, rege
 @app.post("/api/p/{slug}/units/bulk")
 def units_bulk(slug: str, body: dict = Body(...)):
     action = body.get("action")
-    if not isinstance(action, str) or action not in ("approve", "reset", "skip", "unskip", "replace", "pretranslate"):
+    if not isinstance(action, str) or action not in ("approve", "reset", "skip", "unskip", "replace", "pretranslate", "dismiss_warnings", "restore_warnings"):
         raise HTTPException(400, f"unknown action {action}")
 
     if action == "replace":
@@ -2075,6 +2222,24 @@ def units_bulk(slug: str, body: dict = Body(...)):
                     updated += u_cnt
                     skipped_locked += l_cnt
 
+            to_commit = [c for c in candidates if not c[4]] if (skip_errors and not force) else candidates
+            skipped_errors = len(candidates) - len(to_commit)
+
+            with db.Tx(p.conn):
+                for r, _old_t, new_t, issues, _has_err in to_commit:
+                    th = db.target_hash(new_t)
+                    p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (r["id"], th))
+                    active_issues, _ = _partition_unit_issues(p.conn, r["id"], new_t, issues)
+                    flags_json = json.dumps(active_issues, ensure_ascii=False) if active_issues else None
+                    p.conn.execute(
+                        "UPDATE units SET target=?, origin='human', flags=?, risk=0, updated_at=? "
+                        "WHERE id=? AND task_id IS NULL",
+                        (new_t, flags_json, stamp, r["id"]),
+                    )
+                    p.conn.execute(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        (r["id"], new_t, "human", stamp),
+                    )
             return {
                 "ok": True,
                 "action": "replace",
@@ -2082,6 +2247,118 @@ def units_bulk(slug: str, body: dict = Body(...)):
                 "skipped_locked": skipped_locked,
                 "skipped_errors": skipped_errors,
                 "error_count": error_count,
+            }
+
+        if action == "dismiss_warnings":
+            raw_code = str(body.get("code") or "").strip()
+            raw_codes = body.get("codes")
+            target_codes: set[str] | None = None
+            if raw_codes is not None:
+                target_codes = {str(c).strip() for c in raw_codes if str(c).strip()}
+            elif raw_code and raw_code != "all":
+                target_codes = {raw_code}
+            if target_codes is not None:
+                if not target_codes:
+                    raise HTTPException(400, "no warning codes specified")
+                for c in target_codes:
+                    if c not in qa.CODES:
+                        raise HTTPException(400, f"unknown warning code '{c}'")
+                    if c in qa.ERROR_CODES:
+                        raise HTTPException(400, f"cannot dismiss error-level issue '{c}'")
+            updated_ids: list[int] = []
+            dismissed_total = 0
+            with db.Tx(p.conn):
+                for r in unlocked:
+                    tgt = r["target"] or ""
+                    if not tgt.strip():
+                        continue
+                    stored_flags = risk._parse_flags(r["flags"]) or []
+                    if not stored_flags:
+                        continue
+                    error_codes_here = {
+                        i.get("code") for i in stored_flags if isinstance(i, dict) and i.get("level") == markup.ERROR
+                    }
+                    warn_codes_here = {
+                        i.get("code") for i in stored_flags
+                        if isinstance(i, dict)
+                        and i.get("level") == markup.WARNING
+                        and i.get("code")
+                        and i.get("code") not in qa.ERROR_CODES
+                        and i.get("code") not in error_codes_here
+                    }
+                    to_dismiss = (
+                        warn_codes_here & target_codes if target_codes is not None else warn_codes_here
+                    )
+                    if not to_dismiss:
+                        continue
+                    th = db.target_hash(tgt)
+                    p.conn.executemany(
+                        "INSERT OR IGNORE INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                        [(r["id"], c, th, stamp) for c in to_dismiss],
+                    )
+                    remaining = [
+                        i for i in stored_flags
+                        if not (isinstance(i, dict) and i.get("level") == markup.WARNING and i.get("code") in to_dismiss)
+                    ]
+                    p.conn.execute(
+                        "UPDATE units SET flags=? WHERE id=? AND task_id IS NULL",
+                        (qa._dump_flags(remaining), r["id"]),
+                    )
+                    updated_ids.append(r["id"])
+                    dismissed_total += len(to_dismiss)
+                if updated_ids:
+                    risk.rescore(p.conn, updated_ids)
+            return {
+                "ok": True,
+                "action": "dismiss_warnings",
+                "updated": len(updated_ids),
+                "dismissed": dismissed_total,
+                "skipped_locked": len(locked),
+            }
+
+        if action == "restore_warnings":
+            raw_code = str(body.get("code") or "").strip()
+            raw_codes = body.get("codes")
+            target_codes_r: list[str] | None = None
+            if raw_codes is not None:
+                target_codes_r = [str(c).strip() for c in raw_codes if str(c).strip()]
+            elif raw_code and raw_code != "all":
+                target_codes_r = [raw_code]
+            keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+            matcher = glossary.matcher(p.conn, p.vocab())
+            updated_ids_r: list[int] = []
+            restored_total = 0
+            with db.Tx(p.conn):
+                for r in unlocked:
+                    if target_codes_r:
+                        placeholders = ",".join("?" * len(target_codes_r))
+                        cur = p.conn.execute(
+                            f"DELETE FROM dismissed_flags WHERE unit_id=? AND code IN ({placeholders})",
+                            (r["id"], *target_codes_r),
+                        )
+                    else:
+                        cur = p.conn.execute(
+                            "DELETE FROM dismissed_flags WHERE unit_id=?",
+                            (r["id"],),
+                        )
+                    if cur.rowcount <= 0:
+                        continue
+                    restored_total += cur.rowcount
+                    raw_issues = _unit_raw_issues(p, r, keep=keep, matcher=matcher) if r["target"] else []
+                    active_issues, _ = _partition_unit_issues(p.conn, r["id"], r["target"], raw_issues)
+                    p.conn.execute(
+                        "UPDATE units SET flags=? WHERE id=? AND task_id IS NULL",
+                        (qa._dump_flags(active_issues), r["id"]),
+                    )
+                    updated_ids_r.append(r["id"])
+                if updated_ids_r:
+                    risk.rescore(p.conn, updated_ids_r)
+            return {
+                "ok": True,
+                "action": "restore_warnings",
+                "updated": len(updated_ids_r),
+                "restored": restored_total,
+                "skipped_locked": len(locked),
             }
 
         # Status actions: approve, reset, skip, unskip
@@ -2727,7 +3004,12 @@ def storage_clean(slug: str, body: dict = Body(default={})):
 @app.get("/api/p/{slug}/qa")
 def qa_info(slug: str):
     with opened(slug) as p:
-        return {"last": qa.last(p), "codes": qa.CODES, "retranslate": qa.RETRANSLATE}
+        return {
+            "last": qa.last(p),
+            "codes": qa.CODES,
+            "retranslate": qa.RETRANSLATE,
+            "ignored_by_code": qa.dismissed_counts(p.conn),
+        }
 
 
 @app.post("/api/p/{slug}/qa/send-back")
