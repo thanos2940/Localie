@@ -323,5 +323,202 @@ def test_bulk_replace_case_insensitive_and_regex_validation(tmp_path: Path, monk
         })
         assert status == 400
         assert "regular expression" in (err.get("detail") or err.get("error") or "").lower()
+
+        # Valid regex with capture group backreference works identically to stdlib re
+        status, res = _post_bulk(slug, {
+            "ids": [ids["u1"]],
+            "action": "replace",
+            "find": r"(αρχαία)\s+(πόρτα)",
+            "replace": r"\2 \1",
+            "regex": True,
+            "dry_run": False,
+        })
+        assert status == 200
+        assert res["updated"] == 1
+        with server.opened(slug) as p:
+            assert p.conn.execute("SELECT target FROM units WHERE id=?", (ids["u1"],)).fetchone()[0] == "Άνοιξε την πόρτα αρχαία."
     finally:
         runner.drop(slug)
+
+
+def test_bulk_replace_redos_timeout_and_bounds(tmp_path: Path, monkeypatch):
+    import time
+
+    slug, ids = _seed_project(tmp_path, monkeypatch)
+    try:
+        # Seed a long adversarial target string that triggers catastrophic backtracking on (a+)+$
+        with server.opened(slug) as p:
+            with db.Tx(p.conn):
+                p.conn.execute(
+                    "UPDATE units SET target=? WHERE id=?",
+                    ("a" * 500 + "!", ids["u1"]),
+                )
+
+        # Per-row regex timeout returns HTTP 408 quickly instead of hanging
+        t0 = time.monotonic()
+        status, err = _post_bulk(slug, {
+            "ids": [ids["u1"]],
+            "action": "replace",
+            "find": r"(a+)+$",
+            "replace": "x",
+            "regex": True,
+            "dry_run": True,
+        })
+        elapsed = time.monotonic() - t0
+        assert status == 408
+        assert "timed out" in (err.get("detail") or err.get("error") or "").lower()
+        assert elapsed < 2.0
+
+        # Total request deadline returns HTTP 408
+        monkeypatch.setattr(server, "BULK_REPLACE_DEADLINE", -1.0)
+        status, err = _post_bulk(slug, {
+            "ids": [ids["u1"]],
+            "action": "replace",
+            "find": "a",
+            "replace": "b",
+            "dry_run": True,
+        })
+        assert status == 408
+        assert "timed out" in (err.get("detail") or err.get("error") or "").lower()
+        monkeypatch.setattr(server, "BULK_REPLACE_DEADLINE", 5.0)
+
+        # Oversized regex pattern (> 500 chars) returns HTTP 400
+        status, err = _post_bulk(slug, {
+            "ids": [ids["u1"]],
+            "action": "replace",
+            "find": "a" * (server.BULK_REGEX_MAX_LEN + 1),
+            "replace": "x",
+            "regex": True,
+            "dry_run": True,
+        })
+        assert status == 400
+        assert "maximum length" in (err.get("detail") or err.get("error") or "").lower()
+
+        # Invalid replacement templates (\99 and \g<missing>) return HTTP 400
+        for bad_repl in (r"\99", r"\g<missing>"):
+            status, err = _post_bulk(slug, {
+                "ids": [ids["u1"]],
+                "action": "replace",
+                "find": r"(a)",
+                "replace": bad_repl,
+                "regex": True,
+                "dry_run": True,
+            })
+            assert status == 400
+            assert "replacement template" in (err.get("detail") or err.get("error") or "").lower()
+
+        # Row cap exceeded returns HTTP 400
+        monkeypatch.setattr(server, "BULK_REPLACE_MAX_ROWS", 1)
+        status, err = _post_bulk(slug, {
+            "ids": [ids["u1"], ids["u2"]],
+            "action": "replace",
+            "find": "παλιά",
+            "replace": "αρχαία",
+            "dry_run": True,
+        })
+        assert status == 400
+        assert "maximum" in (err.get("detail") or err.get("error") or "").lower()
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_bulk_replace_releases_db_connection_during_loop(tmp_path: Path, monkeypatch):
+    slug, ids = _seed_project(tmp_path, monkeypatch)
+    try:
+        conn_states: list[object] = []
+        orig_validate = server._validate
+
+        def spy_validate(p, *args, **kwargs):
+            conn_states.append(p._conn)
+            return orig_validate(p, *args, **kwargs)
+
+        monkeypatch.setattr(server, "_validate", spy_validate)
+        status, res = _post_bulk(slug, {
+            "ids": [ids["u1"]],
+            "action": "replace",
+            "find": "παλιά",
+            "replace": "αρχαία",
+            "dry_run": False,
+        })
+        assert status == 200
+        assert res["updated"] == 1
+        assert conn_states == [None]
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_bulk_malformed_payloads_return_400(tmp_path: Path, monkeypatch):
+    slug, ids = _seed_project(tmp_path, monkeypatch)
+    try:
+        # Non-list / string ids (must NOT split "123" into [1, 2, 3])
+        for bad_ids in ("123", 123, True, {"a": 1}, [None], [True], [False], ["1"], [1.5]):
+            status, _ = _post_bulk(slug, {"ids": bad_ids, "action": "approve"})
+            assert status == 400, f"expected 400 for ids={bad_ids!r}, got {status}"
+
+        # Verify no units were approved by ids="123"
+        with server.opened(slug) as p:
+            reviewed = p.conn.execute("SELECT count(*) FROM units WHERE status='reviewed'").fetchone()[0]
+            assert reviewed == 0
+
+        # Malformed exclude_ids
+        for bad_excl in ("1", 123, False, {"a": 1}, [None], [True], [False], ["1"]):
+            status, _ = _post_bulk(slug, {
+                "ids": [ids["u1"]],
+                "action": "replace",
+                "find": "παλιά",
+                "replace": "αρχαία",
+                "exclude_ids": bad_excl,
+                "dry_run": True,
+            })
+            assert status == 400, f"expected 400 for exclude_ids={bad_excl!r}, got {status}"
+
+        # Malformed filter container
+        for bad_filter in ("bad", 123, [1, 2], True):
+            status, _ = _post_bulk(slug, {"filter": bad_filter, "action": "approve"})
+            assert status == 400, f"expected 400 for filter={bad_filter!r}, got {status}"
+
+        # Malformed filter string fields
+        for key in ("status", "kind", "q", "field", "code", "sort"):
+            for bad_val in (123, ["x"], {"a": 1}, True):
+                status, _ = _post_bulk(slug, {"filter": {key: bad_val}, "action": "approve"})
+                assert status == 400, f"expected 400 for filter.{key}={bad_val!r}, got {status}"
+
+        # Malformed filter.flagged
+        for bad_flagged in (123, ["true"], {"v": 1}):
+            status, _ = _post_bulk(slug, {"filter": {"flagged": bad_flagged}, "action": "approve"})
+            assert status == 400, f"expected 400 for filter.flagged={bad_flagged!r}, got {status}"
+
+        # Valid filter with nullable string fields and string flagged still succeeds
+        status, res = _post_bulk(slug, {
+            "filter": {"status": None, "q": None, "flagged": "true", "code": "punctuation"},
+            "action": "approve",
+        })
+        assert status == 200
+        assert res["updated"] == 1
+
+        # Malformed action, find, replace types
+        for bad_action in (None, 123, ["approve"], {"a": "approve"}):
+            status, _ = _post_bulk(slug, {"ids": [ids["u1"]], "action": bad_action})
+            assert status == 400
+        for bad_text in (123, ["a"], {"a": 1}, True):
+            status, _ = _post_bulk(slug, {
+                "ids": [ids["u1"]],
+                "action": "replace",
+                "find": bad_text,
+                "replace": "x",
+                "dry_run": True,
+            })
+            assert status == 400
+            status, _ = _post_bulk(slug, {
+                "ids": [ids["u1"]],
+                "action": "replace",
+                "find": "παλιά",
+                "replace": bad_text,
+                "dry_run": True,
+            })
+            assert status == 400
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()

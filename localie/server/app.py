@@ -23,6 +23,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import regex as _regex
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -1146,19 +1147,21 @@ def _trim_breaks(text: str, source: str) -> str:
 
 
 def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid: str | None = None,
-              *, keep: set[str] | None = None, matcher=None) -> list[dict]:
+              *, keep: set[str] | None = None, matcher=None, vocab: set[str] | None = None) -> list[dict]:
     """Issues for one translation; with ``uid`` also what depends on the string's file: whether its line
     breaks are free (subtitles) and whether the file format can hold the text as written."""
     if keep is None:
         keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+    if vocab is None:
+        vocab = p.vocab()
     free = getattr(p.adapter, "free_line_breaks", None)
-    issues = markup.validate(source, target, p.adapter, p.lang, kind, allow_latin=keep, vocab=p.vocab(),
+    issues = markup.validate(source, target, p.adapter, p.lang, kind, allow_latin=keep, vocab=vocab,
                              strict_breaks=not (uid and free and free(uid)))
     stored_as = getattr(p.adapter, "stored_as", None)
     if uid and stored_as and target.strip() and target.strip() != source.strip():
         issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
     if matches is None:
-        m = matcher if matcher is not None else glossary.matcher(p.conn, p.vocab())
+        m = matcher if matcher is not None else glossary.matcher(p.conn, vocab)
         matches = m.find(source)
     return issues + glossary.check_terms(target, matches, p.lang)
 
@@ -1273,12 +1276,52 @@ def restore_unit_history(slug: str, uid: int, hid: int):
         return {"ok": True, "target": restored, "status": status, "issues": issues, "history_id": cur.lastrowid}
 
 
+BULK_REGEX_MAX_LEN = 500
+BULK_REGEX_ROW_TIMEOUT = 0.1
+BULK_REPLACE_DEADLINE = 5.0
+BULK_REPLACE_MAX_ROWS = 50_000
+
+
+def _parse_int_id_list(raw, field_name: str) -> list[int]:
+    """Validate that ``raw`` is a list of non-boolean integers."""
+    if not isinstance(raw, list):
+        raise HTTPException(400, f"{field_name} must be a list of integers")
+    out: list[int] = []
+    for item in raw:
+        if not isinstance(item, int) or isinstance(item, bool):
+            raise HTTPException(400, f"{field_name} must contain only integers")
+        out.append(item)
+    return out
+
+
+def _parse_bulk_filter(flt) -> dict:
+    """Validate and normalize a bulk ``filter`` object before passing it to ``_units_query``."""
+    if not isinstance(flt, dict):
+        raise HTTPException(400, "filter must be an object")
+    parsed: dict = {}
+    for key in ("status", "kind", "q", "field", "code", "sort"):
+        val = flt.get(key)
+        if val is not None and not isinstance(val, str):
+            raise HTTPException(400, f"filter.{key} must be a string")
+        parsed[key] = val or ("both" if key == "field" else "")
+    raw_flagged = flt.get("flagged", False)
+    if raw_flagged is None:
+        parsed["flagged"] = False
+    elif isinstance(raw_flagged, bool):
+        parsed["flagged"] = raw_flagged
+    elif isinstance(raw_flagged, str):
+        parsed["flagged"] = raw_flagged.lower() in ("1", "true", "yes")
+    else:
+        raise HTTPException(400, "filter.flagged must be a boolean or string")
+    return parsed
+
+
 def _select_bulk_units(p: Project, body: dict) -> list[sqlite3.Row]:
     """Resolve units targeted by explicit ``ids`` or a ``filter`` object matching GET /units."""
     ids = body.get("ids")
     flt = body.get("filter")
     if ids is not None:
-        clean_ids = [int(i) for i in ids]
+        clean_ids = _parse_int_id_list(ids, "ids")
         if not clean_ids:
             return []
         rows: list[sqlite3.Row] = []
@@ -1290,21 +1333,16 @@ def _select_bulk_units(p: Project, body: dict) -> list[sqlite3.Row]:
                 chunk,
             ).fetchall()
         return rows
-    if isinstance(flt, dict):
-        raw_flagged = flt.get("flagged", False)
-        flagged = (
-            raw_flagged.lower() in ("1", "true", "yes")
-            if isinstance(raw_flagged, str)
-            else bool(raw_flagged)
-        )
-        sort = flt.get("sort") or ""
+    if flt is not None:
+        pf = _parse_bulk_filter(flt)
+        sort = pf["sort"]
         from_sql, where, params = _units_query(
-            status=flt.get("status") or "",
-            kind=flt.get("kind") or "",
-            q=flt.get("q") or "",
-            field=flt.get("field") or "both",
-            flagged=flagged,
-            code=flt.get("code") or "",
+            status=pf["status"],
+            kind=pf["kind"],
+            q=pf["q"],
+            field=pf["field"],
+            flagged=pf["flagged"],
+            code=pf["code"],
             sort=sort,
         )
         sql_where = " AND ".join(where)
@@ -1317,132 +1355,170 @@ def _select_bulk_units(p: Project, body: dict) -> list[sqlite3.Row]:
     raise HTTPException(400, "either ids or filter is required")
 
 
-def _make_replacer(find: str, replace: str, *, case_sensitive: bool = True, regex: bool = False):
+def _make_replacer(find: str, replace: str, *, case_sensitive: bool = True, regex: bool = False,
+                   row_timeout: float = BULK_REGEX_ROW_TIMEOUT):
     if not find:
         raise HTTPException(400, "find text is empty")
     if regex:
-        flags = 0 if case_sensitive else re.IGNORECASE
+        if len(find) > BULK_REGEX_MAX_LEN:
+            raise HTTPException(
+                400, f"regular expression exceeds maximum length of {BULK_REGEX_MAX_LEN} characters"
+            )
+        flags = _regex.VERSION0 | (0 if case_sensitive else _regex.IGNORECASE)
         try:
-            pat = re.compile(find, flags)
-        except re.error as e:
+            pat = _regex.compile(find, flags)
+        except _regex.error as e:
             raise HTTPException(400, f"invalid regular expression: {e}") from e
-        return lambda text: pat.sub(replace, text)
+        return lambda text: pat.sub(replace, text, timeout=row_timeout)
     if case_sensitive:
         return lambda text: text.replace(find, replace)
-    pat = re.compile(re.escape(find), re.IGNORECASE)
-    return lambda text: pat.sub(lambda _: replace, text)
+    pat = _regex.compile(_regex.escape(find), _regex.VERSION0 | _regex.IGNORECASE)
+    return lambda text: pat.sub(lambda _: replace, text, timeout=row_timeout)
 
 
 @app.post("/api/p/{slug}/units/bulk")
 def units_bulk(slug: str, body: dict = Body(...)):
     action = body.get("action")
-    if action not in ("approve", "reset", "skip", "unskip", "replace"):
+    if not isinstance(action, str) or action not in ("approve", "reset", "skip", "unskip", "replace"):
         raise HTTPException(400, f"unknown action {action}")
+
+    if action == "replace":
+        raw_find = body.get("find")
+        if raw_find is not None and not isinstance(raw_find, str):
+            raise HTTPException(400, "find must be a string")
+        raw_replace = body.get("replace")
+        if raw_replace is not None and not isinstance(raw_replace, str):
+            raise HTTPException(400, "replace must be a string")
+        raw_exclude = body.get("exclude_ids")
+        exclude_ids = set(_parse_int_id_list(raw_exclude, "exclude_ids")) if raw_exclude is not None else set()
+        replacer = _make_replacer(
+            raw_find or "",
+            raw_replace or "",
+            case_sensitive=bool(body.get("case_sensitive", True)),
+            regex=bool(body.get("regex", False)),
+            row_timeout=BULK_REGEX_ROW_TIMEOUT,
+        )
+        dry_run = bool(body.get("dry_run", False))
+        force = bool(body.get("force", False))
+        skip_errors = bool(body.get("skip_errors", False))
+
+        # Snapshot rows and validation metadata, then release the pooled SQLite connection
+        # before running user-supplied regex replacements and validation checks.
+        with opened(slug) as p:
+            rows = _select_bulk_units(p, body)
+            locked_count = sum(1 for r in rows if r["task_id"] is not None)
+            unlocked = [dict(r) for r in rows if r["task_id"] is None]
+            if len(unlocked) > BULK_REPLACE_MAX_ROWS:
+                raise HTTPException(
+                    400,
+                    f"bulk replace exceeds maximum of {BULK_REPLACE_MAX_ROWS} rows; narrow your filter",
+                )
+            keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+            vocab = p.vocab()
+            matcher = glossary.matcher(p.conn, vocab)
+
+        deadline = time.monotonic() + BULK_REPLACE_DEADLINE
+        candidates = []
+        for r in unlocked:
+            if r["id"] in exclude_ids:
+                continue
+            old_target = r["target"]
+            if not old_target:
+                continue
+            if time.monotonic() > deadline:
+                raise HTTPException(408, "bulk replace timed out; narrow your selection or simplify the pattern")
+            try:
+                replaced = replacer(old_target)
+            except TimeoutError as e:
+                raise HTTPException(408, "regular expression timed out; simplify the pattern") from e
+            except (_regex.error, re.error, IndexError) as e:
+                raise HTTPException(400, f"invalid replacement template: {e}") from e
+            new_target = _trim_breaks(replaced, r["source"])
+            if new_target == old_target:
+                continue
+            issues = _validate(
+                p, r["source"], new_target, r["kind"], uid=r["uid"], keep=keep, matcher=matcher, vocab=vocab
+            )
+            has_err = markup.has_errors(issues)
+            candidates.append((r, old_target, new_target, issues, has_err))
+
+        error_rows = [c for c in candidates if c[4]]
+        warning_rows = [c for c in candidates if not c[4] and c[3]]
+
+        if dry_run:
+            preview_limit = 200
+            preview = [
+                {
+                    "id": r["id"],
+                    "uid": r["uid"],
+                    "source": r["source"],
+                    "before": old_t,
+                    "after": new_t,
+                    "issues": issues,
+                    "has_error": has_err,
+                }
+                for r, old_t, new_t, issues, has_err in candidates[:preview_limit]
+            ]
+            return {
+                "ok": True,
+                "action": "replace",
+                "dry_run": True,
+                "matched": len(candidates),
+                "skipped_locked": locked_count,
+                "error_count": len(error_rows),
+                "warning_count": len(warning_rows),
+                "preview_truncated": len(candidates) > preview_limit,
+                "rows": preview,
+            }
+
+        if error_rows and not force and not skip_errors:
+            return {
+                "ok": False,
+                "action": "replace",
+                "updated": 0,
+                "skipped_locked": locked_count,
+                "error_count": len(error_rows),
+                "errors": [
+                    {"id": r["id"], "uid": r["uid"], "issues": issues}
+                    for r, _o, _n, issues, _e in error_rows[:50]
+                ],
+            }
+
+        to_commit = [c for c in candidates if not c[4]] if (skip_errors and not force) else candidates
+        skipped_errors = len(candidates) - len(to_commit)
+
+        updated = 0
+        if to_commit:
+            stamp = db.now()
+            with opened(slug) as p:
+                with db.Tx(p.conn):
+                    for r, _old_t, new_t, issues, _has_err in to_commit:
+                        flags_json = json.dumps(issues, ensure_ascii=False) if issues else None
+                        cur = p.conn.execute(
+                            "UPDATE units SET target=?, origin='human', flags=?, risk=0, updated_at=? "
+                            "WHERE id=? AND task_id IS NULL",
+                            (new_t, flags_json, stamp, r["id"]),
+                        )
+                        if cur.rowcount:
+                            p.conn.execute(
+                                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                                (r["id"], new_t, "human", stamp),
+                            )
+                            updated += 1
+        return {
+            "ok": True,
+            "action": "replace",
+            "updated": updated,
+            "skipped_locked": locked_count,
+            "skipped_errors": skipped_errors,
+            "error_count": len(error_rows),
+        }
 
     with opened(slug) as p:
         rows = _select_bulk_units(p, body)
         locked = [r for r in rows if r["task_id"] is not None]
         unlocked = [r for r in rows if r["task_id"] is None]
         stamp = db.now()
-
-        if action == "replace":
-            replacer = _make_replacer(
-                str(body.get("find") or ""),
-                str(body.get("replace") or ""),
-                case_sensitive=bool(body.get("case_sensitive", True)),
-                regex=bool(body.get("regex", False)),
-            )
-            dry_run = bool(body.get("dry_run", False))
-            force = bool(body.get("force", False))
-            skip_errors = bool(body.get("skip_errors", False))
-            exclude_ids = {int(i) for i in (body.get("exclude_ids") or [])}
-
-            keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
-            matcher = glossary.matcher(p.conn, p.vocab())
-
-            candidates = []
-            for r in unlocked:
-                if r["id"] in exclude_ids:
-                    continue
-                old_target = r["target"]
-                if not old_target:
-                    continue
-                try:
-                    replaced = replacer(old_target)
-                except re.error as e:
-                    raise HTTPException(400, f"invalid replacement template: {e}") from e
-                new_target = _trim_breaks(replaced, r["source"])
-                if new_target == old_target:
-                    continue
-                issues = _validate(p, r["source"], new_target, r["kind"], uid=r["uid"], keep=keep, matcher=matcher)
-                has_err = markup.has_errors(issues)
-                candidates.append((r, old_target, new_target, issues, has_err))
-
-            error_rows = [c for c in candidates if c[4]]
-            warning_rows = [c for c in candidates if not c[4] and c[3]]
-
-            if dry_run:
-                preview_limit = 200
-                preview = [
-                    {
-                        "id": r["id"],
-                        "uid": r["uid"],
-                        "source": r["source"],
-                        "before": old_t,
-                        "after": new_t,
-                        "issues": issues,
-                        "has_error": has_err,
-                    }
-                    for r, old_t, new_t, issues, has_err in candidates[:preview_limit]
-                ]
-                return {
-                    "ok": True,
-                    "action": "replace",
-                    "dry_run": True,
-                    "matched": len(candidates),
-                    "skipped_locked": len(locked),
-                    "error_count": len(error_rows),
-                    "warning_count": len(warning_rows),
-                    "preview_truncated": len(candidates) > preview_limit,
-                    "rows": preview,
-                }
-
-            if error_rows and not force and not skip_errors:
-                return {
-                    "ok": False,
-                    "action": "replace",
-                    "updated": 0,
-                    "skipped_locked": len(locked),
-                    "error_count": len(error_rows),
-                    "errors": [
-                        {"id": r["id"], "uid": r["uid"], "issues": issues}
-                        for r, _o, _n, issues, _e in error_rows[:50]
-                    ],
-                }
-
-            to_commit = [c for c in candidates if not c[4]] if (skip_errors and not force) else candidates
-            skipped_errors = len(candidates) - len(to_commit)
-
-            with db.Tx(p.conn):
-                for r, _old_t, new_t, issues, _has_err in to_commit:
-                    flags_json = json.dumps(issues, ensure_ascii=False) if issues else None
-                    p.conn.execute(
-                        "UPDATE units SET target=?, origin='human', flags=?, risk=0, updated_at=? "
-                        "WHERE id=? AND task_id IS NULL",
-                        (new_t, flags_json, stamp, r["id"]),
-                    )
-                    p.conn.execute(
-                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                        (r["id"], new_t, "human", stamp),
-                    )
-            return {
-                "ok": True,
-                "action": "replace",
-                "updated": len(to_commit),
-                "skipped_locked": len(locked),
-                "skipped_errors": skipped_errors,
-                "error_count": len(error_rows),
-            }
 
         # Status actions: approve, reset, skip, unskip
         skipped_untranslated = 0
