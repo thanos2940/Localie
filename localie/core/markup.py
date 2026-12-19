@@ -34,6 +34,9 @@ class ValidationContext:
     vocab: set[str] | frozenset[str] | None
     known_set: frozenset[str]
     mixed_pattern: re.Pattern | None
+    src_stop: frozenset[str] = frozenset()
+    src_only: frozenset[str] = frozenset()
+    tgt_only: frozenset[str] = frozenset()
 
 
 def context(
@@ -42,8 +45,17 @@ def context(
     allow_latin: set[str] | None = None,
     vocab: set[str] | None = None,
 ) -> ValidationContext:
-    """Precompute reusable style, Latin allowlist, English vocabulary, and mixed-script pattern."""
-    allowed = frozenset(w.lower() for a in (allow_latin or ()) for w in langs.LATIN_WORD.findall(a))
+    """Precompute reusable style, Latin allowlist, English vocabulary, stopwords, and mixed-script pattern."""
+    allowed = frozenset(w.lower() for a in (allow_latin or ()) for w in langs.words(a))
+    if lang.script is None and lang.code != "en":
+        src_stop = langs.get("en").stopwords
+        tgt_stop = lang.stopwords
+        src_only = src_stop - tgt_stop
+        tgt_only = tgt_stop - src_stop
+    else:
+        src_stop = frozenset()
+        src_only = frozenset()
+        tgt_only = frozenset()
     return ValidationContext(
         adapter=adapter,
         lang=lang,
@@ -52,6 +64,9 @@ def context(
         vocab=vocab,
         known_set=langs.english_known_set(vocab),
         mixed_pattern=langs.mixed_script_pattern(lang),
+        src_stop=src_stop,
+        src_only=src_only,
+        tgt_only=tgt_only,
     )
 
 
@@ -177,7 +192,13 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
     kept_as_is = (t == source.strip()
                   and not langs.looks_like_english(src_plain, vocab_use, known_set=known_set))  # keys, spells, codes
     if kept_as_is and len(src_plain.split()) >= 3:  # safety net: a whole phrase left as it is gets a look
-        out.append(issue(WARNING, "kept", "left unchanged — check that it should stay in the original language"))
+        src_tokens = langs.words(src_plain)
+        latin_proper = (
+            lang.script is None
+            and (kind == "name" or (bool(src_tokens) and all(w[:1].isupper() for w in src_tokens)))
+        )
+        if not latin_proper:
+            out.append(issue(WARNING, "kept", "left unchanged — check that it should stay in the original language"))
     if src_has_letters and lang.script is not None and not kept_as_is:
         if not langs.has_target_script(tgt_plain, lang):
             out.append(issue(ERROR, "untranslated", f"no {lang.name} text — still in the source language"))
@@ -208,40 +229,60 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
                 out.append(issue(WARNING, "latin", "Latin-script words in the translation: " + ", ".join(other[:6])))
     elif src_has_letters and lang.script is None and not kept_as_is and lang.code != "en":
         tgt_words = langs.words(tgt_plain)
-        if len(tgt_words) > 2:
-            allowed = {w.lower() for a in (allow_latin or ()) for w in langs.words(a)}
-            italic = {w.lower() for seg in re.findall(r"<i>(.*?)</i>", source, re.S | re.I)
-                      for w in langs.words(seg)}
-            src_lang = langs.get("en")
-            src_stop = src_lang.stopwords
-            tgt_stop = lang.stopwords
-            src_only = src_stop - tgt_stop
-            tgt_only = tgt_stop - src_stop
+        if tgt_words and (len(tgt_words) > 2 or (t == source.strip() and kind != "name")):
+            if ctx is not None and allow_latin is None:
+                allowed = ctx.allowed_latin
+            else:
+                allowed = {w.lower() for a in (allow_latin or ()) for w in langs.words(a)}
+            if "<i" in source or "<I" in source:
+                italic = {w.lower() for seg in _ITALIC.findall(source)
+                          for w in langs.words(seg)}
+            else:
+                italic = ()
+            if ctx is not None and ctx.src_stop:
+                src_stop = ctx.src_stop
+                src_only = ctx.src_only
+                tgt_only = ctx.tgt_only
+            else:
+                src_stop = langs.get("en").stopwords
+                tgt_stop = lang.stopwords
+                src_only = src_stop - tgt_stop
+                tgt_only = tgt_stop - src_stop
             check_words = [w for w in tgt_words if w.lower() not in allowed and w.lower() not in italic]
-            if check_words and not all(w[:1].isupper() and w.lower() not in src_stop for w in check_words):
-                if t == source.strip():
-                    out.append(issue(ERROR, "untranslated", "translation is identical to the source"))
-                else:
-                    src_hits = sum(1 for w in check_words if w.lower() in src_only)
-                    tgt_hits = sum(1 for w in check_words if w.lower() in tgt_only)
-                    if src_hits >= 2 and tgt_hits == 0 and (src_hits >= 3 or src_hits / len(check_words) >= 0.2):
-                        out.append(issue(ERROR, "untranslated", f"appears to be in the source language, not {lang.name}"))
+            if len(tgt_words) > 2:
+                if check_words and not all(w[:1].isupper() and w.lower() not in src_stop for w in check_words):
+                    if t == source.strip():
+                        out.append(issue(ERROR, "untranslated", "translation is identical to the source"))
                     else:
-                        src_words = {w.lower() for w in langs.words(src_plain)}
-                        run: list[str] = []
-                        flagged_run: list[str] = []
-                        for w in tgt_words:
-                            wl = w.lower()
-                            is_name = w[:1].isupper() and wl not in src_stop
-                            if wl in src_words and wl not in allowed and wl not in italic and wl not in tgt_only and not is_name:
-                                run.append(w)
-                                if len(run) >= 3 and any(x.lower() in src_only for x in run):
-                                    flagged_run = list(run)
-                            else:
-                                run = []
-                        if flagged_run:
-                            out.append(issue(ERROR, "untranslated",
-                                             "source words left untranslated: " + " ".join(flagged_run[:6])))
+                        src_hits = sum(1 for w in check_words if w.lower() in src_only)
+                        tgt_hits = sum(1 for w in check_words if w.lower() in tgt_only)
+                        if src_hits >= 2 and tgt_hits == 0 and (src_hits >= 3 or src_hits / len(check_words) >= 0.2):
+                            out.append(issue(ERROR, "untranslated", f"appears to be in the source language, not {lang.name}"))
+                        else:
+                            src_words = {w.lower() for w in langs.words(src_plain)}
+                            run: list[str] = []
+                            flagged_run: list[str] = []
+                            for w in tgt_words:
+                                wl = w.lower()
+                                is_name = w[:1].isupper() and wl not in src_stop
+                                if wl in src_words and wl not in allowed and wl not in italic and wl not in tgt_only and not is_name:
+                                    run.append(w)
+                                    if len(run) >= 3 and any(x.lower() in src_only for x in run):
+                                        flagged_run = list(run)
+                                else:
+                                    run = []
+                            if flagged_run:
+                                out.append(issue(ERROR, "untranslated",
+                                                 "source words left untranslated: " + " ".join(flagged_run[:6])))
+            elif check_words:
+                is_all_caps = all(w.isupper() for w in check_words)
+                is_proper_only = all(w[:1].isupper() and w.lower() not in src_stop for w in check_words)
+                has_src_only = any(w.lower() in src_only for w in check_words)
+                has_tgt_only = any(w.lower() in tgt_only for w in check_words)
+                if has_src_only and not has_tgt_only and not is_all_caps and not is_proper_only:
+                    out.append(issue(ERROR, "untranslated", "translation is identical to the source"))
+                elif any(not w.isupper() and sum(c.isalpha() for c in w) >= 3 for w in check_words):
+                    out.append(issue(WARNING, "kept", "left unchanged — check that it should stay in the original language"))
 
     if ctx is not None:
         mixed = ctx.mixed_pattern.findall(tgt_plain) if ctx.mixed_pattern is not None and tgt_plain else []
