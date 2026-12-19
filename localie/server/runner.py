@@ -1816,7 +1816,6 @@ class Runner:
         cfg = self.config
         engine = cfg["engine"]
         exe = self.exe_override.get(engine) or engine_command(engine)
-        models = self._models(phase)
         task_id = task["id"]
         folder = Path(task["path"])
         manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
@@ -1890,7 +1889,7 @@ class Runner:
                                 ch = {**ch, "items": remaining_items}
                                 if base_ctx is not None:
                                     ch["ctx"] = self._chunk_ctx(project, base_ctx, remaining_items, sources)
-                    nxt = self._after_block(ch, models, lane, sources, project=project, ctx=ctx, salvaged=salvaged)
+                    nxt = self._after_block(ch, self._models(phase), lane, sources, project=project, ctx=ctx, salvaged=salvaged)
                     if nxt:
                         chunks[:0] = nxt
                     else:
@@ -2070,21 +2069,33 @@ class Runner:
            or to an available within-budget API fallback if no CLI fallback can take it;
         4. otherwise split it in half on the CLI model; a single refused line is left for a person."""
         items = ch["items"]
+        settings = self._settings()
+        cli_only = bool(settings.get("cli_only"))
+        budget = self._check_budget(settings)
+
+        def usable(m: str) -> bool:
+            if not self._available(m):
+                return False
+            if api_engine.is_api(m):
+                return not cli_only and not budget["blocked"] and api_engine.available(m)
+            return True
+
+        first = next((m for m in models if usable(m)), ch["model"])
+        active = ch["model"] if usable(ch["model"]) else first
         plain = {n: re.sub(r"<[^>]+>", " ", sources.get(n, "")) for n in items}
         risky = [n for n in items if SENSITIVE.search(plain[n])]
         rest = [n for n in items if n not in risky]
         if ch["tries"] == 0 and len(items) > SMALL_BLOCK and not salvaged and not ch.get("salvaged") and not risky:
             self.log(f"Lane {lane + 1}: the safety filter refused {len(items)} lines; retrying once.", "warn")
-            return [{**ch, "tries": 1}]
+            return [{**ch, "model": active, "tries": 1}]
         base_ctx = ch.get("ctx") if ch.get("ctx") is not None else ctx
-        budget = self._check_budget()
         if len(items) > 1 and not ch.get("isolated") and risky and rest:
-            risky_model = ch["model"]
+            risky_model = active
             risky_tried = (*ch.get("tried", ()), ch["model"])
             routed_note = ""
             if len(risky) <= SMALL_BLOCK:
                 alt, next_tried, alt_is_api = self._pick_block_fallback(
-                    ch["model"], ch.get("tried", ()), models, budget
+                    ch["model"], ch.get("tried", ()), [m for m in models if usable(m)], budget
                 )
                 if alt is not None and next_tried is not None:
                     risky_model = alt
@@ -2094,7 +2105,7 @@ class Runner:
             self.log(f"Lane {lane + 1}: setting aside {len(risky)} line(s) that usually trip the filter; "
                      f"sending the other {len(rest)} on their own{routed_note}.", "warn")
             out = [
-                {"items": rest, "model": ch["model"], "tries": 1, "isolated": True},
+                {"items": rest, "model": active, "tries": 1, "isolated": True},
                 {"items": risky, "model": risky_model, "tries": 1, "isolated": True, "tried": risky_tried},
             ]
             if project is not None and base_ctx is not None:
@@ -2103,7 +2114,7 @@ class Runner:
             return out
         if len(items) <= SMALL_BLOCK:
             alt, next_tried, alt_is_api = self._pick_block_fallback(
-                ch["model"], ch.get("tried", ()), models, budget
+                ch["model"], ch.get("tried", ()), [m for m in models if usable(m)], budget
             )
             if alt is not None and next_tried is not None:
                 if alt_is_api:
@@ -2117,7 +2128,6 @@ class Runner:
         if len(items) > 1:
             mid = len(items) // 2
             self.log(f"Lane {lane + 1}: splitting {len(items)} refused lines to find the one the filter objects to.", "warn")
-            first = models[0] if models else ch["model"]
             tried = tuple(m for m in (*ch.get("tried", ()), ch["model"]) if m != first)  # don't ask a refuser twice
             out = [{"items": items[:mid], "model": first, "tries": 1, "isolated": True, "tried": tried},
                    {"items": items[mid:], "model": first, "tries": 1, "isolated": True, "tried": tried}]

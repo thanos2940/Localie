@@ -672,4 +672,104 @@ def test_salvage_partial_api_blocked_reply(tmp_path, monkeypatch):
         assert rows[2]["target"] == "Μετάφραση 3"
     finally:
         p.close()
+def test_after_block_skips_budget_blocked_api_primary_during_bisection_and_retries(project, api):
+    from localie.core import db
+
+    project.update_settings({"antigravity_fallbacks": "", "api_fallbacks": API, "budget_tokens_day": 500})
+    db.add_usage(project.conn, "api", API, calls=1, tokens_in=350, tokens_out=200, cost_usd=0.01)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=API, fallback_models=["fake-1"])
+    models = [API, "fake-1"]
+    sources = {n: f"Plain tactical note {n}." for n in range(1, 41)}
+    sources[7] = "Get that kid out of here!"
+
+    # Bisection skips budget-blocked API models[0] and routes to usable CLI fallback
+    ch = {"items": [1, 2, 3, 4], "model": "fake-1", "tries": 1, "isolated": True}
+    halves = r._after_block(ch, models, 0, sources)
+    assert [h["items"] for h in halves] == [[1, 2], [3, 4]]
+    assert all(h["model"] == "fake-1" for h in halves)
+    assert all("fake-1" not in h["tried"] for h in halves)
+
+    # Retry and sensitive-split also replace budget-blocked API ch["model"] with usable CLI model
+    big = {"items": list(range(1, 41)), "model": API, "tries": 0}
+    retried = r._after_block(big, models, 0, sources)
+    assert len(retried) == 1 and retried[0]["model"] == "fake-1" and retried[0]["tries"] == 1
+    parts = r._after_block({**big, "tries": 1}, models, 0, sources)
+    assert len(parts) == 2 and all(p["model"] == "fake-1" for p in parts)
+
+
+def test_after_block_respects_live_cli_only_with_stale_models_list(project, api):
+    project.update_settings({"antigravity_fallbacks": "", "api_fallbacks": API, "cli_only": False})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+    stale_models = r._models("translate")
+    assert stale_models == ["fake-1", API]
+
+    # Toggle cli_only on after stale_models was captured
+    project.update_settings({"cli_only": True})
+    r._settings_cache = None
+
+    sources = {n: f"Plain tactical note {n}." for n in range(1, 41)}
+    sources[7] = "Get that kid out of here!"
+
+    # Small refused chunk must not fall back to API; it must bisect on CLI instead
+    small = {"items": [1, 2, 3, 4], "model": "fake-1", "tries": 1, "isolated": True}
+    nxt = r._after_block(small, stale_models, 0, sources)
+    assert [h["items"] for h in nxt] == [[1, 2], [3, 4]]
+    assert all(h["model"] == "fake-1" for h in nxt)
+
+    # Even if API was models[0] and ch["model"], retry, sensitive-split, and bisection move to CLI
+    api_first = [API, "fake-1"]
+    big = {"items": list(range(1, 41)), "model": API, "tries": 0}
+    retried = r._after_block(big, api_first, 0, sources)
+    assert len(retried) == 1 and retried[0]["model"] == "fake-1"
+    parts = r._after_block({**big, "tries": 1}, api_first, 0, sources)
+    assert len(parts) == 2 and all(p["model"] == "fake-1" for p in parts)
+    halves = r._after_block({"items": [1, 2, 3, 4], "model": "fake-1", "tries": 1, "isolated": True}, api_first, 0, sources)
+    assert [h["items"] for h in halves] == [[1, 2], [3, 4]]
+    assert all(h["model"] == "fake-1" for h in halves)
+    assert all("fake-1" not in h["tried"] for h in halves)
+
+
+def test_batch_mid_batch_cli_only_toggle_refreshes_models_and_isolates_refusal(project, monkeypatch, api):
+    from localie.core import tasks
+
+    project.update_settings({"antigravity_fallbacks": "", "api_fallbacks": API, "cli_only": False})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[], phases=["translate"])
+    r.lanes[0] = {}
+
+    task = tasks.claim(project, kind="translate", unit_kind="rules")
+    assert task is not None
+
+    called_models: list[str] = []
+    toggled = {"done": False}
+    orig_call = r._call
+
+    def fake_call(lane, engine, exe, model, prompt, folder):
+        called_models.append(model)
+        if runner_mod.api_engine.is_api(model):
+            return orig_call(lane, engine, exe, model, prompt, folder)
+        if not toggled["done"]:
+            toggled["done"] = True
+            project.update_settings({"cli_only": True})
+            r._settings_cache = None
+        text = str(prompt).split("## Lines to", 1)[-1]
+        matched = list(re.finditer(r"^(\d+)\| (.*)$", text, re.M))
+        if any("Blinded" in m.group(2) for m in matched):
+            return Reply(failure="blocked", message="safety filter refusal")
+        lines = [f"{m.group(1)}| {greekify(m.group(2))}" for m in matched]
+        return Reply(text="\n".join(lines) + "\n", tokens_in=50, tokens_out=25, seconds=0.01)
+
+    monkeypatch.setattr(r, "_call", fake_call)
+    r._batch(project, 0, task, "translate", "fake-1")
+
+    assert api == []
+    assert called_models and all(not runner_mod.api_engine.is_api(m) for m in called_models)
+    assert not any("Blocked API model" in e["text"] for e in r.log_lines)
+    rows = {x["source"]: x for x in project.conn.execute("SELECT source, status, flags FROM units WHERE kind='rules'")}
+    bad = next(s for s in rows if "Blinded" in s)
+    assert rows[bad]["status"] == "new" and '"blocked"' in (rows[bad]["flags"] or "")
+    assert all(x["status"] == "translated" for s, x in rows.items() if s != bad)
 
