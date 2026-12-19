@@ -1116,5 +1116,240 @@ def test_runner_call_records_cli_cached_in_for_historical_rates(project, tmp_pat
     assert in_per_saved == pytest.approx(1000 / 20)
     assert out_per_saved == pytest.approx(200 / 20)
     assert cache_ratio == pytest.approx(0.75)
+def test_prompt_filters_ctx_for_remaining_only_translate_chunks(project):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+
+    def _tok(i: int) -> str:
+        return f"tok{chr(97 + (i // 26) % 26)}{chr(97 + i % 26)}"
+
+    entries = [
+        {"id": i, "term": f"Sunshard{_tok(i)}", "translation": f"Θραύσμα{i}",
+         "type": "item", "gender": "neuter", "status": "approved", "case_sensitive": 0, "keep_original": 0}
+        for i in range(1, 25)
+    ]
+    sources = {i: f"alpha{_tok(i)} beta{_tok(i)} Sunshard{_tok(i)} gamma{_tok(i)}." for i in range(1, 25)}
+    sources[25] = "A quiet evening beside the embers."
+    examples = [
+        {"source": f"alpha{_tok(i)} beta{_tok(i)} Sunshard{_tok(i)} delta{_tok(i)}.", "target": f"Μετέφερε το Θραύσμα{i}."}
+        for i in range(1, 25)
+    ]
+    ctx = {
+        "glossary": entries,
+        "examples": examples,
+        "kinds": ["dialog"] * 25,
+        "speakers": ["Narrator"] * 25,
+        "groups": [""] * 25,
+    }
+    orig_glossary = list(ctx["glossary"])
+    orig_examples = list(ctx["examples"])
+    static = prompts._static(project, "translate")
+
+    # Remaining-only subset filters glossary & TM examples while keeping static prefix byte-identical.
+    chunk = [3, 11]
+    report = {"remaining": chunk, "errors": {}, "lines": {}}
+    parts = r._prompt(project, "translate", 1, chunk, ctx, sources, report, {}, project.folder)
+    unfiltered = prompts.translate_prompt_parts(project, ctx, chunk, sources)
+    assert parts.static == static
+    assert parts.static == unfiltered.static
+    for n in chunk:
+        assert f"- Sunshard{_tok(n)} → Θραύσμα{n}" in parts.batch
+        assert f"alpha{_tok(n)} beta{_tok(n)} Sunshard{_tok(n)} delta{_tok(n)}." in parts.batch
+    for n in range(1, 25):
+        if n not in chunk:
+            assert f"- Sunshard{_tok(n)} →" not in parts.batch
+            assert f"alpha{_tok(n)} beta{_tok(n)} Sunshard{_tok(n)} delta{_tok(n)}." not in parts.batch
+    assert len(parts.batch) < len(unfiltered.batch) * 0.35
+    assert ctx["glossary"] == orig_glossary and ctx["examples"] == orig_examples
+
+    # Zero-match remaining-only chunk omits both glossary and TM example sections cleanly.
+    zero_report = {"remaining": [25], "errors": {}, "lines": {}}
+    zero_parts = r._prompt(project, "translate", 1, [25], ctx, sources, zero_report, {}, project.folder)
+    assert zero_parts.static == static
+    assert "## Glossary terms in these lines" not in zero_parts.batch
+    assert "## Lines translated earlier" not in zero_parts.batch
+
+    # Full-batch first pass stays unchanged (len(chunk) == len(sources)).
+    all_items = list(range(1, 26))
+    full_report = {"remaining": all_items, "errors": {}, "lines": {}}
+    full_parts = r._prompt(project, "translate", 0, all_items, ctx, sources, full_report, {}, project.folder)
+    assert full_parts == prompts.translate_prompt_parts(project, ctx, all_items, sources)
+
+
+def test_batch_filters_ctx_on_remaining_only_retry_and_resume(project, monkeypatch):
+    monkeypatch.setattr(runner_mod, "FIX_MIN", 0)
+    static = prompts._static(project, "translate")
+
+    def _tok(n: int) -> str:
+        return f"sig{chr(97 + (n // 26) % 26)}{chr(97 + n % 26)}"
+
+    def _build_ctx(sources: dict[int, str], zero_match_line: int | None = None) -> dict:
+        entries = []
+        examples = []
+        for n in sorted(sources):
+            if n == zero_match_line:
+                continue
+            t = _tok(n)
+            entries.append({
+                "id": n,
+                "term": f"Starlight{t}",
+                "translation": f"Σιγίλλο{n}",
+                "type": "item",
+                "gender": "neuter",
+                "status": "approved",
+                "case_sensitive": 0,
+                "keep_original": 0,
+            })
+            examples.append({
+                "source": f"citadel{t} bastion{t} Starlight{t} chronicle{t}.",
+                "target": f"Εξέτασε το Σιγίλλο{n} στην αίθουσα {n}.",
+            })
+        return {
+            "glossary": entries,
+            "examples": examples,
+            "kinds": ["dialog"] * len(sources),
+            "speakers": ["Narrator"] * len(sources),
+            "groups": [""] * len(sources),
+        }
+
+    def _set_task_sources(folder: Path, manifest: dict, new_sources: dict[int, str]) -> None:
+        manifest["sources"] = {str(n): text for n, text in new_sources.items()}
+        (folder / tasks.MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+        (folder / tasks.WORK).write_text(
+            "\n".join(f"{n}| {tasks.escape(new_sources[n])}" for n in sorted(new_sources)) + "\n",
+            encoding="utf-8",
+        )
+        for n, text in new_sources.items():
+            uid = manifest["items"][str(n)]
+            project.conn.execute("UPDATE units SET source=? WHERE id=?", (text, uid))
+        project.conn.commit()
+
+    def _tr_line(n: int) -> str:
+        word = ["άλφα", "βήτα", "γάμμα", "δέλτα", "έψιλον", "ζήτα", "ήτα", "θήτα", "ιώτα", "κάππα"][n % 10]
+        return f"Ξεχωριστή φράση {word} για το Σιγίλλο{n}."
+
+    # 1. Remaining-only retry round: round 1 translates all but 2 lines (no errors), round 2 retries only those 2.
+    info = tasks.claim(project, kind="translate", agent="test", max_units=10, commands=False)
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    folder = Path(task["path"])
+    manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
+    items = sorted(int(k) for k in manifest["sources"])
+    assert len(items) >= 4
+    sources = {n: f"citadel{_tok(n)} bastion{_tok(n)} Starlight{_tok(n)} vault{_tok(n)}." for n in items}
+    _set_task_sources(folder, manifest, sources)
+    ctx = _build_ctx(sources)
+    orig_glossary = list(ctx["glossary"])
+    orig_examples = list(ctx["examples"])
+
+    monkeypatch.setattr(tasks, "batch_context", lambda _task: ctx)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fix_rounds=2)
+    r.lanes = {0: {}}
+    seen_prompts: list[prompts.PromptParts] = []
+    seen_prompt_ctxs: list[dict] = []
+    orig_prompt = r._prompt
+
+    def _spy_prompt(proj, phase, round_no, chunk, ch_ctx, srcs, rep, man, fld):
+        seen_prompt_ctxs.append(ch_ctx)
+        return orig_prompt(proj, phase, round_no, chunk, ch_ctx, srcs, rep, man, fld)
+
+    monkeypatch.setattr(r, "_prompt", _spy_prompt)
+    remaining_subset = items[-2:]
+
+    def _fake_call(lane, engine, exe, model, prompt, fld):
+        seen_prompts.append(prompt)
+        if len(seen_prompts) == 1:
+            done = [n for n in items if n not in remaining_subset]
+            text = "\n".join(f"{n}| {_tr_line(n)}" for n in done) + "\n"
+        else:
+            text = "\n".join(f"{n}| {_tr_line(n)}" for n in remaining_subset) + "\n"
+        return runner_mod.Reply(text=text, tokens_in=100, tokens_out=40, seconds=0.1)
+
+    monkeypatch.setattr(r, "_call", _fake_call)
+    r._batch(project, 0, task, "translate", "fake-1")
+
+    assert len(seen_prompts) == 2
+    p1, p2 = seen_prompts
+    assert p1.static == static and p2.static == static
+    # Round 1 used full ctx; round 2 passed pre-filtered chunk ctx and omitted unrelated entries.
+    assert seen_prompt_ctxs[0] is ctx
+    assert [g["term"] for g in seen_prompt_ctxs[1]["glossary"]] == [f"Starlight{_tok(n)}" for n in remaining_subset]
+    for n in remaining_subset:
+        t = _tok(n)
+        assert f"- Starlight{t} → Σιγίλλο{n}" in p2.batch
+        assert f"citadel{t} bastion{t} Starlight{t} chronicle{t}." in p2.batch
+    for n in items:
+        if n not in remaining_subset:
+            t = _tok(n)
+            assert f"- Starlight{t} →" not in p2.batch
+            assert f"citadel{t} bastion{t} Starlight{t} chronicle{t}." not in p2.batch
+    assert len(p2.batch) < len(p1.batch)
+    assert ctx["glossary"] == orig_glossary and ctx["examples"] == orig_examples
+
+    # 2. Resumed batch with zero-match remaining line: first call filters ctx and omits empty sections.
+    info2 = tasks.claim(project, kind="translate", agent="test", max_units=10, commands=False)
+    task2 = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info2["id"],)).fetchone()
+    folder2 = Path(task2["path"])
+    manifest2 = json.loads((folder2 / tasks.MANIFEST).read_text(encoding="utf-8"))
+    items2 = sorted(int(k) for k in manifest2["sources"])
+    assert len(items2) >= 2
+    zero_line = items2[-1]
+    sources2 = {
+        n: ("A quiet night by the river." if n == zero_line else f"citadel{_tok(n)} bastion{_tok(n)} Starlight{_tok(n)} vault{_tok(n)}.")
+        for n in items2
+    }
+    _set_task_sources(folder2, manifest2, sources2)
+    # Pre-populate all lines except zero_line to simulate a resumed batch.
+    tasks.apply_lines(folder2, "translate", {n: {"text": _tr_line(n)} for n in items2 if n != zero_line})
+    ctx2 = _build_ctx(sources2, zero_match_line=zero_line)
+    orig_glossary2 = list(ctx2["glossary"])
+    orig_examples2 = list(ctx2["examples"])
+    monkeypatch.setattr(tasks, "batch_context", lambda _task: ctx2)
+
+    seen_prompts2: list[prompts.PromptParts] = []
+
+    def _fake_call2(lane, engine, exe, model, prompt, fld):
+        seen_prompts2.append(prompt)
+        return runner_mod.Reply(text=f"{zero_line}| Ήσυχη νύχτα δίπλα στο ποτάμι.\n", tokens_in=50, tokens_out=20, seconds=0.1)
+
+    monkeypatch.setattr(r, "_call", _fake_call2)
+    r._batch(project, 0, task2, "translate", "fake-1")
+
+    assert len(seen_prompts2) == 1
+    assert seen_prompts2[0].static == static
+    assert "## Glossary terms in these lines" not in seen_prompts2[0].batch
+    assert "## Lines translated earlier" not in seen_prompts2[0].batch
+    assert ctx2["glossary"] == orig_glossary2 and ctx2["examples"] == orig_examples2
+
+    # 3. Empty dict filtered ctx ({}) does not fall back to full ctx in Runner._batch().
+    info3 = tasks.claim(project, kind="translate", agent="test", max_units=10, commands=False)
+    task3 = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info3["id"],)).fetchone()
+    folder3 = Path(task3["path"])
+    manifest3 = json.loads((folder3 / tasks.MANIFEST).read_text(encoding="utf-8"))
+    items3 = sorted(int(k) for k in manifest3["sources"])
+    assert len(items3) >= 2
+    sources3 = {n: f"citadel{_tok(n)} bastion{_tok(n)} Starlight{_tok(n)} vault{_tok(n)}." for n in items3}
+    _set_task_sources(folder3, manifest3, sources3)
+    tasks.apply_lines(folder3, "translate", {n: {"text": _tr_line(n)} for n in items3[:-1]})
+    ctx3 = _build_ctx(sources3)
+    monkeypatch.setattr(tasks, "batch_context", lambda _task: ctx3)
+    monkeypatch.setattr(r, "_chunk_ctx", lambda *args, **kwargs: {})
+    seen_prompt_ctxs3: list[dict] = []
+
+    def _spy_prompt3(proj, phase, round_no, chunk, ch_ctx, srcs, rep, man, fld):
+        seen_prompt_ctxs3.append(ch_ctx)
+        return orig_prompt(proj, phase, round_no, chunk, ch_ctx, srcs, rep, man, fld)
+
+    monkeypatch.setattr(r, "_prompt", _spy_prompt3)
+    monkeypatch.setattr(
+        r,
+        "_call",
+        lambda lane, engine, exe, model, prompt, fld: runner_mod.Reply(
+            text=f"{items3[-1]}| {_tr_line(items3[-1])}\n", tokens_in=30, tokens_out=10, seconds=0.1
+        ),
+    )
+    r._batch(project, 0, task3, "translate", "fake-1")
+
+    assert seen_prompt_ctxs3 == [{}]
 
 

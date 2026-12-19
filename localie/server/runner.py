@@ -1695,7 +1695,8 @@ class Runner:
         current = {n: line.get("text") for n, line in report["lines"].items()} if phase != "glossary" else {}
         if phase == "translate":
             if all(n in report["remaining"] for n in chunk):
-                return prompts.translate_prompt_parts(project, ctx, chunk, sources)
+                chunk_ctx = self._chunk_ctx(project, ctx, chunk, sources) if len(chunk) < len(sources) else ctx
+                return prompts.translate_prompt_parts(project, chunk_ctx, chunk, sources)
             return prompts.fix_prompt_parts(project, "translate", ctx, sub, sources, current)
         if phase == "review":
             if round_no == 0:
@@ -1798,10 +1799,14 @@ class Runner:
                          f"(cheaper than a separate fix round).")
                 break
             # a round is one request; it is only split when a safety filter refuses it
-            chunks = [{"items": todo, "model": model, "tries": 0}]
+            ch0: dict = {"items": todo, "model": model, "tries": 0}
+            if len(todo) < len(items_all):
+                ch0["ctx"] = self._chunk_ctx(project, ctx, todo, sources)
+            chunks = [ch0]
             while chunks and not self.stop_event.is_set():
                 ch = chunks.pop(0)
-                prompt = self._prompt(project, phase, round_no, ch["items"], ch.get("ctx") or ctx, sources, report, manifest, folder)
+                ch_ctx = ch["ctx"] if ch.get("ctx") is not None else ctx
+                prompt = self._prompt(project, phase, round_no, ch["items"], ch_ctx, sources, report, manifest, folder)
                 self.lanes[lane].update(state=f"round {round_no + 1}: {len(ch['items'])} lines", model=ch["model"])
                 reply = self._call(lane, engine, exe, ch["model"], prompt, folder)
                 tokens[0] += reply.tokens_in
