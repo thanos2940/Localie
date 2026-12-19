@@ -35,8 +35,19 @@ def _sample_glossary(term: str, translation: str) -> dict:
 
 
 def test_translate_prompt_cacheable_prefix_and_section_order(project):
-    """Two dialogue batches share a byte-identical prefix containing _static + CONVERSATION_NOTES."""
-    expected_prefix = prompts._static(project, "translate") + "\n\n" + prompts.CONVERSATION_NOTES + "\n\n"
+    """Two dialogue batches share a byte-identical static prefix containing context, style, and notes."""
+    static = prompts._static(project, "translate")
+    expected_prefix = static + "\n\n"
+
+    assert "## Game context" in static
+    assert "## Greek style rules" in static
+    assert prompts.CONVERSATION_NOTES in static
+    assert "## Kinds of text\n" in static
+    assert static.index("## Game context") < static.index("## Greek style rules")
+    assert static.index("## Greek style rules") < static.index("## How to translate")
+    assert static.index("## How to translate") < static.index("## Conversations")
+    assert static.index("## Conversations") < static.index("## Kinds of text")
+    assert static.index("## Kinds of text") < static.index("## Answer format")
 
     ctx_a = {
         "kinds": ["dialogue", "dialogue"],
@@ -55,22 +66,39 @@ def test_translate_prompt_cacheable_prefix_and_section_order(project):
         "examples": [{"source": "The tower stands tall.", "target": "Ο πύργος στέκει ψηλός."}],
     }
 
-    prompt_a = prompts.translate_prompt(project, ctx_a, [1, 2], {1: "Hello there.", 2: "Indeed."})
-    prompt_b = prompts.translate_prompt(project, ctx_b, [1, 2], {1: "Magic awaits.", 2: "*Silence falls.*"})
+    parts_a = prompts.translate_prompt_parts(project, ctx_a, [1, 2], {1: "Hello there.", 2: "Indeed."})
+    parts_b = prompts.translate_prompt_parts(project, ctx_b, [1, 2], {1: "Magic awaits.", 2: "*Silence falls.*"})
+    prompt_a = parts_a.combined
+    prompt_b = parts_b.combined
 
+    assert parts_a.static == parts_b.static == static
     assert prompt_a.startswith(expected_prefix)
     assert prompt_b.startswith(expected_prefix)
     assert prompt_a[:len(expected_prefix)] == prompt_b[:len(expected_prefix)]
 
-    # Static CONVERSATION_NOTES must appear before dynamic sections
-    assert prompt_a.index("## Conversations") < prompt_a.index("## Kinds of text in this batch")
-    assert prompt_a.index("## Kinds of text in this batch") < prompt_a.index("## Glossary terms in these lines")
+    # Static notes must not leak into uncached dynamic batch payloads
+    assert prompts.CONVERSATION_NOTES not in parts_a.batch
+    assert prompts.SECTION_NOTES not in parts_a.batch
+    assert "## Kinds of text" not in parts_a.batch
+
+    # Static sections appear before dynamic sections
+    assert prompt_a.index("## Conversations") < prompt_a.index("## Kinds of text")
+    assert prompt_a.index("## Kinds of text") < prompt_a.index("## Glossary terms in these lines")
     assert prompt_a.index("## Glossary terms in these lines") < prompt_a.index("## Lines translated earlier")
 
 
 def test_review_prompt_cacheable_prefix_and_section_order(project):
-    """Two review dialogue batches share a byte-identical prefix containing _static + CONVERSATION_NOTES."""
-    expected_prefix = prompts._static(project, "review") + "\n\n" + prompts.CONVERSATION_NOTES + "\n\n"
+    """Two review dialogue batches share a byte-identical static prefix containing context, style, and notes."""
+    static = prompts._static(project, "review")
+    expected_prefix = static + "\n\n"
+
+    assert "## Game context" in static
+    assert "## Greek style rules" in static
+    assert prompts.CONVERSATION_NOTES in static
+    assert static.index("## Game context") < static.index("## Greek style rules")
+    assert static.index("## Greek style rules") < static.index("## How to translate")
+    assert static.index("## How to translate") < static.index("## Conversations")
+    assert static.index("## Conversations") < static.index("## Answer format")
 
     ctx_a = {
         "kinds": ["dialogue"],
@@ -87,36 +115,54 @@ def test_review_prompt_cacheable_prefix_and_section_order(project):
         "glossary": [_sample_glossary("Shar", "Σαρ")],
     }
 
-    prompt_a = prompts.review_prompt(project, ctx_a, [1], {1: "Hello."}, {1: "Γεια."}, {})
-    prompt_b = prompts.review_prompt(project, ctx_b, [1], {1: "Goodbye."}, {1: "Αντίο."}, {})
+    parts_a = prompts.review_prompt_parts(project, ctx_a, [1], {1: "Hello."}, {1: "Γεια."}, {})
+    parts_b = prompts.review_prompt_parts(project, ctx_b, [1], {1: "Goodbye."}, {1: "Αντίο."}, {})
+    prompt_a = parts_a.combined
+    prompt_b = parts_b.combined
 
+    assert parts_a.static == parts_b.static == static
     assert prompt_a.startswith(expected_prefix)
     assert prompt_b.startswith(expected_prefix)
     assert prompt_a[:len(expected_prefix)] == prompt_b[:len(expected_prefix)]
+    assert prompts.CONVERSATION_NOTES not in parts_a.batch
+    assert prompts.SECTION_NOTES not in parts_a.batch
     assert prompt_a.index("## Conversations") < prompt_a.index("## Glossary terms in these lines")
 
 
-def test_section_notes_placement_and_speaker_header_wording(project):
-    """SECTION_NOTES is placed directly after _static, and both note blocks explain speaker header persistence."""
+def test_section_notes_placement_and_speaker_header_wording(tmp_path, monkeypatch):
+    """SECTION_NOTES is placed inside _static for section-grouped adapters, and both note blocks explain speaker header persistence."""
     for notes in (prompts.CONVERSATION_NOTES, prompts.SECTION_NOTES):
         assert "following lines" in notes
         assert "until the next" in notes
         assert "section boundary" in notes
 
-    ctx = {
-        "kinds": ["dialogue"],
-        "speakers": ["Hero"],
-        "groups": ["r1:attic"],
-        "group_label": "Section",
-        "glossary": [_sample_glossary("Attic", "Σοφίτα")],
-    }
-    t_prompt = prompts.translate_prompt(project, ctx, [1], {1: "Up the stairs."})
-    r_prompt = prompts.review_prompt(project, ctx, [1], {1: "Up the stairs."}, {1: "Πάνω στις σκάλες."}, {})
+    monkeypatch.setattr(project_mod, "PROJECTS_DIR", tmp_path / "projects")
+    gen = Project.create("GenericPromptTest", "generic", "Greek", "el")
+    try:
+        ctx = {
+            "kinds": ["dialogue"],
+            "speakers": ["Hero"],
+            "groups": ["r1:attic"],
+            "group_label": "Section",
+            "glossary": [_sample_glossary("Attic", "Σοφίτα")],
+        }
+        t_parts = prompts.translate_prompt_parts(gen, ctx, [1], {1: "Up the stairs."})
+        r_parts = prompts.review_prompt_parts(gen, ctx, [1], {1: "Up the stairs."}, {1: "Πάνω στις σκάλες."}, {})
 
-    assert t_prompt.startswith(prompts._static(project, "translate") + "\n\n" + prompts.SECTION_NOTES + "\n\n")
-    assert r_prompt.startswith(prompts._static(project, "review") + "\n\n" + prompts.SECTION_NOTES + "\n\n")
-    assert t_prompt.index("## Sections") < t_prompt.index("## Kinds of text in this batch")
-    assert r_prompt.index("## Sections") < r_prompt.index("## Glossary terms in these lines")
+        assert prompts.SECTION_NOTES in t_parts.static
+        assert prompts.SECTION_NOTES in r_parts.static
+        assert prompts.CONVERSATION_NOTES not in t_parts.static
+        assert prompts.CONVERSATION_NOTES not in r_parts.static
+        assert prompts.SECTION_NOTES not in t_parts.batch
+        assert prompts.SECTION_NOTES not in r_parts.batch
+
+        t_prompt = t_parts.combined
+        r_prompt = r_parts.combined
+        assert t_prompt.index("## Sections") < t_prompt.index("## Kinds of text")
+        assert t_prompt.index("## Kinds of text") < t_prompt.index("## Glossary terms in these lines")
+        assert r_prompt.index("## Sections") < r_prompt.index("## Glossary terms in these lines")
+    finally:
+        gen.close()
 
 
 def test_line_block_200_line_40_turns_compaction():
