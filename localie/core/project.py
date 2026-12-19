@@ -23,6 +23,9 @@ from . import db, langs
 
 STUCK_AFTER = 3  # failed batches after which the runner leaves a string to a person
 _VOCAB: dict[tuple, set[str]] = {}
+_VOCAB_LOCK = threading.Lock()
+_VOCAB_LOCKS: dict[str, threading.Lock] = {}
+_VOCAB_META_KEY = "source_vocab"
 _STATS: dict[str, tuple[float, object, dict]] = {}   # project folder -> (when counted, db version, the counts)
 _STATS_LOCK = threading.Lock()
 _STATS_LOCKS: dict[str, threading.Lock] = {}
@@ -110,13 +113,15 @@ SKIP_KINDS = ("dev", "empty")
 LEGACY_ANTIGRAVITY_MODELS = ("gemini-3.8-flash-low", "gemini-hydrogen-low")
 
 
-def clear_caches(folder: Path) -> None:
-    """Drop in-memory stats and vocab caches for a project folder."""
+def clear_caches(folder: Path, *, include_vocab: bool = False) -> None:
+    """Drop in-memory stats cache (and optionally vocab cache) for a project folder."""
     key = str(Path(folder))
     with _STATS_LOCK:
         _STATS.pop(key, None)
-    for k in [k for k in _VOCAB if k[0] == key]:
-        _VOCAB.pop(k, None)
+    if include_vocab:
+        with _VOCAB_LOCK:
+            for k in [k for k in _VOCAB if k[0] == key]:
+                _VOCAB.pop(k, None)
 
 
 def delete_project(folder: Path) -> None:
@@ -127,7 +132,12 @@ def delete_project(folder: Path) -> None:
     while any in-flight SQLite handle finishes closing.
     """
     folder = Path(folder)
-    clear_caches(folder)
+    clear_caches(folder, include_vocab=True)
+    key = str(folder)
+    with _STATS_LOCK:
+        _STATS_LOCKS.pop(key, None)
+    with _VOCAB_LOCK:
+        _VOCAB_LOCKS.pop(key, None)
     db_path = folder / "localie.db"
     if not folder.exists():
         db.close_pool(db_path)
@@ -609,20 +619,64 @@ class Project:
             "editable_imported": len(editable_updates),
         }
 
+    def _compute_vocab(self) -> set[str]:
+        from collections import Counter
+
+        counts: Counter = Counter()
+        total = 0
+        for (src,) in self.conn.execute("SELECT source FROM units WHERE kind NOT IN ('dev','empty')"):
+            ws = re.findall(r"\b[a-z][a-z']+\b", src)
+            counts.update(ws)
+            total += len(ws)
+        floor = max(5, total // 200_000)
+        return {w for w, n in counts.items() if n >= floor}
+
     def vocab(self) -> set[str]:
-        """Frequent lowercase words of the source text (cached per project and process)."""
-        key = (str(self.folder), self.config.get("imported_at"))
-        if key not in _VOCAB:
-            from collections import Counter
-            counts: Counter = Counter()
-            total = 0
-            for (src,) in self.conn.execute("SELECT source FROM units WHERE kind NOT IN ('dev','empty')"):
-                ws = re.findall(r"\b[a-z][a-z']+\b", src)
-                counts.update(ws)
-                total += len(ws)
-            floor = max(5, total // 200_000)
-            _VOCAB[key] = {w for w, n in counts.items() if n >= floor}
-        return _VOCAB[key]
+        """Frequent lowercase words of the source text (cached per project in memory and SQLite meta)."""
+        folder_key = str(self.folder)
+        imported_at = self.config.get("imported_at")
+        key = (folder_key, imported_at)
+
+        with _VOCAB_LOCK:
+            hit = _VOCAB.get(key)
+            if hit is not None:
+                return hit
+            proj_lock = _VOCAB_LOCKS.setdefault(folder_key, threading.Lock())
+
+        with proj_lock:
+            with _VOCAB_LOCK:
+                hit = _VOCAB.get(key)
+                if hit is not None:
+                    return hit
+
+            conn = self.conn
+            words: set[str] | None = None
+            try:
+                cached = db.get_meta(conn, _VOCAB_META_KEY)
+            except (ValueError, TypeError, sqlite3.Error):
+                cached = None
+            if (
+                isinstance(cached, dict)
+                and "imported_at" in cached
+                and cached.get("imported_at") == imported_at
+                and isinstance(cached.get("words"), list)
+                and all(isinstance(w, str) for w in cached["words"])
+            ):
+                words = set(cached["words"])
+
+            if words is None:
+                words = self._compute_vocab()
+                if not conn.in_transaction:
+                    try:
+                        db.set_meta(conn, _VOCAB_META_KEY, {"imported_at": imported_at, "words": sorted(words)})
+                    except sqlite3.OperationalError:
+                        pass
+
+            with _VOCAB_LOCK:
+                for stale in [k for k in _VOCAB if k[0] == folder_key]:
+                    _VOCAB.pop(stale, None)
+                _VOCAB[key] = words
+            return words
 
     # ---- stats --------------------------------------------------------------
     def stats(self, max_age: float = 0) -> dict:
