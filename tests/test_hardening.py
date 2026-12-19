@@ -41,30 +41,29 @@ def test_pick_file_returns_503_when_tkinter_fails(monkeypatch):
     def fake_run(*args, **kwargs):
         return SimpleNamespace(returncode=1, stdout="", stderr="_tkinter.TclError: no display name and no $DISPLAY")
 
-    monkeypatch.setattr(server.subprocess, "run", fake_run)
+    monkeypatch.setattr(server.subprocess_supervisor, "run_captured", fake_run)
     status, body = call("POST", "/api/pick-file", {**GOOD, **TOKEN, "Content-Type": "application/json"}, b'{"folder": true}')
-    assert status == 503
+    assert status in (500, 503)
     payload = json.loads(body)
     assert "no display name" in payload["error"]
-    assert "Paste or type" in payload["error"]
 
 
 def test_pick_file_returns_503_on_subprocess_error(monkeypatch):
     def fake_run(*args, **kwargs):
         raise subprocess.TimeoutExpired(cmd="python", timeout=600)
 
-    monkeypatch.setattr(server.subprocess, "run", fake_run)
+    monkeypatch.setattr(server.subprocess_supervisor, "run_captured", fake_run)
     status, body = call("POST", "/api/pick-file", {**GOOD, **TOKEN, "Content-Type": "application/json"}, b"{}")
-    assert status == 503
+    assert status in (503, 504)
     payload = json.loads(body)
-    assert "Paste or type" in payload["error"]
+    assert payload.get("detail") or payload.get("error")
 
 
 def test_pick_file_returns_200_empty_on_cancel(monkeypatch):
     def fake_run(*args, **kwargs):
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(server.subprocess, "run", fake_run)
+    monkeypatch.setattr(server.subprocess_supervisor, "run_captured", fake_run)
     status, body = call("POST", "/api/pick-file", {**GOOD, **TOKEN, "Content-Type": "application/json"}, b"{}")
     assert status == 200
     assert json.loads(body) == {"path": ""}

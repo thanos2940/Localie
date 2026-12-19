@@ -871,7 +871,8 @@ def budget_status(conn, settings: dict) -> dict:
 
 def build_command(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts,
                   system_prompt: str = "",
-                  extra_flags: tuple[str, ...] | list[str] | None = None) -> tuple[list[str], str, dict]:
+                  extra_flags: tuple[str, ...] | list[str] | None = None,
+                  system_md_path: Path | str | None = None) -> tuple[list[str], str, dict]:
     model = validate_model_id(model)
     env = dict(os.environ)
     static, batch, combined = _split_prompt(prompt, system_prompt)
@@ -885,7 +886,12 @@ def build_command(engine: str, exe: list[str], model: str, prompt: str | prompts
             else:
                 base_opt.append(f)
         cmd = [*exe, "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
-               *opt, "--print-timeout", f"{max(1, CALL_TIMEOUT // 60)}m"]
+               *base_opt, "--print-timeout", f"{max(1, CALL_TIMEOUT // 60)}m"]
+        if sys_flag and static and len(static) <= CLAUDE_SYSTEM_PROMPT_MAX_CHARS:
+            cmd += [sys_flag, static]
+            user_content = batch
+        else:
+            user_content = combined
         if model:
             cmd += ["--model", model]
         stdin = json.dumps({"event": "user", "message": {"content": user_content}}, ensure_ascii=False) + "\n"
@@ -919,14 +925,22 @@ def build_command(engine: str, exe: list[str], model: str, prompt: str | prompts
 def _run_cli_once(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts, cwd: Path,
                   stop: threading.Event, on_proc, system_prompt: str,
                   extra_flags: tuple[str, ...] | list[str] | None) -> tuple[Reply, str]:
-    try:
-        cmd, stdin, env = build_command(engine, exe, model, prompt, system_prompt=system_prompt, extra_flags=extra_flags)
-    except ValueError as exc:
-        return Reply(failure="error", message=str(exc)), ""
-    started = time.time()
     temp_dir = tempfile.TemporaryDirectory(prefix=f"localie-{engine}-")
-    run_cwd = temp_dir.name
     try:
+        work_dir = Path(temp_dir.name) / "cwd"
+        work_dir.mkdir()
+        run_cwd = str(work_dir)
+        system_md_path = (Path(temp_dir.name) / "system.md") if engine == "gemini" else None
+        try:
+            cmd, stdin, env = build_command(
+                engine, exe, model, prompt,
+                system_prompt=system_prompt,
+                extra_flags=extra_flags,
+                system_md_path=system_md_path,
+            )
+        except ValueError as exc:
+            return Reply(failure="error", message=str(exc)), ""
+        started = time.time()
         reply = Reply()
         deltas: list[str] = []
         raw: list[str] = []

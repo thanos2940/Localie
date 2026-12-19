@@ -2661,7 +2661,6 @@ def serve(
         LOCAL_HOSTS.add(f"[{clean_host}]")
     else:
         LOCAL_HOSTS.add(clean_host)
-    BOUND_PORT = port
     PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
     try:
         sock = _bind_socket(host, port)
@@ -2672,6 +2671,7 @@ def serve(
             file=sys.stderr,
         )
         raise SystemExit(1) from exc
+    BOUND_PORT = port
 
     display_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
     url = f"http://{display_host}:{port}/"
