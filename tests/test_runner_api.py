@@ -2,9 +2,13 @@
 safety filter, or out of quota), never with "CLI only". The API itself is replaced by a stand-in."""
 from __future__ import annotations
 
+import http.server
+import json
 import re
 import sys
+import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import pytest
@@ -191,19 +195,21 @@ def test_after_block_prefers_cli_other_family_before_api_and_splits_large_chunks
     sources[7] = "Get that kid out of here!"
     sources[31] = "Save the orphan now!"
 
-    # 1. Large chunk retries once on CLI
+    # 1. Large zero-output chunk WITHOUT SENSITIVE matches still retries once on CLI
+    clean_sources = {n: f"Plain tactical note {n}." for n in range(1, 41)}
+    big_clean = {"items": list(range(1, 41)), "model": models[0], "tries": 0}
+    assert r._after_block(big_clean, models, 0, clean_sources) == [{**big_clean, "tries": 1}]
+
+    # 2. SENSITIVE match skips blind retry, keeps rest on CLI, and routes small risky directly to CLI other-family
     big = {"items": list(range(1, 41)), "model": models[0], "tries": 0}
-    assert r._after_block(big, models, 0, sources) == [{**big, "tries": 1}]
-
-    # 2. SENSITIVE isolation runs on CLI before any API fallback
-    parts = r._after_block({**big, "tries": 1}, models, 0, sources)
+    parts = r._after_block(big, models, 0, sources)
     assert [p["items"] for p in parts] == [[n for n in range(1, 41) if n not in (7, 31)], [7, 31]]
-    assert all(p["model"] == "gemini-3.7-flash-low" for p in parts)
+    assert parts[0]["model"] == "gemini-3.7-flash-low"
+    assert parts[1]["model"] == "claude-sonnet-4-6"
+    assert "gemini-3.7-flash-low" in parts[1]["tried"]
 
-    # 3. Small refused chunk tries CLI other-family first, then API fallback
-    cli_alt = r._after_block(parts[1], models, 0, sources)
-    assert len(cli_alt) == 1 and cli_alt[0]["model"] == "claude-sonnet-4-6"
-    api_alt = r._after_block(cli_alt[0], models, 0, sources)
+    # 3. If CLI other-family also refuses risky, routes to API fallback
+    api_alt = r._after_block(parts[1], models, 0, sources)
     assert len(api_alt) == 1 and api_alt[0]["model"] == API
 
     # 4. If API also refuses, splits back on CLI; single refused line with all models tried returns []
@@ -211,8 +217,7 @@ def test_after_block_prefers_cli_other_family_before_api_and_splits_large_chunks
     assert [h["items"] for h in halves] == [[7], [31]] and halves[0]["model"] == "gemini-3.7-flash-low"
     assert r._after_block(halves[0], models, 0, sources) == []
 
-    # 5. Large chunk without SENSITIVE matches splits on CLI rather than going to API
-    clean_sources = {n: f"Plain tactical note {n}." for n in range(1, 41)}
+    # 5. Large chunk without SENSITIVE matches splits on CLI rather than going to API after retry
     split = r._after_block({"items": list(range(1, 41)), "model": models[0], "tries": 1}, models, 0, clean_sources)
     assert [len(s["items"]) for s in split] == [20, 20]
     assert all(s["model"] == "gemini-3.7-flash-low" for s in split)
@@ -266,6 +271,112 @@ def test_a_rejected_api_key_pauses_that_model_only(project):
     assert r.status != "error" and not r.stop_event.is_set()
     assert API in r.pauses and "fake-1" not in r.pauses
     assert any("cannot be used" in e["text"] for e in r.log_lines)
+
+
+def test_http_400_auth_credit_and_402_isolate_failing_api_model(project, monkeypatch):
+    queue: deque[tuple[int, dict]] = deque()
+    lock = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            with lock:
+                status, resp_body = queue.popleft()
+            payload = json.dumps(resp_body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    monkeypatch.setenv("GEMINI_BASE_URL", base)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", base)
+    monkeypatch.setenv("OPENAI_BASE_URL", base)
+    monkeypatch.setenv("GEMINI_API_KEY", "k-gem")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k-ant")
+    monkeypatch.setenv("OPENAI_API_KEY", "k-oai")
+
+    gem_model = "api:gemini:test-model"
+    ant_model = "api:anthropic:claude-sonnet-5-5"
+    oai_model = "api:openai:gpt-4o-mini"
+
+    try:
+        r = Runner(project.folder, exe_override={"antigravity": FAKE})
+        r.config.update(engine="antigravity", model="fake-1")
+
+        queue.append((
+            400,
+            {
+                "error": {
+                    "code": 400,
+                    "message": "API key not valid. Please pass a valid API key.",
+                    "details": [{"reason": "API_KEY_INVALID"}],
+                }
+            },
+        ))
+        gem_api_reply = runner_mod.api_engine.call(gem_model, "Translate")
+        assert gem_api_reply.failure == "auth"
+        r._failure(
+            Reply(failure=gem_api_reply.failure, message=gem_api_reply.message, wait=gem_api_reply.wait),
+            gem_model,
+            0,
+            "t0001",
+        )
+        assert r.status != "error" and not r.stop_event.is_set()
+        assert r.consecutive_errors == 0
+        assert gem_model in r.pauses and "fake-1" not in r.pauses
+        assert any("cannot be used" in e["text"] for e in r.log_lines)
+
+        queue.append((
+            400,
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Your credit balance is too low to access the Anthropic API.",
+                },
+            },
+        ))
+        ant_api_reply = runner_mod.api_engine.call(ant_model, "Translate")
+        assert ant_api_reply.failure == "quota"
+        r._failure(
+            Reply(failure=ant_api_reply.failure, message=ant_api_reply.message, wait=ant_api_reply.wait),
+            ant_model,
+            0,
+            "t0002",
+        )
+        assert r.status != "error" and not r.stop_event.is_set()
+        assert r.consecutive_errors == 0
+        assert ant_model in r.pauses and "fake-1" not in r.pauses
+        assert any("Quota reached" in e["text"] for e in r.log_lines)
+
+        queue.append((402, {"error": {"message": "Insufficient credits"}}))
+        oai_api_reply = runner_mod.api_engine.call(oai_model, "Translate")
+        assert oai_api_reply.failure == "quota"
+        r._failure(
+            Reply(failure=oai_api_reply.failure, message=oai_api_reply.message, wait=oai_api_reply.wait),
+            oai_model,
+            0,
+            "t0003",
+        )
+        assert r.status != "error" and not r.stop_event.is_set()
+        assert r.consecutive_errors == 0
+        assert oai_model in r.pauses and "fake-1" not in r.pauses
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 def test_cli_only_filters_api_primary_models_and_keeps_cli_fallbacks(project):
@@ -483,3 +594,640 @@ def test_project_cost_budget_blocks_api_and_stops_cleanly_when_only_api(project,
     wait_done(r2)
     assert api == []
     assert project.conn.execute("SELECT count(*) FROM units WHERE kind='rules' AND status='translated'").fetchone()[0] > 0
+
+
+def test_after_block_isolated_risky_routes_to_api_only_within_budget_and_not_cli_only(project, api):
+    from localie.core import db
+
+    project.update_settings({"antigravity_fallbacks": "", "api_fallbacks": API, "cli_only": False})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=[])
+    models = r._models("translate")
+    sources = {n: f"Clean line {n}." for n in range(1, 41)}
+    sources[5] = "They discovered a mutilated corpse with a severed head."
+    big = {"items": list(range(1, 41)), "model": models[0], "tries": 0}
+
+    # Within budget & cli_only=False: risky chunk routes directly to API fallback
+    parts = r._after_block(big, models, 0, sources)
+    assert parts[0]["model"] == "gemini-3.7-flash-low"
+    assert parts[1]["model"] == API and parts[1]["items"] == [5]
+    assert "gemini-3.7-flash-low" in parts[1]["tried"]
+
+    # Daily budget exceeded: risky chunk must NOT route to API
+    project.update_settings({"budget_tokens_day": 100})
+    db.add_usage(project.conn, "api", API, calls=1, tokens_in=150, tokens_out=50)
+    r._settings_cache = None
+    parts_over_budget = r._after_block(big, models, 0, sources)
+    assert parts_over_budget[1]["model"] == "gemini-3.7-flash-low"
+
+    # cli_only=True: even if API appears in models list, risky chunk must NOT route to API
+    project.update_settings({"budget_tokens_day": 0, "cli_only": True})
+    r._settings_cache = None
+    parts_cli_only = r._after_block(big, ["gemini-3.7-flash-low", API], 0, sources)
+    assert parts_cli_only[1]["model"] == "gemini-3.7-flash-low"
+
+
+def test_salvage_partial_api_blocked_reply(tmp_path, monkeypatch):
+    strings = [(f"h{i:04d}", f"We walk down the dark corridor {i}.") for i in range(1, 6)]
+    strings[2] = ("h0003", "He tried to commit suicide in the basement.")
+    p = _make_batch_project(tmp_path, monkeypatch, strings, "ApiSalvage")
+    try:
+        from localie.core import tasks as core_tasks
+
+        api_calls: list[tuple[str, list[int]]] = []
+
+        def fake_api_call(model, prompt, stop=None, timeout=600.0):
+            matched = [int(m.group(1)) for m in re.finditer(r"^(\d+)\| ", prompt.dynamic, re.M)]
+            api_calls.append((model, matched))
+            if model == "api:openai:primary" and len(api_calls) == 1:
+                # Streamed 1 and 2 cleanly, aborted mid-line on 3 with content_filter
+                return ApiReply(
+                    text="1| Πρώτη γραμμή\n2| Δεύτερη γραμμή\n3| Κομμέν",
+                    tokens_in=120,
+                    tokens_out=30,
+                    failure="blocked",
+                    message="content_filter",
+                )
+            lines = [f"{n}| Μετάφραση {n}" for n in matched]
+            return ApiReply(text="\n".join(lines) + "\n", tokens_in=60, tokens_out=20)
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda model: True)
+        p.update_settings({"antigravity_fallbacks": "", "api_fallbacks": "api:anthropic:fallback"})
+        info = core_tasks.claim(p, kind="translate", agent="test", max_units=5, commands=False)
+        task = p.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.lanes[0] = {}
+        r.config.update(engine="antigravity", model="api:openai:primary", fallback_models=[])
+        r._batch(p, 0, task, "translate", "api:openai:primary")
+
+        # Line 1 & 2 salvaged; remaining [3, 4, 5] isolated into clean [4, 5] on primary and risky [3] on anthropic fallback
+        assert api_calls[0] == ("api:openai:primary", [1, 2, 3, 4, 5])
+        assert ("api:openai:primary", [4, 5]) in api_calls
+        assert ("api:anthropic:fallback", [3]) in api_calls
+        rows = p.conn.execute("SELECT status, target FROM units ORDER BY uid").fetchall()
+        assert len(rows) == 5 and all(row["status"] == "translated" for row in rows)
+        assert rows[0]["target"] == "Πρώτη γραμμή"
+        assert rows[1]["target"] == "Δεύτερη γραμμή"
+        assert rows[2]["target"] == "Μετάφραση 3"
+    finally:
+        p.close()
+def test_after_block_skips_budget_blocked_api_primary_during_bisection_and_retries(project, api):
+    from localie.core import db
+
+    project.update_settings({"antigravity_fallbacks": "", "api_fallbacks": API, "budget_tokens_day": 500})
+    db.add_usage(project.conn, "api", API, calls=1, tokens_in=350, tokens_out=200, cost_usd=0.01)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=API, fallback_models=["fake-1"])
+    models = [API, "fake-1"]
+    sources = {n: f"Plain tactical note {n}." for n in range(1, 41)}
+    sources[7] = "Get that kid out of here!"
+
+    # Bisection skips budget-blocked API models[0] and routes to usable CLI fallback
+    ch = {"items": [1, 2, 3, 4], "model": "fake-1", "tries": 1, "isolated": True}
+    halves = r._after_block(ch, models, 0, sources)
+    assert [h["items"] for h in halves] == [[1, 2], [3, 4]]
+    assert all(h["model"] == "fake-1" for h in halves)
+    assert all("fake-1" not in h["tried"] for h in halves)
+
+    # Retry and sensitive-split also replace budget-blocked API ch["model"] with usable CLI model
+    big = {"items": list(range(1, 41)), "model": API, "tries": 0}
+    retried = r._after_block(big, models, 0, sources)
+    assert len(retried) == 2 and all(c["model"] == "fake-1" and c["tries"] == 1 for c in retried)
+    parts = r._after_block({**big, "tries": 1}, models, 0, sources)
+    assert len(parts) == 2 and all(p["model"] == "fake-1" for p in parts)
+
+
+def test_after_block_respects_live_cli_only_with_stale_models_list(project, api):
+    project.update_settings({"antigravity_fallbacks": "", "api_fallbacks": API, "cli_only": False})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+    stale_models = r._models("translate")
+    assert stale_models == ["fake-1", API]
+
+    # Toggle cli_only on after stale_models was captured
+    project.update_settings({"cli_only": True})
+    r._settings_cache = None
+
+    sources = {n: f"Plain tactical note {n}." for n in range(1, 41)}
+    sources[7] = "Get that kid out of here!"
+
+    # Small refused chunk must not fall back to API; it must bisect on CLI instead
+    small = {"items": [1, 2, 3, 4], "model": "fake-1", "tries": 1, "isolated": True}
+    nxt = r._after_block(small, stale_models, 0, sources)
+    assert [h["items"] for h in nxt] == [[1, 2], [3, 4]]
+    assert all(h["model"] == "fake-1" for h in nxt)
+
+    # Even if API was models[0] and ch["model"], retry, sensitive-split, and bisection move to CLI
+    api_first = [API, "fake-1"]
+    big = {"items": list(range(1, 41)), "model": API, "tries": 0}
+    retried = r._after_block(big, api_first, 0, sources)
+    assert len(retried) == 2 and all(c["model"] == "fake-1" for c in retried)
+    parts = r._after_block({**big, "tries": 1}, api_first, 0, sources)
+    assert len(parts) == 2 and all(p["model"] == "fake-1" for p in parts)
+    halves = r._after_block({"items": [1, 2, 3, 4], "model": "fake-1", "tries": 1, "isolated": True}, api_first, 0, sources)
+    assert [h["items"] for h in halves] == [[1, 2], [3, 4]]
+    assert all(h["model"] == "fake-1" for h in halves)
+    assert all("fake-1" not in h["tried"] for h in halves)
+
+
+def test_batch_mid_batch_cli_only_toggle_refreshes_models_and_isolates_refusal(project, monkeypatch, api):
+    from localie.core import tasks
+
+    project.update_settings({"antigravity_fallbacks": "", "api_fallbacks": API, "cli_only": False})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[], phases=["translate"])
+    r.lanes[0] = {}
+
+    task = tasks.claim(project, kind="translate", unit_kind="rules")
+    assert task is not None
+
+    called_models: list[str] = []
+    toggled = {"done": False}
+    orig_call = r._call
+
+    def fake_call(lane, engine, exe, model, prompt, folder):
+        called_models.append(model)
+        if runner_mod.api_engine.is_api(model):
+            return orig_call(lane, engine, exe, model, prompt, folder)
+        if not toggled["done"]:
+            toggled["done"] = True
+            project.update_settings({"cli_only": True})
+            r._settings_cache = None
+        text = str(prompt).split("## Lines to", 1)[-1]
+        matched = list(re.finditer(r"^(\d+)\| (.*)$", text, re.M))
+        if any("Blinded" in m.group(2) for m in matched):
+            return Reply(failure="blocked", message="safety filter refusal")
+        lines = [f"{m.group(1)}| {greekify(m.group(2))}" for m in matched]
+        return Reply(text="\n".join(lines) + "\n", tokens_in=50, tokens_out=25, seconds=0.01)
+
+    monkeypatch.setattr(r, "_call", fake_call)
+    r._batch(project, 0, task, "translate", "fake-1")
+
+    assert api == []
+    assert called_models and all(not runner_mod.api_engine.is_api(m) for m in called_models)
+    assert not any("Blocked API model" in e["text"] for e in r.log_lines)
+    rows = {x["source"]: x for x in project.conn.execute("SELECT source, status, flags FROM units WHERE kind='rules'")}
+    bad = next(s for s in rows if "Blinded" in s)
+    assert rows[bad]["status"] == "new" and '"blocked"' in (rows[bad]["flags"] or "")
+    assert all(x["status"] == "translated" for s, x in rows.items() if s != bad)
+def _translate_api_reply(prompt, *, tokens_in=300, tokens_out=200, cost_usd=0.05):
+    text = prompt.dynamic if isinstance(prompt, PromptParts) else str(prompt)
+    lines = [f"{m.group(1)}| {greekify(m.group(2))}"
+             for m in re.finditer(r"^(\d+)\| (.*)$", text.split("## Lines to", 1)[-1], re.M)]
+    return ApiReply(
+        text="\n".join(lines) + "\n",
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        cost_usd=cost_usd,
+        seconds=0.01,
+    )
+
+
+@pytest.mark.parametrize("lanes", [4, 6])
+@pytest.mark.parametrize(
+    "cap_settings,expect_waiting",
+    [
+        ({"budget_cost_project": 0.05}, False),
+        ({"budget_tokens_project": 500}, False),
+        ({"budget_tokens_day": 500}, True),
+    ],
+)
+def test_concurrent_lanes_barrier_stops_after_one_api_call_at_cap(
+    tmp_path, monkeypatch, lanes, cap_settings, expect_waiting
+):
+    model = "api:anthropic:claude-opus-4-6"
+    strings = [(f"h{i:04d}", f"Concurrent budget line {i} heading north.") for i in range(1, lanes * 4 + 1)]
+    p = _make_batch_project(tmp_path, monkeypatch, strings, f"Cap_{lanes}_{next(iter(cap_settings))}")
+    try:
+        p.update_settings({"antigravity_fallbacks": "", "api_fallbacks": model, **cap_settings})
+        call_count = 0
+        call_lock = threading.Lock()
+        barrier = threading.Barrier(lanes, timeout=5.0)
+        barrier_done = threading.Event()
+
+        def fake_api_call(m, prompt, stop=None, timeout=600.0):
+            nonlocal call_count
+            with call_lock:
+                call_count += 1
+            time.sleep(0.05)
+            return _translate_api_reply(prompt, tokens_in=300, tokens_out=200, cost_usd=0.05)
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        orig_call = r._call
+
+        def synchronized_call(lane, engine, exe, m, prompt, folder):
+            if not barrier_done.is_set():
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                barrier_done.set()
+            return orig_call(lane, engine, exe, m, prompt, folder)
+
+        monkeypatch.setattr(r, "_call", synchronized_call)
+        r.start({
+            "engine": "antigravity",
+            "model": model,
+            "phases": ["translate"],
+            "lanes": lanes,
+            "batch_units": 2,
+            "auto_guides": False,
+            "auto_fonts": False,
+        })
+
+        if expect_waiting:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and r.status != "waiting":
+                time.sleep(0.05)
+            assert r.status == "waiting"
+            assert model in r.pauses
+            r.stop(now=True)
+            wait_done(r)
+        else:
+            wait_done(r, timeout=10.0)
+            assert r.status == "stopped"
+
+        assert call_count == 1
+        assert r._reserved_spend()["in_flight"] == 0
+        summary = usage_summary(p)
+        assert summary["api"]["project_tokens"] == 500
+        assert summary["api"]["project_cost"] == pytest.approx(0.05, abs=1e-6)
+    finally:
+        p.close()
+
+
+def test_generous_caps_preserve_parallel_multi_lane_api_execution(tmp_path, monkeypatch):
+    lanes = 4
+    model = "api:gemini:gemini-2.5-flash"
+    strings = [(f"h{i:04d}", f"Parallel line {i} for generous cap run.") for i in range(1, lanes * 2 + 1)]
+    p = _make_batch_project(tmp_path, monkeypatch, strings, "GenerousParallel")
+    try:
+        p.update_settings({
+            "antigravity_fallbacks": "",
+            "api_fallbacks": model,
+            "budget_tokens_day": 500_000,
+            "budget_tokens_project": 500_000,
+            "budget_cost_project": 50.0,
+        })
+        in_call_barrier = threading.Barrier(lanes, timeout=5.0)
+        max_concurrent = 0
+        active = 0
+        lock = threading.Lock()
+        barrier_passed = False
+
+        def fake_api_call(m, prompt, stop=None, timeout=600.0):
+            nonlocal active, max_concurrent, barrier_passed
+            with lock:
+                active += 1
+                max_concurrent = max(max_concurrent, active)
+            try:
+                if not barrier_passed:
+                    in_call_barrier.wait()
+                    barrier_passed = True
+                return _translate_api_reply(prompt, tokens_in=100, tokens_out=50, cost_usd=0.0001)
+            finally:
+                with lock:
+                    active -= 1
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.start({
+            "engine": "antigravity",
+            "model": model,
+            "phases": ["translate"],
+            "lanes": lanes,
+            "batch_units": 2,
+            "auto_guides": False,
+            "auto_fonts": False,
+        })
+        wait_done(r, timeout=10.0)
+        assert r.status == "done"
+        assert barrier_passed is True
+        assert max_concurrent == lanes
+        assert r._reserved_spend()["in_flight"] == 0
+    finally:
+        p.close()
+
+
+def test_failed_and_under_estimate_api_calls_release_reservations_for_waiting_lanes(tmp_path, monkeypatch):
+    model = "api:gemini:gemini-2.5-flash"
+    strings = [(f"h{i:04d}", f"Release headroom line {i}.") for i in range(1, 7)]
+    p = _make_batch_project(tmp_path, monkeypatch, strings, "ReleaseHeadroom")
+    try:
+        p.update_settings({
+            "antigravity_fallbacks": "",
+            "api_fallbacks": model,
+            "budget_tokens_project": 500,
+        })
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        calls: list[int] = []
+        call_lock = threading.Lock()
+
+        def fake_api_call(m, prompt, stop=None, timeout=600.0):
+            with call_lock:
+                idx = len(calls) + 1
+                calls.append(idx)
+            if idx == 1:
+                first_entered.set()
+                release_first.wait(timeout=5.0)
+                # Network failure: 0 tokens committed; reservation must release cleanly
+                return ApiReply(failure="error", message="transient network error", tokens_in=0, tokens_out=0, seconds=0.01)
+            if idx == 2:
+                # Under-estimate usage: only 150 tokens committed (< 500 cap)
+                return _translate_api_reply(prompt, tokens_in=100, tokens_out=50, cost_usd=0.0001)
+            return _translate_api_reply(prompt, tokens_in=200, tokens_out=150, cost_usd=0.0002)
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.start({
+            "engine": "antigravity",
+            "model": model,
+            "phases": ["translate"],
+            "lanes": 2,
+            "batch_units": 2,
+            "auto_guides": False,
+            "auto_fonts": False,
+        })
+
+        assert first_entered.wait(timeout=5.0)
+        # While call 1 is in flight, reservation saturates the 500-token cap without pausing the model
+        assert r._reserved_spend()["in_flight"] == 1
+        assert model not in r.pauses
+        assert model not in r._budget_paused
+        # Committed spend in budget_status remains 0 (no double-counting of estimates)
+        assert runner_mod.budget_status(p.conn, p.settings)["spend"]["project_tokens"] == 0
+
+        release_first.set()
+        wait_done(r, timeout=15.0)
+
+        assert len(calls) >= 3
+        assert r._reserved_spend()["in_flight"] == 0
+        # All 6 lines translated using remaining headroom after failure + under-estimate call
+        translated = p.conn.execute("SELECT count(*) FROM units WHERE status='translated'").fetchone()[0]
+        assert translated >= 4
+    finally:
+        p.close()
+
+
+def test_unlisted_api_model_serializes_when_project_cost_cap_active(tmp_path, monkeypatch):
+    lanes = 4
+    model = "api:gemini:unlisted-custom-model"
+    assert runner_mod.api_engine.price_for("gemini", "unlisted-custom-model") is None
+    strings = [(f"h{i:04d}", f"Unlisted model line {i}.") for i in range(1, lanes * 4 + 1)]
+    p = _make_batch_project(tmp_path, monkeypatch, strings, "UnlistedCostCap")
+    try:
+        p.update_settings({
+            "antigravity_fallbacks": "",
+            "api_fallbacks": model,
+            "budget_cost_project": 0.05,
+        })
+        barrier = threading.Barrier(lanes, timeout=5.0)
+        barrier_done = threading.Event()
+        active = 0
+        max_active = 0
+        calls = 0
+        lock = threading.Lock()
+
+        def fake_api_call(m, prompt, stop=None, timeout=600.0):
+            nonlocal active, max_active, calls
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+                calls += 1
+            try:
+                time.sleep(0.05)
+                return _translate_api_reply(prompt, tokens_in=100, tokens_out=50, cost_usd=0.05)
+            finally:
+                with lock:
+                    active -= 1
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        orig_call = r._call
+
+        def synchronized_call(lane, engine, exe, m, prompt, folder):
+            if not barrier_done.is_set():
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                barrier_done.set()
+            return orig_call(lane, engine, exe, m, prompt, folder)
+
+        monkeypatch.setattr(r, "_call", synchronized_call)
+        r.start({
+            "engine": "antigravity",
+            "model": model,
+            "phases": ["translate"],
+            "lanes": lanes,
+            "batch_units": 2,
+            "auto_guides": False,
+            "auto_fonts": False,
+        })
+        wait_done(r, timeout=10.0)
+        assert r.status == "stopped"
+        assert "Blocked unpriced API model" in r.message
+        assert max_active == 0
+        assert calls == 0
+        assert usage_summary(p)["api"]["project_cost"] == pytest.approx(0.0, abs=1e-6)
+    finally:
+        p.close()
+
+
+def test_reservation_saturation_in_pick_after_block_refresh_and_start_reset(project, monkeypatch, api):
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": API,
+        "budget_tokens_project": 500,
+    })
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+    r._pause("fake-1", 300, "quota test")
+
+    # Reserve headroom directly to simulate an active in-flight API call saturating the cap
+    call_id, reason, saturated = r._reserve_api_budget(API, "prompt")
+    assert call_id is not None and reason == "" and saturated is False
+
+    # _pick sees saturation -> returns short retry wait, does NOT pause API model
+    picked, wait = r._pick("translate")
+    assert picked is None and 0 < wait <= 1.0
+    assert API not in r.pauses
+    assert API not in r._budget_paused
+
+    # _after_block skips API fallback while reservations saturate the cap
+    ch = {"items": [1, 2], "model": "fake-1", "tries": 1}
+    nxt = r._after_block(ch, ["fake-1", API], 0, {1: "a", 2: "b"})
+    assert all(not runner_mod.api_engine.is_api(c["model"]) for c in nxt)
+
+    # Raising cap + refresh_budget wakes waiting lanes and allows new reservations immediately
+    woken = threading.Event()
+    orig_wake = r._wake
+
+    def track_wake():
+        woken.set()
+        orig_wake()
+
+    monkeypatch.setattr(r, "_wake", track_wake)
+    project.update_settings({"budget_tokens_project": 5000})
+    r.refresh_budget()
+    assert woken.is_set()
+    picked2, wait2 = r._pick("translate")
+    assert picked2 == API and wait2 == 0.0
+
+    # Runner.start resets stale in-memory reservations cleanly
+    r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "unit_kind": "rules", "max_batches": 1})
+    wait_done(r)
+    assert r._reserved_spend()["in_flight"] == 0
+def test_unpriced_model_blocked_when_usd_cap_active(project, monkeypatch, api):
+    unpriced = "api:openai:deepseek-chat"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": unpriced,
+        "budget_cost_project": 0.50,
+    })
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+
+    # Direct _call must fail closed before invoking api_engine.call
+    rep = r._call(0, "antigravity", FAKE, unpriced, "prompt", project.folder)
+    assert rep.failure == "budget"
+    assert "deepseek-chat" in rep.message
+    assert "Settings" in rep.message
+    assert api == []
+    assert any("Blocked unpriced API model" in e["text"] for e in r.log_lines)
+    assert project.conn.execute("SELECT count(*) FROM usage WHERE engine='api'").fetchone()[0] == 0
+
+    # CLI model remains unaffected
+    picked, wait = r._pick("translate")
+    assert picked == "fake-1" and wait == 0.0
+
+    # _after_block must skip unpriced API fallback while USD cap is active
+    ch = {"items": [1, 2], "model": "fake-1", "tries": 1}
+    nxt = r._after_block(ch, ["fake-1", unpriced], 0, {1: "a", 2: "b"})
+    assert all(not runner_mod.api_engine.is_api(c["model"]) for c in nxt)
+
+    # Full runner with only an unpriced API model stops cleanly without calling HTTP
+    r2 = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r2.start({"engine": "antigravity", "model": unpriced, "phases": ["translate"], "unit_kind": "rules"})
+    wait_done(r2)
+    assert r2.status == "stopped"
+    assert "Blocked unpriced API model" in r2.message
+    assert api == []
+
+
+def test_prefixed_api_model_tracks_real_cost_and_hits_usd_cap(project, monkeypatch):
+    prefixed = "api:gemini:models/gemini-2.5-flash"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": prefixed,
+        "budget_cost_project": 0.50,
+    })
+
+    calls: list[str] = []
+
+    def fake_call(model, prompt, stop=None, timeout=600.0):
+        calls.append(model)
+        provider, model_name = runner_mod.api_engine.parse(model)
+        cost = runner_mod.api_engine.calculate_cost(provider, model_name, 1_000_000, 700_000, 0)
+        assert cost is not None and cost > 0.50
+        return ApiReply(
+            text="1| Γειά\n",
+            tokens_in=1_000_000,
+            cached_in=0,
+            tokens_out=700_000,
+            cost_usd=cost,
+            cost_unknown=False,
+            seconds=0.01,
+        )
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", fake_call)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda model: True)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=prefixed, fallback_models=[])
+
+    # First call succeeds and records real USD cost > $0.50
+    rep1 = r._call(0, "antigravity", FAKE, prefixed, "prompt", project.folder)
+    assert rep1.failure == ""
+    assert len(calls) == 1
+
+    # Second call is blocked by budget_cost_project
+    rep2 = r._call(0, "antigravity", FAKE, prefixed, "prompt", project.folder)
+    assert rep2.failure == "budget"
+    assert "Project API cost budget reached" in rep2.message
+    assert len(calls) == 1
+
+    summary = usage_summary(project)
+    assert summary["budget"]["blocked"] is True
+    assert summary["budget"]["has_unknown_cost"] is False
+    assert summary["api"]["project_unpriced_tokens"] == 0
+    assert summary["api"]["project_cost"] >= 0.50
+    row = next(x for x in summary["today"] if x["model"] == prefixed)
+    assert row["cost_unknown"] is False
+
+
+def test_unpriced_api_call_without_usd_cap_tracks_unpriced_tokens_and_flags_unknown_cost(project, monkeypatch):
+    unpriced = "api:openai:deepseek-chat"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": unpriced,
+        "budget_cost_project": 0.0,
+    })
+
+    calls: list[str] = []
+
+    def fake_call(model, prompt, stop=None, timeout=600.0):
+        calls.append(model)
+        return ApiReply(
+            text="1| Γειά\n",
+            tokens_in=400,
+            cached_in=100,
+            tokens_out=200,
+            cost_usd=None,
+            cost_unknown=True,
+            seconds=0.01,
+        )
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", fake_call)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda model: True)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=unpriced, fallback_models=[])
+
+    # With budget_cost_project == 0, unpriced model is allowed and unpriced_tokens are persisted
+    rep = r._call(0, "antigravity", FAKE, unpriced, "prompt", project.folder)
+    assert rep.failure == ""
+    assert calls == [unpriced]
+
+    status_uncapped = runner_mod.budget_status(project.conn, project.settings)
+    assert status_uncapped["blocked"] is False
+    assert status_uncapped["has_unknown_cost"] is True
+    assert status_uncapped["spend"]["today_unpriced_tokens"] == 700
+    assert status_uncapped["spend"]["project_unpriced_tokens"] == 700
+    assert status_uncapped["spend"]["project_cost"] == 0.0
+
+    summary = usage_summary(project)
+    assert summary["budget"]["has_unknown_cost"] is True
+    assert summary["api"]["project_unpriced_tokens"] == 700
+    assert summary["today"][0]["cost_unknown"] is True
+
+    # Enabling budget_cost_project later fails closed because unpriced tokens were recorded
+    project.update_settings({"budget_cost_project": 0.50})
+    status_capped = runner_mod.budget_status(project.conn, project.settings)
+    assert status_capped["blocked"] is True
+    assert status_capped["scope"] == "project"
+    assert status_capped["has_unknown_cost"] is True
+    assert "cannot be verified" in status_capped["reason"]
+
