@@ -313,11 +313,45 @@ def cmd_export(args):
     print(f"Exported {r['counts']['translated']:,} translated strings to {r['path']}.")
 
 
+def _rewrite_moved_source_path(orig_proj: Path, dest_proj: Path) -> None:
+    """Rewrite legacy absolute source_path entries inside moved project.json to project-relative paths."""
+    import json
+
+    cfg_path = dest_proj / "project.json"
+    if not cfg_path.is_file():
+        return
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(cfg, dict):
+        return
+    raw_src = cfg.get("source_path")
+    if not isinstance(raw_src, str) or not raw_src:
+        return
+    src_path = Path(raw_src)
+    if not src_path.is_absolute():
+        return
+    orig_resolved = orig_proj.resolve()
+    rel: str | None = None
+    try:
+        rel = src_path.resolve().relative_to(orig_resolved).as_posix()
+    except ValueError:
+        try:
+            rel = src_path.relative_to(orig_proj).as_posix()
+        except ValueError:
+            rel = None
+    if rel is not None:
+        cfg["source_path"] = rel
+        cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
 def cmd_move_data(args):
     """Move every project to another folder (e.g. a bigger disk) and remember it in localie.json."""
     import shutil
     import sqlite3
 
+    from .core import db
     from .paths import PROJECTS_DIR, save_config
 
     new = Path(args.folder).resolve()
@@ -325,29 +359,56 @@ def cmd_move_data(args):
     if new == old:
         print(f"Projects are already in {new}.")
         return
-    new.mkdir(parents=True, exist_ok=True)
-    moved = []
-    for proj in sorted(old.iterdir()) if old.is_dir() else []:
-        if not (proj / "project.json").is_file():
-            continue
+    if new.is_relative_to(old) or old.is_relative_to(new):
+        raise ValueError(
+            f"Destination folder '{new}' and current projects folder '{old}' cannot be nested inside each other."
+        )
+
+    projects = [
+        proj for proj in (sorted(old.iterdir()) if old.is_dir() else [])
+        if (proj / "project.json").is_file()
+    ]
+
+    # Pre-flight validation: verify destinations and SQLite WAL checkpoints before copying or deleting anything.
+    for proj in projects:
         dest = new / proj.name
         if dest.exists():
             raise FileExistsError(f"{dest} already exists — move or delete it first")
         db_file = proj / "localie.db"
         if db_file.is_file():  # fold the write-ahead log into the database before copying
+            db.close_pool(db_file)
             conn = sqlite3.connect(db_file)
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            conn.close()
-        print(f"Copying {proj.name} → {dest} …")
-        shutil.copytree(proj, dest)
-        src_files = {p.relative_to(proj): p.stat().st_size for p in proj.rglob("*") if p.is_file()}
-        dst_files = {p.relative_to(dest): p.stat().st_size for p in dest.rglob("*") if p.is_file()}
-        if src_files != dst_files:
-            shutil.rmtree(dest)
-            raise RuntimeError(f"copy of {proj.name} does not match the original; nothing was removed")
-        moved.append(proj)
+            try:
+                row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            finally:
+                conn.close()
+            if row is not None and row[0] != 0:
+                raise RuntimeError(
+                    f"Cannot move '{proj.name}': localie.db is busy (WAL checkpoint busy={row[0]}). "
+                    f"Close Localie or any tool using this database and try again."
+                )
+
+    new.mkdir(parents=True, exist_ok=True)
+    moved: list[tuple[Path, Path]] = []
+    try:
+        for proj in projects:
+            dest = new / proj.name
+            print(f"Copying {proj.name} → {dest} …")
+            shutil.copytree(proj, dest)
+            src_files = {p.relative_to(proj): p.stat().st_size for p in proj.rglob("*") if p.is_file()}
+            dst_files = {p.relative_to(dest): p.stat().st_size for p in dest.rglob("*") if p.is_file()}
+            if src_files != dst_files:
+                shutil.rmtree(dest)
+                raise RuntimeError(f"copy of {proj.name} does not match the original; nothing was removed")
+            _rewrite_moved_source_path(proj, dest)
+            moved.append((proj, dest))
+    except Exception:
+        for _, dest in moved:
+            shutil.rmtree(dest, ignore_errors=True)
+        raise
+
     save_config(projects_dir=str(new))
-    for proj in moved:
+    for proj, _ in moved:
         shutil.rmtree(proj)
     print(f"Moved {len(moved)} project(s) to {new}. Localie now uses that folder (saved in localie.json).")
 
@@ -607,7 +668,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         args.fn(args)
-    except (LookupError, tasks.TaskError, FileNotFoundError, ValueError, OSError) as exc:
+    except (LookupError, tasks.TaskError, FileNotFoundError, FileExistsError, ValueError, OSError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)
 

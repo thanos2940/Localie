@@ -55,8 +55,8 @@ def verify_entries(orig_entries, back_entries, texts: dict[str, str]) -> int:
 
 def build(project: Project, fallback: str | None = None, verify_lslib: bool = True,
           progress: Callable[[str], None] = lambda m: None) -> dict:
-    source = project.config.get("source_path")
-    if not source or not Path(source).is_file():
+    source = project.resolve_source_path()
+    if not source or not source.is_file():
         raise FileNotFoundError(f"source file not found: {source}")
     texts, counts = collect_texts(project, fallback)
     fallback = counts["fallback"]

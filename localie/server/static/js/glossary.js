@@ -57,6 +57,36 @@ export async function glossaryPage(params = {}) {
       if (btn) btn.disabled = false;
     }
   }
+  const selectedLabel = h('span', { class: 'small muted' }, 'Selected:');
+  const bulkApproveBtn = h('button', { type: 'button', class: 'small', disabled: true, onclick: () => bulk('approved') }, 'Approve');
+  const bulkRejectBtn = h('button', { type: 'button', class: 'small', disabled: true, onclick: () => bulk('rejected') }, 'Reject');
+  const bulkCandidateBtn = h('button', { type: 'button', class: 'small', disabled: true, onclick: () => bulk('candidate') }, 'Back to candidates');
+  const bulkDeleteBtn = h('button', {
+    type: 'button',
+    class: 'small danger',
+    disabled: true,
+    onclick: async () => {
+      if (!selected.size) return;
+      const n = selected.size;
+      if (await confirmDialog({
+        title: `Delete ${fmt(n)} selected term${n === 1 ? '' : 's'}?`,
+        message: `Permanently delete the ${fmt(n)} selected glossary term${n === 1 ? '' : 's'}?`,
+        confirmLabel: `Delete ${fmt(n)} term${n === 1 ? '' : 's'}`,
+        danger: true,
+      })) bulk('delete');
+    },
+  }, 'Delete');
+
+  function updateBulkButtons() {
+    const n = selected.size;
+    const none = n === 0;
+    selectedLabel.textContent = none ? 'Selected:' : `Selected (${fmt(n)}):`;
+    bulkApproveBtn.disabled = none;
+    bulkRejectBtn.disabled = none;
+    bulkCandidateBtn.disabled = none;
+    bulkDeleteBtn.disabled = none;
+  }
+
   let total = null, nav = { cursor: '', direction: 'next', page: 1 };
   let nextCursor = null, prevCursor = null;
 
@@ -90,10 +120,11 @@ export async function glossaryPage(params = {}) {
     const tabDefs = [['candidate', 'Candidates'], ['proposed', 'Proposed'], ['approved', 'Approved'], ['rejected', 'Rejected'], ['', 'All']];
     tabs.replaceChildren(...tabDefs.map(([s, l]) => h('button', {
       class: g.status === s ? 'active' : '',
-      onclick: () => { g.status = s; resetNav(); selected.clear(); load(true).catch(fail); },
+      onclick: () => { g.status = s; resetNav(); selected.clear(); updateBulkButtons(); load(true).catch(fail); },
     }, `${l}${s ? ` (${fmt(r.counts[s] || 0)})` : ''}`)));
     info.textContent = `${fmt(total ?? r.rows.length)} terms`;
     tbody.replaceChildren(...r.rows.map(row));
+    updateBulkButtons();
     const pages = Math.max(1, Math.ceil((total ?? r.rows.length) / g.limit));
     pager.replaceChildren(
       h('span', { class: 'muted small' }, `Page ${nav.page} of ${fmt(pages)}`),
@@ -122,7 +153,15 @@ export async function glossaryPage(params = {}) {
   }
 
   function row(t) {
-    const cb = h('input', { type: 'checkbox', checked: selected.has(t.id), onchange: (e) => (e.target.checked ? selected.add(t.id) : selected.delete(t.id)) });
+    const cb = h('input', {
+      type: 'checkbox',
+      checked: selected.has(t.id),
+      onchange: (e) => {
+        if (e.target.checked) selected.add(t.id);
+        else selected.delete(t.id);
+        updateBulkButtons();
+      },
+    });
     const tr = h('input', { value: t.keep_original ? t.term : (t.translation || ''), placeholder: '—', onchange: (e) => patch(t.id, { translation: e.target.value, keep_original: false }) });
     const ty = select([['', '—'], ...meta.types.map((x) => [x, x])], t.type || '', { onchange: (e) => patch(t.id, { type: e.target.value }) });
     const ge = select([['', '—'], ...meta.genders.map((x) => [x, x])], t.gender || '', { onchange: (e) => patch(t.id, { gender: e.target.value }) });
@@ -225,6 +264,7 @@ export async function glossaryPage(params = {}) {
     const r = await api(`/p/${state.slug}/glossary/bulk`, { method: 'POST', body: { ids: [...selected], action } });
     if (r?.propagation_job) watchPropagation(r.propagation_job);
     selected.clear();
+    updateBulkButtons();
     load().catch(fail);
   }
 
@@ -527,22 +567,11 @@ export async function glossaryPage(params = {}) {
       h('div', { class: 'row between', style: { marginBottom: '10px', gap: '8px 12px' } },
         h('div', { class: 'row', style: { flex: '1 1 420px', minWidth: '0' } }, q, typeSel, sortSel),
         h('div', { class: 'row' },
-          h('span', { class: 'small muted' }, 'Selected:'),
-          h('button', { class: 'small', onclick: () => bulk('approved') }, 'Approve'),
-          h('button', { class: 'small', onclick: () => bulk('rejected') }, 'Reject'),
-          h('button', { class: 'small', onclick: () => bulk('candidate') }, 'Back to candidates'),
-          h('button', {
-            class: 'small danger',
-            onclick: async () => {
-              if (!selected.size) return toast('Select terms first.');
-              if (await confirmDialog({
-                title: 'Delete selected terms?',
-                message: `Permanently delete the ${fmt(selected.size)} selected glossary term${selected.size === 1 ? '' : 's'}?`,
-                confirmLabel: 'Delete',
-                danger: true,
-              })) bulk('delete');
-            },
-          }, 'Delete'))),
+          selectedLabel,
+          bulkApproveBtn,
+          bulkRejectBtn,
+          bulkCandidateBtn,
+          bulkDeleteBtn)),
       info,
       h('div', { style: { overflowX: 'auto' } },
         h('table', {},
@@ -551,6 +580,7 @@ export async function glossaryPage(params = {}) {
               type: 'checkbox',
               onchange: (e) => {
                 rowsCache.forEach((r) => (e.target.checked ? selected.add(r.id) : selected.delete(r.id)));
+                updateBulkButtons();
                 load(false);
               },
             })),

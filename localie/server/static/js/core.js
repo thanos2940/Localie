@@ -122,7 +122,12 @@ export async function api(path, { method = 'GET', body } = {}) {
   });
   let data = null;
   try { data = await res.json(); } catch { /* empty */ }
-  if (!res.ok) throw apiError(res, data);
+  if (!res.ok) {
+    const err = apiError(res, data);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -278,11 +283,16 @@ export function every(ms, fn) {
 
 let modalSeq = 0;
 
+const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export function modal(title, body, actions = [], opts = {}) {
   const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const titleId = `localie-modal-title-${++modalSeq}`;
   let backdropDown = false;
   let closed = false;
+
+  const getFocusable = () => [...dlg.querySelectorAll(FOCUSABLE_SELECTOR)]
+    .filter((el) => el instanceof HTMLElement && !el.hasAttribute('disabled') && (el.offsetParent !== null || el === document.activeElement));
 
   const close = () => {
     if (closed) return;
@@ -297,13 +307,42 @@ export function modal(title, body, actions = [], opts = {}) {
 
   const dlg = h('dialog', {
     class: `modal${opts.narrow ? ' narrow' : ''}`,
+    role: 'dialog',
+    'aria-modal': 'true',
     'aria-labelledby': titleId,
+    tabindex: '-1',
     onpointerdown: (e) => { backdropDown = e.target === dlg; },
     onclick: (e) => {
       if (e.target !== dlg) return;
       const r = dlg.getBoundingClientRect();
       const outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
       if (backdropDown || outside) close();
+    },
+    onkeydown: (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        close();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusable = getFocusable();
+        if (!focusable.length) {
+          e.preventDefault();
+          dlg.focus();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !dlg.contains(document.activeElement) || document.activeElement === dlg) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !dlg.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     },
   },
   h('header', {},
@@ -313,6 +352,11 @@ export function modal(title, body, actions = [], opts = {}) {
     h('button', { type: 'button', class: 'ghost small', onclick: close }, 'Close')),
   h('div', { class: 'body' }, body),
   opts.footer ? h('footer', {}, opts.footer) : null);
+
+  dlg.addEventListener('cancel', (e) => {
+    e.preventDefault();
+    close();
+  });
 
   dlg.addEventListener('close', () => {
     closed = true;
@@ -325,6 +369,10 @@ export function modal(title, body, actions = [], opts = {}) {
   dlg.showModal();
   if (opts.initialFocus && typeof opts.initialFocus.focus === 'function') {
     opts.initialFocus.focus();
+  } else {
+    const first = getFocusable()[0];
+    if (first) first.focus();
+    else dlg.focus();
   }
   return close;
 }
@@ -637,6 +685,33 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
 }
 
 // ---- Shared Delete Project Modal --------------------------------------------------------------
+async function deleteProjectWithRestoreGuard(slug, name, restore) {
+  try {
+    return await api(`/p/${encodeURIComponent(slug)}?restore=${restore ? '1' : '0'}`, {
+      method: 'DELETE',
+      body: { restore },
+    });
+  } catch (e) {
+    if (restore && e?.status === 409) {
+      const ok = await confirmDialog({
+        title: 'Could not restore original game files',
+        message: h('div', { class: 'stack', style: { gap: '8px' } },
+          h('div', { class: 'issue error' }, e.message || 'Original game files could not be restored.'),
+          h('p', { style: { margin: 0 } },
+            `Project "${name}" and its backup metadata were kept intact. Do you want to delete the project anyway without restoring the game files?`)),
+        confirmLabel: 'Delete without restoring',
+        danger: true,
+      });
+      if (!ok) return null;
+      return await api(`/p/${encodeURIComponent(slug)}?restore=1&force_delete_without_restore=1`, {
+        method: 'DELETE',
+        body: { restore: true, force_delete_without_restore: true },
+      });
+    }
+    throw e;
+  }
+}
+
 export function openDeleteProjectModal(project, onDeleted) {
   const slug = project.slug;
   const name = project.name || slug;
@@ -676,10 +751,12 @@ export function openDeleteProjectModal(project, onDeleted) {
       statusEl.textContent = 'Deleting project…';
       try {
         const restore = !broken && restoreBox.checked;
-        const res = await api(`/p/${encodeURIComponent(slug)}?restore=${restore ? '1' : '0'}`, {
-          method: 'DELETE',
-          body: { restore },
-        });
+        const res = await deleteProjectWithRestoreGuard(slug, name, restore);
+        if (!res) {
+          statusEl.textContent = '';
+          delBtn.disabled = !matches();
+          return;
+        }
         closeFn();
         const extra = res?.restored ? ' Original game files were restored.' : '';
         toast(`Deleted "${name}".${extra}`, 'ok');
@@ -727,24 +804,30 @@ export async function openRescanModal(info) {
       gameDir = g.game_dir || '';
     } catch { /* ignore */ }
   }
-  const delOld = h('input', { type: 'checkbox', checked: true });
-  const restoreBox = h('input', { type: 'checkbox', checked: Boolean(gameDir) });
-  delOld.addEventListener('change', () => { restoreBox.disabled = !delOld.checked; });
+  const delOld = h('input', { type: 'checkbox', checked: false });
+  const restoreBox = h('input', { type: 'checkbox', checked: Boolean(gameDir), disabled: true });
   const statusEl = h('span', { class: 'progress-msgs' });
   let closeFn = () => {};
 
+  const cancelBtn = h('button', {
+    type: 'button',
+    onclick: () => closeFn(),
+  }, 'Cancel');
+
   const goBtn = h('button', {
-    class: 'primary',
+    type: 'button',
     onclick: async () => {
       goBtn.disabled = true;
       try {
         if (delOld.checked) {
           statusEl.textContent = 'Removing old project…';
           const restore = restoreBox.checked;
-          await api(`/p/${encodeURIComponent(slug)}?restore=${restore ? '1' : '0'}`, {
-            method: 'DELETE',
-            body: { restore },
-          });
+          const res = await deleteProjectWithRestoreGuard(slug, name, restore);
+          if (!res) {
+            statusEl.textContent = '';
+            goBtn.disabled = false;
+            return;
+          }
           toast(`Removed "${name}" — ready to re-scan.`, 'ok');
         }
         closeFn();
@@ -760,12 +843,26 @@ export async function openRescanModal(info) {
     },
   }, 'Continue to folder scanner');
 
+  const syncDeleteState = () => {
+    const deleting = delOld.checked;
+    restoreBox.disabled = !deleting;
+    goBtn.className = deleting ? 'danger' : '';
+    goBtn.textContent = deleting ? 'Delete project & re-scan' : 'Continue to folder scanner';
+  };
+  delOld.addEventListener('change', syncDeleteState);
+  syncDeleteState();
+
   const body = h('div', { class: 'stack' },
     h('p', {}, 'Start a fresh scan using the game folder from ', h('b', {}, name), '.'),
     gameDir ? h('div', { class: 'small mono text-block' }, gameDir) : h('div', { class: 'small muted' }, 'No game folder saved; you can pick one on the scanner page.'),
     h('label', { class: 'check' }, delOld, 'Delete this current project first (so you can reuse the same project name)'),
     h('label', { class: 'check' }, restoreBox, 'Put original game files back into the game before scanning'),
-    h('div', { class: 'row', style: { marginTop: '8px' } }, goBtn, statusEl));
+    h('p', { class: 'modal-hint' }, 'Press Esc to cancel'),
+    statusEl);
 
-  closeFn = modal('Re-scan & start anew', body, [], { narrow: true });
+  closeFn = modal('Re-scan & start anew', body, [], {
+    narrow: true,
+    footer: [cancelBtn, goBtn],
+    initialFocus: cancelBtn,
+  });
 }

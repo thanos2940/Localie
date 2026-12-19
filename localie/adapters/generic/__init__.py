@@ -161,7 +161,7 @@ class GenericAdapter:
     def __init__(self, config: dict, folder: Path):
         self.folder = Path(folder)
         self.config = config
-        self.manifest_path = Path(config.get("source_path") or self.folder / MANIFEST)
+        self.manifest_path = self._resolve_manifest_path(config.get("source_path"))
         self.manifest = self._load(self.manifest_path) if self.manifest_path.is_file() else {"resources": []}
         self._free_breaks = {r["id"] for r in self.manifest.get("resources", [])
                              if formats.get(r["format"]).free_line_breaks}
@@ -170,6 +170,14 @@ class GenericAdapter:
         self.HIGHLIGHT = self.PROTECTED.pattern
         self.MARKUP_HELP = formats.markup_help(fids)
         self.GAME_NAME = self.manifest.get("title") or config.get("name") or GAME_NAME
+
+    def _resolve_manifest_path(self, path: str | Path | None) -> Path:
+        if not path:
+            return self.folder / MANIFEST
+        p = Path(path)
+        if not p.is_absolute():
+            return self.folder / p
+        return p
 
     @staticmethod
     def _load(path: Path) -> dict:
@@ -180,7 +188,7 @@ class GenericAdapter:
         return (base / r["original"]).read_bytes()
 
     def extract(self, path, written: bool | None = None) -> list[Unit]:
-        man_path = Path(path)
+        man_path = self._resolve_manifest_path(path)
         man = self._load(man_path)
         base = man_path.parent
         use_written = man.get("view") == "written" if written is None else written
@@ -463,7 +471,7 @@ class GenericAdapter:
     def build(self, source_path, out_path, texts: dict[str, str], fast: bool = False) -> dict:
         """Translated copies of every resource in ``<out dir>/files/`` and a manifest at ``out_path``
         pointing at them (so ``extract(out_path)`` reads the result back for verification)."""
-        man_path = Path(source_path)
+        man_path = self._resolve_manifest_path(source_path)
         man = self._load(man_path)
         base = man_path.parent
         out_path = Path(out_path)

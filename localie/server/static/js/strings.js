@@ -308,9 +308,13 @@ export async function strings(params = {}) {
     const count = selectedCount();
     if (!count) return;
     if (action === 'reset') {
-      if (!confirm(`Send ${fmt(count)} string${count === 1 ? '' : 's'} back to the translation queue? Existing translations will be saved in history and cleared.`)) {
-        return;
-      }
+      const ok = await confirmDialog({
+        title: `Send ${fmt(count)} string${count === 1 ? '' : 's'} back?`,
+        message: `Send ${fmt(count)} string${count === 1 ? '' : 's'} back to the translation queue? Existing translations will be saved in history and cleared.`,
+        confirmLabel: 'Send back',
+        danger: true,
+      });
+      if (!ok) return;
     }
     try {
       const res = await api(`/p/${state.slug}/units/bulk`, {
@@ -395,8 +399,14 @@ export async function strings(params = {}) {
             type: 'button',
             class: 'danger',
             disabled: totalIncluded === 0,
-            onclick: () => {
-              if (!confirm(`Force-apply replacements even on rows with validation errors?`)) return;
+            onclick: async () => {
+              const ok = await confirmDialog({
+                title: 'Force apply replacements?',
+                message: `Force-apply replacements to ${fmt(totalIncluded)} string${totalIncluded === 1 ? '' : 's'}, including rows with validation errors?`,
+                confirmLabel: `Force apply all (${fmt(totalIncluded)})`,
+                danger: true,
+              });
+              if (!ok) return;
               commitReplace({ skip_errors: false, force: true });
             },
           }, `Force apply all (${fmt(totalIncluded)})`));
