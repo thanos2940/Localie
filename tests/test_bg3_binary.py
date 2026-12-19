@@ -342,6 +342,94 @@ def test_write_pak_and_bg3_build_preserve_flags_and_clean_tmp(tmp_path: Path, mo
     assert not replace_target.with_suffix(".pak.tmp").exists()
 
 
+def test_write_pak_rejects_embedded_nul_and_cleans_tmp(tmp_path: Path):
+    target = tmp_path / "nul_name.pak"
+    with pytest.raises(PakError, match="NUL"):
+        write_pak(target, [("a\x00b.txt", b"payload")])
+    assert not target.exists()
+    assert not target.with_suffix(".pak.tmp").exists()
+
+
+def test_bg3_build_supports_loca_xml_backups_and_cleans_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    entries = [LocaEntry("h1", 1, "Hello"), LocaEntry("h2", 2, "World")]
+
+    # Standalone .loca source
+    src_loca = tmp_path / "english.loca"
+    src_loca.write_bytes(write_loca(entries))
+    out_loca = tmp_path / "out.loca"
+    rep = bg3.build(src_loca, out_loca, {"h1": "Γεια"})
+    assert rep == {"entries": 2, "replaced": 1, "main": "english.loca", "files": 1}
+    assert bg3.extract(out_loca) == [LocaEntry("h1", 1, "Γεια"), LocaEntry("h2", 2, "World")]
+
+    # .loca backup with .localie-original suffix (content-based detection)
+    backup_loca = tmp_path / "english.loca.localie-original"
+    backup_loca.write_bytes(write_loca(entries))
+    out_loca_bak = tmp_path / "out_from_bak.loca"
+    rep_bak = bg3.build(backup_loca, out_loca_bak, {"h2": "Κόσμος"})
+    assert rep_bak == {"entries": 2, "replaced": 1, "main": "english.loca.localie-original", "files": 1}
+    assert bg3.extract(out_loca_bak) == [LocaEntry("h1", 1, "Hello"), LocaEntry("h2", 2, "Κόσμος")]
+
+    # Standalone .xml source and UTF-8 BOM .localie-original backup
+    xml_text = bg3.to_xml(entries)
+    src_xml = tmp_path / "english.xml"
+    src_xml.write_text(xml_text, encoding="utf-8")
+    out_xml = tmp_path / "out.xml"
+    rep_xml = bg3.build(src_xml, out_xml, {"h1": "Γεια"})
+    assert rep_xml == {"entries": 2, "replaced": 1, "main": "english.xml", "files": 1}
+    assert bg3.extract(out_xml) == [LocaEntry("h1", 1, "Γεια"), LocaEntry("h2", 2, "World")]
+
+    backup_xml = tmp_path / "english.xml.localie-original"
+    backup_xml.write_bytes(b"\xef\xbb\xbf" + xml_text.encode("utf-8"))
+    out_xml_bak = tmp_path / "out_from_bak.xml"
+    bg3.build(backup_xml, out_xml_bak, {"h2": "Κόσμος"})
+    assert bg3.extract(out_xml_bak) == [LocaEntry("h1", 1, "Hello"), LocaEntry("h2", 2, "Κόσμος")]
+
+    # Unsupported source file raises ValueError
+    unsupported = tmp_path / "notes.txt"
+    unsupported.write_text("just plain text", encoding="utf-8")
+    with pytest.raises(ValueError, match="unsupported source file"):
+        bg3.build(unsupported, tmp_path / "out.txt", {"h1": "Γεια"})
+
+    # Atomic .tmp cleanup on replace failure for .loca and .xml
+    fail_loca = tmp_path / "locked.loca"
+    fail_xml = tmp_path / "locked.xml"
+    orig_replace = Path.replace
+
+    def failing_replace(self: Path, target: Path):
+        if target in (fail_loca, fail_xml):
+            raise PermissionError("locked")
+        return orig_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", failing_replace)
+    with pytest.raises(PermissionError):
+        bg3.build(src_loca, fail_loca, {"h1": "Γεια"})
+    assert not fail_loca.exists()
+    assert not fail_loca.with_name(fail_loca.name + ".tmp").exists()
+
+    with pytest.raises(PermissionError):
+        bg3.build(src_xml, fail_xml, {"h1": "Γεια"})
+    assert not fail_xml.exists()
+    assert not fail_xml.with_name(fail_xml.name + ".tmp").exists()
+
+
+def test_bg3_verify_build_skips_lslib_for_non_pak_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from localie.adapters.bg3 import lslib
+
+    loca_out = tmp_path / "english.loca"
+    loca_out.write_bytes(write_loca([LocaEntry("h1", 1, "Hello")]))
+    xml_out = tmp_path / "english.xml"
+    xml_out.write_text(bg3.to_xml([LocaEntry("h1", 1, "Hello")]), encoding="utf-8")
+
+    monkeypatch.setattr(lslib, "available", lambda: True)
+    monkeypatch.setattr(
+        lslib,
+        "list_package",
+        lambda path: (_ for _ in ()).throw(AssertionError(f"lslib.list_package should not be called for {path}")),
+    )
+    assert bg3.verify_build(loca_out) == {}
+    assert bg3.verify_build(xml_out) == {}
+
+
 # ---- LSLib / character_names tests ---------------------------------------------------------------
 
 def test_character_names_raises_on_divine_failure_and_cleans_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

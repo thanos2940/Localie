@@ -30,20 +30,20 @@ def _call(method: str, path: str, query: str = "", headers: dict | None = None, 
     }
     sent: list[dict] = []
     done = False
-    disconnected = asyncio.Event()
+    finished = asyncio.Event()
 
     async def receive():
         nonlocal done
-        if not done:
-            done = True
-            return {"type": "http.request", "body": body, "more_body": False}
-        await disconnected.wait()
-        return {"type": "http.disconnect"}
+        if done:
+            await finished.wait()
+            return {"type": "http.disconnect"}
+        done = True
+        return {"type": "http.request", "body": body, "more_body": False}
 
     async def send(message):
         sent.append(message)
         if message["type"] == "http.response.body" and not message.get("more_body", False):
-            disconnected.set()
+            finished.set()
 
     asyncio.run(server.app(scope, receive, send))
     status = next(m["status"] for m in sent if m["type"] == "http.response.start")
@@ -139,6 +139,9 @@ def test_antigravity_models_does_not_cache_empty_output(monkeypatch):
     monkeypatch.setattr(runner, "_MODELS_CACHE", None)
     monkeypatch.setattr(runner, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
 
+    clock = [1000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
     outputs = [
         SimpleNamespace(returncode=0, stdout="", stderr=""),
         SimpleNamespace(returncode=0, stdout="no tab separator here\n", stderr=""),
@@ -152,25 +155,166 @@ def test_antigravity_models_does_not_cache_empty_output(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    # Empty stdout on exit code 0 must NOT populate _MODELS_CACHE
+    # Empty stdout caches only for the short failure TTL (not the 300s success TTL)
+    assert runner._MODELS_FAIL_TTL < runner._MODELS_TTL
     assert runner.antigravity_models() == []
-    assert runner._MODELS_CACHE is None
+    assert len(calls) == 1
+    entry = runner._MODELS_CACHE[("agy",)]
+    assert entry["ok"] is False
+    assert entry["expires"] == clock[0] + runner._MODELS_FAIL_TTL
+
+    # Within _MODELS_FAIL_TTL, immediate repeat does not respawn
+    assert runner.antigravity_models() == []
     assert len(calls) == 1
 
-    # Non-tab-separated output also must NOT populate _MODELS_CACHE
+    # Advancing past _MODELS_FAIL_TTL (still far below _MODELS_TTL) allows retry
+    clock[0] += runner._MODELS_FAIL_TTL + 1.0
     assert runner.antigravity_models() == []
-    assert runner._MODELS_CACHE is None
     assert len(calls) == 2
+    assert runner._MODELS_CACHE[("agy",)]["ok"] is False
 
-    # Next call retries immediately and caches once a valid model is parsed
-    models = runner.antigravity_models()
+    # force=True bypasses the short failure TTL and caches valid output for full _MODELS_TTL
+    models = runner.antigravity_models(force=True)
     assert models == [{"id": "live-flash-1", "name": "Live Flash 1"}]
-    assert runner._MODELS_CACHE is not None
     assert len(calls) == 3
+    assert runner._MODELS_CACHE[("agy",)]["ok"] is True
+    assert runner._MODELS_CACHE[("agy",)]["expires"] == clock[0] + runner._MODELS_TTL
 
-    # Subsequent call uses the cache
+    # Still cached after _MODELS_FAIL_TTL has elapsed (uses 300s success TTL)
+    clock[0] += runner._MODELS_FAIL_TTL + 5.0
     assert runner.antigravity_models() == models
     assert len(calls) == 3
+
+
+def test_antigravity_models_negative_cache_five_consecutive_failures(monkeypatch):
+    monkeypatch.setattr(runner, "_MODELS_CACHE", None)
+    monkeypatch.setattr(runner, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+
+    clock = [2000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if len(calls) == 1:
+            return SimpleNamespace(returncode=1, stdout="", stderr="cli error")
+        raise subprocess.TimeoutExpired(cmd, 20)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    for _ in range(5):
+        assert runner.antigravity_models() == []
+    assert len(calls) == 1
+
+    # After failure TTL expires, timeout is also negatively cached
+    clock[0] += runner._MODELS_FAIL_TTL + 1.0
+    for _ in range(5):
+        assert runner.antigravity_models() == []
+    assert len(calls) == 2
+
+
+def test_antigravity_models_single_flight_concurrent_callers(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(runner, "_MODELS_CACHE", None)
+    monkeypatch.setattr(runner, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        entered.set()
+        release.wait(timeout=2.0)
+        return SimpleNamespace(returncode=0, stdout="live-flash-1\tLive Flash 1\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    results = [None] * 4
+    start_barrier = threading.Barrier(4)
+
+    def worker(idx: int):
+        start_barrier.wait()
+        results[idx] = runner.antigravity_models()
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    assert entered.wait(timeout=2.0)
+    # Give follower threads a moment to join the in-flight probe
+    import time
+    time.sleep(0.05)
+    release.set()
+    for t in threads:
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+
+    assert len(calls) == 1
+    expected = [{"id": "live-flash-1", "name": "Live Flash 1"}]
+    assert results == [expected] * 4
+
+
+def test_antigravity_models_stale_fallback_and_force_refresh(monkeypatch):
+    monkeypatch.setattr(runner, "_MODELS_CACHE", None)
+    monkeypatch.setattr(runner, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+
+    clock = [3000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+    responses = [
+        SimpleNamespace(returncode=0, stdout="m1\tModel 1\nm2\tModel 2\n", stderr=""),
+        SimpleNamespace(returncode=1, stdout="", stderr="temporary outage"),
+        SimpleNamespace(returncode=0, stdout="m3\tModel 3\n", stderr=""),
+    ]
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return responses[len(calls) - 1]
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    initial = runner.antigravity_models()
+    assert initial == [{"id": "m1", "name": "Model 1"}, {"id": "m2", "name": "Model 2"}]
+    assert len(calls) == 1
+
+    # Expire the 300s success cache; refresh fails -> returns stale fallback
+    clock[0] += runner._MODELS_TTL + 1.0
+    assert runner.antigravity_models() == initial
+    assert len(calls) == 2
+
+    # Subsequent calls within failure TTL return stale fallback without respawning
+    assert runner.antigravity_models() == initial
+    assert len(calls) == 2
+
+    # Explicit force=True bypasses failure TTL and updates to fresh model list
+    refreshed = runner.antigravity_models(force=True)
+    assert refreshed == [{"id": "m3", "name": "Model 3"}]
+    assert len(calls) == 3
+
+
+def test_antigravity_models_cache_isolated_by_exe(monkeypatch):
+    monkeypatch.setattr(runner, "_MODELS_CACHE", None)
+    monkeypatch.setattr(runner, "engine_command", lambda eng: ["default-agy"] if eng == "antigravity" else None)
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == "default-agy":
+            return SimpleNamespace(returncode=0, stdout="default-m\tDefault M\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="custom-m\tCustom M\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert runner.antigravity_models() == [{"id": "default-m", "name": "Default M"}]
+    assert runner.antigravity_models(exe=["custom-agy"]) == [{"id": "custom-m", "name": "Custom M"}]
+    # Both cached independently
+    assert runner.antigravity_models() == [{"id": "default-m", "name": "Default M"}]
+    assert runner.antigravity_models(exe=["custom-agy"]) == [{"id": "custom-m", "name": "Custom M"}]
+    assert calls == [["default-agy", "models"], ["custom-agy", "models"]]
 
 
 def test_api_meta_and_models_resolve_live_default(monkeypatch):
@@ -287,42 +431,6 @@ def test_sse_events_stream(tmp_path: Path, monkeypatch):
         runner.drop(slug)
 
 
-def test_static_css_and_html_layout_a11y_regressions():
-    status_css, _ = _call("GET", "/static/style.css", headers={"Host": "127.0.0.1:8765"})
-    assert status_css == 200
-    css = (server.STATIC_DIR / "style.css").read_text(encoding="utf-8")
-
-    # Grid and split sibling cards reset margin-top while preserving stacked card margin
-    assert ".card + .card { margin-top: 14px; }" in css
-    assert ".grid > .card + .card, .split > .card + .card { margin-top: 0; }" in css
-
-    # Shared keyboard focus-visible outline for interactive controls
-    assert ":focus-visible" in css
-    assert "outline: 2px solid var(--accent);" in css
-    assert "outline-offset: 2px;" in css
-
-    # Accessible log timestamp contrast (#9aa2b2 on #0f1218 -> 7.31:1)
-    assert ".log .t { color: #9aa2b2;" in css
-    assert ".log .t { color: #6a7385;" not in css
-
-    # Stopped runner pill is muted without strikethrough
-    line_through_rules = [line for line in css.splitlines() if "line-through" in line]
-    assert line_through_rules
-    assert all(".pill.stopped" not in line for line in line_through_rules)
-
-    # Slide-over drawer for narrow viewports
-    assert ".editor.drawer-open" in css
-
-    # Collapsible mobile sidebar toggle in index.html
-    status_html, body_html = _call("GET", "/", headers={"Host": "127.0.0.1:8765"})
-    assert status_html == 200
-    html = body_html.decode("utf-8")
-    assert 'id="sidebar-body"' in html
-    assert 'id="sidebar-toggle"' in html
-    assert 'aria-expanded="false"' in html
-    assert 'aria-controls="sidebar-body"' in html
-
-
 def test_unit_detail_history_ids_save_undo_and_restore(tmp_path: Path, monkeypatch):
     slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, name="History Game")
     try:
@@ -376,10 +484,235 @@ def test_unit_detail_history_ids_save_undo_and_restore(tmp_path: Path, monkeypat
         assert status == 200
         after = json.loads(body)
         assert after["target"] == "Γεια σου κόσμε"
+        assert after["status"] == "translated"
         assert after["origin"] == "human"
         assert len(after["history"]) == 3
         assert after["history"][0]["target"] == "Γεια σου κόσμε"
+        assert after["history"][0]["status"] == "translated"
         assert after["history"][0]["origin"] == "human"
+    finally:
+        runner.drop(slug)
+
+
+def test_save_undo_reverts_status_feminine_and_twins_skipping_locked(tmp_path: Path, monkeypatch):
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(proj_mod, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(server, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(runner, "PROJECTS_DIR", projects_dir)
+
+    game_dir = tmp_path / "game"
+    game_dir.mkdir(parents=True, exist_ok=True)
+    # Three identical source strings (primary + 2 twins)
+    (game_dir / "strings.json").write_text(
+        json.dumps(
+            {
+                "k1": "Ready for battle, friend?",
+                "k2": "Ready for battle, friend?",
+                "k3": "Ready for battle, friend?",
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = gamefolder.create_project(
+        name="Batch Undo Game",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=[{
+            "path": "strings.json",
+            "format": "json",
+            "language": "en",
+            "install": "replace",
+            "strings": 3,
+        }],
+        title="Batch Undo Game",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    slug = res["slug"]
+
+    try:
+        with server.opened(slug) as p:
+            ids = [r["id"] for r in p.conn.execute("SELECT id FROM units ORDER BY id").fetchall()]
+            assert len(ids) == 3
+            primary_id, twin_unlocked_id, twin_locked_id = ids
+
+        # Initial save (unapproved) with feminine variant; propagates to both twins
+        status, body = _call(
+            "PUT",
+            f"/api/p/{slug}/units/{primary_id}",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({
+                "target": "Έτοιμος για μάχη, φίλε;",
+                "target_f": "Έτοιμη για μάχη, φίλη;",
+                "approve": False,
+            }).encode("utf-8"),
+        )
+        assert status == 200
+        save1 = json.loads(body)
+        assert save1["ok"] is True
+        assert save1["status"] == "translated"
+        assert save1["propagated"] == 2
+
+        # Second save approves and changes both target and target_f; propagates to both twins
+        status, body = _call(
+            "PUT",
+            f"/api/p/{slug}/units/{primary_id}",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({
+                "target": "Έτοιμος για τη μάχη, σύντροφε;",
+                "target_f": "Έτοιμη για τη μάχη, συντρόφισσα;",
+                "approve": True,
+            }).encode("utf-8"),
+        )
+        assert status == 200
+        save2 = json.loads(body)
+        assert save2["ok"] is True
+        assert save2["status"] == "reviewed"
+        assert save2["propagated"] == 2
+        prev_hid = save2["history_id"]
+        assert isinstance(prev_hid, int)
+
+        # unit_detail includes target_f, status, batch_id, and batch_twins
+        status, body = _call("GET", f"/api/p/{slug}/units/{primary_id}", headers=AUTH)
+        assert status == 200
+        detail = json.loads(body)
+        assert detail["status"] == "reviewed"
+        assert detail["target_f"] == "Έτοιμη για τη μάχη, συντρόφισσα;"
+        prev_entry = next(h for h in detail["history"] if h["id"] == prev_hid)
+        assert prev_entry["target"] == "Έτοιμος για μάχη, φίλε;"
+        assert prev_entry["target_f"] == "Έτοιμη για μάχη, φίλη;"
+        assert prev_entry["status"] == "translated"
+        assert prev_entry["batch_id"] is not None
+        assert prev_entry["batch_twins"] == 2
+
+        # Lock one twin under an open task before Undo
+        with server.opened(slug) as p:
+            p.conn.execute("UPDATE units SET task_id='task-lock-1' WHERE id=?", (twin_locked_id,))
+            p.conn.commit()
+
+        # Batch Undo reverts primary + unlocked twin, skips locked twin
+        status, body = _call(
+            "POST",
+            f"/api/p/{slug}/units/{primary_id}/history/{prev_hid}/restore",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"revert_batch": True}).encode("utf-8"),
+        )
+        assert status == 200
+        undo_res = json.loads(body)
+        assert undo_res["ok"] is True
+        assert undo_res["target"] == "Έτοιμος για μάχη, φίλε;"
+        assert undo_res["target_f"] == "Έτοιμη για μάχη, φίλη;"
+        assert undo_res["status"] == "translated"
+        assert undo_res["reverted_twins"] == 1
+        assert undo_res["skipped_locked_twins"] == 1
+        assert isinstance(undo_res["undo_history_id"], int)
+
+        with server.opened(slug) as p:
+            u_primary = p.conn.execute("SELECT target, target_f, status FROM units WHERE id=?", (primary_id,)).fetchone()
+            u_unlocked = p.conn.execute("SELECT target, target_f, status, origin FROM units WHERE id=?", (twin_unlocked_id,)).fetchone()
+            u_locked = p.conn.execute("SELECT target, target_f, status, task_id FROM units WHERE id=?", (twin_locked_id,)).fetchone()
+
+        assert dict(u_primary) == {
+            "target": "Έτοιμος για μάχη, φίλε;",
+            "target_f": "Έτοιμη για μάχη, φίλη;",
+            "status": "translated",
+        }
+        assert dict(u_unlocked) == {
+            "target": "Έτοιμος για μάχη, φίλε;",
+            "target_f": "Έτοιμη για μάχη, φίλη;",
+            "status": "translated",
+            "origin": "propagated",
+        }
+        # Locked twin must remain untouched
+        assert dict(u_locked) == {
+            "target": "Έτοιμος για τη μάχη, σύντροφε;",
+            "target_f": "Έτοιμη για τη μάχη, συντρόφισσα;",
+            "status": "translated",
+            "task_id": "task-lock-1",
+        }
+
+        # Undo the restore using undo_history_id -> returns primary to reviewed state & feminine variant
+        status, body = _call(
+            "POST",
+            f"/api/p/{slug}/units/{primary_id}/history/{undo_res['undo_history_id']}/restore",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"revert_batch": False}).encode("utf-8"),
+        )
+        assert status == 200
+        re_undo = json.loads(body)
+        assert re_undo["ok"] is True
+        assert re_undo["target"] == "Έτοιμος για τη μάχη, σύντροφε;"
+        assert re_undo["target_f"] == "Έτοιμη για τη μάχη, συντρόφισσα;"
+        assert re_undo["status"] == "reviewed"
+        assert re_undo["reverted_twins"] == 0
+    finally:
+        runner.drop(slug)
+
+
+def test_save_undo_reverts_previously_untranslated_twins_to_new(tmp_path: Path, monkeypatch):
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(proj_mod, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(server, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(runner, "PROJECTS_DIR", projects_dir)
+
+    game_dir = tmp_path / "game"
+    game_dir.mkdir(parents=True, exist_ok=True)
+    (game_dir / "strings.json").write_text(
+        json.dumps({"a": "Open the gate", "b": "Open the gate"}),
+        encoding="utf-8",
+    )
+    res_proj = gamefolder.create_project(
+        name="New Twin Undo Game",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=[{
+            "path": "strings.json",
+            "format": "json",
+            "language": "en",
+            "install": "replace",
+            "strings": 2,
+        }],
+        title="New Twin Undo Game",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    slug = res_proj["slug"]
+
+    try:
+        with server.opened(slug) as p:
+            primary_id, twin_id = [r["id"] for r in p.conn.execute("SELECT id FROM units ORDER BY id").fetchall()]
+
+        # First save on untranslated primary propagates to untranslated twin
+        status, body = _call(
+            "PUT",
+            f"/api/p/{slug}/units/{primary_id}",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"target": "Άνοιξε την πύλη", "approve": True}).encode("utf-8"),
+        )
+        assert status == 200
+        res = json.loads(body)
+        assert res["propagated"] == 1
+        assert isinstance(res["history_id"], int)
+
+        # Undo reverts both primary and twin back to untranslated 'new' state
+        status, body = _call(
+            "POST",
+            f"/api/p/{slug}/units/{primary_id}/history/{res['history_id']}/restore",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"revert_batch": True}).encode("utf-8"),
+        )
+        assert status == 200
+        undo_res = json.loads(body)
+        assert undo_res["reverted_twins"] == 1
+        assert undo_res["status"] == "new"
+
+        with server.opened(slug) as p:
+            u_primary = p.conn.execute("SELECT target, status FROM units WHERE id=?", (primary_id,)).fetchone()
+            u_twin = p.conn.execute("SELECT target, status, origin FROM units WHERE id=?", (twin_id,)).fetchone()
+        assert dict(u_primary) == {"target": None, "status": "new"}
+        assert dict(u_twin) == {"target": None, "status": "new", "origin": None}
     finally:
         runner.drop(slug)
 
@@ -503,6 +836,537 @@ def test_runner_resume_now_wakes_sleeping_lane(tmp_path: Path, monkeypatch):
         assert json.loads(body)["pauses"] == {}
         assert not t.is_alive(), "resume-now did not wake sleeping lane within 1 second"
         assert elapsed < 1.0
+    finally:
+        runner.drop(slug)
+
+
+def test_budget_settings_validation_and_runner_estimate(tmp_path: Path, monkeypatch):
+    slug, folder, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Budget Game")
+    try:
+        # Save valid budget settings
+        status, body = _call(
+            "PUT",
+            f"/api/p/{slug}/settings",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({
+                "api_fallbacks": "api:gemini:gemini-2.5-flash, api:openai:custom-unlisted",
+                "budget_tokens_day": 50000,
+                "budget_tokens_project": 250000,
+                "budget_cost_project": 2.5,
+            }).encode("utf-8"),
+        )
+        assert status == 200
+        saved = json.loads(body)
+        assert saved["budget_tokens_day"] == 50000
+        assert saved["budget_tokens_project"] == 250000
+        assert saved["budget_cost_project"] == 2.5
+
+        # Negative numbers are rejected with 400
+        for bad in ({"budget_tokens_day": -1}, {"budget_tokens_project": -100}, {"budget_cost_project": -0.5}):
+            status, _ = _call(
+                "PUT",
+                f"/api/p/{slug}/settings",
+                headers={**AUTH, "Content-Type": "application/json"},
+                body=json.dumps(bad).encode("utf-8"),
+            )
+            assert status == 400
+
+        # /estimate returns pre-run cost estimate
+        status, body = _call("GET", f"/api/p/{slug}/estimate", headers=AUTH)
+        assert status == 200
+        est = json.loads(body)
+        assert est["unique_left"] == 1
+        assert len(est["models"]) == 2
+        assert est["models"][0]["known"] is True
+        assert est["models"][1]["known"] is False
+
+        # /runner exposes usage.budget and usage.api without invoking estimate_project
+        def _boom(*_args, **_kwargs):
+            raise AssertionError("runner_info should not invoke estimate_project")
+
+        monkeypatch.setattr("localie.server.app.estimate.estimate_project", _boom)
+        status, body = _call("GET", f"/api/p/{slug}/runner", headers=AUTH)
+        assert status == 200
+        info = json.loads(body)
+        assert info["budget"]["limits"] == {
+            "tokens_day": 50000,
+            "tokens_project": 250000,
+            "cost_project": 2.5,
+        }
+        assert info["usage"]["api"]["project_cost"] == 0.0
+        assert "estimate" not in info
+
+        # Updating settings refreshes active runner budget cache immediately
+        r = runner.get(folder)
+        assert r._settings()["budget_cost_project"] == 2.5
+        status, _ = _call(
+            "PUT",
+            f"/api/p/{slug}/settings",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"budget_cost_project": 10.0}).encode("utf-8"),
+        )
+        assert status == 200
+        assert r._settings()["budget_cost_project"] == 10.0
+    finally:
+        runner.drop(slug)
+async def _call_async(method: str, path: str, query: str = "", headers: dict | None = None, body: bytes = b"") -> tuple[int, bytes]:
+    hdrs = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
+    scope = {
+        "type": "http",
+        "method": method,
+        "path": path,
+        "raw_path": (path + (f"?{query}" if query else "")).encode(),
+        "query_string": query.encode(),
+        "headers": hdrs,
+        "scheme": "http",
+        "server": ("127.0.0.1", 8765),
+        "client": ("127.0.0.1", 50000),
+        "http_version": "1.1",
+        "asgi": {"version": "3.0"},
+        "root_path": "",
+    }
+    sent: list[dict] = []
+    sent_request = False
+    disconnect = asyncio.Event()
+
+    async def receive():
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+        if message["type"] == "http.response.body" and not message.get("more_body", False):
+            disconnect.set()
+
+    await server.app(scope, receive, send)
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    return status, b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+
+
+def test_sse_events_nonblocking_worker_thread(tmp_path: Path, monkeypatch):
+    import threading
+
+    slug, folder, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Nonblock SSE")
+    proj_mod.clear_caches(folder)
+    orig_count = proj_mod.Project._count
+    started = threading.Event()
+    release = threading.Event()
+    count_thread_ids: list[int] = []
+
+    def slow_count(self):
+        count_thread_ids.append(threading.get_ident())
+        started.set()
+        release.wait(timeout=5.0)
+        return orig_count(self)
+
+    monkeypatch.setattr(proj_mod.Project, "_count", slow_count)
+
+    async def scenario():
+        loop_tid = threading.get_ident()
+        sse_task = asyncio.create_task(_call_async("GET", "/api/events", query=f"slug={slug}&limit=1", headers=AUTH))
+        # Wait until _count is running in the worker thread
+        for _ in range(200):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set(), "_count was never invoked by /api/events"
+
+        # A concurrent HTTP request on the same event loop must complete while _count is blocked
+        concurrent_status, _ = await asyncio.wait_for(
+            _call_async("GET", "/api/models", headers=AUTH),
+            timeout=1.0,
+        )
+        assert concurrent_status == 200
+        assert count_thread_ids and count_thread_ids[0] != loop_tid
+
+        release.set()
+        sse_status, sse_body = await asyncio.wait_for(sse_task, timeout=2.0)
+        assert sse_status == 200
+        assert b"event: state\n" in sse_body
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+        runner.drop(slug)
+
+
+def test_sse_incremental_logs_and_idle_skip(tmp_path: Path, monkeypatch):
+    slug, folder, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Incremental Logs")
+    r = runner.get(folder)
+    r.log("init 1")
+    r.log("init 2")
+
+    real_sleep = asyncio.sleep
+    sleep_calls = 0
+
+    async def fast_sleep(_delay: float):
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls == 3:
+            # After 2 idle ticks without changes, append a new log line
+            r.log("later 3")
+        await real_sleep(0)
+
+    dumps_calls = 0
+    real_dumps = server.json.dumps
+
+    def counting_dumps(*args, **kwargs):
+        nonlocal dumps_calls
+        dumps_calls += 1
+        return real_dumps(*args, **kwargs)
+
+    monkeypatch.setattr(server.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(server.json, "dumps", counting_dumps)
+
+    try:
+        status, body = asyncio.run(_call_async("GET", "/api/events", query=f"slug={slug}&limit=2", headers=AUTH))
+        assert status == 200
+        payloads = [
+            json.loads(line[6:])
+            for line in body.decode("utf-8").splitlines()
+            if line.startswith("data: ")
+        ]
+        assert len(payloads) == 2
+        first_logs = [e["text"] for e in payloads[0]["runner"]["log"]]
+        second_logs = [e["text"] for e in payloads[1]["runner"]["log"]]
+        assert first_logs == ["init 1", "init 2"]
+        assert second_logs == ["later 3"]
+        # Idle ticks must skip json.dumps serialization (only the 2 emitted events should serialize)
+        assert dumps_calls == 2
+
+        # Initial `since` query parameter also slices initial log delivery
+        since_seq = payloads[0]["runner"]["log"][-1]["seq"]
+        status2, body2 = _call("GET", "/api/events", query=f"slug={slug}&since={since_seq}&limit=1", headers=AUTH)
+        assert status2 == 200
+        payload2 = json.loads(next(line[6:] for line in body2.decode("utf-8").splitlines() if line.startswith("data: ")))
+        assert [e["text"] for e in payload2["runner"]["log"]] == ["later 3"]
+    finally:
+        runner.drop(slug)
+
+
+def test_stats_single_pass_parity_and_write_invalidated_cache(tmp_path: Path, monkeypatch):
+    import threading
+    import time
+
+    slug, folder, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Stats Parity")
+
+    def reference_count(conn) -> dict:
+        by_status = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM units GROUP BY status")}
+        by_kind: dict[str, dict] = {}
+        for kind, status, n, chars in conn.execute(
+                "SELECT kind, status, count(*), sum(length(source)) FROM units GROUP BY kind, status"):
+            k = by_kind.setdefault(kind, {"total": 0, "chars": 0})
+            k[status] = n
+            k["total"] += n
+            k["chars"] += chars or 0
+        total = sum(v for k, v in by_status.items() if k != "obsolete")
+        active = total - by_status.get("skip", 0)
+        done = sum(by_status.get(s, 0) for s in proj_mod.TRANSLATED)
+        words = conn.execute(
+            "SELECT sum(length(source) - length(replace(source, ' ', '')) + 1) FROM units "
+            "WHERE status NOT IN ('skip','obsolete')").fetchone()[0] or 0
+        unique_left = conn.execute(
+            "SELECT count(DISTINCT source_hash) FROM units WHERE status IN ('new','claimed')").fetchone()[0]
+        gloss = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
+        tasks = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
+        flagged = conn.execute("SELECT count(*) FROM units WHERE flags IS NOT NULL AND flags != '[]'").fetchone()[0]
+        stuck = conn.execute(
+            f"SELECT count(*) FROM units WHERE status='new' AND attempts >= {proj_mod.STUCK_AFTER}"
+        ).fetchone()[0]
+        return {"total": total, "active": active, "done": done, "by_status": by_status, "by_kind": by_kind,
+                "words": words, "unique_left": unique_left, "glossary": gloss, "tasks": tasks, "flagged": flagged,
+                "stuck": stuck, "percent": round(100 * done / active, 2) if active else 0.0}
+
+    with server.opened(slug) as p:
+        p.conn.execute("DELETE FROM units")
+        rows = [
+            ("u1", "Hello brave world", "h1", "dialogue", "new", None, 0),
+            ("u2", "Hello brave world", "h1", "dialogue", "claimed", "[]", 2),
+            ("u3", "Stuck line here", "h2", "dialogue", "new", '["length"]', proj_mod.STUCK_AFTER),
+            ("u4", "Translated line", "h3", "name", "translated", '["tag"]', proj_mod.STUCK_AFTER + 1),
+            ("u5", "Checked line", "h4", "description", "checked", None, 0),
+            ("u6", "Reviewed line", "h5", "description", "reviewed", "[]", 0),
+            ("u7", "Skip me", "h6", "dev", "skip", None, 0),
+            ("u8", "Old string", "h7", "dialogue", "obsolete", '["old"]', 5),
+        ]
+        p.conn.executemany(
+            "INSERT INTO units(uid, source, source_hash, kind, status, flags, attempts) VALUES (?,?,?,?,?,?,?)",
+            rows,
+        )
+        p.conn.executemany(
+            "INSERT INTO glossary(term, status) VALUES (?,?)",
+            [("Hero", "approved"), ("Sword", "proposed"), ("Shield", "candidate")],
+        )
+        p.conn.executemany(
+            "INSERT INTO tasks(id, kind, status, path, created_at) VALUES (?,?,?,?,?)",
+            [("t1", "translate", "open", "work/t1", "2026-01-01"), ("t2", "review", "submitted", "work/t2", "2026-01-01")],
+        )
+        assert p._count() == reference_count(p.conn)
+
+    # Verify GET /api/p/{slug} uses the cache when DB is unchanged, and invalidates immediately on DB write
+    proj_mod.clear_caches(folder)
+    orig_count = proj_mod.Project._count
+    count_calls = 0
+
+    def tracked_count(self):
+        nonlocal count_calls
+        count_calls += 1
+        return orig_count(self)
+
+    monkeypatch.setattr(proj_mod.Project, "_count", tracked_count)
+
+    try:
+        st1, b1 = _call("GET", f"/api/p/{slug}", headers=AUTH)
+        st2, b2 = _call("GET", f"/api/p/{slug}", headers=AUTH)
+        assert st1 == 200 and st2 == 200
+        assert json.loads(b1)["stats"] == json.loads(b2)["stats"]
+        assert count_calls == 1
+
+        # Mutate a unit in the DB -> next GET /api/p/{slug} must invalidate and reflect updated counts
+        with server.opened(slug) as p:
+            p.conn.execute("UPDATE units SET status='translated', flags='[\"qa\"]' WHERE uid='u1'")
+            expected_after = reference_count(p.conn)
+
+        st3, b3 = _call("GET", f"/api/p/{slug}", headers=AUTH)
+        assert st3 == 200
+        assert json.loads(b3)["stats"] == expected_after
+        assert count_calls == 2
+
+        # Verify single-flight concurrency: 5 simultaneous callers trigger only 1 _count()
+        proj_mod.clear_caches(folder)
+        sf_calls = 0
+
+        def slow_tracked_count(self):
+            nonlocal sf_calls
+            sf_calls += 1
+            time.sleep(0.05)
+            return orig_count(self)
+
+        monkeypatch.setattr(proj_mod.Project, "_count", slow_tracked_count)
+        barrier = threading.Barrier(5)
+        results: list[dict] = []
+
+        def worker():
+            with server.opened(slug) as p:
+                barrier.wait()
+                results.append(p.stats())
+
+        threads = [threading.Thread(target=worker) for _ in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+
+        assert len(results) == 5
+        assert all(r == expected_after for r in results)
+        assert sf_calls == 1
+    finally:
+        runner.drop(slug)
+
+
+def test_static_css_and_html_layout_a11y_regressions():
+    status_css, _ = _call("GET", "/static/style.css", headers={"Host": "127.0.0.1:8765"})
+    assert status_css == 200
+    css = (server.STATIC_DIR / "style.css").read_text(encoding="utf-8")
+
+    # Grid and split sibling cards reset margin-top while preserving stacked card margin
+    assert ".card + .card { margin-top: 14px; }" in css
+    assert ".grid > .card + .card, .split > .card + .card { margin-top: 0; }" in css
+
+    # Shared keyboard focus-visible outline for interactive controls
+    assert ":focus-visible" in css
+    assert "outline: 2px solid var(--accent);" in css
+    assert "outline-offset: 2px;" in css
+
+    # Accessible log timestamp contrast (#9aa2b2 on #0f1218 -> 7.31:1)
+    assert ".log .t { color: #9aa2b2;" in css
+    assert ".log .t { color: #6a7385;" not in css
+
+    # Stopped runner pill is muted without strikethrough
+    line_through_rules = [line for line in css.splitlines() if "line-through" in line]
+    assert line_through_rules
+    assert all(".pill.stopped" not in line for line in line_through_rules)
+
+    # Slide-over drawer for narrow viewports
+    assert ".editor.drawer-open" in css
+
+    # Collapsible mobile sidebar toggle in index.html
+    status_html, body_html = _call("GET", "/", headers={"Host": "127.0.0.1:8765"})
+    assert status_html == 200
+    html = body_html.decode("utf-8")
+    assert 'id="sidebar-body"' in html
+    assert 'id="sidebar-toggle"' in html
+    assert 'aria-expanded="false"' in html
+    assert 'aria-controls="sidebar-body"' in html
+
+
+def test_api_hardening_missing_fields_not_found_and_internal_keyerror(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+
+    slug, _, game_dir, _ = _make_generic_project(tmp_path, monkeypatch, name="Hardening Game")
+    headers = {**AUTH, "Content-Type": "application/json"}
+
+    # install() without path returns HTTP 400 with readable message naming path for non-generic adapters
+    with server.opened(slug) as p:
+        monkeypatch.setattr(type(p.adapter), "install", None)
+        status, body = _call(
+            "POST",
+            f"/api/p/{slug}/install",
+            headers=headers,
+            body=json.dumps({"game_dir": str(game_dir)}).encode(),
+        )
+    assert status == 400
+    msg = json.loads(body).get("detail") or json.loads(body).get("error") or ""
+    assert "path" in msg.lower()
+
+    # validate_unit() with missing unit ID returns HTTP 404
+    status, body = _call(
+        "POST",
+        f"/api/p/{slug}/units/999999/validate",
+        headers=headers,
+        body=json.dumps({"target": "Γεια"}).encode(),
+    )
+    assert status == 404
+
+    # Unknown task ID returns HTTP 404 on GET and PUT file
+    status, body = _call("GET", f"/api/p/{slug}/tasks/no-such-task", headers=AUTH)
+    assert status == 404
+    assert "no-such-task" in (json.loads(body).get("error") or "")
+
+    status, body = _call(
+        "PUT",
+        f"/api/p/{slug}/tasks/no-such-task/file",
+        headers=headers,
+        body=json.dumps({"name": "translation.txt", "text": "x"}).encode(),
+    )
+    assert status == 404
+
+    # Internal KeyError is excluded from USER_ERRORS and returns HTTP 500 without leaking raw key name
+    assert KeyError not in server.USER_ERRORS
+
+    def boom(*_args, **_kwargs):
+        raise KeyError("secret_internal_key")
+
+    monkeypatch.setattr(server.retention, "sizes", boom)
+    client = TestClient(server.app, base_url="http://127.0.0.1:8765", raise_server_exceptions=False)
+    resp = client.get(f"/api/p/{slug}/storage", headers=AUTH)
+    assert resp.status_code == 500
+    assert "secret_internal_key" not in resp.text
+def test_unit_suggest_valid_without_db_mutation(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(runner, "antigravity_models", lambda force=False: [])
+    monkeypatch.setattr(runner, "engine_command", lambda eng: None)
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, model="")
+    try:
+        with server.opened(slug) as p:
+            p.update_settings({"api_fallbacks": "api:gemini:gemini-2.5-flash", "cli_only": False})
+            uid = p.conn.execute("SELECT id FROM units LIMIT 1").fetchone()["id"]
+
+        seen_calls: list[tuple] = []
+
+        def fake_api_call(model, prompt, stop=None, timeout=600.0):
+            seen_calls.append((model, prompt, timeout))
+            return server.api_engine.ApiReply(text="1| Γεια σου κόσμε")
+
+        monkeypatch.setattr(server.api_engine, "available", lambda m: m == "api:gemini:gemini-2.5-flash")
+        monkeypatch.setattr(server.api_engine, "call", fake_api_call)
+
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 200
+        data = json.loads(body)
+        assert data["suggestion"] == "Γεια σου κόσμε"
+        assert data["model"] == "api:gemini:gemini-2.5-flash"
+        assert data["issues"] == []
+        assert len(seen_calls) == 1
+        assert seen_calls[0][2] == 45.0
+
+        # Database must not be mutated by suggestion requests
+        with server.opened(slug) as p:
+            row = p.conn.execute("SELECT target, status FROM units WHERE id=?", (uid,)).fetchone()
+            assert row["target"] is None
+            assert row["status"] == "new"
+            hist_count = p.conn.execute("SELECT count(*) FROM history WHERE unit_id=?", (uid,)).fetchone()[0]
+            assert hist_count == 0
+    finally:
+        runner.drop(slug)
+
+
+def test_unit_suggest_reports_validation_issues(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(runner, "antigravity_models", lambda force=False: [])
+    monkeypatch.setattr(runner, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, model="gemini-3.8-flash-low")
+    try:
+        with server.opened(slug) as p:
+            p.conn.execute("UPDATE units SET source=? WHERE id=1", ("Hello {name}, welcome to Baldur!",))
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, status, origin, updated_at) VALUES (?,?,?,?,?,?)",
+                ("Baldur", "Μπάλντουρ", "location", "approved", "human", "2026-01-01T00:00:00Z"),
+            )
+            p.conn.commit()
+            uid = 1
+
+        monkeypatch.setattr(
+            runner,
+            "call_model",
+            lambda engine, exe, model, prompt, cwd, stop, **kw: runner.Reply(text="1| Γεια σου, καλώς ήρθες!"),
+        )
+
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 200
+        data = json.loads(body)
+        assert data["suggestion"] == "Γεια σου, καλώς ήρθες!"
+        assert data["model"] == "gemini-3.8-flash-low"
+        assert any(i["level"] == "error" for i in data["issues"])
+        assert any("{name}" in i["msg"] or "placeholder" in i["msg"].lower() or "tag" in i["msg"].lower() for i in data["issues"])
+    finally:
+        runner.drop(slug)
+
+
+def test_unit_suggest_missing_model_cli_only_budget_and_404(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(runner, "antigravity_models", lambda force=False: [])
+    monkeypatch.setattr(runner, "engine_command", lambda eng: None)
+    monkeypatch.setattr(server.api_engine, "available", lambda m: False)
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, model="")
+    try:
+        with server.opened(slug) as p:
+            uid = p.conn.execute("SELECT id FROM units LIMIT 1").fetchone()["id"]
+
+        # 1. Unknown unit ID -> 404
+        status, _ = _call("POST", f"/api/p/{slug}/units/999999/suggest", headers=AUTH)
+        assert status == 404
+
+        # 2. No configured CLI or API model -> 400 with setup hint
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 400
+        payload = json.loads(body)
+        err = payload.get("detail") or payload.get("error") or ""
+        assert "Settings" in err
+
+        # 3. cli_only blocks API fallback -> 400
+        with server.opened(slug) as p:
+            p.update_settings({"api_fallbacks": "api:gemini:gemini-2.5-flash", "cli_only": True})
+        monkeypatch.setattr(server.api_engine, "available", lambda m: True)
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 400
+        payload = json.loads(body)
+        assert "CLI only" in (payload.get("detail") or payload.get("error") or "")
+
+        # 4. Budget cap blocks API fallback -> 400
+        with server.opened(slug) as p:
+            p.update_settings({"api_fallbacks": "api:gemini:gemini-2.5-flash", "cli_only": False})
+        monkeypatch.setattr(
+            runner,
+            "budget_status",
+            lambda conn, s: {"blocked": True, "scope": "day", "reason": "Daily API budget cap reached ($1.00 / $1.00)."},
+        )
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 400
+        payload = json.loads(body)
+        assert "Daily API budget cap reached" in (payload.get("detail") or payload.get("error") or "")
     finally:
         runner.drop(slug)
 

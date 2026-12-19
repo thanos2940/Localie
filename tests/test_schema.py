@@ -16,6 +16,8 @@ def test_a_new_database_is_at_the_current_version(tmp_path):
     assert db.schema_version(conn) == db.SCHEMA_VERSION
     assert {"attempts", "context", "risk"} <= columns(conn, "units")
     assert "sense" in columns(conn, "glossary")
+    assert {"cached_in", "cost_usd"} <= columns(conn, "usage")
+    assert {"target_f", "status", "batch_id"} <= columns(conn, "history")
     db.init(conn)                                    # opening again changes nothing
     assert db.schema_version(conn) == db.SCHEMA_VERSION
 
@@ -25,9 +27,59 @@ def test_a_database_from_before_versions_is_upgraded(tmp_path):
     conn.executescript(db.SCHEMA)                    # no version recorded, no later columns
     conn.execute("ALTER TABLE glossary ADD COLUMN sense TEXT")                         # one is already there
     conn.execute("INSERT INTO units(uid, source, source_hash, kind) VALUES ('u1', 'Hello', 'h', 'name')")
+    conn.execute(
+        "INSERT INTO usage(day, engine, model, calls, tokens_in, tokens_out, saved) "
+        "VALUES ('2026-01-01', 'api', 'api:gemini:gemini-2.5-flash', 2, 1000, 200, 10)"
+    )
     db.init(conn)
     assert db.schema_version(conn) == db.SCHEMA_VERSION
     assert tuple(conn.execute("SELECT risk, attempts FROM units").fetchone()) == (0, 0)
+    assert {"cached_in", "cost_usd"} <= columns(conn, "usage")
+    assert {"target_f", "status", "batch_id"} <= columns(conn, "history")
+    row = conn.execute("SELECT calls, tokens_in, tokens_out, cached_in, cost_usd FROM usage").fetchone()
+    assert tuple(row) == (2, 1000, 200, 0, 0.0)
+
+
+def test_add_usage_accumulates_cached_in_and_cost_usd(tmp_path):
+    conn = db.connect(tmp_path / "u.db")
+    db.init(conn)
+    db.add_usage(conn, "api", "api:gemini:gemini-2.5-flash", calls=1, tokens_in=500, tokens_out=100, cached_in=200, cost_usd=0.0012)
+    db.add_usage(conn, "api", "api:gemini:gemini-2.5-flash", calls=1, tokens_in=300, tokens_out=50, cached_in=400, cost_usd=0.0008)
+    row = conn.execute(
+        "SELECT calls, tokens_in, tokens_out, cached_in, cost_usd, unpriced_tokens FROM usage WHERE engine='api'"
+    ).fetchone()
+    assert row["calls"] == 2
+    assert row["tokens_in"] == 800
+    assert row["tokens_out"] == 150
+    assert row["cached_in"] == 600
+    assert row["cost_usd"] == pytest.approx(0.0020)
+    assert row["unpriced_tokens"] == 0
+
+
+def test_usage_unpriced_tokens_migration_and_accumulation(tmp_path):
+    conn = db.connect(tmp_path / "pre_unpriced.db")
+    conn.executescript(db.SCHEMA)
+    for step in db.MIGRATIONS[:10]:
+        step(conn)
+    db.set_meta(conn, "schema_version", 10)
+    conn.execute(
+        "INSERT INTO usage(day, engine, model, calls, tokens_in, tokens_out, cached_in, cost_usd, saved) "
+        "VALUES (date('now','localtime'), 'api', 'api:openai:deepseek-chat', 1, 500, 100, 0, 0.0, 5)"
+    )
+    assert "unpriced_tokens" not in columns(conn, "usage")
+
+    db.init(conn)
+    db.init(conn)  # idempotent
+    assert db.schema_version(conn) == db.SCHEMA_VERSION
+    assert "unpriced_tokens" in columns(conn, "usage")
+    row = conn.execute("SELECT unpriced_tokens FROM usage WHERE model='api:openai:deepseek-chat'").fetchone()
+    assert row["unpriced_tokens"] == 0
+
+    db.add_usage(conn, "api", "api:openai:deepseek-chat", calls=1, tokens_in=400, cached_in=100, tokens_out=50, unpriced_tokens=550)
+    db.add_usage(conn, "api", "api:openai:deepseek-chat", calls=1, tokens_in=200, cached_in=0, tokens_out=50, unpriced_tokens=250)
+    row2 = conn.execute("SELECT calls, unpriced_tokens FROM usage WHERE model='api:openai:deepseek-chat'").fetchone()
+    assert row2["calls"] == 3
+    assert row2["unpriced_tokens"] == 800
 
 
 def test_a_newer_database_is_refused(tmp_path):
@@ -154,12 +206,12 @@ def test_lowercase_glossary_index_and_fts_update_guard(tmp_path):
     conn.execute("UPDATE units SET target='Καλημέρα' WHERE uid='u1'")
     assert conn.total_changes - before > 1
     assert conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH 'Γεια'").fetchall() == []
-    assert [r[0] for r in conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH 'Καλημέρα'")] == [1]
+    assert [r[0] for r in conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH ?", (db.fts_query("Καλημέρα", ("target",)),))] == [1]
 
     before = conn.total_changes
     conn.execute("UPDATE units SET target='Κείμενο' WHERE uid='u2'")
     assert conn.total_changes - before > 1
-    assert [r[0] for r in conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH 'Κείμενο'")] == [2]
+    assert [r[0] for r in conn.execute("SELECT rowid FROM units_fts WHERE units_fts MATCH ?", (db.fts_query("Κείμενο", ("target",)),))] == [2]
 
     # Running the migration step again is idempotent.
     db._indexes_and_fts_guard(conn)

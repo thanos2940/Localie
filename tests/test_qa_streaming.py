@@ -107,7 +107,7 @@ def test_qa_zero_updates_when_stored_as_format_flag_unchanged(tmp_path, monkeypa
     rel = "Localization/INT/Core.int"
     file_path = game_dir / rel
     file_path.parent.mkdir(parents=True, exist_ok=True)
-    data = '[Errors]\nBad="Something went wrong here"\nWorse="It is very bad today"\n'.encode("utf-16")
+    data = '[Errors]\nBad=Something went wrong here\nWorse="It is very bad today"\n'.encode("utf-16")
     file_path.write_bytes(data)
     fmt = formats.get("ini")
     resource = {
@@ -122,7 +122,7 @@ def test_qa_zero_updates_when_stored_as_format_flag_unchanged(tmp_path, monkeypa
         with db.Tx(p.conn):
             p.conn.execute(
                 "UPDATE units SET target=?, status='translated', origin='test' WHERE uid=?",
-                ('Κάτι "πήγε" στραβά εδώ', "r01:Errors/Bad"),
+                ("Κάτι πήγε στραβά εδώ ", "r01:Errors/Bad"),
             )
             p.conn.execute(
                 "UPDATE units SET target=?, status='translated', origin='test' WHERE uid=?",

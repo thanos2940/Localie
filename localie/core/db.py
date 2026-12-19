@@ -1,7 +1,14 @@
 """SQLite storage for one localization project (one game, one target language)."""
 from __future__ import annotations
 
+import atexit
+import hashlib
+import re
 import sqlite3
+import threading
+import time
+from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -121,21 +128,124 @@ CREATE TABLE IF NOT EXISTS usage (
 """
 
 
+def get_export_file_state(conn: sqlite3.Connection) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ``(written_files, pending_files)`` from the normalized ``export_file_state`` table."""
+    files: dict[str, str] = {}
+    pending: dict[str, str] = {}
+    try:
+        for row in conn.execute("SELECT path, written_sha1, pending_sha1 FROM export_file_state"):
+            if row["written_sha1"]:
+                files[row["path"]] = row["written_sha1"]
+            if row["pending_sha1"]:
+                pending[row["path"]] = row["pending_sha1"]
+    except sqlite3.OperationalError:
+        pass
+    return files, pending
+
+
+def seed_export_file_state(conn: sqlite3.Connection, files: dict[str, str], pending: dict[str, str]) -> None:
+    """Replace ``export_file_state`` contents with the given written and pending maps."""
+    stamp = now()
+    rows = [
+        (path, files.get(path), pending.get(path), stamp)
+        for path in dict.fromkeys((*files, *pending))
+    ]
+    def _apply() -> None:
+        conn.execute("DELETE FROM export_file_state")
+        if rows:
+            conn.executemany(
+                "INSERT INTO export_file_state(path, written_sha1, pending_sha1, updated_at) VALUES (?,?,?,?)",
+                rows,
+            )
+    if conn.in_transaction:
+        _apply()
+    else:
+        with Tx(conn):
+            _apply()
+
+
+def set_export_file_pending(conn: sqlite3.Connection, path: str, sha1: str) -> None:
+    """Record a write-ahead pending SHA-1 for ``path`` in O(1), preserving any prior ``written_sha1``."""
+    conn.execute(
+        "INSERT INTO export_file_state(path, written_sha1, pending_sha1, updated_at) "
+        "VALUES (?, NULL, ?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET pending_sha1=excluded.pending_sha1, updated_at=excluded.updated_at",
+        (path, sha1, now()),
+    )
+
+
+def clear_export_file_pending(conn: sqlite3.Connection, path: str) -> None:
+    """Clear only the pending SHA-1 for ``path`` in O(1), deleting the row if it has no written SHA-1."""
+    stamp = now()
+    def _apply() -> None:
+        conn.execute(
+            "UPDATE export_file_state SET pending_sha1=NULL, updated_at=? WHERE path=?",
+            (stamp, path),
+        )
+        conn.execute(
+            "DELETE FROM export_file_state WHERE path=? AND written_sha1 IS NULL AND pending_sha1 IS NULL",
+            (path,),
+        )
+    if conn.in_transaction:
+        _apply()
+    else:
+        with Tx(conn):
+            _apply()
+
+
+def commit_export_file(conn: sqlite3.Connection, path: str, sha1: str) -> None:
+    """Commit ``written_sha1`` and clear ``pending_sha1`` for ``path`` in O(1)."""
+    conn.execute(
+        "INSERT INTO export_file_state(path, written_sha1, pending_sha1, updated_at) "
+        "VALUES (?, ?, NULL, ?) "
+        "ON CONFLICT(path) DO UPDATE SET written_sha1=excluded.written_sha1, pending_sha1=NULL, updated_at=excluded.updated_at",
+        (path, sha1, now()),
+    )
+
+
+def delete_export_file(conn: sqlite3.Connection, path: str) -> None:
+    """Delete one file's checkpoint row from ``export_file_state``."""
+    try:
+        conn.execute("DELETE FROM export_file_state WHERE path=?", (path,))
+    except sqlite3.OperationalError:
+        pass
+
+
+def clear_export_file_state(conn: sqlite3.Connection) -> None:
+    """Remove all rows from ``export_file_state``."""
+    try:
+        conn.execute("DELETE FROM export_file_state")
+    except sqlite3.OperationalError:
+        pass
+
+
 def get_meta(conn: sqlite3.Connection, key: str, default=None):
     import json
 
     row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-    return json.loads(row[0]) if row else default
+    val = json.loads(row[0]) if row else default
+    if key == "game_export" and isinstance(val, dict) and val.get("in_progress"):
+        files, pending = get_export_file_state(conn)
+        if files or pending or (not val.get("files") and not val.get("pending")):
+            val = dict(val)
+            val["files"] = files
+            val["pending"] = pending
+    return val
 
 
 def set_meta(conn: sqlite3.Connection, key: str, value) -> None:
     import json
 
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, json.dumps(value, ensure_ascii=False)))
+    if key == "schema_version":
+        pk = _conn_path_key(conn)
+        if pk:
+            with _POOL_LOCK:
+                _INITIALIZED.discard(pk)
 
 
 def add_usage(conn: sqlite3.Connection, engine: str, model: str, **counts) -> None:
-    cols = ("calls", "tokens_in", "cached_in", "tokens_out", "saved", "failures", "quota_hits", "seconds")
+    cols = ("calls", "tokens_in", "tokens_out", "cached_in", "cost_usd", "unpriced_tokens", "saved", "failures", "quota_hits", "seconds")
     vals = [counts.get(c, 0) for c in cols]
     conn.execute(
         f"INSERT INTO usage(day, engine, model, {', '.join(cols)}) VALUES (date('now','localtime'), ?, ?, {', '.join('?' * len(cols))}) "
@@ -147,15 +257,85 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+POOL_MAX_IDLE = 4          # max idle warm connections retained per project database
+POOL_IDLE_TTL = 300.0      # seconds before an idle pooled connection is evicted
+
+_POOL_LOCK = threading.Lock()
+_POOLS: dict[str, deque[tuple[sqlite3.Connection, float]]] = {}
+_POOL_GEN: dict[str, int] = {}
+_CHECKED_OUT: dict[int, tuple[str, int]] = {}
+_INITIALIZED: set[str] = set()
+_PATH_CACHE: dict[str, str] = {}
+
+
+def _pool_key(path: str | Path) -> str | None:
+    s = str(path)
+    if not s or s == ":memory:" or s.startswith("file::memory:"):
+        return None
+    cached = _PATH_CACHE.get(s)
+    if cached is not None:
+        return cached
+    resolved = str(Path(s).resolve())
+    with _POOL_LOCK:
+        if len(_PATH_CACHE) > 256:
+            _PATH_CACHE.clear()
+        _PATH_CACHE[s] = resolved
+    return resolved
+
+
+def _conn_path_key(conn: sqlite3.Connection) -> str | None:
+    try:
+        for row in conn.execute("PRAGMA database_list"):
+            if row[1] == "main":
+                return _pool_key(row[2]) if row[2] else None
+    except sqlite3.Error:
+        pass
+    return None
+
+
+def _safe_close(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except sqlite3.Error:
+        pass
+
+
+def _evict_expired_locked(key: str, now_mono: float) -> list[sqlite3.Connection]:
+    idle = _POOLS.get(key)
+    if not idle:
+        return []
+    expired: list[sqlite3.Connection] = []
+    while idle and (now_mono - idle[0][1]) > POOL_IDLE_TTL:
+        conn, _ = idle.popleft()
+        expired.append(conn)
+    if not idle:
+        _POOLS.pop(key, None)
+    return expired
+
+
+def target_hash(text: str | None) -> str:
+    """Stable SHA-256 hash of trimmed translation text, used to bind warning dismissals to a specific translation."""
+    if not text:
+        return ""
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
 def connect(path: str | Path) -> sqlite3.Connection:
     from .langs import fold
 
     conn = sqlite3.connect(str(path), timeout=30, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.create_function("fold", 1, lambda s: fold(s) if s else "", deterministic=True)
+    conn.create_function("target_hash", 1, target_hash, deterministic=True)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA cache_size=-65536")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    try:
+        conn.execute("PRAGMA mmap_size=268435456")
+    except sqlite3.Error:
+        pass
     return conn
 
 
@@ -283,6 +463,193 @@ def _claim_indexes(conn: sqlite3.Connection) -> None:
     )
 
 
+_FTS_TOKEN = re.compile(r"[^\W_]+")
+
+
+def fts_query(q: str, columns: tuple[str, ...]) -> str | None:
+    """Build a column-scoped FTS5 prefix MATCH expression from user input.
+    Returns None when the query is too short (<2 chars) or has no indexable word tokens,
+    signaling the caller to fall back to folded LIKE filtering."""
+    from .langs import fold
+
+    folded = fold((q or "").strip())
+    if len(folded) < 2:
+        return None
+    tokens = _FTS_TOKEN.findall(folded)
+    if not tokens:
+        return None
+    expr = " AND ".join(f'"{t}"*' for t in tokens)
+    if len(columns) == 1:
+        return f"{columns[0]} : ({expr})"
+    return "{" + " ".join(columns) + "} : (" + expr + ")"
+
+
+def create_units_fts_triggers(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS units_ai AFTER INSERT ON units BEGIN
+            INSERT INTO units_fts(rowid, source, target, ref)
+            VALUES (new.id, fold(new.source), fold(coalesce(new.target, '')), fold(coalesce(new.ref, '')));
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS units_ad AFTER DELETE ON units BEGIN
+            DELETE FROM units_fts WHERE rowid = old.id;
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS units_au AFTER UPDATE OF source, target, ref ON units
+        WHEN old.source IS NOT new.source OR old.target IS NOT new.target OR old.ref IS NOT new.ref BEGIN
+            DELETE FROM units_fts WHERE rowid = old.id;
+            INSERT INTO units_fts(rowid, source, target, ref)
+            VALUES (new.id, fold(new.source), fold(coalesce(new.target, '')), fold(coalesce(new.ref, '')));
+        END
+    """)
+
+
+def rebuild_units_fts(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM units_fts")
+    conn.execute(
+        "INSERT INTO units_fts(rowid, source, target, ref) "
+        "SELECT id, fold(source), fold(coalesce(target, '')), fold(coalesce(ref, '')) FROM units"
+    )
+
+
+def create_glossary_fts_triggers(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS glossary_ai AFTER INSERT ON glossary BEGIN
+            INSERT INTO glossary_fts(rowid, term, translation, note)
+            VALUES (new.id, fold(new.term), fold(coalesce(new.translation, '')), fold(coalesce(new.note, '')));
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS glossary_ad AFTER DELETE ON glossary BEGIN
+            DELETE FROM glossary_fts WHERE rowid = old.id;
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS glossary_au AFTER UPDATE OF term, translation, note ON glossary BEGIN
+            DELETE FROM glossary_fts WHERE rowid = old.id;
+            INSERT INTO glossary_fts(rowid, term, translation, note)
+            VALUES (new.id, fold(new.term), fold(coalesce(new.translation, '')), fold(coalesce(new.note, '')));
+        END
+    """)
+
+
+def rebuild_glossary_fts(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM glossary_fts")
+    conn.execute(
+        "INSERT INTO glossary_fts(rowid, term, translation, note) "
+        "SELECT id, fold(term), fold(coalesce(translation, '')), fold(coalesce(note, '')) FROM glossary"
+    )
+
+
+def _folded_fts(conn: sqlite3.Connection) -> None:
+    def _apply() -> None:
+        conn.execute("DROP TRIGGER IF EXISTS units_ai")
+        conn.execute("DROP TRIGGER IF EXISTS units_ad")
+        conn.execute("DROP TRIGGER IF EXISTS units_au")
+        conn.execute("DROP TABLE IF EXISTS units_fts")
+        conn.execute(
+            "CREATE VIRTUAL TABLE units_fts USING fts5("
+            "source, target, ref, tokenize='unicode61 remove_diacritics 2')"
+        )
+        create_units_fts_triggers(conn)
+        rebuild_units_fts(conn)
+
+        conn.execute("DROP TRIGGER IF EXISTS glossary_ai")
+        conn.execute("DROP TRIGGER IF EXISTS glossary_ad")
+        conn.execute("DROP TRIGGER IF EXISTS glossary_au")
+        conn.execute("DROP TABLE IF EXISTS glossary_fts")
+        conn.execute(
+            "CREATE VIRTUAL TABLE glossary_fts USING fts5("
+            "term, translation, note, tokenize='unicode61 remove_diacritics 2')"
+        )
+        create_glossary_fts_triggers(conn)
+        rebuild_glossary_fts(conn)
+
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_units_risk_id ON units(risk DESC, id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_glossary_freq ON glossary(freq DESC, term, id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_glossary_term ON glossary(term COLLATE NOCASE, id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_glossary_updated ON glossary(updated_at DESC, id)")
+
+    if conn.in_transaction:
+        _apply()
+    else:
+        with Tx(conn):
+            _apply()
+
+
+def _usage_cost(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "usage", "cached_in", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "usage", "cost_usd", "REAL NOT NULL DEFAULT 0")
+
+
+def _usage_unpriced(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "usage", "unpriced_tokens", "INTEGER NOT NULL DEFAULT 0")
+
+
+def _dismissed_flags(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS dismissed_flags ("
+        "unit_id INTEGER NOT NULL, "
+        "code TEXT NOT NULL, "
+        "target_hash TEXT NOT NULL, "
+        "created_at TEXT NOT NULL, "
+        "PRIMARY KEY (unit_id, code, target_hash))"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_dismissed_flags_code ON dismissed_flags(code, unit_id)")
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS dismissed_flags_ad AFTER DELETE ON units "
+        "BEGIN "
+        "DELETE FROM dismissed_flags WHERE unit_id = old.id; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS dismissed_flags_au_clear AFTER UPDATE OF status, target ON units "
+        "WHEN new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL "
+        "BEGIN "
+        "DELETE FROM dismissed_flags WHERE unit_id = new.id; "
+        "END"
+    )
+
+
+def _history_metadata(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "history", "target_f", "TEXT")
+    _add_column(conn, "history", "status", "TEXT")
+    _add_column(conn, "history", "batch_id", "TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_history_batch ON history(batch_id)")
+
+
+def _facets_and_saved_filters(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS saved_filters ("
+        "id INTEGER PRIMARY KEY, "
+        "name TEXT NOT NULL UNIQUE, "
+        "filters TEXT NOT NULL, "
+        "created_at TEXT NOT NULL)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_speaker ON units(speaker)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_origin ON units(origin)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_updated ON units(updated_at DESC, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_has_note ON units(id) WHERE note IS NOT NULL AND note != ''")
+
+
+def _export_file_state(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS export_file_state ("
+        "path         TEXT PRIMARY KEY, "
+        "written_sha1 TEXT, "
+        "pending_sha1 TEXT, "
+        "updated_at   TEXT NOT NULL)"
+    )
+
+
+def _source_diff_columns(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "units", "previous_source", "TEXT")
+    _add_column(conn, "units", "source_changed_at", "TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_source_changed ON units(id) WHERE previous_source IS NOT NULL"
+    )
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -295,6 +662,14 @@ MIGRATIONS = [
     lambda conn: _add_column(conn, "usage", "cached_in", "INTEGER NOT NULL DEFAULT 0"),
     _indexes_and_fts_guard,
     _claim_indexes,
+    _folded_fts,
+    _usage_cost,
+    _usage_unpriced,
+    _dismissed_flags,
+    _history_metadata,
+    _facets_and_saved_filters,
+    _export_file_state,
+    _source_diff_columns,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -303,18 +678,174 @@ def schema_version(conn: sqlite3.Connection) -> int:
     return int(get_meta(conn, "schema_version", 0) or 0)
 
 
-def init(conn: sqlite3.Connection) -> None:
+def init(conn: sqlite3.Connection, *, force_ddl: bool = False, _path_key: str | None = None) -> None:
+    key = _path_key if _path_key is not None else _conn_path_key(conn)
+    if not force_ddl:
+        try:
+            have = schema_version(conn)
+        except sqlite3.OperationalError:
+            have = None
+        if have is not None:
+            if have > SCHEMA_VERSION:
+                raise SchemaError(f"this project was last opened by a newer Localie (data version {have}; this one "
+                                  f"reads up to {SCHEMA_VERSION}) — update Localie to open it")
+            if have == SCHEMA_VERSION:
+                if key:
+                    with _POOL_LOCK:
+                        _INITIALIZED.add(key)
+                return
     conn.executescript(SCHEMA)
     have = schema_version(conn)
     if have > SCHEMA_VERSION:
         raise SchemaError(f"this project was last opened by a newer Localie (data version {have}; this one "
                           f"reads up to {SCHEMA_VERSION}) — update Localie to open it")
-    if have == SCHEMA_VERSION:
+    if have < SCHEMA_VERSION:
+        with Tx(conn):
+            for step in MIGRATIONS[have:]:
+                step(conn)
+            set_meta(conn, "schema_version", SCHEMA_VERSION)
+    if key:
+        with _POOL_LOCK:
+            _INITIALIZED.add(key)
+
+
+def acquire(path: str | Path, *, initialize: bool = True) -> sqlite3.Connection:
+    """Borrow a warm SQLite connection from the per-database pool (or open a new one)."""
+    key = _pool_key(path)
+    if key is None:
+        conn = connect(path)
+        if initialize:
+            try:
+                init(conn, _path_key="")
+            except BaseException:
+                _safe_close(conn)
+                raise
+        return conn
+
+    now_mono = time.monotonic()
+    while True:
+        to_close: list[sqlite3.Connection] = []
+        conn: sqlite3.Connection | None = None
+        with _POOL_LOCK:
+            to_close = _evict_expired_locked(key, now_mono)
+            gen = _POOL_GEN.get(key, 0)
+            idle = _POOLS.get(key)
+            if idle:
+                conn, _ = idle.pop()  # LIFO keeps the warmest page cache hot
+                if not idle:
+                    _POOLS.pop(key, None)
+            already_init = key in _INITIALIZED
+        for stale in to_close:
+            _safe_close(stale)
+
+        if conn is not None:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                _safe_close(conn)
+                continue
+            if initialize and not already_init:
+                try:
+                    init(conn, _path_key=key)
+                except BaseException:
+                    _safe_close(conn)
+                    raise
+            with _POOL_LOCK:
+                _CHECKED_OUT[id(conn)] = (key, gen)
+            return conn
+
+        conn = connect(path)
+        if initialize and not already_init:
+            try:
+                init(conn, _path_key=key)
+            except BaseException:
+                _safe_close(conn)
+                raise
+        with _POOL_LOCK:
+            _CHECKED_OUT[id(conn)] = (key, gen)
+        return conn
+
+
+def release(conn: sqlite3.Connection) -> None:
+    """Return a borrowed connection to the pool, rolling back open transactions or discarding broken handles."""
+    with _POOL_LOCK:
+        meta = _CHECKED_OUT.pop(id(conn), None)
+
+    healthy = True
+    try:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+    except sqlite3.Error:
+        healthy = False
+
+    if not healthy or meta is None:
+        _safe_close(conn)
         return
-    with Tx(conn):
-        for step in MIGRATIONS[have:]:
-            step(conn)
-        set_meta(conn, "schema_version", SCHEMA_VERSION)
+    key, gen = meta
+    now_mono = time.monotonic()
+    to_close: list[sqlite3.Connection] = []
+    keep = False
+    with _POOL_LOCK:
+        to_close = _evict_expired_locked(key, now_mono)
+        if gen == _POOL_GEN.get(key, 0):
+            idle = _POOLS.setdefault(key, deque())
+            if len(idle) < POOL_MAX_IDLE:
+                idle.append((conn, now_mono))
+                keep = True
+    for stale in to_close:
+        _safe_close(stale)
+    if not keep:
+        _safe_close(conn)
+
+
+@contextmanager
+def pooled(path: str | Path, *, initialize: bool = True):
+    """Context manager that borrows a pooled connection and returns it on exit."""
+    conn = acquire(path, initialize=initialize)
+    try:
+        yield conn
+    finally:
+        release(conn)
+
+
+def close_pool(path: str | Path) -> int:
+    """Drain and close all idle pooled connections for one database path."""
+    key = _pool_key(path)
+    if key is None:
+        return 0
+    with _POOL_LOCK:
+        _POOL_GEN[key] = _POOL_GEN.get(key, 0) + 1
+        _INITIALIZED.discard(key)
+        for raw in [k for k, v in _PATH_CACHE.items() if v == key]:
+            _PATH_CACHE.pop(raw, None)
+        idle = _POOLS.pop(key, None)
+    if not idle:
+        return 0
+    for conn, _ in idle:
+        _safe_close(conn)
+    return len(idle)
+
+
+def close_all_pools() -> int:
+    """Drain and close all idle pooled connections across all database paths."""
+    with _POOL_LOCK:
+        keys = set(_POOLS.keys()) | {k for k, _ in _CHECKED_OUT.values()}
+        for k in keys:
+            _POOL_GEN[k] = _POOL_GEN.get(k, 0) + 1
+        _INITIALIZED.clear()
+        _PATH_CACHE.clear()
+        all_idle = list(_POOLS.values())
+        _POOLS.clear()
+    closed = 0
+    for idle in all_idle:
+        for conn, _ in idle:
+            _safe_close(conn)
+            closed += 1
+    return closed
+
+
+atexit.register(close_all_pools)
 
 
 class Tx:
