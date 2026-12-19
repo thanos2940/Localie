@@ -382,8 +382,8 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             "at": started_at if in_progress else db.now(),
             "reason": reason,
             "counts": counts,
-            "files": dict(written),
-            "pending": dict(pending),
+            "files": {} if in_progress else dict(written),
+            "pending": {} if in_progress else dict(pending),
             "in_progress": in_progress,
             "problems": list(problems),
             "not_stored": sorted(not_stored)[:500],
@@ -392,27 +392,43 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
         db.set_meta(p.conn, "game_export", state)
         return state
 
+    with db.Tx(p.conn):
+        db.seed_export_file_state(p.conn, written, pending)
+        _save_checkpoint(in_progress=True)
+
     def _promote_if_live_matches(key: str, path: Path) -> None:
         if key in pending and path.is_file() and _sha1_file(path) == pending[key]:
-            written[key] = pending.pop(key)
+            sha1 = pending.pop(key)
+            written[key] = sha1
+            db.commit_export_file(p.conn, key, sha1)
 
     def _checkpoint_pending(key: str, sha1: str) -> None:
         pending[key] = sha1
-        _save_checkpoint(in_progress=True)
+        db.set_export_file_pending(p.conn, key, sha1)
 
     def _clear_pending(key: str) -> None:
         pending.pop(key, None)
-        _save_checkpoint(in_progress=True)
+        db.clear_export_file_pending(p.conn, key)
 
     def _checkpoint_commit(key: str, sha1: str) -> None:
         written[key] = sha1
         pending.pop(key, None)
-        _save_checkpoint(in_progress=True)
+        db.commit_export_file(p.conn, key, sha1)
+
+    has_colon_rid = any(":" in r["id"] for r in man.get("resources", []))
+    texts_by_res: dict[str, dict[str, str]] = {}
+    if not has_colon_rid:
+        for uid, text in texts.items():
+            rid, sep, _ = uid.partition(":")
+            if sep:
+                texts_by_res.setdefault(rid, {})[uid] = text
+
     for (install, rel), res in _targets(p).items():
         progress(f"Writing {rel}…")
         new = {}
         for r in res:
-            data, lost = _write_resource(p, r, base, texts)
+            scoped = texts if has_colon_rid else texts_by_res.get(r["id"], {})
+            data, lost = _write_resource(p, r, base, scoped)
             new[r["id"]] = data
             not_stored.update(lost)
         live = game_dir / rel
@@ -847,6 +863,7 @@ def restore(p: Project) -> dict:
     def _persist_progress(key: str) -> None:
         files.pop(key, None)
         pending.pop(key, None)
+        db.delete_export_file(p.conn, key)
         if last:
             updated = dict(last)
             updated["files"] = dict(files)
@@ -905,6 +922,7 @@ def restore(p: Project) -> dict:
                             kept.append(key)
         except PermissionError:
             raise GameLocked(f"{rel} is in use — close the game first.") from None
+    db.clear_export_file_state(p.conn)
     db.set_meta(p.conn, "game_export", None)
     db.set_meta(p.conn, "last_export", None)
     return {"restored": done, "kept": kept}

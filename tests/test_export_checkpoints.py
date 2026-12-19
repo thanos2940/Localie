@@ -235,19 +235,18 @@ def test_simulated_crash_between_replace_and_commit_replace_mode(tmp_path: Path,
     p, game_dir, a_path, b_path = _make_two_file_replace_project(tmp_path, monkeypatch)
     try:
         a_orig = a_path.read_bytes()
-        real_set_meta = db.set_meta
+        real_commit = db.commit_export_file
         calls = 0
 
-        def crash_on_commit(conn, key, value):
+        def crash_on_commit(conn, path, sha1):
             nonlocal calls
-            if key == "game_export":
-                calls += 1
-                # Call 1 is write-ahead pending for a.json; call 2 is post-replace commit for a.json
-                if calls == 2:
-                    raise RuntimeError("simulated power loss")
-            return real_set_meta(conn, key, value)
+            calls += 1
+            # Crash on post-replace commit for a.json while pending row is already persisted
+            if calls == 1:
+                raise RuntimeError("simulated power loss")
+            return real_commit(conn, path, sha1)
 
-        monkeypatch.setattr(db, "set_meta", crash_on_commit)
+        monkeypatch.setattr(db, "commit_export_file", crash_on_commit)
         with pytest.raises(RuntimeError, match="simulated power loss"):
             gamefolder.export(p)
 
@@ -258,7 +257,7 @@ def test_simulated_crash_between_replace_and_commit_replace_mode(tmp_path: Path,
         assert meta["files"] == {}
         assert meta["pending"]["Localization/a.json"] == _sha1(a_path.read_bytes())
 
-        monkeypatch.setattr(db, "set_meta", real_set_meta)
+        monkeypatch.setattr(db, "commit_export_file", real_commit)
 
         # 1. refresh() recognizes pending SHA-1 and keeps backup + DB source intact
         ref = gamefolder.refresh(p)
@@ -276,10 +275,10 @@ def test_simulated_crash_between_replace_and_commit_replace_mode(tmp_path: Path,
         # 3. Simulate crash again and verify restore() resolves from pending
         gamefolder.restore(p)
         calls = 0
-        monkeypatch.setattr(db, "set_meta", crash_on_commit)
+        monkeypatch.setattr(db, "commit_export_file", crash_on_commit)
         with pytest.raises(RuntimeError, match="simulated power loss"):
             gamefolder.export(p)
-        monkeypatch.setattr(db, "set_meta", real_set_meta)
+        monkeypatch.setattr(db, "commit_export_file", real_commit)
         res = gamefolder.restore(p)
         assert "Localization/a.json" in res["restored"]
         assert a_path.read_bytes() == a_orig
@@ -291,18 +290,17 @@ def test_simulated_crash_between_replace_and_commit_replace_mode(tmp_path: Path,
 def test_simulated_crash_between_replace_and_commit_loose_mode(tmp_path: Path, monkeypatch):
     p, game_dir, a_out, b_out = _make_two_file_loose_project(tmp_path, monkeypatch)
     try:
-        real_set_meta = db.set_meta
+        real_commit = db.commit_export_file
         calls = 0
 
-        def crash_on_commit(conn, key, value):
+        def crash_on_commit(conn, path, sha1):
             nonlocal calls
-            if key == "game_export":
-                calls += 1
-                if calls == 2:
-                    raise RuntimeError("simulated crash")
-            return real_set_meta(conn, key, value)
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("simulated crash")
+            return real_commit(conn, path, sha1)
 
-        monkeypatch.setattr(db, "set_meta", crash_on_commit)
+        monkeypatch.setattr(db, "commit_export_file", crash_on_commit)
         with pytest.raises(RuntimeError, match="simulated crash"):
             gamefolder.export(p)
 
@@ -311,7 +309,7 @@ def test_simulated_crash_between_replace_and_commit_loose_mode(tmp_path: Path, m
         assert meta["files"] == {}
         assert meta["pending"]["Data/a.json"] == _sha1(a_out.read_bytes())
 
-        monkeypatch.setattr(db, "set_meta", real_set_meta)
+        monkeypatch.setattr(db, "commit_export_file", real_commit)
 
         # restore() deletes a.json via pending SHA-1
         res = gamefolder.restore(p)
@@ -321,10 +319,10 @@ def test_simulated_crash_between_replace_and_commit_loose_mode(tmp_path: Path, m
 
         # Retry after a crashed pending loose write also succeeds without false conflict
         calls = 0
-        monkeypatch.setattr(db, "set_meta", crash_on_commit)
+        monkeypatch.setattr(db, "commit_export_file", crash_on_commit)
         with pytest.raises(RuntimeError, match="simulated crash"):
             gamefolder.export(p)
-        monkeypatch.setattr(db, "set_meta", real_set_meta)
+        monkeypatch.setattr(db, "commit_export_file", real_commit)
         info = gamefolder.export(p)
         assert not info["problems"]
         assert a_out.is_file() and b_out.is_file()

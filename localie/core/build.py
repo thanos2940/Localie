@@ -61,23 +61,27 @@ def build(project: Project, fallback: str | None = None, verify_lslib: bool = Tr
     texts, counts = collect_texts(project, fallback)
     fallback = counts["fallback"]
     not_stored: dict[str, str | None] = {}
-    if hasattr(project.adapter, "filter_texts"):
-        kept_texts, not_stored = project.adapter.filter_texts(texts)
-    else:
-        kept_texts = texts
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir = project.path("build", stamp)
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / Path(source).name
     progress(f"Writing {out.name} ({counts['translated']:,} translated strings)…")
-    report = project.adapter.build(source, out, kept_texts)
-    progress("Verifying the new file…")
-    try:
-        orig_entries = project.adapter.extract(source, written=True)
-    except TypeError:
-        orig_entries = project.adapter.extract(source)
-    back_entries = project.adapter.extract(out)
-    mismatches = verify_entries(orig_entries, back_entries, kept_texts)
+    build_verified = getattr(project.adapter, "build_verified", None)
+    if callable(build_verified):
+        report, not_stored, mismatches = build_verified(source, out, texts, progress=progress)
+    else:
+        if hasattr(project.adapter, "filter_texts"):
+            kept_texts, not_stored = project.adapter.filter_texts(texts)
+        else:
+            kept_texts = texts
+        report = project.adapter.build(source, out, kept_texts)
+        progress("Verifying the new file…")
+        try:
+            orig_entries = project.adapter.extract(source, written=True)
+        except TypeError:
+            orig_entries = project.adapter.extract(source)
+        back_entries = project.adapter.extract(out)
+        mismatches = verify_entries(orig_entries, back_entries, kept_texts)
     problems: list[str] = []
     if not_stored:
         from . import gamefolder

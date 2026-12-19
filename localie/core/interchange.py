@@ -753,13 +753,27 @@ def import_strings(
     detected_fmt, records = parse_string_import(project, data, filename, fmt)
 
     conn = project.conn
-    rows = conn.execute(
-        "SELECT id, uid, source, target, status, kind, task_id, note FROM units WHERE status != 'obsolete'"
-    ).fetchall()
-    by_uid = {r["uid"]: r for r in rows}
+    needs_source_lookup = any(not rec["uid"] and rec.get("source") for rec in records)
+    by_uid: dict[str, object] = {}
     by_source: dict[str, list] = {}
-    for r in rows:
-        by_source.setdefault(r["source"], []).append(r)
+    if needs_source_lookup:
+        rows = conn.execute(
+            "SELECT id, uid, source, target, status, kind, task_id, note FROM units WHERE status != 'obsolete'"
+        ).fetchall()
+        by_uid = {r["uid"]: r for r in rows}
+        for r in rows:
+            by_source.setdefault(r["source"], []).append(r)
+    else:
+        wanted_uids = list(dict.fromkeys(rec["uid"] for rec in records if rec["uid"]))
+        for i in range(0, len(wanted_uids), 500):
+            chunk = wanted_uids[i:i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                f"SELECT id, uid, source, target, status, kind, task_id, note FROM units "
+                f"WHERE status != 'obsolete' AND uid IN ({placeholders})",
+                chunk,
+            ):
+                by_uid[r["uid"]] = r
 
     validator = BulkImportValidator(project)
 
@@ -774,6 +788,8 @@ def import_strings(
     errors: list[dict] = []
     to_apply: list[tuple] = []  # (unit_row, target, note, warns)
     seen_uids: set[str] = set()
+    events: list[tuple] = []
+    stored_batch: dict[str, str] = {}
 
     def _add_preview(entry: dict) -> None:
         nonlocal preview_total
