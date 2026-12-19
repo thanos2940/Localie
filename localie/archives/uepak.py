@@ -313,10 +313,7 @@ class UnrealPak(Archive):
             doc = None
             utoc = self.path.with_suffix(".utoc")
             if member and utoc.is_file():           # UE5: the assets are in the container next to this pak
-                try:
-                    doc = ueassettext.collect(ueassettext.container_bodies(utoc, self.game_dir, progress, over), culture)
-                except ArchiveError:
-                    doc = None
+                doc = ueassettext.collect(ueassettext.container_bodies(utoc, self.game_dir, progress, over), culture)
             elif member:
                 doc = ueassettext.extract(self.read, names, culture, progress, over)
             self._asset_text = (member, doc) if doc else ("", b"")

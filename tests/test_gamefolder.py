@@ -1019,3 +1019,217 @@ def test_loose_font_replacement_stale_backup_protection(projects):
     finally:
         p.close()
 
+
+def test_resolve_in_game_dir_containment(tmp_path: Path):
+    from localie.core.gamefolder import resolve_in_game_dir
+
+    real_game = tmp_path / "real_game"
+    (real_game / "Game_Data").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "secret.ttf"
+    outside_file.write_bytes(b"SECRET")
+
+    assert resolve_in_game_dir(real_game, "Game_Data/resources.assets") == (real_game / "Game_Data" / "resources.assets").resolve()
+    assert resolve_in_game_dir(real_game, "Game_Data\\resources.assets") == (real_game / "Game_Data" / "resources.assets").resolve()
+
+    for bad in (
+        "",
+        ".",
+        "./",
+        "../outside/secret.ttf",
+        "Game_Data/../../outside/secret.ttf",
+        "..\\outside\\secret.ttf",
+        "/etc/passwd",
+        "\\etc\\passwd",
+        "\\\\server\\share\\file.ttf",
+        "C:/Windows/win.ini",
+        "C:\\Windows\\win.ini",
+        "c:rel.ttf",
+        "Game_Data/bad\x00.ttf",
+    ):
+        with pytest.raises(ValueError):
+            resolve_in_game_dir(real_game, bad)
+
+    link_dir = real_game / "Game_Data" / "escape_dir"
+    link_file = real_game / "Game_Data" / "escape.ttf"
+    link_game = tmp_path / "symlink_game"
+    try:
+        link_dir.symlink_to(outside, target_is_directory=True)
+        link_file.symlink_to(outside_file)
+        link_game.symlink_to(real_game, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlinks not supported: {exc}")
+
+    with pytest.raises(ValueError, match="escapes"):
+        resolve_in_game_dir(real_game, "Game_Data/escape_dir/secret.ttf")
+    with pytest.raises(ValueError, match="escapes"):
+        resolve_in_game_dir(real_game, "Game_Data/escape.ttf")
+
+    assert resolve_in_game_dir(link_game, "Game_Data/resources.assets") == (real_game / "Game_Data" / "resources.assets").resolve()
+
+
+def test_font_export_and_restore_reject_crafted_sqlite_paths(projects):
+    from localie.archives.base import ArchiveError
+    from localie.core import fontfix, gamefolder
+
+    root = unity_like(projects / "font_escape_game")
+    outside = projects / "outside_target.ttf"
+    outside.write_bytes(b"UNTOUCHED_OUTSIDE")
+    outside_bak = projects / "outside_target.ttf.localie-original"
+    outside_bak.write_bytes(b"BACKUP_OUTSIDE")
+
+    rep = scanner.scan(root, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("FontEscape", "Greek", "el", str(root),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    p = Project(projects / "projects" / res["slug"])
+    try:
+        # 1. Crafted replace font replacement in SQLite must raise and leave outside file untouched
+        for bad_path in ("../outside_target.ttf", str(outside), "C:/Windows/win.ini", "fonts/a\x00.ttf"):
+            db.set_meta(p.conn, fontfix.META_KEY, {
+                "evil": {"font_id": "open-sans-regular", "path": bad_path, "install": "replace"}
+            })
+            with pytest.raises(ValueError):
+                gamefolder.export(p)
+            assert outside.read_bytes() == b"UNTOUCHED_OUTSIDE"
+
+        # 2. Crafted unity-font replacement in SQLite must raise and leave outside file untouched
+        for bad_path in ("../outside_target.ttf", str(outside), "C:/Windows/win.ini", "Game_Data/a\x00.assets"):
+            db.set_meta(p.conn, fontfix.META_KEY, {
+                "evil_u": {
+                    "font_id": "open-sans-regular", "path": bad_path,
+                    "install": "unity-font", "action": "replace_font", "path_id": 1,
+                }
+            })
+            with pytest.raises(ValueError):
+                gamefolder.export(p)
+            assert outside.read_bytes() == b"UNTOUCHED_OUTSIDE"
+
+        # 3. Crafted patch-pak member must be rejected by _patch_pak_fonts
+        for bad_member in ("../../evil.ufont", "C:/evil.ufont", "Game/a\x00.ufont"):
+            with pytest.raises(ArchiveError):
+                gamefolder._patch_pak_fonts(
+                    {"k": {"font_id": "open-sans-regular", "install": "patch-pak", "member": bad_member, "path": ""}},
+                    "MyGame/Content/Paks/pakchunk0-Windows.pak",
+                    [],
+                )
+
+        # 4. Crafted game_export files/pending keys in SQLite must be rejected by restore()
+        db.set_meta(p.conn, fontfix.META_KEY, {})
+        for section in ("files", "pending"):
+            for bad_key in ("../outside_target.ttf", str(outside), "C:/Windows/win.ini", "fonts/a\x00.ttf"):
+                db.set_meta(p.conn, "game_export", {section: {bad_key: "deadbeef"}})
+                with pytest.raises(ValueError):
+                    gamefolder.restore(p)
+                assert outside.read_bytes() == b"UNTOUCHED_OUTSIDE"
+
+        # 5. Symlinked target or .localie-original backup pointing outside game_dir must be rejected
+        fonts_dir = root / "Game_Data" / "Fonts"
+        fonts_dir.mkdir(parents=True, exist_ok=True)
+        real_font = fonts_dir / "real.ttf"
+        real_font.write_bytes(b"REAL_FONT")
+        sym_font = fonts_dir / "sym.ttf"
+        sym_bak = fonts_dir / "real.ttf.localie-original"
+        try:
+            sym_font.symlink_to(outside)
+            sym_bak.symlink_to(outside_bak)
+        except OSError as exc:
+            pytest.skip(f"symlinks not supported: {exc}")
+
+        # Export rejects symlinked live font and symlinked backup
+        db.set_meta(p.conn, fontfix.META_KEY, {
+            "sym": {"font_id": "open-sans-regular", "path": "Game_Data/Fonts/sym.ttf", "install": "replace"}
+        })
+        with pytest.raises(ValueError, match="escapes"):
+            gamefolder.export(p)
+        assert outside.read_bytes() == b"UNTOUCHED_OUTSIDE"
+
+        db.set_meta(p.conn, fontfix.META_KEY, {
+            "bak": {"font_id": "open-sans-regular", "path": "Game_Data/Fonts/real.ttf", "install": "replace"}
+        })
+        with pytest.raises(ValueError, match="escapes"):
+            gamefolder.export(p)
+        assert real_font.read_bytes() == b"REAL_FONT"
+
+        # Restore rejects symlinked target and symlinked backup
+        db.set_meta(p.conn, fontfix.META_KEY, {})
+        db.set_meta(p.conn, "game_export", {"files": {"Game_Data/Fonts/sym.ttf": "deadbeef"}})
+        with pytest.raises(ValueError, match="escapes"):
+            gamefolder.restore(p)
+        assert outside.read_bytes() == b"UNTOUCHED_OUTSIDE"
+
+        db.set_meta(p.conn, "game_export", {"files": {"Game_Data/Fonts/real.ttf": "deadbeef"}})
+        with pytest.raises(ValueError, match="escapes"):
+            gamefolder.restore(p)
+        assert real_font.read_bytes() == b"REAL_FONT"
+    finally:
+        p.close()
+        db.close_all_pools()
+
+
+def test_unity_catalog_for_and_patch_containment(tmp_path: Path):
+    import base64
+
+    from localie.archives import unity
+    from localie.core import gamefolder
+
+    real_game = tmp_path / "real_game"
+    aa_dir = real_game / "Game_Data" / "StreamingAssets" / "aa"
+    aa_dir.mkdir(parents=True)
+    extra_utf16 = '{"m_Crc":12345}'.encode("utf-16-le")
+    cat_bytes = ('{"m_ExtraDataString":"' + base64.b64encode(extra_utf16).decode("ascii") + '"}').encode("utf-8")
+    cat_path = aa_dir / "catalog.json"
+    cat_path.write_bytes(cat_bytes)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_cat = outside / "catalog.json"
+    outside_cat.write_bytes(cat_bytes)
+
+    # Valid lookup returns resolved catalog path; non-aa returns None
+    found = unity.catalog_for(real_game, "Game_Data/StreamingAssets/aa/StandaloneWindows64/fonts.bundle")
+    assert found == cat_path.resolve()
+    assert unity.catalog_for(real_game, "Game_Data/resources.assets") is None
+
+    # Invalid/traversal inputs rejected
+    for bad in (
+        "",
+        "../outside/aa/bundle.bundle",
+        "Game_Data/../../outside/aa/bundle.bundle",
+        "/etc/aa/bundle.bundle",
+        "C:/Game/aa/bundle.bundle",
+        "Game_Data/StreamingAssets/aa/bad\x00.bundle",
+    ):
+        with pytest.raises(ValueError):
+            unity.catalog_for(real_game, bad)
+
+    # Symlinked game_dir works with _unity_catalog() (key computed relative to game_dir.resolve())
+    link_game = tmp_path / "symlink_game"
+    sym_aa_dir = real_game / "Game_Data" / "StreamingAssets" / "sym_escape"
+    try:
+        link_game.symlink_to(real_game, target_is_directory=True)
+        sym_aa_dir.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlinks not supported: {exc}")
+
+    written: dict[str, str] = {}
+    gamefolder._unity_catalog(link_game, "Game_Data/StreamingAssets/aa/StandaloneWindows64/fonts.bundle", written)
+    assert "Game_Data/StreamingAssets/aa/catalog.json" in written
+    assert (aa_dir / "catalog.json.localie-original").is_file()
+
+    # Symlinked aa directory pointing outside game_dir is rejected
+    sym_aa_parent = real_game / "Game_Data" / "Escape"
+    sym_aa_parent.mkdir(parents=True)
+    (sym_aa_parent / "aa").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="escapes"):
+        unity.catalog_for(real_game, "Game_Data/Escape/aa/bundle.bundle")
+
+    # Symlinked catalog.json pointing outside game_dir is rejected
+    sym_cat_dir = real_game / "Game_Data" / "SymCat" / "aa"
+    sym_cat_dir.mkdir(parents=True)
+    (sym_cat_dir / "catalog.json").symlink_to(outside_cat)
+    with pytest.raises(ValueError, match="escapes"):
+        unity.catalog_for(real_game, "Game_Data/SymCat/aa/bundle.bundle")
+
+

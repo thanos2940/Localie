@@ -79,7 +79,12 @@ class BsaArchive(Archive):
             raise ArchiveCorruptError(f"{self.path.name}: {name} compressed payload is truncated")
         usize = struct.unpack_from("<I", data)[0]
         body = data[4:]
-        return lz4_frame_decompress(body) if self.version == 105 else inflate(body)[:usize]
+        out = lz4_frame_decompress(body) if self.version == 105 else inflate(body)
+        if len(out) < usize:
+            raise ArchiveCorruptError(
+                f"{self.path.name}: {name} decompressed to {len(out)} bytes (expected {usize})"
+            )
+        return out[:usize]
 
 
 class Ba2Archive(Archive):
@@ -145,5 +150,11 @@ class Ba2Archive(Archive):
         if not packed:
             return data
         if self.compression == "lz4" or data[:4] == b"\x04\x22\x4d\x18":
-            return lz4_frame_decompress(data)[:size]
-        return inflate(data)[:size]
+            out = lz4_frame_decompress(data)
+        else:
+            out = inflate(data)
+        if len(out) < size:
+            raise ArchiveCorruptError(
+                f"{self.path.name}: {name} decompressed to {len(out)} bytes (expected {size})"
+            )
+        return out[:size]

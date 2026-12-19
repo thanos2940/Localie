@@ -15,67 +15,134 @@ _LOCK = threading.Lock()
 KEEP_SECONDS = 600        # a finished job's result stays this long
 MAX_MESSAGES = 200        # progress lines kept per job (the newest)
 # jobs that leave nothing half-written when they stop between two progress messages
-CANCELLABLE = {"scan", "qa", "build", "clean"}
+CANCELLABLE = {"scan", "qa", "build", "clean", "context", "fonts", "rescan", "glossary", "glossary-propagate"}
 
 
 class Cancelled(Exception):
     """Raised inside a job (from its progress callback) after someone asked it to stop."""
 
 
+def _forget_old_locked() -> None:
+    now = time.monotonic()
+    limit = now - KEEP_SECONDS
+    unseen_limit = now - max(KEEP_SECONDS, 0.5) if KEEP_SECONDS >= 0 else limit
+    for job_id in [
+        k for k, j in _JOBS.items()
+        if j["_done"] and j["_done"] < (limit if j.get("_seen") else unseen_limit)
+    ]:
+        del _JOBS[job_id]
+
+
 def _forget_old() -> None:
-    limit = time.monotonic() - KEEP_SECONDS
     with _LOCK:
-        for job_id in [k for k, j in _JOBS.items() if j["_done"] and j["_done"] < limit]:
-            del _JOBS[job_id]
+        _forget_old_locked()
 
 
-def start(label: str, fn: Callable[[Callable[[str], None]], object]) -> str:
-    _forget_old()
+def start(label: str, fn: Callable[[Callable[[str], None]], object], project: str | None = None) -> str:
     job_id = uuid.uuid4().hex[:10]
     job = {"id": job_id, "label": label, "status": "running", "messages": [], "result": None, "error": None,
            "started_at": db.now(), "finished_at": None, "can_cancel": label in CANCELLABLE,
-           "_stop": False, "_done": 0.0}
+           "_stop": False, "_done": 0.0, "_project": project, "_thread": None}
     with _LOCK:
+        _forget_old_locked()
         _JOBS[job_id] = job
 
     def progress(msg: str) -> None:
-        if job["_stop"]:
-            raise Cancelled()
-        job["messages"].append(msg)
-        del job["messages"][:-MAX_MESSAGES]
+        with _LOCK:
+            if job["_stop"]:
+                raise Cancelled()
+            job["messages"].append(msg)
+            del job["messages"][:-MAX_MESSAGES]
 
     def runner():
         try:
-            job["result"] = fn(progress)
-            job["status"] = "done"
+            res = fn(progress)
+            with _LOCK:
+                job["result"] = res
+                job["status"] = "done"
         except Cancelled:
-            job["status"] = "cancelled"
-            job["messages"].append("Stopped.")
+            with _LOCK:
+                job["status"] = "cancelled"
+                job["messages"].append("Stopped.")
+                del job["messages"][:-MAX_MESSAGES]
         except Exception as exc:  # reported to the GUI
-            job["status"] = "error"
-            job["error"] = str(exc)
-            job["trace"] = traceback.format_exc()[-3000:]
+            trace = traceback.format_exc()[-3000:]
+            with _LOCK:
+                job["status"] = "error"
+                job["error"] = str(exc)
+                job["trace"] = trace
         finally:
-            job["finished_at"] = db.now()
-            job["_done"] = time.monotonic()
+            finished_at = db.now()
+            done_mono = time.monotonic()
+            with _LOCK:
+                job["finished_at"] = finished_at
+                job["_done"] = done_mono
 
-    threading.Thread(target=runner, name=f"job-{label}", daemon=True).start()
+    thread = threading.Thread(target=runner, name=f"job-{label}", daemon=True)
+    job["_thread"] = thread
+    with _LOCK:
+        _JOBS[job_id] = job
+        thread.start()
     return job_id
 
 
 def get(job_id: str) -> dict | None:
     """The job as the GUI sees it (without the internal fields)."""
-    job = _JOBS.get(job_id)
-    return {k: v for k, v in job.items() if not k.startswith("_")} if job else None
+    with _LOCK:
+        _forget_old_locked()
+        job = _JOBS.get(job_id)
+        if not job:
+            return None
+        if job["_done"]:
+            job["_seen"] = True
+        snap = {k: v for k, v in job.items() if not k.startswith("_")}
+        snap["messages"] = list(job["messages"])
+        return snap
 
 
 def cancel(job_id: str) -> bool:
     """Ask a running job to stop at its next progress message. False: unknown, finished, or not stoppable."""
-    job = _JOBS.get(job_id)
-    if not job or job["status"] != "running" or not job["can_cancel"]:
-        return False
-    job["_stop"] = True
-    return True
+    with _LOCK:
+        job = _JOBS.get(job_id)
+        if not job or job["status"] != "running" or not job["can_cancel"]:
+            return False
+        job["_stop"] = True
+        return True
+
+
+def cancel_and_wait(slug: str, timeout: float = 5.0) -> bool:
+    """Cancel cancellable jobs for ``slug``, clear pending coalesced items, and wait for workers to exit.
+
+    Non-cancellable jobs (e.g. ``import``, ``export``) are not interrupted mid-transaction; their
+    worker threads are still awaited up to ``timeout`` seconds. Returns ``True`` when all matching
+    worker threads have finished, or ``False`` if any remain alive after ``timeout``.
+    """
+    threads: list[threading.Thread] = []
+    with _LOCK:
+        for slot in _COALESCED.values():
+            if slot.get("project") == slug:
+                slot["pending"].clear()
+        for job in _JOBS.values():
+            if job.get("_project") != slug:
+                continue
+            if job["status"] == "running" and job["can_cancel"]:
+                job["_stop"] = True
+            t = job.get("_thread")
+            if t is not None and t.is_alive():
+                threads.append(t)
+
+    deadline = time.monotonic() + max(0.0, timeout)
+    current = threading.current_thread()
+    for t in threads:
+        if t is current:
+            continue
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            t.join(timeout=remaining)
+        except RuntimeError:
+            pass
+
+    return not any(t.is_alive() for t in threads)
 
 
 def active_job(key: str) -> str | None:
@@ -92,71 +159,78 @@ def coalesce(
     label: str,
     items: Iterable,
     fn: Callable[[list, Callable[[str], None]], object],
+    project: str | None = None,
 ) -> str:
     """Queue ``items`` onto a single background worker per ``key``.
 
     If a worker is already running for ``key``, ``items`` are merged into its pending queue and the
     running job's ID is returned without starting a second concurrent thread. The worker drains
     queued items in batches until empty so overlapping requests never contend on SQLite writes."""
-    _forget_old()
     batch_items = [x for x in items if x is not None]
     with _LOCK:
-        slot = _COALESCED.setdefault(key, {"running": False, "pending": set(), "job_id": None})
+        _forget_old_locked()
+        slot = _COALESCED.setdefault(key, {"running": False, "pending": set(), "job_id": None, "project": project})
+        if project is not None:
+            slot["project"] = project
         slot["pending"].update(batch_items)
         if slot["running"] and slot["job_id"]:
             return slot["job_id"]
         job_id = uuid.uuid4().hex[:10]
         job = {"id": job_id, "label": label, "status": "running", "messages": [], "result": None, "error": None,
                "started_at": db.now(), "finished_at": None, "can_cancel": label in CANCELLABLE,
-               "_stop": False, "_done": 0.0}
+               "_stop": False, "_done": 0.0, "_project": project, "_thread": None}
+
+        def progress(msg: str) -> None:
+            if job["_stop"]:
+                raise Cancelled()
+            job["messages"].append(msg)
+            del job["messages"][:-MAX_MESSAGES]
+
+        def runner():
+            acc = None
+            try:
+                while True:
+                    with _LOCK:
+                        if job["_stop"]:
+                            raise Cancelled()
+                        if not slot["pending"]:
+                            slot["running"] = False
+                            break
+                        batch = list(slot["pending"])
+                        slot["pending"].clear()
+                    res = fn(batch, progress)
+                    if isinstance(acc, dict) and isinstance(res, dict):
+                        merged = dict(acc)
+                        for k, v in res.items():
+                            if isinstance(v, int) and isinstance(merged.get(k), int):
+                                merged[k] += v
+                            elif isinstance(v, dict) and isinstance(merged.get(k), dict):
+                                merged[k] = {**merged[k], **v}
+                            else:
+                                merged[k] = v
+                        acc = merged
+                    else:
+                        acc = res
+                job["result"] = acc
+                job["status"] = "done"
+            except Cancelled:
+                job["status"] = "cancelled"
+                job["messages"].append("Stopped.")
+            except Exception as exc:
+                job["status"] = "error"
+                job["error"] = str(exc)
+                job["trace"] = traceback.format_exc()[-3000:]
+            finally:
+                with _LOCK:
+                    if slot.get("job_id") == job_id:
+                        slot["running"] = False
+                job["finished_at"] = db.now()
+                job["_done"] = time.monotonic()
+
+        thread = threading.Thread(target=runner, name=f"job-{label}", daemon=True)
+        job["_thread"] = thread
         _JOBS[job_id] = job
         slot["running"] = True
         slot["job_id"] = job_id
-
-    def progress(msg: str) -> None:
-        if job["_stop"]:
-            raise Cancelled()
-        job["messages"].append(msg)
-        del job["messages"][:-MAX_MESSAGES]
-
-    def runner():
-        acc = None
-        try:
-            while True:
-                with _LOCK:
-                    if not slot["pending"]:
-                        slot["running"] = False
-                        break
-                    batch = list(slot["pending"])
-                    slot["pending"].clear()
-                res = fn(batch, progress)
-                if isinstance(acc, dict) and isinstance(res, dict):
-                    merged = dict(acc)
-                    for k, v in res.items():
-                        if isinstance(v, int) and isinstance(merged.get(k), int):
-                            merged[k] += v
-                        elif isinstance(v, dict) and isinstance(merged.get(k), dict):
-                            merged[k] = {**merged[k], **v}
-                        else:
-                            merged[k] = v
-                    acc = merged
-                else:
-                    acc = res
-            job["result"] = acc
-            job["status"] = "done"
-        except Cancelled:
-            job["status"] = "cancelled"
-            job["messages"].append("Stopped.")
-        except Exception as exc:
-            job["status"] = "error"
-            job["error"] = str(exc)
-            job["trace"] = traceback.format_exc()[-3000:]
-        finally:
-            with _LOCK:
-                if slot.get("job_id") == job_id:
-                    slot["running"] = False
-            job["finished_at"] = db.now()
-            job["_done"] = time.monotonic()
-
-    threading.Thread(target=runner, name=f"job-{label}", daemon=True).start()
+        thread.start()
     return job_id

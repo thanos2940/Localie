@@ -1,6 +1,7 @@
 import {
   INSTALL_LABEL, api, apiDownload, apiUpload, confirmDialog, fail, field, fill, fmt, h, head, langName, main, mb, modal, pathInput, runJob, select, state, toast,
 } from './core.js';
+import { runPatchFlow } from './patch.js';
 
 function formatBuildDate(iso) {
   if (!iso) return '—';
@@ -9,9 +10,320 @@ function formatBuildDate(iso) {
   return s.startsWith(today) ? `Today ${s.slice(11, 16)}` : s.slice(0, 16);
 }
 
+function sharedTmCard(slug, onApplied) {
+  const card = h('div', { class: 'card' });
+  let tmData = null;
+
+  const tmxInput = h('input', {
+    type: 'file',
+    accept: '.tmx,.xml',
+    style: { display: 'none' },
+  });
+
+  function openTmxImportModal(file, res) {
+    const stats = h('div', { class: 'preview-stats' },
+      h('span', { class: 'pill' }, `Format: TMX`),
+      h('span', { class: 'pill approved' }, `New: ${fmt(res.new)}`),
+      h('span', { class: 'pill checked' }, `Matched: ${fmt(res.matched)}`),
+      res.invalid ? h('span', { class: 'pill error' }, `Invalid: ${fmt(res.invalid)}`) : null,
+      res.skipped ? h('span', { class: 'pill' }, `Skipped: ${fmt(res.skipped)}`) : null);
+
+    const rows = (res.preview || []).map((r) => h('tr', {},
+      h('td', { class: 'small' }, h('div', { class: 'cell-text' }, r.source || '—')),
+      h('td', { class: 'small' },
+        r.old_target ? h('div', { class: 'muted cell-text' }, r.old_target) : null,
+        r.new_target ? h('div', { class: 'cell-text' }, r.new_target) : null),
+      h('td', {},
+        h('span', { class: `pill ${r.action === 'new' ? 'approved' : r.action === 'matched' ? 'checked' : r.action === 'invalid' ? 'error' : ''}` }, r.action),
+        r.reason ? h('div', { class: 'small muted', style: { marginTop: '2px' } }, r.reason) : null)));
+
+    const table = rows.length
+      ? h('table', { class: 'fixed' },
+          h('colgroup', {},
+            h('col', { style: { width: '34%' } }),
+            h('col', { style: { width: '40%' } }),
+            h('col', { style: { width: '26%' } })),
+          h('thead', {}, h('tr', {}, h('th', {}, 'Source'), h('th', {}, 'Translation'), h('th', {}, 'Status'))),
+          h('tbody', {}, rows))
+      : h('div', { class: 'empty' }, 'No TMX segments found for this language pair.');
+
+    let close;
+    const applyBtn = h('button', {
+      type: 'button',
+      class: 'primary',
+      disabled: !res.imported,
+      onclick: async () => {
+        applyBtn.disabled = true;
+        try {
+          const fd = new FormData();
+          fd.append('file', file);
+          fd.append('dry_run', 'false');
+          const applied = await apiUpload(`/p/${slug}/tm/import`, fd);
+          close();
+          toast(`Loaded ${fmt(applied.imported)} segment(s) into workspace TM (${fmt(applied.new)} new, ${fmt(applied.matched)} matched).`, 'ok');
+          await loadTm();
+        } catch (e) {
+          fail(e);
+          applyBtn.disabled = false;
+        }
+      },
+    }, `Load ${fmt(res.imported)} segment${res.imported === 1 ? '' : 's'} into TM`);
+
+    close = modal(`Import TMX preview — ${file.name}`, h('div', { class: 'stack' },
+      stats,
+      res.invalid ? h('div', { class: 'issue warning' }, `${fmt(res.invalid)} segment(s) are missing source or target text for this language pair and will be skipped.`) : null,
+      h('div', { style: { overflowX: 'auto', maxHeight: '50vh' } }, table)),
+    [applyBtn]);
+  }
+
+  function openProjectPretranslateModal() {
+    const conflictSel = select([
+      ['fill_empty', 'Fill empty strings only'],
+      ['overwrite_unapproved', 'Overwrite unapproved translations'],
+    ], 'fill_empty');
+    const previewWrap = h('div', { class: 'stack' },
+      h('div', { class: 'muted small' }, 'Checking workspace TM for 100% exact matches…'));
+
+    let closeFn = () => {};
+    const excludedIds = new Set();
+
+    async function runPreview() {
+      fill(previewWrap, h('div', { class: 'muted small' }, 'Checking workspace TM for 100% exact matches…'));
+      excludedIds.clear();
+      try {
+        const res = await api(`/p/${slug}/tm/pretranslate`, {
+          method: 'POST',
+          body: { conflict_mode: conflictSel.value, dry_run: true },
+        });
+        renderPreview(res);
+      } catch (e) {
+        fill(previewWrap, h('div', { class: 'issue error' }, e.message || String(e)));
+      }
+    }
+
+    function renderPreview(res) {
+      const stats = h('div', { class: 'preview-stats' },
+        h('span', { class: 'pill checked' }, `100% matches: ${fmt(res.matched)}`),
+        h('span', { class: 'pill approved' }, `Valid to apply: ${fmt(res.valid)}`),
+        res.invalid ? h('span', { class: 'pill error' }, `Invalid markup skipped: ${fmt(res.invalid)}`) : null,
+        res.skipped_locked ? h('span', { class: 'pill' }, `Locked skipped: ${fmt(res.skipped_locked)}`) : null);
+
+      if (!res.matched) {
+        fill(previewWrap, stats, h('div', { class: 'empty', style: { padding: '18px' } }, 'No exact 100% matches found for eligible unlocked strings.'));
+        return;
+      }
+
+      const actionsRow = h('div', { class: 'row between', style: { marginTop: '8px' } });
+      function updateApply() {
+        const validCount = Math.max(0, res.valid - excludedIds.size);
+        const applyBtn = h('button', {
+          type: 'button',
+          class: 'primary',
+          disabled: validCount === 0,
+          onclick: async () => {
+            applyBtn.disabled = true;
+            try {
+              const out = await api(`/p/${slug}/tm/pretranslate`, {
+                method: 'POST',
+                body: { conflict_mode: conflictSel.value, dry_run: false, exclude_ids: [...excludedIds] },
+              });
+              closeFn();
+              const parts = [`Pre-translated ${fmt(out.updated)} string${out.updated === 1 ? '' : 's'} from workspace TM.`];
+              if (out.invalid) parts.push(`${fmt(out.invalid)} invalid skipped.`);
+              toast(parts.join(' '), out.updated > 0 ? 'ok' : 'warn');
+              if (onApplied) await onApplied();
+            } catch (e) {
+              fail(e);
+              applyBtn.disabled = false;
+            }
+          },
+        }, `Apply ${fmt(validCount)} match${validCount === 1 ? '' : 'es'}`);
+        fill(actionsRow,
+          h('span', { class: 'small muted' }, `${fmt(validCount)} valid match${validCount === 1 ? '' : 'es'} will be written.`),
+          applyBtn);
+      }
+
+      const table = h('div', { style: { maxHeight: '45vh', overflow: 'auto', border: '1px solid var(--border)', borderRadius: '8px' } },
+        h('table', { class: 'fixed' },
+          h('thead', {}, h('tr', {},
+            h('th', { class: 'col-check' }, ''),
+            h('th', { style: { width: '28%' } }, 'Source'),
+            h('th', {}, 'Translation'),
+            h('th', { style: { width: '16%' } }, 'From'),
+            h('th', { style: { width: '20%' } }, 'Validation'))),
+          h('tbody', {}, (res.rows || []).map((r) => {
+            const cb = h('input', {
+              type: 'checkbox',
+              checked: !r.has_error,
+              disabled: r.has_error,
+              onchange: (e) => {
+                if (e.target.checked) excludedIds.delete(r.id);
+                else excludedIds.add(r.id);
+                updateApply();
+              },
+            });
+            return h('tr', {},
+              h('td', { class: 'col-check' }, cb),
+              h('td', { class: 'small' }, h('div', { class: 'cell-text' }, r.source)),
+              h('td', { class: 'small' },
+                r.before ? h('div', { class: 'diff-before' }, r.before) : null,
+                h('div', { class: 'diff-after' }, r.after)),
+              h('td', { class: 'small' }, h('span', { class: 'pill' }, r.source_project)),
+              h('td', {}, r.has_error
+                ? h('div', { class: 'issues' }, r.issues.map((x) => h('div', { class: `issue ${x.level} small` }, x.msg)))
+                : h('span', { class: 'pill approved' }, 'ok')));
+          }))));
+
+      updateApply();
+      fill(previewWrap,
+        stats,
+        res.preview_truncated ? h('div', { class: 'small muted' }, `Showing first ${fmt(res.rows.length)} of ${fmt(res.matched)} matches.`) : null,
+        table,
+        actionsRow);
+    }
+
+    conflictSel.addEventListener('change', runPreview);
+    closeFn = modal('Pre-translate project (100% TM)', h('div', { class: 'stack' },
+      field('Conflict rule', conflictSel),
+      previewWrap), []);
+    runPreview();
+  }
+
+  tmxInput.addEventListener('change', async () => {
+    const file = tmxInput.files?.[0];
+    tmxInput.value = '';
+    if (!file) return;
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('dry_run', 'true');
+      const res = await apiUpload(`/p/${slug}/tm/import`, fd);
+      openTmxImportModal(file, res);
+    } catch (e) { fail(e); }
+  });
+
+  function renderCard() {
+    if (!tmData) {
+      fill(card, h('h2', {}, 'Shared Translation Memory'), h('div', { class: 'small muted' }, 'Loading workspace TM…'));
+      return;
+    }
+    const pairLabel = `${tmData.source_lang || 'English'} → ${tmData.target_lang || tmData.target_code} · ${fmt(tmData.total_segments)} segments`;
+
+    const projList = tmData.projects && tmData.projects.length
+      ? h('ul', { class: 'tm-projects-list' },
+          tmData.projects.map((p) => h('li', { class: 'tm-project-row' },
+            h('span', {}, p.name, p.is_current ? h('span', { class: 'pill', style: { marginLeft: '6px' } }, 'this project') : null),
+            h('span', { class: 'tm-project-count' }, fmt(p.count)))))
+      : h('div', { class: 'tm-projects-list' },
+          h('div', { class: 'tm-project-row muted small' }, 'No indexed segments for this language pair yet. Approve strings, import a TMX file, or sync workspace projects.'));
+
+    const shareCb = h('input', {
+      type: 'checkbox',
+      checked: Boolean(tmData.share_tm),
+      onchange: async () => {
+        shareCb.disabled = true;
+        try {
+          tmData = await api(`/p/${slug}/tm/settings`, { method: 'PUT', body: { share_tm: shareCb.checked } });
+          if (state.info?.settings) state.info.settings.share_tm = tmData.share_tm;
+          toast(tmData.share_tm ? 'Sharing approved strings with workspace TM.' : 'Paused sharing with workspace TM.', 'ok');
+          renderCard();
+        } catch (e) {
+          shareCb.checked = !shareCb.checked;
+          fail(e);
+        } finally { shareCb.disabled = false; }
+      },
+    });
+
+    const autoCb = h('input', {
+      type: 'checkbox',
+      checked: Boolean(tmData.auto_pretranslate_tm),
+      onchange: async () => {
+        autoCb.disabled = true;
+        try {
+          tmData = await api(`/p/${slug}/tm/settings`, { method: 'PUT', body: { auto_pretranslate_tm: autoCb.checked } });
+          if (state.info?.settings) state.info.settings.auto_pretranslate_tm = tmData.auto_pretranslate_tm;
+          toast(tmData.auto_pretranslate_tm ? 'Auto-pre-translate on source import enabled.' : 'Auto-pre-translate on source import disabled.', 'ok');
+          renderCard();
+        } catch (e) {
+          autoCb.checked = !autoCb.checked;
+          fail(e);
+        } finally { autoCb.disabled = false; }
+      },
+    });
+
+    const preBtn = h('button', {
+      type: 'button',
+      class: 'primary',
+      onclick: () => openProjectPretranslateModal(),
+    }, 'Pre-translate project (100% TM)');
+
+    const importTmxBtn = h('button', {
+      type: 'button',
+      onclick: () => tmxInput.click(),
+    }, 'Import TMX…');
+
+    const exportTmxBtn = h('button', {
+      type: 'button',
+      onclick: async () => {
+        exportTmxBtn.disabled = true;
+        try {
+          const name = await apiDownload(`/p/${slug}/tm/export`, `workspace-tm-${tmData.source_code || 'en'}-${tmData.target_code || 'el'}.tmx`);
+          toast(`Downloaded ${name}.`, 'ok');
+        } catch (e) { fail(e); } finally { exportTmxBtn.disabled = false; }
+      },
+    }, 'Export workspace TMX');
+
+    const syncBtn = h('button', {
+      type: 'button',
+      class: 'small',
+      onclick: async () => {
+        syncBtn.disabled = true;
+        try {
+          const res = await api(`/p/${slug}/tm/sync`, { method: 'POST', body: { all_projects: true } });
+          tmData = res;
+          toast(`Synced ${fmt(res.synced)} segment(s) across workspace projects.`, 'ok');
+          renderCard();
+        } catch (e) { fail(e); } finally { syncBtn.disabled = false; }
+      },
+    }, 'Sync workspace TM');
+
+    fill(card,
+      h('div', { class: 'tm-card-head' },
+        h('h2', {}, 'Shared Translation Memory'),
+        h('span', { class: 'pill approved' }, pairLabel)),
+      h('div', { class: 'tm-grid' },
+        h('div', {},
+          h('div', { class: 'small muted' }, 'Contributing workspace projects'),
+          projList,
+          h('div', { class: 'tm-toggles' },
+            h('label', { class: 'check' }, shareCb, 'Share approved strings with workspace TM'),
+            h('label', { class: 'check' }, autoCb, 'Auto-pre-translate 100% matches on source import'))),
+        h('div', { class: 'tm-actions-box' },
+          preBtn,
+          h('div', { class: 'tm-actions-row' }, importTmxBtn, exportTmxBtn),
+          tmxInput,
+          h('div', { class: 'tm-sync-row' },
+            h('span', { class: 'small muted' }, 'Exact matches pass placeholder checks before updating unlocked strings.'),
+            syncBtn))));
+  }
+
+  async function loadTm() {
+    try {
+      tmData = await api(`/p/${slug}/tm`);
+      renderCard();
+    } catch (e) {
+      fill(card, h('h2', {}, 'Shared Translation Memory'), h('div', { class: 'small muted' }, `Could not load workspace TM: ${e.message}`));
+    }
+  }
+
+  renderCard();
+  loadTm();
+  return card;
+}
+
 function interchangeCard(slug, getFallback, onApplied) {
   let activeFmt = 'xliff';
-  const fmtDefs = [['csv', 'CSV'], ['xliff', 'XLIFF 1.2'], ['po', 'PO']];
+  const fmtDefs = [['csv', 'CSV'], ['xliff', 'XLIFF 1.2'], ['po', 'PO'], ['tmx', 'TMX']];
   const fmtSeg = h('div', { class: 'format-seg', role: 'group', 'aria-label': 'Interchange format' });
   const renderSeg = () => {
     fill(fmtSeg, fmtDefs.map(([id, label]) => h('button', {
@@ -49,7 +361,7 @@ function interchangeCard(slug, getFallback, onApplied) {
 
   const fileInput = h('input', {
     type: 'file',
-    accept: '.csv,.tsv,.xlf,.xliff,.po,.pot',
+    accept: '.csv,.tsv,.xlf,.xliff,.po,.pot,.tmx',
     style: { display: 'none' },
   });
 
@@ -66,11 +378,23 @@ function interchangeCard(slug, getFallback, onApplied) {
       h('td', { class: 'small mono' }, r.uid),
       h('td', { class: 'small' }, h('div', { class: 'cell-text' }, r.source || '—')),
       h('td', { class: 'small' },
-        r.old_target ? h('div', { class: 'muted cell-text' }, r.old_target) : null,
-        r.new_target ? h('div', { class: 'cell-text' }, r.new_target) : null),
+        r.old_target ? h('div', { class: `muted cell-text${r.action === 'skipped' ? '' : ' preview-old'}` }, r.old_target) : null,
+        r.new_target ? h('div', { class: 'cell-text preview-new' }, r.new_target) : null),
       h('td', {},
         h('span', { class: `pill ${r.action === 'update' ? 'approved' : r.action === 'invalid' ? 'error' : r.action === 'unknown' ? 'proposed' : ''}` }, r.action),
-        r.reason ? h('div', { class: 'small muted', style: { marginTop: '2px' } }, r.reason) : null)));
+        r.reason ? h('div', { class: `small ${r.action === 'invalid' ? 'preview-err' : 'muted'}`, style: { marginTop: '2px' } }, r.reason) : null,
+        ...(r.warnings || []).map((w) => h('div', { class: 'small', style: { marginTop: '2px', color: 'var(--warn, #b45309)' } }, w)))));
+
+    const notices = [];
+    if (res.preview_truncated) {
+      notices.push(`Showing first ${fmt(previewRows.length)} of ${fmt(res.preview_total ?? previewRows.length)} previewable rows.`);
+    }
+    if (res.errors_truncated) {
+      notices.push(`Showing first ${fmt((res.errors || []).length)} of ${fmt(res.invalid)} validation errors.`);
+    }
+    if (res.invalid) {
+      notices.push(`${fmt(res.invalid)} row(s) failed placeholder or markup validation and will be skipped.`);
+    }
 
     const table = previewRows.length
       ? h('table', { class: 'fixed' },
@@ -81,7 +405,12 @@ function interchangeCard(slug, getFallback, onApplied) {
           h('tbody', {}, previewRows))
       : h('div', { class: 'empty' }, 'No changes to preview.');
 
-    let close;
+    let close = () => {};
+    const cancelBtn = h('button', {
+      type: 'button',
+      onclick: () => close(),
+    }, 'Cancel');
+
     const applyBtn = h('button', {
       type: 'button',
       class: 'primary',
@@ -106,9 +435,14 @@ function interchangeCard(slug, getFallback, onApplied) {
 
     close = modal(`Import preview — ${file.name}`, h('div', { class: 'stack' },
       stats,
-      res.invalid ? h('div', { class: 'issue warning' }, `${fmt(res.invalid)} row(s) failed placeholder or markup validation and will be skipped.`) : null,
+      notices.length ? h('div', { class: 'issue warning preview-banner' }, notices.join(' ')) : null,
       h('div', { style: { overflowX: 'auto' } }, table)),
-    [applyBtn]);
+    [], {
+      footer: [
+        h('span', { class: 'small muted' }, 'Dry-run preview. No changes have been saved yet.'),
+        h('div', { class: 'row' }, cancelBtn, applyBtn),
+      ],
+    });
   }
 
   fileInput.addEventListener('change', async () => {
@@ -134,32 +468,58 @@ function interchangeCard(slug, getFallback, onApplied) {
 
   // Right column: Standalone builds
   const buildsBody = h('tbody', {}, h('tr', {}, h('td', { colspan: '3', class: 'small muted' }, 'Loading builds…')));
+  const buildsFooter = h('div', { class: 'builds-footer small muted' });
   const buildStatus = h('span', { class: 'progress-msgs' });
+  let buildsList = [];
+  let showAllBuilds = false;
+
+  function renderBuilds() {
+    if (!buildsList.length) {
+      fill(buildsBody, h('tr', {}, h('td', { colspan: '3', class: 'small muted' }, 'No standalone builds yet.')));
+      fill(buildsFooter);
+      return;
+    }
+    const visible = showAllBuilds ? buildsList : buildsList.slice(0, 5);
+    fill(buildsBody, visible.map((b) => h('tr', {},
+      h('td', { class: 'small mono' }, b.file_name || b.name),
+      h('td', { class: 'small muted' }, formatBuildDate(b.at)),
+      h('td', { class: 'num' }, h('button', {
+        type: 'button',
+        class: 'small',
+        onclick: async (e) => {
+          const btn = e.target;
+          btn.disabled = true;
+          try {
+            const name = await apiDownload(`/p/${slug}/builds/${encodeURIComponent(b.name)}/download`, b.file_name || b.name);
+            toast(`Downloaded ${name}.`, 'ok');
+          } catch (err) { fail(err); } finally { btn.disabled = false; }
+        },
+      }, 'Download')))));
+    if (buildsList.length > 5) {
+      fill(buildsFooter,
+        showAllBuilds
+          ? `Showing all ${fmt(buildsList.length)} builds — `
+          : `Showing 5 of ${fmt(buildsList.length)} builds — `,
+        h('button', {
+          type: 'button',
+          class: 'link-btn',
+          onclick: () => {
+            showAllBuilds = !showAllBuilds;
+            renderBuilds();
+          },
+        }, showAllBuilds ? 'Show fewer' : `Show all ${fmt(buildsList.length)} builds`));
+    } else {
+      fill(buildsFooter);
+    }
+  }
 
   async function loadBuilds() {
     try {
-      const list = await api(`/p/${slug}/builds`);
-      if (!list.length) {
-        fill(buildsBody, h('tr', {}, h('td', { colspan: '3', class: 'small muted' }, 'No standalone builds yet.')));
-        return;
-      }
-      fill(buildsBody, list.slice(0, 5).map((b) => h('tr', {},
-        h('td', { class: 'small mono' }, b.file_name || b.name),
-        h('td', { class: 'small muted' }, formatBuildDate(b.at)),
-        h('td', { class: 'num' }, h('button', {
-          type: 'button',
-          class: 'small',
-          onclick: async (e) => {
-            const btn = e.target;
-            btn.disabled = true;
-            try {
-              const name = await apiDownload(`/p/${slug}/builds/${encodeURIComponent(b.name)}/download`, b.file_name || b.name);
-              toast(`Downloaded ${name}.`, 'ok');
-            } catch (err) { fail(err); } finally { btn.disabled = false; }
-          },
-        }, 'Download')))));
+      buildsList = await api(`/p/${slug}/builds`);
+      renderBuilds();
     } catch (e) {
       fill(buildsBody, h('tr', {}, h('td', { colspan: '3', class: 'small muted' }, `Could not load builds: ${e.message}`)));
+      fill(buildsFooter);
     }
   }
   loadBuilds();
@@ -205,7 +565,8 @@ function interchangeCard(slug, getFallback, onApplied) {
           h('div', { class: 'builds-table-wrap' },
             h('table', {},
               h('thead', {}, h('tr', {}, h('th', {}, 'Build file'), h('th', {}, 'Date'), h('th', { class: 'num' }, ''))),
-              buildsBody))),
+              buildsBody)),
+          buildsFooter),
         h('div', {},
           h('div', { class: 'row' }, createBuildBtn, buildStatus),
           h('p', { class: 'small muted', style: { marginTop: '8px', marginBottom: 0 } },
@@ -273,7 +634,7 @@ export async function buildPage() {
     };
 
     if (!g.configured) {
-      fill(body, folderCard, interchangeCard(slug, () => i.settings.build_fallback || 'reference', refreshInfo));
+      fill(body, folderCard, sharedTmCard(slug, refreshInfo), interchangeCard(slug, () => i.settings.build_fallback || 'reference', refreshInfo));
       return;
     }
 
@@ -352,15 +713,30 @@ export async function buildPage() {
           }),
         }, 'Save settings'),
         h('button', {
+          type: 'button',
           class: 'primary',
-          onclick: (e) => runAction(e.target, async () => {
-            const j = await api(`/p/${slug}/game/export`, { method: 'POST', body: { fallback: fallback.value } });
-            const r = await runJob(j.job, exportStatus);
-            toast(`Exported ${fmt(r.counts.translated)} translated strings into the game.${r.game_updated ? ' The game had been updated: source re-imported.' : ''}`, 'ok');
-            exportStatus.textContent = '';
-            g = await api(`/p/${slug}/game`);
-            render();
-          }),
+          onclick: async (e) => {
+            const btn = e.currentTarget;
+            const targetPath = g.source?.path || g.game_dir || '—';
+            const ok = await confirmDialog({
+              title: 'Export to the game?',
+              message: h('div', { class: 'stack', style: { gap: '6px' } },
+                h('p', { style: { margin: 0 } }, 'Write the translated localization file into your game folder?'),
+                h('div', { class: 'small' }, h('b', {}, 'Target path: '), h('span', { class: 'mono' }, targetPath)),
+                h('div', { class: 'small' }, h('b', {}, 'Files: '), '1 file'),
+                h('div', { class: 'small' }, h('b', {}, 'Install mode: '), `replace — ${INSTALL_LABEL.replace}`)),
+              confirmLabel: 'Export to game',
+            });
+            if (!ok) return;
+            runAction(btn, async () => {
+              const j = await api(`/p/${slug}/game/export`, { method: 'POST', body: { fallback: fallback.value } });
+              const r = await runJob(j.job, exportStatus);
+              toast(`Exported ${fmt(r.counts.translated)} translated strings into the game.${r.game_updated ? ' The game had been updated: source re-imported.' : ''}`, 'ok');
+              exportStatus.textContent = '';
+              g = await api(`/p/${slug}/game`);
+              render();
+            });
+          },
         }, 'Export to the game now'),
         exportStatus),
       h('p', { class: 'small muted', style: { marginTop: '8px' } }, last
@@ -390,7 +766,7 @@ export async function buildPage() {
         ctxStatus),
       h('p', { class: 'small muted', style: { marginTop: '8px' } }, 'Read directly from the game\'s data files; only small character files are converted temporarily in the work folder.'));
 
-    fill(body, folderCard, h('div', { class: 'grid g2' }, filesCard, exportCard), interchangeCard(slug, () => fallback.value, refreshInfo), ctxCard);
+    fill(body, folderCard, h('div', { class: 'grid g2' }, filesCard, exportCard), sharedTmCard(slug, refreshInfo), interchangeCard(slug, () => fallback.value, refreshInfo), ctxCard);
   }
   render();
 }
@@ -414,14 +790,17 @@ function genericGamePage(g, body) {
       h('div', { class: 'row', style: { marginTop: '10px' } },
         h('button', {
           onclick: (e) => runAction(e.target, async () => {
-            const j = await api(`/p/${slug}/game/rescan`, { method: 'POST' });
-            const r = await runJob(j.job, status);
-            toast(r.changed.length
-              ? `${r.changed.length} file(s) changed in the game; re-imported (${fmt(r.import?.changed || 0)} strings changed).`
-              : 'The game\'s text has not changed.', 'ok');
-            status.textContent = '';
-            state.info = await api(`/p/${slug}`);
-            await reload();
+            await runPatchFlow({
+              slug,
+              isGeneric: true,
+              sourceLang: state.info?.source_lang,
+              targetLang: state.info?.target_lang,
+              statusEl: status,
+              onApplied: async () => {
+                state.info = await api(`/p/${slug}`);
+                await reload();
+              },
+            });
           }),
         }, 'Re-read the game (after a patch)'),
         status));
@@ -468,16 +847,35 @@ function genericGamePage(g, body) {
           }),
         }, 'Save settings'),
         h('button', {
+          type: 'button',
           class: 'primary',
-          onclick: (e) => runAction(e.target, async () => {
-            const j = await api(`/p/${slug}/game/export`, { method: 'POST', body: { fallback: fallback.value } });
-            const r = await runJob(j.job, exportStatus);
-            exportStatus.textContent = '';
-            if (r.problems?.length) r.problems.forEach((p) => toast(p, 'error'));
-            const fnote = r.fonts_applied ? ` (+ ${r.fonts_applied} font replacement${r.fonts_applied > 1 ? 's' : ''})` : '';
-            toast(`Exported ${fmt(r.counts.translated)} translated strings${fnote} into the game.`, 'ok');
-            await reload();
-          }),
+          onclick: async (e) => {
+            const btn = e.currentTarget;
+            const fileCount = (g.files || []).length;
+            const modes = [...new Set((g.files || []).map((f) => f.install).filter(Boolean))];
+            const modeText = modes.length
+              ? modes.map((m) => (INSTALL_LABEL[m] ? `${m} — ${INSTALL_LABEL[m]}` : m)).join('; ')
+              : 'default';
+            const ok = await confirmDialog({
+              title: 'Export to the game?',
+              message: h('div', { class: 'stack', style: { gap: '6px' } },
+                h('p', { style: { margin: 0 } }, 'Write translated files into your game folder?'),
+                h('div', { class: 'small' }, h('b', {}, 'Target game folder: '), h('span', { class: 'mono' }, g.game_dir || '—')),
+                h('div', { class: 'small' }, h('b', {}, 'Files: '), `${fmt(fileCount)} file${fileCount === 1 ? '' : 's'}`),
+                h('div', { class: 'small' }, h('b', {}, 'Install mode: '), modeText)),
+              confirmLabel: 'Export to game',
+            });
+            if (!ok) return;
+            runAction(btn, async () => {
+              const j = await api(`/p/${slug}/game/export`, { method: 'POST', body: { fallback: fallback.value } });
+              const r = await runJob(j.job, exportStatus);
+              exportStatus.textContent = '';
+              if (r.problems?.length) r.problems.forEach((p) => toast(p, 'error'));
+              const fnote = r.fonts_applied ? ` (+ ${r.fonts_applied} font replacement${r.fonts_applied > 1 ? 's' : ''})` : '';
+              toast(`Exported ${fmt(r.counts.translated)} translated strings${fnote} into the game.`, 'ok');
+              await reload();
+            });
+          },
         }, 'Export to the game now'),
         h('button', {
           class: 'danger',
@@ -587,7 +985,7 @@ function genericGamePage(g, body) {
       state.info = await api(`/p/${slug}`);
       await reload();
     };
-    fill(body, h('div', { class: 'grid g2' }, folderCard, exportCard), interchangeCard(slug, () => fallback.value, refreshGeneric), fontsCard, filesCard);
+    fill(body, h('div', { class: 'grid g2' }, folderCard, exportCard), sharedTmCard(slug, refreshGeneric), interchangeCard(slug, () => fallback.value, refreshGeneric), fontsCard, filesCard);
   }
   render();
 }

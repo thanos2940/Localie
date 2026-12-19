@@ -7,23 +7,27 @@ import io
 import json
 import re
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 from xml.sax.saxutils import escape as xml_escape
 from xml.sax.saxutils import quoteattr as xml_quoteattr
 
 from .. import formats
 from ..formats import csvtable, gettext as po_fmt
 from ..formats.base import FormatError, decode
-from . import db, glossary, langs, markup
-from .project import TRANSLATED, Project, clear_caches, text_hash
+from . import db, glossary, langs, markup, risk, tm
+from .project import TRANSLATED, Project, clear_caches, slugify, text_hash
 
-STRING_EXPORT_FORMATS = ("csv", "xliff", "po")
+STRING_EXPORT_FORMATS = ("csv", "xliff", "po", "tmx")
 STRING_EXPORT_SCOPES = ("active", "untranslated", "translated", "flagged")
 CONFLICT_MODES = ("fill_empty", "overwrite_unapproved", "overwrite_all")
 GLOSSARY_FORMATS = ("csv", "tsv", "tbx")
+GLOSSARY_STATUSES = ("candidate", "proposed", "approved", "rejected")
 GLOSSARY_IMPORT_STATUSES = ("proposed", "approved")
 PAGE_SIZE = 2000
 WRITE_CHUNK = 500
+GLOSSARY_CONFLICT_MODES = ("preserve_approved", "add_only", "overwrite_all")
 
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _UID_HEADERS = {"uid", "id", "key", "string_id", "stringid", "handle", "contentuid"}
 _SOURCE_HEADERS = {"source", "original", "english", "en", "msgid"}
@@ -43,11 +47,19 @@ def _xml_attr(text: str | None) -> str:
     return xml_quoteattr(_xml_clean(text))
 
 
+_BCP47_RE = re.compile(r"[a-z]{2,3}(?:-[a-z0-9]{1,8})*")
+_XML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+
+
+def _normalize_lang_tag(tag: str | None) -> str:
+    norm = (tag or "").strip().replace("_", "-").lower()
+    if norm and _BCP47_RE.fullmatch(norm):
+        return norm
+    return ""
+
+
 def _source_lang_code(project: Project) -> str:
-    src = (project.config.get("source_lang") or "en").strip().lower()
-    if len(src) <= 5 and re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]+)?", src):
-        return src
-    return "en"
+    return _normalize_lang_tag(project.config.get("source_lang")) or "en"
 
 
 _XML_NS = "{http://www.w3.org/XML/1998/namespace}"
@@ -57,16 +69,61 @@ def _local_tag(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
-def _xml_attr_name(name: str) -> str:
-    if name.startswith(_XML_NS):
-        return "xml:" + name[len(_XML_NS):]
-    return _local_tag(name)
-
-
 def _counting_pages(pages: Iterator[list], counter: list[int]) -> Iterator[list]:
     for page in pages:
         counter[0] += len(page)
         yield page
+
+
+def _csv_safe(value: str | None) -> str:
+    text = value or ""
+    if text and text[0] in _FORMULA_PREFIXES:
+        return "'" + text
+    return text
+
+
+def _reject_dtd(*_args, **_kwargs) -> None:
+    raise ValueError("XML DTD and entity declarations are not allowed")
+
+
+def _safe_xml_fromstring(text: str) -> ET.Element:
+    """Parse XML with stdlib Expat while rejecting all DTD and entity declarations."""
+    tb = ET.TreeBuilder()
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.buffer_text = True
+    parser.StartDoctypeDeclHandler = _reject_dtd
+    parser.EntityDeclHandler = _reject_dtd
+    parser.UnparsedEntityDeclHandler = _reject_dtd
+    parser.ExternalEntityRefHandler = _reject_dtd
+
+    def _start(tag: str, attrib: dict[str, str]) -> None:
+        if "}" in tag:
+            uri, local = tag.rsplit("}", 1)
+            tag = "{" + uri + "}" + local
+        if attrib:
+            normalized: dict[str, str] = {}
+            for k, v in attrib.items():
+                if "}" in k:
+                    uri, local = k.rsplit("}", 1)
+                    k = "{" + uri + "}" + local
+                normalized[k] = v
+            attrib = normalized
+        tb.start(tag, attrib)
+
+    def _end(tag: str) -> None:
+        if "}" in tag:
+            uri, local = tag.rsplit("}", 1)
+            tag = "{" + uri + "}" + local
+        tb.end(tag)
+
+    parser.StartElementHandler = _start
+    parser.EndElementHandler = _end
+    parser.CharacterDataHandler = tb.data
+    try:
+        parser.Parse(text, True)
+    except expat.ExpatError as exc:
+        raise ET.ParseError(str(exc)) from None
+    return tb.close()
 
 
 # ---------------------------------------------------------------------------
@@ -111,11 +168,11 @@ def _stream_strings_csv(pages: Iterator[list]) -> Iterator[bytes]:
         writer = csv.writer(buf, lineterminator="\n")
         for r in page:
             writer.writerow([
-                r["uid"],
-                r["source"] or "",
-                r["target"] or "",
-                r["status"] or "",
-                r["note"] or "",
+                _csv_safe(r["uid"]),
+                _csv_safe(r["source"]),
+                _csv_safe(r["target"]),
+                _csv_safe(r["status"]),
+                _csv_safe(r["note"]),
             ])
         yield buf.getvalue().encode("utf-8")
 
@@ -164,15 +221,17 @@ def _stream_strings_xliff(project: Project, pages: Iterator[list]) -> Iterator[b
 
 
 def _stream_strings_po(project: Project, pages: Iterator[list]) -> Iterator[bytes]:
-    tgt_lang = project.config.get("target_code") or "el"
-    header = (
-        f"Project-Id-Version: {project.name}\\n"
-        f"Language: {tgt_lang}\\n"
-        "MIME-Version: 1.0\\n"
-        "Content-Type: text/plain; charset=UTF-8\\n"
-        "Content-Transfer-Encoding: 8bit\\n"
-    )
-    yield f'msgid ""\nmsgstr "{header}"\n'.encode("utf-8")
+    proj_name = (project.name or "").replace("\r\n", "\n").replace("\r", "\n")
+    tgt_lang = (project.config.get("target_code") or "el").replace("\r\n", "\n").replace("\r", "\n")
+    header_lines = [
+        f"Project-Id-Version: {proj_name}\n",
+        f"Language: {tgt_lang}\n",
+        "MIME-Version: 1.0\n",
+        "Content-Type: text/plain; charset=UTF-8\n",
+        "Content-Transfer-Encoding: 8bit\n",
+    ]
+    header_block = 'msgid ""\nmsgstr ""\n' + "\n".join(po_fmt._q(line) for line in header_lines) + "\n"
+    yield header_block.encode("utf-8")
     for page in pages:
         chunks: list[str] = []
         for r in page:
@@ -194,6 +253,107 @@ def _stream_strings_po(project: Project, pages: Iterator[list]) -> Iterator[byte
             yield "".join(chunks).encode("utf-8")
 
 
+def _tmx_timestamp(iso: str | None) -> str:
+    if not iso:
+        return ""
+    digits = re.sub(r"[^0-9]", "", iso)
+    if len(digits) >= 14:
+        return f"{digits[:8]}T{digits[8:14]}Z"
+    return ""
+
+
+def build_tmx(entries: list[dict], source_lang: str, target_code: str) -> bytes:
+    """Serialize translation entries into a standards-compliant TMX 1.4b document."""
+    src_code = tm.normalize_source_lang(source_lang)
+    tgt_code = tm.normalize_target_code(target_code)
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<tmx version="1.4">',
+        f'  <header creationtool="Localie" creationtoolversion="1.0" datatype="plaintext" '
+        f'segtype="sentence" adminlang="en" srclang={_xml_attr(src_code)} o-tmf="Localie"/>',
+        "  <body>",
+    ]
+    for r in entries:
+        source = r.get("source") or ""
+        target = r.get("target") or ""
+        if not source.strip():
+            continue
+        attrs = []
+        tuid = r.get("uid") or r.get("tuid") or ""
+        if tuid:
+            attrs.append(f"tuid={_xml_attr(str(tuid))}")
+        cdate = _tmx_timestamp(r.get("updated_at"))
+        if cdate:
+            attrs.append(f"changedate={_xml_attr(cdate)}")
+        origin = r.get("origin") or ""
+        if origin:
+            attrs.append(f"creationid={_xml_attr(origin)}")
+        attr_str = (" " + " ".join(attrs)) if attrs else ""
+        lines.append(f"    <tu{attr_str}>")
+        if r.get("project_slug"):
+            lines.append(f'      <prop type="x-project">{_xml_text(r["project_slug"])}</prop>')
+        if r.get("status"):
+            lines.append(f'      <prop type="x-status">{_xml_text(r["status"])}</prop>')
+        if r.get("note"):
+            lines.append(f"      <note>{_xml_text(r['note'])}</note>")
+        lines.append(f"      <tuv xml:lang={_xml_attr(src_code)}>")
+        lines.append(f"        <seg>{_xml_text(source)}</seg>")
+        lines.append("      </tuv>")
+        lines.append(f"      <tuv xml:lang={_xml_attr(tgt_code)}>")
+        lines.append(f"        <seg>{_xml_text(target)}</seg>")
+        lines.append("      </tuv>")
+        lines.append("    </tu>")
+    lines.extend([
+        "  </body>",
+        "</tmx>",
+        "",
+    ])
+    return "\n".join(lines).encode("utf-8")
+
+
+def _stream_strings_tmx(project: Project, pages: Iterator[list]) -> Iterator[bytes]:
+    src_code = tm.normalize_source_lang(_source_lang_code(project))
+    tgt_code = tm.normalize_target_code(project.config.get("target_code") or "el")
+    header = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<tmx version="1.4">\n'
+        f'  <header creationtool="Localie" creationtoolversion="1.0" datatype="plaintext" '
+        f'segtype="sentence" adminlang="en" srclang={_xml_attr(src_code)} o-tmf="Localie"/>\n'
+        "  <body>\n"
+    )
+    yield header.encode("utf-8")
+    slug = project.slug
+    for page in pages:
+        lines: list[str] = []
+        for r in page:
+            source = r["source"] or ""
+            target = r["target"] or ""
+            if not source.strip():
+                continue
+            attrs = []
+            tuid = r["uid"] or ""
+            if tuid:
+                attrs.append(f"tuid={_xml_attr(str(tuid))}")
+            attr_str = (" " + " ".join(attrs)) if attrs else ""
+            lines.append(f"    <tu{attr_str}>")
+            if slug:
+                lines.append(f'      <prop type="x-project">{_xml_text(slug)}</prop>')
+            if r["status"]:
+                lines.append(f'      <prop type="x-status">{_xml_text(r["status"])}</prop>')
+            if r["note"]:
+                lines.append(f"      <note>{_xml_text(r['note'])}</note>")
+            lines.append(f"      <tuv xml:lang={_xml_attr(src_code)}>")
+            lines.append(f"        <seg>{_xml_text(source)}</seg>")
+            lines.append("      </tuv>")
+            lines.append(f"      <tuv xml:lang={_xml_attr(tgt_code)}>")
+            lines.append(f"        <seg>{_xml_text(target)}</seg>")
+            lines.append("      </tuv>")
+            lines.append("    </tu>")
+        if lines:
+            yield ("\n".join(lines) + "\n").encode("utf-8")
+    yield b"  </body>\n</tmx>\n"
+
+
 def _prepare_string_stream(
     project: Project,
     fmt: str = "csv",
@@ -204,8 +364,10 @@ def _prepare_string_stream(
     norm_fmt = (fmt or "csv").strip().lower()
     if norm_fmt in ("xlf", "xliff12", "xliff-1.2"):
         norm_fmt = "xliff"
+    if norm_fmt in ("tmx14", "tmx-1.4"):
+        norm_fmt = "tmx"
     if norm_fmt not in STRING_EXPORT_FORMATS:
-        raise ValueError(f"unsupported export format: {fmt!r} (expected csv, xliff, or po)")
+        raise ValueError(f"unsupported export format: {fmt!r} (expected csv, xliff, po, or tmx)")
     norm_scope = (scope or "active").strip().lower()
     _export_units_where(norm_scope)  # validate eagerly before returning stream
     counter = [0]
@@ -218,6 +380,13 @@ def _prepare_string_stream(
             _stream_strings_xliff(project, pages),
             f"{project.slug}{suffix}.xliff",
             "application/xliff+xml; charset=utf-8",
+            counter,
+        )
+    if norm_fmt == "tmx":
+        return (
+            _stream_strings_tmx(project, pages),
+            f"{project.slug}{suffix}.tmx",
+            "application/x-tmx+xml; charset=utf-8",
             counter,
         )
     return (
@@ -235,7 +404,7 @@ def stream_strings(
     *,
     page_size: int = PAGE_SIZE,
 ) -> tuple[Iterator[bytes], str, str]:
-    """Stream project strings in CSV, XLIFF 1.2, or PO format.
+    """Stream project strings in CSV, XLIFF 1.2, PO, or TMX 1.4b format.
 
     Returns ``(chunk_iterator, filename, media_type)``.
     """
@@ -244,12 +413,21 @@ def stream_strings(
 
 
 def export_strings(project: Project, fmt: str = "csv", scope: str = "active") -> tuple[bytes, str, str, int]:
-    """Export project strings in CSV, XLIFF 1.2, or PO format.
+    """Export project strings in CSV, XLIFF 1.2, PO, or TMX 1.4b format.
 
     Returns ``(data_bytes, filename, media_type, row_count)``.
     """
     chunks, filename, media_type, counter = _prepare_string_stream(project, fmt, scope)
     return b"".join(chunks), filename, media_type, counter[0]
+
+
+def export_workspace_tm_tmx(project: Project) -> tuple[bytes, str, str, int]:
+    """Export the workspace shared TM for the project's language pair as TMX 1.4b."""
+    src_code, tgt_code = tm.project_lang_pair(project)
+    entries = tm.list_workspace_entries(project)
+    data = build_tmx(entries, src_code, tgt_code)
+    filename = f"workspace-tm-{src_code}-{tgt_code}.tmx"
+    return data, filename, "application/x-tmx+xml; charset=utf-8", len(entries)
 
 
 # ---------------------------------------------------------------------------
@@ -265,15 +443,21 @@ def _detect_string_import_format(filename: str, data: bytes, fmt_hint: str | Non
             return "csv"
         if h in ("po", "pot"):
             return "po"
+        if h in ("tmx", "tmx14", "tmx-1.4"):
+            return "tmx"
         raise ValueError(f"unsupported import format: {fmt_hint!r}")
     low = (filename or "").lower()
     if low.endswith((".xlf", ".xliff")):
         return "xliff"
+    if low.endswith(".tmx"):
+        return "tmx"
     if low.endswith((".po", ".pot")):
         return "po"
     if low.endswith((".csv", ".tsv", ".tab")):
         return "csv"
     head = decode(data[:4096]).text
+    if "<tmx" in head:
+        return "tmx"
     if "<xliff" in head:
         return "xliff"
     if "msgid " in head and "msgstr" in head:
@@ -313,28 +497,6 @@ def _parse_csv_import(data: bytes, filename: str, target_code: str, target_lang:
     return records
 
 
-def _xliff_inner_xml(el: ET.Element) -> str:
-    parts: list[str] = []
-    if el.text:
-        parts.append(xml_escape(el.text))
-    for child in el:
-        tag = _local_tag(child.tag)
-        attrs = "".join(f" {_xml_attr_name(k)}={xml_quoteattr(v)}" for k, v in child.attrib.items())
-        if len(child) == 0 and not child.text:
-            parts.append(f"<{tag}{attrs}/>")
-        else:
-            parts.append(f"<{tag}{attrs}>{_xliff_inner_xml(child)}</{tag}>")
-        if child.tail:
-            parts.append(xml_escape(child.tail))
-    return "".join(parts)
-
-
-def _xliff_inner_text(el: ET.Element) -> str:
-    if len(el) == 0:
-        return (el.text or "").replace("\r\n", "\n")
-    return _xliff_inner_xml(el).replace("\r\n", "\n")
-
-
 def _xliff_attr(el: ET.Element, name: str) -> str | None:
     val = el.attrib.get(name)
     if val is not None:
@@ -349,7 +511,7 @@ def _xliff_attr(el: ET.Element, name: str) -> str | None:
 def _parse_xliff_import(data: bytes) -> list[dict]:
     doc = decode(data)
     try:
-        root = ET.fromstring(doc.text)
+        root = _safe_xml_fromstring(doc.text)
     except ET.ParseError as exc:
         raise ValueError(f"malformed XLIFF XML: {exc}") from None
     if _local_tag(root.tag) != "xliff":
@@ -368,6 +530,15 @@ def _parse_xliff_import(data: bytes) -> list[dict]:
         else:
             segs = [c for c in node if _local_tag(c.tag) == "segment"] or [node]
         multi = len(segs) > 1
+        unit_note_parts = []
+        for n in node.iter():
+            if n is not node and _local_tag(n.tag) == "note":
+                if _xliff_attr(n, "from") == "status":
+                    continue
+                val = "".join(n.itertext()).strip()
+                if val:
+                    unit_note_parts.append(val)
+        unit_note = "; ".join(unit_note_parts)
         for i, seg in enumerate(segs):
             src_el = None
             tgt_el = None
@@ -380,17 +551,9 @@ def _parse_xliff_import(data: bytes) -> list[dict]:
             if src_el is None:
                 continue
             key = f"{unit_id}#{i}" if multi else unit_id
-            source = _xliff_inner_text(src_el)
-            target = _xliff_inner_text(tgt_el) if tgt_el is not None else ""
-            note_parts = []
-            for n in seg.iter():
-                if n is not seg and _local_tag(n.tag) == "note":
-                    if _xliff_attr(n, "from") == "status":
-                        continue
-                    val = "".join(n.itertext()).strip()
-                    if val:
-                        note_parts.append(val)
-            records.append({"uid": key, "target": target, "source": source, "note": "; ".join(note_parts)})
+            source = "".join(src_el.itertext()).replace("\r\n", "\n")
+            target = "".join(tgt_el.itertext()).replace("\r\n", "\n") if tgt_el is not None else ""
+            records.append({"uid": key, "target": target, "source": source, "note": unit_note})
     return records
 
 
@@ -407,7 +570,11 @@ def _parse_po_import(data: bytes) -> list[dict]:
         ctx = (e.fields.get("msgctxt", [""])[0] or "").strip()
         refs = [c[2:].strip() for c in e.comments if c.startswith("#:") and c[2:].strip()]
         uid = ctx or (refs[0].split()[0] if refs else "")
-        target = (e.fields.get("msgstr", [""])[0] or "").replace("\r\n", "\n")
+        if "msgid_plural" in e.fields or ("msgstr" not in e.fields and "msgstr[0]" in e.fields):
+            raw_target = e.fields.get("msgstr[0]", [""])[0] or ""
+        else:
+            raw_target = e.fields.get("msgstr", [""])[0] or ""
+        target = raw_target.replace("\r\n", "\n")
         note_lines = []
         for c in e.comments:
             if c.startswith("#."):
@@ -422,8 +589,100 @@ def _parse_po_import(data: bytes) -> list[dict]:
     return records
 
 
+def _tuv_lang_code(el: ET.Element) -> str:
+    for k, v in el.attrib.items():
+        if k == "lang" or k.endswith("}lang"):
+            return v.strip().lower().replace("_", "-")
+    return ""
+
+
+def _lang_matches(code: str, wanted: str) -> int:
+    """Return 2 for exact match, 1 for base-language match, 0 for no match."""
+    if not code or not wanted:
+        return 0
+    if code == wanted:
+        return 2
+    if code.split("-")[0] == wanted.split("-")[0]:
+        return 1
+    return 0
+
+
+def parse_tmx(data: bytes, source_code: str, target_code: str, *, include_invalid: bool = False) -> list[dict]:
+    """Parse a TMX 1.4b document into normalized segment dicts."""
+    doc = decode(data)
+    try:
+        root = ET.fromstring(doc.text)
+    except ET.ParseError as exc:
+        raise ValueError(f"malformed TMX XML: {exc}") from None
+    if _local_tag(root.tag).lower() != "tmx":
+        raise ValueError("not a valid TMX document (missing <tmx> root element)")
+
+    src_wanted = tm.normalize_source_lang(source_code)
+    tgt_wanted = tm.normalize_target_code(target_code)
+    header_srclang = ""
+    for child in root:
+        if _local_tag(child.tag).lower() == "header":
+            raw_srclang = (child.attrib.get("srclang") or "").strip().lower()
+            if raw_srclang and raw_srclang != "*all*":
+                header_srclang = tm.normalize_source_lang(raw_srclang)
+            break
+    if not src_wanted and header_srclang:
+        src_wanted = header_srclang
+
+    records: list[dict] = []
+    for tu in root.iter():
+        if _local_tag(tu.tag).lower() != "tu":
+            continue
+        tuid = (tu.attrib.get("tuid") or "").strip()
+        origin = (tu.attrib.get("creationid") or "").strip()
+        changedate = (tu.attrib.get("changedate") or "").strip()
+        note_parts: list[str] = []
+        src_best = (0, "")
+        tgt_best = (0, "")
+
+        for child in tu:
+            cname = _local_tag(child.tag).lower()
+            if cname == "note":
+                val = "".join(child.itertext()).strip()
+                if val:
+                    note_parts.append(val)
+            elif cname == "tuv":
+                lang = _tuv_lang_code(child)
+                seg_el = next((c for c in child if _local_tag(c.tag).lower() == "seg"), None)
+                seg_text = "".join(seg_el.itertext()).replace("\r\n", "\n") if seg_el is not None else ""
+                s_score = _lang_matches(lang, src_wanted)
+                t_score = _lang_matches(lang, tgt_wanted)
+                if s_score > src_best[0] and (s_score > t_score or src_wanted == tgt_wanted):
+                    src_best = (s_score, seg_text)
+                elif t_score > tgt_best[0]:
+                    tgt_best = (t_score, seg_text)
+
+        source = src_best[1]
+        target = tgt_best[1]
+        error = ""
+        if not source.strip():
+            error = f"Missing source segment ({src_wanted})"
+        elif not target.strip():
+            error = f"Missing target segment ({tgt_wanted})"
+
+        if error and not include_invalid:
+            continue
+        rec = {
+            "uid": tuid,
+            "source": source,
+            "target": target,
+            "note": "; ".join(note_parts),
+            "origin": origin or "tmx:import",
+            "updated_at": changedate,
+        }
+        if error:
+            rec["error"] = error
+        records.append(rec)
+    return records
+
+
 def parse_string_import(project: Project, data: bytes, filename: str = "", fmt: str | None = None) -> tuple[str, list[dict]]:
-    """Parse an uploaded CSV, XLIFF 1.2/2.0, or PO file into normalized string records."""
+    """Parse an uploaded CSV, XLIFF 1.2/2.0, PO, or TMX 1.4b file into normalized string records."""
     if not data or not data.strip():
         raise ValueError("uploaded file is empty")
     detected = _detect_string_import_format(filename, data, fmt)
@@ -431,36 +690,146 @@ def parse_string_import(project: Project, data: bytes, filename: str = "", fmt: 
         return detected, _parse_csv_import(data, filename, project.config["target_code"], project.config["target_lang"])
     if detected == "xliff":
         return detected, _parse_xliff_import(data)
+    if detected == "tmx":
+        return detected, parse_tmx(data, _source_lang_code(project), project.config["target_code"])
     return detected, _parse_po_import(data)
 
 
-def _validate_candidate(
-    project: Project,
-    uid: str,
-    source: str,
-    target: str,
-    kind: str,
-    keep_original: set[str] | None = None,
-    vocab: set[str] | None = None,
+class BulkImportValidator:
+    """Reusable per-batch markup, format, and glossary validator for bulk string/reference imports."""
+
+    def __init__(self, project: Project):
+        self.project = project
+        usable = glossary.usable_rows(project.conn)
+        keep_original = {g["term"] for g in usable if g["keep_original"]}
+        vocab = project.vocab()
+        self.val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep_original, vocab=vocab)
+        self.matcher = glossary.Matcher(usable, vocab)
+        self.free = getattr(project.adapter, "free_line_breaks", None)
+        self.stored_as = getattr(project.adapter, "stored_as", None)
+
+    def validate(self, uid: str, source: str, target: str, kind: str) -> list[dict]:
+        issues = markup.validate(
+            source,
+            target,
+            self.project.adapter,
+            self.project.lang,
+            kind,
+            strict_breaks=not (self.free and self.free(uid)),
+            ctx=self.val_ctx,
+        )
+        tgt_stripped = target.strip()
+        if tgt_stripped and tgt_stripped != source.strip():
+            if self.stored_as:
+                issues += [markup.format_issue(stored) for stored in self.stored_as({uid: target}).values()]
+            issues += glossary.check_terms(target, self.matcher.find(source), self.project.lang)
+        return issues
+
+
+def apply_imported_units(
+    conn,
+    updates: list[tuple],
     *,
-    ctx: markup.ValidationContext | None = None,
-) -> list[dict]:
-    free = getattr(project.adapter, "free_line_breaks", None)
-    issues = markup.validate(
-        source,
-        target,
-        project.adapter,
-        project.lang,
-        kind,
-        allow_latin=keep_original if ctx is None else None,
-        vocab=vocab if ctx is None else None,
-        strict_breaks=not (free and free(uid)),
-        ctx=ctx,
+    origin: str,
+    stamp: str,
+    with_note: bool = False,
+) -> list[int]:
+    """Persist validated bulk-imported translations, history rows, and recomputed risk scores.
+
+    Caller must own the SQLite transaction (``with db.Tx(conn):``).
+    Each entry in ``updates`` is:
+    - ``(unit_id, target, flags_json, note)`` when ``with_note=True``
+    - ``(unit_id, target, flags_json)`` when ``with_note=False``
+    """
+    if not updates:
+        return []
+    if with_note:
+        conn.executemany(
+            "UPDATE units SET target=?, status='translated', origin=?, flags=?, note=?, "
+            "updated_at=?, attempts=0 WHERE id=?",
+            [(target, origin, flags_json, note, stamp, uid_id) for uid_id, target, flags_json, note in updates],
+        )
+        hist_rows = [(uid_id, target, origin, stamp) for uid_id, target, _, _ in updates]
+        updated_ids = [uid_id for uid_id, _, _, _ in updates]
+    else:
+        conn.executemany(
+            "UPDATE units SET target=?, status='translated', origin=?, flags=?, "
+            "updated_at=?, attempts=0 WHERE id=?",
+            [(target, origin, flags_json, stamp, uid_id) for uid_id, target, flags_json in updates],
+        )
+        hist_rows = [(uid_id, target, origin, stamp) for uid_id, target, _ in updates]
+        updated_ids = [uid_id for uid_id, _, _ in updates]
+    conn.executemany(
+        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+        hist_rows,
     )
-    stored_as = getattr(project.adapter, "stored_as", None)
-    if stored_as and target.strip() and target.strip() != source.strip():
-        issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
-    return issues
+    risk.rescore(conn, ids=updated_ids)
+    return updated_ids
+
+
+def import_workspace_tm_tmx(
+    project: Project,
+    data: bytes,
+    filename: str = "",
+    *,
+    dry_run: bool = True,
+    preview_limit: int = 50,
+) -> dict:
+    """Validate and (when ``dry_run=False``) import a TMX 1.4b file into workspace tm.db."""
+    if not data or not data.strip():
+        raise ValueError("uploaded TMX file is empty")
+    src_code, tgt_code = tm.project_lang_pair(project)
+    segments = parse_tmx(data, src_code, tgt_code, include_invalid=True)
+    stem = slugify(filename.rsplit(".", 1)[0]) if filename else "import"
+    source_slug = f"tmx:{stem}"
+    return tm.import_entries(
+        project,
+        segments,
+        source_slug=source_slug,
+        dry_run=dry_run,
+        preview_limit=preview_limit,
+    )
+
+
+def apply_editable_reference(
+    project: Project,
+    ref_texts: dict[str, str],
+    rows: dict[str, object],
+    *,
+    as_editable: bool = False,
+) -> tuple[int, int]:
+    """Store reference texts in ``units.ref`` and optionally import valid ones as editable translations."""
+    conn = project.conn
+    matched_pairs = [(text, rows[uid]["id"]) for uid, text in ref_texts.items() if uid in rows]
+    editable_updates: list[tuple[int, str, str | None]] = []
+    stamp = db.now()
+    if as_editable:
+        validator = BulkImportValidator(project)
+        seen_ids: set[int] = set()
+        for uid, text in ref_texts.items():
+            row = rows.get(uid)
+            if row is None or row["status"] in ("skip", "reviewed"):
+                continue
+            uid_id = row["id"]
+            if uid_id in seen_ids:
+                continue
+            val = (text or "").replace("\r\n", "\n")
+            if not val.strip():
+                continue
+            issues = validator.validate(row["uid"], row["source"], val, row["kind"])
+            if markup.has_errors(issues):
+                continue
+            warns = [i for i in issues if i["level"] != markup.ERROR]
+            flags_json = json.dumps(warns, ensure_ascii=False) if warns else None
+            seen_ids.add(uid_id)
+            editable_updates.append((uid_id, val, flags_json))
+    with db.Tx(conn):
+        conn.executemany("UPDATE units SET ref=? WHERE id=?", matched_pairs)
+        if editable_updates:
+            apply_imported_units(conn, editable_updates, origin="import:reference", stamp=stamp, with_note=False)
+    if editable_updates:
+        clear_caches(project.folder)
+    return len(matched_pairs), len(editable_updates)
 
 
 def import_strings(
@@ -498,12 +867,16 @@ def import_strings(
             by_uid[r["uid"]] = r
 
     by_source: dict[str, list] = {}
-    missing_uid_sources = list(
-        dict.fromkeys(rec["source"] for rec in records if not rec.get("uid") and rec.get("source"))
+    need_sources = list(
+        dict.fromkeys(
+            rec["source"]
+            for rec in records
+            if rec.get("source") and (detected_fmt == "tmx" or not rec.get("uid"))
+        )
     )
-    if missing_uid_sources:
-        needed_sources = set(missing_uid_sources)
-        hashes = list(dict.fromkeys(text_hash(s) for s in missing_uid_sources))
+    if need_sources:
+        needed_sources = set(need_sources)
+        hashes = list(dict.fromkeys(text_hash(s) for s in need_sources))
         for i in range(0, len(hashes), WRITE_CHUNK):
             chunk = hashes[i : i + WRITE_CHUNK]
             placeholders = ",".join("?" * len(chunk))
@@ -515,9 +888,7 @@ def import_strings(
                 if r["source"] in needed_sources:
                     by_source.setdefault(r["source"], []).append(r)
 
-    keep_original = {g["term"] for g in glossary.usable_rows(conn) if g["keep_original"]}
-    vocab = project.vocab()
-    val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep_original, vocab=vocab)
+    validator = BulkImportValidator(project)
 
     matched = 0
     updated = 0
@@ -525,53 +896,66 @@ def import_strings(
     unchanged = 0
     unknown_uids = 0
     invalid = 0
+    preview_total = 0
     preview: list[dict] = []
     errors: list[dict] = []
     to_apply: list[tuple] = []  # (unit_row, target, note, warns)
     seen_uids: set[str] = set()
+    events: list[tuple] = []
+    stored_batch: dict[str, str] = {}
+
+    def _add_preview(entry: dict) -> None:
+        nonlocal preview_total
+        preview_total += 1
+        if len(preview) < preview_limit:
+            preview.append(entry)
 
     for rec in records:
         uid = rec["uid"]
         unit = by_uid.get(uid) if uid else None
-        if unit is None and not uid and rec.get("source"):
+        matched_units: list = []
+        if unit is not None:
+            matched_units = [unit]
+        elif rec.get("source"):
             cands = by_source.get(rec["source"], [])
-            if len(cands) == 1:
-                unit = cands[0]
-                uid = unit["uid"]
-        if unit is None:
+            if detected_fmt == "tmx" and cands:
+                matched_units = cands
+            elif not uid and len(cands) == 1:
+                matched_units = [cands[0]]
+        if not matched_units:
             unknown_uids += 1
-            if len(preview) < preview_limit:
-                preview.append({
-                    "uid": uid or "(missing)",
-                    "source": rec.get("source", ""),
-                    "old_target": "",
-                    "new_target": rec.get("target", ""),
-                    "action": "unknown",
-                    "reason": "UID not found in project",
-                })
+            _add_preview({
+                "uid": uid or "(missing)",
+                "source": rec.get("source", ""),
+                "old_target": "",
+                "new_target": rec.get("target", ""),
+                "action": "unknown",
+                "reason": "UID not found in project",
+            })
             continue
 
-        if uid in seen_uids:
-            skipped += 1
-            continue
-        seen_uids.add(uid)
-        matched += 1
+        for unit in matched_units:
+            uid = unit["uid"]
+            if uid in seen_uids:
+                skipped += 1
+                continue
+            seen_uids.add(uid)
+            matched += 1
 
-        new_target = (rec.get("target") or "").replace("\r\n", "\n")
-        if not new_target.strip():
-            skipped += 1
-            continue
+            new_target = (rec.get("target") or "").replace("\r\n", "\n")
+            if not new_target.strip():
+                skipped += 1
+                continue
 
-        old_target = (unit["target"] or "").replace("\r\n", "\n")
-        if new_target == old_target:
-            unchanged += 1
-            skipped += 1
-            continue
+            old_target = (unit["target"] or "").replace("\r\n", "\n")
+            if new_target == old_target:
+                unchanged += 1
+                skipped += 1
+                continue
 
-        if unit["task_id"]:
-            skipped += 1
-            if len(preview) < preview_limit:
-                preview.append({
+            if unit["task_id"]:
+                skipped += 1
+                _add_preview({
                     "uid": uid,
                     "source": unit["source"],
                     "old_target": old_target,
@@ -579,14 +963,13 @@ def import_strings(
                     "action": "skipped",
                     "reason": f"Locked by open task {unit['task_id']}",
                 })
-            continue
+                continue
 
-        status = unit["status"]
-        if conflict_mode == "fill_empty":
-            if old_target.strip() or status == "reviewed":
-                skipped += 1
-                if len(preview) < preview_limit:
-                    preview.append({
+            status = unit["status"]
+            if conflict_mode == "fill_empty":
+                if old_target.strip() or status == "reviewed":
+                    skipped += 1
+                    _add_preview({
                         "uid": uid,
                         "source": unit["source"],
                         "old_target": old_target,
@@ -594,12 +977,11 @@ def import_strings(
                         "action": "skipped",
                         "reason": "Already has a translation (fill empty only)",
                     })
-                continue
-        elif conflict_mode == "overwrite_unapproved":
-            if status == "reviewed":
-                skipped += 1
-                if len(preview) < preview_limit:
-                    preview.append({
+                    continue
+            elif conflict_mode == "overwrite_unapproved":
+                if status == "reviewed":
+                    skipped += 1
+                    _add_preview({
                         "uid": uid,
                         "source": unit["source"],
                         "old_target": old_target,
@@ -607,18 +989,17 @@ def import_strings(
                         "action": "skipped",
                         "reason": "Approved translation protected",
                     })
-                continue
+                    continue
 
-        issues = _validate_candidate(project, uid, unit["source"], new_target, unit["kind"], ctx=val_ctx)
-        err_msgs = [i["msg"] for i in issues if i["level"] == markup.ERROR]
-        if err_msgs:
-            invalid += 1
-            skipped += 1
-            err_entry = {"uid": uid, "errors": err_msgs}
-            if len(errors) < preview_limit:
-                errors.append(err_entry)
-            if len(preview) < preview_limit:
-                preview.append({
+            issues = validator.validate(uid, unit["source"], new_target, unit["kind"])
+            err_msgs = [i["msg"] for i in issues if i["level"] == markup.ERROR]
+            if err_msgs:
+                invalid += 1
+                skipped += 1
+                err_entry = {"uid": uid, "errors": err_msgs}
+                if len(errors) < preview_limit:
+                    errors.append(err_entry)
+                _add_preview({
                     "uid": uid,
                     "source": unit["source"],
                     "old_target": old_target,
@@ -626,41 +1007,40 @@ def import_strings(
                     "action": "invalid",
                     "reason": "; ".join(err_msgs),
                 })
-            continue
+                continue
 
-        warns = [i for i in issues if i["level"] != markup.ERROR] or None
-        new_note = unit["note"]
-        if rec.get("note") and not (unit["note"] or "").strip():
-            new_note = rec["note"]
-        to_apply.append((unit, new_target, new_note, warns))
-        updated += 1
-        if len(preview) < preview_limit:
-            preview.append({
+            warns = [i for i in issues if i["level"] != markup.ERROR] or None
+            new_note = unit["note"]
+            if rec.get("note") and not (unit["note"] or "").strip():
+                new_note = rec["note"]
+            to_apply.append((unit, new_target, new_note, warns))
+            updated += 1
+            _add_preview({
                 "uid": uid,
                 "source": unit["source"],
                 "old_target": old_target,
                 "new_target": new_target,
                 "action": "update",
                 "reason": "Fill empty" if not old_target.strip() else "Overwrite",
+                **({"warnings": [w["msg"] for w in warns]} if warns else {}),
             })
 
     if not dry_run and to_apply:
         stamp = db.now()
         origin = f"import:{detected_fmt}"
-        for i in range(0, len(to_apply), WRITE_CHUNK):
-            chunk = to_apply[i : i + WRITE_CHUNK]
+        updates = [
+            (
+                unit["id"],
+                new_target,
+                json.dumps(warns, ensure_ascii=False) if warns else None,
+                new_note,
+            )
+            for unit, new_target, new_note, warns in to_apply
+        ]
+        for i in range(0, len(updates), WRITE_CHUNK):
+            chunk = updates[i : i + WRITE_CHUNK]
             with db.Tx(conn):
-                for unit, new_target, new_note, warns in chunk:
-                    flags_json = json.dumps(warns, ensure_ascii=False) if warns else None
-                    conn.execute(
-                        "UPDATE units SET target=?, status='translated', origin=?, flags=?, note=?, "
-                        "updated_at=?, attempts=0, risk=0 WHERE id=?",
-                        (new_target, origin, flags_json, new_note, stamp, unit["id"]),
-                    )
-                    conn.execute(
-                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                        (unit["id"], new_target, origin, stamp),
-                    )
+                apply_imported_units(conn, chunk, origin=origin, stamp=stamp, with_note=True)
         clear_caches(project.folder)
 
     return {
@@ -675,7 +1055,10 @@ def import_strings(
         "unknown_uids": unknown_uids,
         "invalid": invalid,
         "errors": errors,
+        "errors_truncated": invalid > len(errors),
         "preview": preview,
+        "preview_total": preview_total,
+        "preview_truncated": preview_total > len(preview),
     }
 
 
@@ -737,13 +1120,13 @@ def _stream_glossary_delimited(pages: Iterator[list], delim: str) -> Iterator[by
         writer = csv.writer(buf, delimiter=delim, lineterminator="\n")
         for r in page:
             writer.writerow([
-                r["term"] or "",
-                r["translation"] or "",
-                r["type"] or "",
-                r["gender"] or "",
-                r["status"] or "",
-                r["sense"] or "",
-                r["note"] or "",
+                _csv_safe(r["term"]),
+                _csv_safe(r["translation"]),
+                _csv_safe(r["type"]),
+                _csv_safe(r["gender"]),
+                _csv_safe(r["status"]),
+                _csv_safe(r["sense"]),
+                _csv_safe(r["note"]),
                 "1" if r["keep_original"] else "0",
                 "1" if r["case_sensitive"] else "0",
             ])
@@ -752,7 +1135,8 @@ def _stream_glossary_delimited(pages: Iterator[list], delim: str) -> Iterator[by
 
 def _stream_glossary_tbx(project: Project, pages: Iterator[list]) -> Iterator[bytes]:
     src_lang = _source_lang_code(project)
-    tgt_lang = project.config.get("target_code") or "el"
+    raw_tgt = project.config.get("target_code") or "el"
+    tgt_lang = _normalize_lang_tag(raw_tgt) or raw_tgt.strip().replace("_", "-").lower()
     header = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         f'<martif type="TBX" xml:lang={_xml_attr(src_lang)}>\n'
@@ -805,9 +1189,13 @@ def _prepare_glossary_stream(
     if norm_fmt not in GLOSSARY_FORMATS:
         raise ValueError(f"unsupported glossary format: {fmt!r} (expected csv, tsv, or tbx)")
     norm_status = (status or "").strip().lower()
+    if norm_status and norm_status not in GLOSSARY_STATUSES:
+        raise ValueError(
+            f"unsupported glossary status: {status!r} (expected one of {', '.join(GLOSSARY_STATUSES)})"
+        )
     counter = [0]
     pages = _counting_pages(_iter_glossary_for_export(project, norm_status, page_size=page_size), counter)
-    suffix = f"-{status}" if status else ""
+    suffix = f"-{norm_status}" if norm_status else ""
     if norm_fmt == "csv":
         return _stream_glossary_delimited(pages, ","), f"{project.slug}-glossary{suffix}.csv", "text/csv; charset=utf-8", counter
     if norm_fmt == "tsv":
@@ -864,13 +1252,25 @@ def _detect_glossary_format(filename: str, data: bytes, fmt_hint: str | None = N
     if low.endswith(".csv"):
         return "csv"
     head = decode(data[:2048]).text.lstrip()
+    if not head:
+        head = decode(data).text.lstrip()[:2048]
     if head.startswith("<") and ("<martif" in head or "<tbx" in head or "<termEntry" in head or "<conceptEntry" in head):
         return "tbx"
-    return "tsv" if "\t" in head.splitlines()[0] else "csv"
+    lines = head.splitlines()
+    if not lines:
+        return "csv"
+    return "tsv" if "\t" in lines[0] else "csv"
 
 
-def _parse_bool(val: str) -> bool:
-    return (val or "").strip().lower() in ("1", "true", "yes", "y", "on")
+def _parse_optional_bool(val: str) -> bool | None:
+    v = (val or "").strip().lower()
+    if not v:
+        return None
+    if v in ("1", "true", "yes", "y", "on"):
+        return True
+    if v in ("0", "false", "no", "n", "off"):
+        return False
+    raise ValueError(f"invalid boolean value in glossary: {val!r} (expected 0/1 or true/false)")
 
 
 def _parse_glossary_delimited(data: bytes, delim: str, target_code: str, target_lang: str) -> list[dict]:
@@ -917,8 +1317,8 @@ def _parse_glossary_delimited(data: bytes, delim: str, target_code: str, target_
             "gender": _get(r, gender_col).lower(),
             "sense": _get(r, sense_col),
             "note": _get(r, note_col),
-            "keep_original": _parse_bool(_get(r, keep_col)) if keep_col is not None else False,
-            "case_sensitive": _parse_bool(_get(r, cs_col)) if cs_col is not None else None,
+            "keep_original": _parse_optional_bool(_get(r, keep_col)) if keep_col is not None else None,
+            "case_sensitive": _parse_optional_bool(_get(r, cs_col)) if cs_col is not None else None,
         })
     return items
 
@@ -926,22 +1326,26 @@ def _parse_glossary_delimited(data: bytes, delim: str, target_code: str, target_
 def _xml_lang_of(el: ET.Element) -> str:
     for k, v in el.attrib.items():
         if k == "lang" or k.endswith("}lang"):
-            return v.strip().lower().split("-")[0]
+            raw = v.strip().replace("_", "-").lower()
+            return _normalize_lang_tag(raw) or raw
     return ""
 
 
 def _parse_glossary_tbx(data: bytes, source_code: str, target_code: str) -> list[dict]:
     doc = decode(data)
     try:
-        root = ET.fromstring(doc.text)
+        root = _safe_xml_fromstring(doc.text)
     except ET.ParseError as exc:
         raise ValueError(f"malformed TBX XML: {exc}") from None
     top = _local_tag(root.tag).lower()
     if top not in ("martif", "tbx"):
         raise ValueError("not a valid TBX document (expected <martif> or <tbx> root)")
 
-    src_base = source_code.lower().split("-")[0]
-    tgt_base = target_code.lower().split("-")[0]
+    src_tag = _normalize_lang_tag(source_code) or (source_code or "en").strip().replace("_", "-").lower()
+    tgt_tag = _normalize_lang_tag(target_code) or (target_code or "el").strip().replace("_", "-").lower()
+    src_base = src_tag.split("-")[0]
+    tgt_base = tgt_tag.split("-")[0]
+    allow_base_fallback = src_base != tgt_base
     items = []
 
     for entry in root.iter():
@@ -967,9 +1371,7 @@ def _parse_glossary_tbx(data: bytes, source_code: str, target_code: str) -> list
             elif cname in ("langSet", "langSec"):
                 lang_sets.append(child)
 
-        src_term = ""
-        tgt_term = ""
-        gender = ""
+        parsed_sets: list[tuple[str, str, str]] = []
         for ls in lang_sets:
             lang = _xml_lang_of(ls)
             term_val = ""
@@ -980,12 +1382,41 @@ def _parse_glossary_tbx(data: bytes, source_code: str, target_code: str) -> list
                     term_val = "".join(el.itertext()).strip()
                 elif ename == "termNote" and (el.attrib.get("type") or "").lower() == "grammaticalgender":
                     ls_gender = "".join(el.itertext()).strip().lower()
-            if lang == src_base or (not src_term and lang != tgt_base):
-                src_term = term_val
-            elif lang == tgt_base or (src_term and not tgt_term):
-                tgt_term = term_val
-                if ls_gender:
-                    gender = ls_gender
+            parsed_sets.append((lang, term_val, ls_gender))
+
+        src_idx: int | None = None
+        tgt_idx: int | None = None
+
+        # Pass 1: exact normalized BCP-47 tag match
+        for idx, (lang, _, _) in enumerate(parsed_sets):
+            if src_idx is None and lang == src_tag:
+                src_idx = idx
+            elif tgt_idx is None and lang == tgt_tag and idx != src_idx:
+                tgt_idx = idx
+
+        # Pass 2: primary language subtag fallback only when source and target primary subtags differ
+        if allow_base_fallback:
+            for idx, (lang, _, _) in enumerate(parsed_sets):
+                if idx in (src_idx, tgt_idx) or not lang:
+                    continue
+                base = lang.split("-")[0]
+                if src_idx is None and base == src_base:
+                    src_idx = idx
+                elif tgt_idx is None and base == tgt_base:
+                    tgt_idx = idx
+
+        # Pass 3: untagged langSet fallback when xml:lang is absent
+        for idx, (lang, _, _) in enumerate(parsed_sets):
+            if idx in (src_idx, tgt_idx) or lang:
+                continue
+            if src_idx is None:
+                src_idx = idx
+            elif tgt_idx is None:
+                tgt_idx = idx
+
+        src_term = parsed_sets[src_idx][1] if src_idx is not None else ""
+        tgt_term = parsed_sets[tgt_idx][1] if tgt_idx is not None else ""
+        gender = parsed_sets[tgt_idx][2] if tgt_idx is not None else ""
 
         if not src_term:
             continue
@@ -996,7 +1427,7 @@ def _parse_glossary_tbx(data: bytes, source_code: str, target_code: str) -> list
             "gender": gender,
             "sense": sense,
             "note": "; ".join(note_parts),
-            "keep_original": False,
+            "keep_original": None,
             "case_sensitive": None,
         })
     return items
@@ -1009,13 +1440,28 @@ def import_glossary(
     *,
     fmt: str | None = None,
     target_status: str = "proposed",
+    conflict_mode: str = "preserve_approved",
+    dry_run: bool = True,
+    preview_limit: int = 50,
+    propagate: bool = True,
 ) -> dict:
-    """Bulk import glossary terms from CSV, TSV, or TBX, upserting by source term."""
+    """Validate and (when ``dry_run=False``) import glossary terms from CSV, TSV, or TBX.
+
+    Conflict policies:
+    - ``preserve_approved`` (default): update matching terms' fields while preserving ``approved`` status.
+    - ``add_only``: insert only new terms and skip any term that already exists.
+    - ``overwrite_all``: update matching terms and apply ``target_status`` even if currently ``approved``.
+    """
     if not data or not data.strip():
         raise ValueError("uploaded glossary file is empty")
     status = (target_status or "proposed").strip().lower()
     if status not in GLOSSARY_IMPORT_STATUSES:
         raise ValueError(f"invalid target_status: {target_status!r} (expected proposed or approved)")
+    mode = (conflict_mode or "preserve_approved").strip().lower()
+    if mode not in GLOSSARY_CONFLICT_MODES:
+        raise ValueError(
+            f"invalid conflict_mode: {conflict_mode!r} (expected {', '.join(GLOSSARY_CONFLICT_MODES)})"
+        )
 
     detected = _detect_glossary_format(filename, data, fmt)
     if detected == "tbx":
@@ -1025,60 +1471,172 @@ def import_glossary(
         items = _parse_glossary_delimited(data, delim, project.config["target_code"], project.config["target_lang"])
 
     conn = project.conn
-    stamp = db.now()
     created = 0
     updated = 0
     skipped = 0
+    preview_total = 0
+    preview: list[dict] = []
+    to_insert: list[tuple] = []
+    to_update: list[tuple] = []
+    affected_terms: list[str] = []
+    seen_terms: set[str] = set()
 
-    for i in range(0, len(items), WRITE_CHUNK):
-        chunk = items[i : i + WRITE_CHUNK]
-        with db.Tx(conn):
-            for it in chunk:
-                term = (it.get("term") or "").strip()
-                if not term:
-                    skipped += 1
-                    continue
-                tr = (it.get("translation") or "").strip()
-                ctype = it.get("type") or ""
-                if ctype and ctype not in glossary.TYPES:
-                    ctype = ""
-                gender = it.get("gender") or ""
-                if gender and gender not in glossary.GENDERS:
-                    gender = ""
-                sense = (it.get("sense") or "").strip()
-                note = (it.get("note") or "").strip()
-                keep_original = int(bool(it.get("keep_original")))
-                cs = int(it["case_sensitive"]) if it.get("case_sensitive") is not None else int(ctype in glossary.CASE_SENSITIVE_TYPES)
+    def _add_preview(entry: dict) -> None:
+        nonlocal preview_total
+        preview_total += 1
+        if len(preview) < preview_limit:
+            preview.append(entry)
 
-                row = conn.execute("SELECT * FROM glossary WHERE term = ? COLLATE NOCASE", (term,)).fetchone()
-                if row is None:
-                    conn.execute(
-                        "INSERT INTO glossary(term, translation, type, gender, note, sense, status, "
-                        "case_sensitive, keep_original, origin, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                        (term, tr, ctype, gender, note, sense, status, cs, keep_original, f"import:{detected}", stamp),
-                    )
-                    created += 1
-                else:
-                    new_tr = tr if tr else (row["translation"] or "")
-                    new_type = ctype if ctype else (row["type"] or "")
-                    new_gender = gender if gender else (row["gender"] or "")
-                    new_note = note if note else (row["note"] or "")
-                    new_sense = sense if sense else (row["sense"] or "")
-                    new_keep = keep_original if it.get("keep_original") else row["keep_original"]
-                    conn.execute(
-                        "UPDATE glossary SET translation=?, type=?, gender=?, note=?, sense=?, status=?, "
-                        "keep_original=?, origin=?, updated_at=? WHERE id=?",
-                        (new_tr, new_type, new_gender, new_note, new_sense, status, new_keep,
-                         f"import:{detected}", stamp, row["id"]),
-                    )
-                    updated += 1
+    for it in items:
+        term = (it.get("term") or "").strip()
+        if not term:
+            skipped += 1
+            continue
+        term_key = term.lower()
+        if term_key in seen_terms:
+            skipped += 1
+            continue
+        seen_terms.add(term_key)
 
-    clear_caches(project.folder)
-    return {
+        tr = (it.get("translation") or "").strip()
+        ctype = it.get("type") or ""
+        if ctype and ctype not in glossary.TYPES:
+            ctype = ""
+        gender = it.get("gender") or ""
+        if gender and gender not in glossary.GENDERS:
+            gender = ""
+        sense = (it.get("sense") or "").strip()
+        note = (it.get("note") or "").strip()
+        keep_original = int(bool(it.get("keep_original")))
+        cs = int(it["case_sensitive"]) if it.get("case_sensitive") is not None else int(ctype in glossary.CASE_SENSITIVE_TYPES)
+
+        row = conn.execute("SELECT * FROM glossary WHERE term = ? COLLATE NOCASE", (term,)).fetchone()
+        if row is None:
+            to_insert.append((term, tr, ctype, gender, note, sense, status, cs, keep_original))
+            created += 1
+            if status in glossary.USABLE and (tr or keep_original):
+                affected_terms.append(term)
+            _add_preview({
+                "action": "create",
+                "term": term,
+                "old_translation": "",
+                "new_translation": tr,
+                "old_status": "",
+                "new_status": status,
+                "reason": "New term",
+            })
+            continue
+
+        old_tr = row["translation"] or ""
+        old_status = row["status"] or ""
+        old_type = row["type"] or ""
+        old_gender = row["gender"] or ""
+        old_note = row["note"] or ""
+        old_sense = row["sense"] or ""
+        old_keep = int(row["keep_original"] or 0)
+        old_cs = int(row["case_sensitive"] or 0)
+
+        new_tr = tr if tr else old_tr
+        new_type = ctype if ctype else old_type
+        new_gender = gender if gender else old_gender
+        new_note = note if note else old_note
+        new_sense = sense if sense else old_sense
+        new_keep = keep_original if it.get("keep_original") is not None else old_keep
+        new_cs = int(it["case_sensitive"]) if it.get("case_sensitive") is not None else old_cs
+
+        if mode == "add_only":
+            skipped += 1
+            _add_preview({
+                "action": "skipped",
+                "term": row["term"],
+                "old_translation": old_tr,
+                "new_translation": new_tr,
+                "old_status": old_status,
+                "new_status": old_status,
+                "reason": "Existing term skipped (add new only)",
+            })
+            continue
+
+        if mode == "preserve_approved" and old_status == "approved":
+            new_status = "approved"
+        else:
+            new_status = status
+
+        if old_status == "approved" and new_status == "approved" and status != "approved":
+            reason = "Approved status preserved"
+        elif old_status == "approved" and new_status != "approved":
+            reason = f"Status downgraded ({old_status} → {new_status})"
+        elif new_status != old_status:
+            reason = f"Status {old_status} → {new_status}"
+        else:
+            reason = "Updated"
+
+        to_update.append((new_tr, new_type, new_gender, new_note, new_sense, new_status, new_cs, new_keep, row["id"]))
+        updated += 1
+
+        changed_for_prop = (
+            new_tr != old_tr
+            or new_status != old_status
+            or new_keep != old_keep
+            or new_sense != old_sense
+        )
+        if changed_for_prop and (
+            (new_status in glossary.USABLE and (new_tr or new_keep))
+            or (old_status in glossary.USABLE and (old_tr or old_keep))
+        ):
+            affected_terms.append(row["term"])
+
+        _add_preview({
+            "action": "update",
+            "term": row["term"],
+            "old_translation": old_tr,
+            "new_translation": new_tr,
+            "old_status": old_status,
+            "new_status": new_status,
+            "reason": reason,
+        })
+
+    if not dry_run and (to_insert or to_update):
+        stamp = db.now()
+        origin = f"import:{detected}"
+        ops: list[tuple[str, tuple]] = []
+        for term, tr, ctype, gender, note, sense, st, cs, keep_original in to_insert:
+            ops.append((
+                "INSERT INTO glossary(term, translation, type, gender, note, sense, status, "
+                "case_sensitive, keep_original, origin, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (term, tr, ctype, gender, note, sense, st, cs, keep_original, origin, stamp),
+            ))
+        for new_tr, new_type, new_gender, new_note, new_sense, new_status, new_cs, new_keep, gid in to_update:
+            ops.append((
+                "UPDATE glossary SET translation=?, type=?, gender=?, note=?, sense=?, status=?, "
+                "case_sensitive=?, keep_original=?, origin=?, updated_at=? WHERE id=?",
+                (new_tr, new_type, new_gender, new_note, new_sense, new_status, new_cs, new_keep, origin, stamp, gid),
+            ))
+        for i in range(0, len(ops), WRITE_CHUNK):
+            chunk = ops[i : i + WRITE_CHUNK]
+            with db.Tx(conn):
+                for sql, params in chunk:
+                    conn.execute(sql, params)
+        clear_caches(project.folder)
+
+    propagation = None
+    if propagate and not dry_run and affected_terms:
+        propagation = glossary.propagate(conn, project.lang, ordinary=project.vocab(), terms=affected_terms)
+
+    out = {
+        "dry_run": dry_run,
         "format": detected,
         "target_status": status,
+        "conflict_mode": mode,
         "total": len(items),
         "created": created,
         "updated": updated,
         "skipped": skipped,
+        "preview": preview,
+        "preview_total": preview_total,
+        "preview_truncated": preview_total > len(preview),
+        "affected_terms": affected_terms,
     }
+    if propagation is not None:
+        out["propagation"] = propagation
+    return out

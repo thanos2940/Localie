@@ -429,3 +429,22 @@ def test_generic_adapter_stored_as_catches_bethesda_nul_format_error(tmp_path: P
     (proj / "source" / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     adapter = generic.GenericAdapter({"name": "Skyrim"}, proj)
     assert adapter.stored_as({"r01:00000001": "Bad\x00Text"}) == {"r01:00000001": None}
+
+
+def test_base_decode_and_bethesda_invalid_codecs_raise_format_error():
+    from localie.formats.base import decode
+
+    with pytest.raises(FormatError, match=r"unsupported charset/encoding 'no-such-codec'"):
+        decode(b"hello", encoding="no-such-codec")
+
+    fmt = bethesda.BethesdaStringsFormat()
+    data = _bethesda([(1, "Iron Sword")], lengthed=False)
+    with pytest.raises(FormatError, match=r"bethesda_strings:.*no-such-codec"):
+        fmt.read(data, {"variant": "strings", "encoding": "no-such-codec"})
+    with pytest.raises(FormatError, match=r"bethesda_strings:.*no-such-codec"):
+        fmt.write(data, {"00000001": "Steel Sword"}, {"variant": "strings", "encoding": "no-such-codec"})
+    with pytest.raises(FormatError, match=r"bethesda_strings:.*no-such-codec"):
+        fmt.write(data, {}, {"variant": "strings", "write_encoding": "no-such-codec"})
+    with pytest.raises(FormatError, match=r"bethesda_strings:.*no-such-codec"):
+        fmt.write(data, {"00000001": "Steel Sword"}, {"variant": "strings", "write_encoding": "no-such-codec"})
+

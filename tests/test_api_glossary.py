@@ -90,3 +90,24 @@ def test_requeue_sends_back_every_miss(project):
     assert status == 200 and json.loads(body) == {"count": 2}
     left = get(f"/api/p/{project.slug}/glossary/{gid}/usage")["counts"]
     assert left == {"used": 1, "missing": 0, "context": 0, "untranslated": 3}
+
+
+def test_glossary_add_duplicate_returns_409_and_missing_edit_returns_404(project):
+    headers = {**GOOD, **TOKEN, "Content-Type": "application/json"}
+    status, body = call(
+        "POST",
+        f"/api/p/{project.slug}/glossary",
+        headers,
+        json.dumps({"term": "Emerald Grove", "translation": "Άλσος"}).encode(),
+    )
+    assert status == 409, body
+    assert "Emerald Grove" in (json.loads(body).get("detail") or "")
+
+    status, body = call(
+        "PUT",
+        f"/api/p/{project.slug}/glossary/999999",
+        headers,
+        json.dumps({"translation": "Νέο"}).encode(),
+    )
+    assert status == 404, body
+

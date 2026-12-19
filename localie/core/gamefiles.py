@@ -6,9 +6,10 @@ import hashlib
 import os
 import shutil
 import threading
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 from . import db
 from .build import collect_texts, verify_entries
@@ -20,6 +21,10 @@ _LANG_CACHE: dict[tuple, str] = {}
 
 class GameLocked(Exception):
     """The game holds the file open (it is running)."""
+
+
+class GameBusy(Exception):
+    """Another game file operation (export, restore, or rescan) is already running for this project."""
 
 
 def atomic_copy(src: Path, dst: Path, locked_msg: str | None = None) -> None:
@@ -39,6 +44,18 @@ def atomic_copy(src: Path, dst: Path, locked_msg: str | None = None) -> None:
 
 def _lock(project: Project) -> threading.Lock:
     return _LOCKS.setdefault(project.slug, threading.Lock())
+
+
+@contextmanager
+def _acquire_lock(project: Project, *, blocking: bool = False, action: str = "operation") -> Iterator[None]:
+    """Acquire the per-project game-file lock in non-blocking (fail-fast) or blocking mode."""
+    lock = _lock(project)
+    if not lock.acquire(blocking=blocking):
+        raise GameBusy(f"Cannot run {action}: another game file operation is already running for this project.")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def paths(project: Project) -> dict:
@@ -148,7 +165,7 @@ def ensure_original(project: Project, candidate: str | None = None) -> dict:
     if not (backup.is_file() and file_language(project, backup) == "source"):
         for c in [p["source"], candidate, project.config.get("source_path")]:
             if c and Path(c).is_file() and Path(c).resolve() != backup.resolve() and file_language(project, Path(c)) == "source":
-                shutil.copy2(c, backup)
+                atomic_copy(Path(c), backup)
                 made = str(c)
                 break
         else:
@@ -162,10 +179,7 @@ def ensure_original(project: Project, candidate: str | None = None) -> dict:
 def export_to_game(project: Project, fallback: str | None = None, reason: str = "manual",
                    progress: Callable[[str], None] = lambda m: None) -> dict:
     """Build the translated file and put it in the game's place (atomic replace on the game's disk)."""
-    lock = _lock(project)
-    if not lock.acquire(blocking=False):
-        raise RuntimeError("an export is already running")
-    try:
+    with _acquire_lock(project, blocking=False, action="export"):
         if _generic(project):
             from . import gamefolder
             return gamefolder.export(project, fallback, reason, progress)
@@ -183,8 +197,8 @@ def export_to_game(project: Project, fallback: str | None = None, reason: str = 
             if not ours and file_language(project, live) == "source" and _hash(live) != _hash(backup):
                 # the game put a new original in place (a patch, or "verify game files")
                 progress("The game's file was replaced by a new original — refreshing the backup and re-importing…")
-                shutil.copy2(backup, backup.with_name(backup.name + ".prev"))
-                shutil.copy2(live, backup)
+                atomic_copy(backup, backup.with_name(backup.name + ".prev"))
+                atomic_copy(live, backup)
                 result["game_updated"] = project.import_source(str(backup), progress=progress)
         progress("Collecting translations…")
         texts, counts = collect_texts(project, fallback)
@@ -206,17 +220,16 @@ def export_to_game(project: Project, fallback: str | None = None, reason: str = 
         db.set_meta(project.conn, "last_export", info)
         result.update(info)
         return result
-    finally:
-        lock.release()
 
 
-def restore_original(project: Project) -> dict:
-    if _generic(project):
-        from . import gamefolder
-        return gamefolder.restore(project)
-    p = paths(project)
-    if not p or not p["backup"].is_file():
-        raise FileNotFoundError("no backup of the original next to the game's file")
-    atomic_copy(p["backup"], p["source"], f"{p['source'].name} is in use — close the game first.")
-    db.set_meta(project.conn, "last_export", None)
-    return {"restored": str(p["source"])}
+def restore_original(project: Project, *, wait: bool = False) -> dict:
+    with _acquire_lock(project, blocking=wait, action="restore"):
+        if _generic(project):
+            from . import gamefolder
+            return gamefolder.restore(project)
+        p = paths(project)
+        if not p or not p["backup"].is_file():
+            raise FileNotFoundError("no backup of the original next to the game's file")
+        atomic_copy(p["backup"], p["source"], f"{p['source'].name} is in use — close the game first.")
+        db.set_meta(project.conn, "last_export", None)
+        return {"restored": str(p["source"])}
