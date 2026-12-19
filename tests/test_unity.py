@@ -719,3 +719,108 @@ def test_patch_fonts_isolates_unreadable_tmp_and_resets_legacy_and_cross_file() 
     assert cross_tmp.tree["m_AtlasPopulationMode"] == 1
     assert cross_tmp.tree["m_IsMultiAtlasTexturesEnabled"] is True
 
+
+def test_unity_doc_records_read_typetree_failures_in_problems() -> None:
+    from types import SimpleNamespace
+
+    sf = SimpleNamespace(name="resources.assets", header=SimpleNamespace(endian="<"), externals=[])
+
+    class FailingMonoObj:
+        def __init__(self, pid: int):
+            self.assets_file = sf
+            self.path_id = pid
+            self.type = SimpleNamespace(name="MonoBehaviour")
+
+        def read_typetree(self, nodes=None):
+            raise ValueError(f"corrupt stream at object {self.path_id}")
+
+    ar = _make_fake_unity_archive([FailingMonoObj(1), FailingMonoObj(2)])
+    ar.path = Path("resources.assets")
+    spec = {"type": "mono", "class": "DialogueData", "objs": [FailingMonoObj(1), FailingMonoObj(2)], "nodes": None}
+    doc = ar._doc(spec)
+    assert doc["rows"] == []
+    assert len(ar.problems) == 1
+    assert "DialogueData" in ar.problems[0]
+    assert "2" in ar.problems[0]
+    assert "corrupt stream" in ar.problems[0]
+
+
+def test_layouts_start_preserves_worker_error_and_surfaces_in_unity_and_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    from types import SimpleNamespace
+    from localie import archives
+    from localie.scan import scanner
+
+    # 1. Worker emits {"ready": false, "error": "..."}
+    class FakeProc:
+        def __init__(self, line: bytes):
+            self.stdout = io.BytesIO(line)
+            self.stdin = io.BytesIO()
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+    monkeypatch.setattr(
+        unity_layouts.subprocess,
+        "Popen",
+        lambda *a, **kw: FakeProc(b'{"ready": false, "error": "dotnet runtime missing"}\n'),
+    )
+    layouts = unity_layouts.Layouts(tmp_path, "2022.3.10f1")
+    assert layouts.nodes("Assembly-CSharp.dll", "DialogueManager") is None
+    assert layouts.dead is True
+    assert layouts.error == "dotnet runtime missing"
+
+    # 2. Launch OSError is also retained on layouts.error
+    monkeypatch.setattr(
+        unity_layouts.subprocess,
+        "Popen",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("spawn permission denied")),
+    )
+    layouts2 = unity_layouts.Layouts(tmp_path, "2022.3.10f1")
+    assert layouts2.nodes("Assembly-CSharp.dll", "DialogueManager") is None
+    assert layouts2.dead is True
+    assert "spawn permission denied" in layouts2.error
+
+    # 3. UnityAssets._class_nodes records Layouts.error in self.problems and scanner.scan surfaces it in Report.notes
+    game_dir = tmp_path / "MyUnityGame"
+    data_dir = game_dir / "MyUnityGame_Data"
+    data_dir.mkdir(parents=True)
+    (game_dir / "MyUnityGame.exe").write_bytes(b"MZ" + b"\0" * 64)
+    (game_dir / "UnityPlayer.dll").write_bytes(b"MZ" + b"\0" * 64)
+    assets_file = data_dir / "resources.assets"
+    assets_file.write_bytes(b"\0" * 512)
+
+    sf = SimpleNamespace(name="resources.assets", unity_version="2022.3.10f1", header=SimpleNamespace(endian="<"), externals=[])
+
+    class FakeMonoObj:
+        def __init__(self):
+            self.assets_file = sf
+            self.path_id = 77
+            self.type = SimpleNamespace(name="MonoBehaviour")
+            self.serialized_type = SimpleNamespace(node=None)
+
+    fake_obj = FakeMonoObj()
+    fake_ar = _make_fake_unity_archive([fake_obj])
+    fake_ar.path = assets_file
+    fake_ar.root = game_dir
+    fake_ar._obj_script[(id(sf), 77)] = ("Assembly-CSharp.dll", "DialogueManager", "DialogueManager")
+
+    monkeypatch.setattr(unity, "_GENERATORS", {str(game_dir).lower(): layouts})
+    assert fake_ar._class_nodes(fake_obj, ("Assembly-CSharp.dll", "DialogueManager", "DialogueManager")) is None
+    assert any("dotnet runtime missing" in p for p in fake_ar.problems)
+
+    # Reset and run through scanner.scan to verify Report.notes contains the worker error
+    fake_ar.problems = []
+    fake_ar._nodes = {}
+    fake_ar._index = None
+    monkeypatch.setattr(unity, "have_unitypy", lambda: True)
+    monkeypatch.setattr(archives, "open_archive", lambda path, kind=None, **kw: fake_ar)
+    rep = scanner.scan(game_dir, "en", "el")
+    assert any("dotnet runtime missing" in n for n in rep.notes)
+
+

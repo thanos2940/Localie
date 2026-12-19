@@ -219,7 +219,9 @@ def _evaluate(res: Resource, data: bytes, name: str, source_lang: str, known_lan
             if not first_error:
                 first_error = str(exc)
             continue
-        except Exception:
+        except Exception as exc:
+            if not first_error:
+                first_error = f"{fmt.id}: {exc}" if str(exc) else f"{fmt.id}: {type(exc).__name__}"
             continue
         texts = [e.text for e in entries if re.search(r"[^\W\d_]", e.text)]
         if not texts:
@@ -325,17 +327,14 @@ def scan(root: str | Path, source_lang: str = "en", target_lang: str = "el",
         try:
             ar = archives.open_archive(root / rel, kind, **({"game_dir": root} if kind == "ue_pak" else {}))
         except archives.ArchiveError as exc:
-            locked = kind == "ue_pak" and "encrypted" in str(exc)
-            if LOC_WORDS.search(rel.lower()) or arch_lang or (locked and "/paks/" in f"/{rel.lower()}"):
-                resources.append(Resource(path=rel, container=kind, support="detected", why=str(exc), size=size))
+            resources.append(Resource(path=rel, container=kind, support="detected", why=str(exc), size=size))
             continue
         with ar:
             hint = bool(arch_lang) or bool(LOC_WORDS.search(rel.lower()))
             try:
                 members = ar.members()
             except archives.ArchiveError as exc:
-                if hint:
-                    resources.append(Resource(path=rel, container=kind, support="detected", why=str(exc), size=size))
+                resources.append(Resource(path=rel, container=kind, support="detected", why=str(exc), size=size))
                 continue
             member_index = _lang_index(m.name for m in members if _member_candidate(m.name, m.size or m.stored, hint))
             font_members = sorted(
@@ -404,14 +403,29 @@ def scan(root: str | Path, source_lang: str = "en", target_lang: str = "el",
     if why:
         report.notes.append(why)
     elif not chosen:
-        report.notes.append(hint or f"No text that Localie can read was found among the {len(files):,} files of this "
-                                    "folder. The game may keep its text in a format of its own.")
+        container_errs = [
+            r.why for r in resources
+            if r.container and r.support == "detected" and not r.member and r.why
+            and not r.why.startswith("no text was found")
+        ]
+        if container_errs:
+            if not any(container_errs[0] in n for n in report.notes):
+                report.notes.append(f"Could not read the game's archive: {container_errs[0]}")
+        else:
+            report.notes.append(hint or f"No text that Localie can read was found among the {len(files):,} files of this "
+                                        "folder. The game may keep its text in a format of its own.")
     if any("Zstandard" in r.why for r in resources):
         report.notes.append("Some archives use Zstandard compression. Install it once with "
                             "'.venv\\Scripts\\python.exe -m pip install zstandard' and scan again.")
     if any("Oodle" in r.why for r in resources):
         report.notes.append("The game's text is Oodle-compressed. Install the decoder once with "
                             "'.venv\\Scripts\\python.exe -m pip install pyooz' and scan again.")
+    if any("LZ4" in r.why and "pip install lz4" in r.why for r in resources):
+        report.notes.append("Some archives use LZ4 compression. Install it once with "
+                            "'.venv\\Scripts\\python.exe -m pip install lz4' and scan again.")
+    if any("cryptography" in r.why for r in resources) and not any("cryptography" in n for n in report.notes):
+        report.notes.append("Some archives are encrypted (AES). Install the AES library once with "
+                            "'.venv\\Scripts\\python.exe -m pip install cryptography' and scan again.")
     report.stats.update({"files": len(files), "truncated": truncated, "seconds": round(time.time() - t0, 1),
                          "archives_opened": seen_archives})
     report.suggested = _suggest(report)
@@ -495,7 +509,11 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
             continue
         try:
             ar = archives.open_archive(root / rel, "unity")
-        except archives.ArchiveError:
+        except archives.ArchiveError as exc:
+            msg = str(exc)
+            problems.add(msg)
+            if _UNITY_MAIN.search(rel.lower()) or LOC_WORDS.search(rel.lower()) or file_lang:
+                resources.append(Resource(path=rel, container="unity", support="detected", why=msg, size=size))
             continue
         opened += 1
         ar.collect_on_close = False     # hundreds of files: one collection at the end instead of one each
@@ -504,8 +522,8 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
                 members = ar.members()
             except Exception as exc:
                 problems.add(f"{rel}: {exc}")
+                problems.update(ar.problems)
                 continue
-            problems.update(ar.problems)
             other = []
             for m in members:
                 kind = ar.member_kind(m.name)
@@ -514,6 +532,7 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
                 else:
                     n = take(ar, rel, m.name)
                     primary += n if kind == "primary" else 0
+            problems.update(ar.problems)
             if other:
                 later.append((rel, other))
             if len(unity_fonts) < 60:
@@ -539,17 +558,20 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
             progress(f"Reading text in Unity objects… {i + 1:,} / {len(later):,}")
             try:
                 ar = archives.open_archive(root / rel, "unity")
-            except archives.ArchiveError:
+            except archives.ArchiveError as exc:
+                problems.add(str(exc))
                 continue
             ar.collect_on_close = False
             with ar:
                 try:
                     for name in names:
                         take(ar, rel, name)
-                except archives.ArchiveError:
-                    continue
+                except archives.ArchiveError as exc:
+                    problems.add(f"{rel}: {exc}")
+                finally:
+                    problems.update(ar.problems)
     gc.collect()                       # lets go of the game's files (see UnityArchive.close)
-    for p in sorted(problems)[:3]:
+    for p in sorted(problems)[:5]:
         report.notes.append(f"Unity: {p}.")
     report.stats["unity_files"] = opened
     return unreadable_fonts
@@ -580,7 +602,7 @@ def _unreadable(report: Report, files, engine_ids: set[str], resources: list[Res
     low = [(r, r.lower(), s) for r, s in files]
     if "unity" in engine_ids and not any(r.format for r in resources):
         assets = [r for r, l, _ in low if l.endswith("resources.assets") or l.endswith("data.unity3d")]
-        if assets:
+        if assets and not any(r.path == assets[0] for r in resources):
             resources.append(Resource(path=assets[0], container="unity", support="detected",
                                       why="no text was found in the Unity assets Localie could read (the game may build "
                                           "its text in code, or keep it in a format of its own)"))
@@ -611,15 +633,26 @@ _IOSTORE_TEXT = re.compile(r"(?:message|messagedata|stringtable)", re.I)
 def _iostore_datatables(report: Report, root: Path, utoc: Path, resources: list[Resource],
                         source_lang: str, target_lang: str, budget: _Budget, progress) -> bool:
     """Scan a UE5 ``.utoc`` container for localized ``FString`` DataTable assets (e.g. ``messageData.uasset``)."""
+    utoc_rel = str(utoc.relative_to(root)).replace("\\", "/")
+
+    def _record_utoc_error(msg: str) -> None:
+        if not any(r.path == utoc_rel and r.member == "" for r in resources):
+            try:
+                sz = utoc.stat().st_size
+            except OSError:
+                sz = 0
+            resources.append(Resource(path=utoc_rel, container="ue_iostore", support="detected", why=msg, size=sz))
+
     try:
         ar = archives.open_archive(utoc, "ue_iostore", game_dir=root)
-    except archives.ArchiveError:
+    except archives.ArchiveError as exc:
+        _record_utoc_error(str(exc))
         return False
-    utoc_rel = str(utoc.relative_to(root)).replace("\\", "/")
     with ar:
         try:
             all_members = ar.members()
-        except archives.ArchiveError:
+        except archives.ArchiveError as exc:
+            _record_utoc_error(str(exc))
             return False
         candidates = []
         for m in all_members:
@@ -647,10 +680,18 @@ def _iostore_datatables(report: Report, root: Path, utoc: Path, resources: list[
                 res.language, res.support = mlang, "other-language"
                 pending_others.setdefault(tag, []).append(res)
                 continue
+            if not m.readable:
+                res.language, res.support, res.why = mlang, "detected", m.why
+                if not any(r.path == utoc_rel and r.member == m.name for r in resources):
+                    resources.append(res)
+                continue
             progress(f"Reading {m.name}…")
             try:
                 data = ar.read(m.name)
-            except Exception:
+            except Exception as exc:
+                res.language, res.support, res.why = mlang, "detected", str(exc)[:200]
+                if not any(r.path == utoc_rel and r.member == m.name for r in resources):
+                    resources.append(res)
                 continue
             _evaluate(res, data, m.name, source_lang, mlang)
             if res.format == "uedatatable" and res.strings >= 10:
@@ -669,7 +710,33 @@ def _asset_text(report: Report, ar, rel: str, resources: list[Resource], source_
     """An Unreal game without string tables of its own: its text is collected from the assets of this pak."""
     try:
         found = ar.asset_text(source_lang, progress, budget.over)
-    except Exception:
+    except archives.ArchiveError as exc:
+        msg = str(exc)
+        ar_path = getattr(ar, "path", None)
+        utoc = ar_path.with_suffix(".utoc") if ar_path is not None else None
+        if utoc is not None and utoc.is_file():
+            utoc_rel = rel[:-4] + ".utoc" if rel.lower().endswith(".pak") else rel
+            if not any(r.path == utoc_rel and r.why == msg for r in resources):
+                if not any(r.path == utoc_rel and r.member == "" for r in resources):
+                    try:
+                        sz = utoc.stat().st_size
+                    except OSError:
+                        sz = 0
+                    resources.append(Resource(path=utoc_rel, container="ue_iostore", support="detected", why=msg, size=sz))
+                elif msg not in report.notes:
+                    report.notes.append(msg)
+        else:
+            if not any(r.path == rel and r.member == "" and r.why == msg for r in resources):
+                try:
+                    sz = ar_path.stat().st_size if ar_path is not None and ar_path.is_file() else 0
+                except OSError:
+                    sz = 0
+                resources.append(Resource(path=rel, container="ue_pak", support="detected", why=msg, size=sz))
+        return
+    except Exception as exc:
+        msg = f"{rel}: failed collecting asset text ({exc})"
+        if msg not in report.notes:
+            report.notes.append(msg)
         return
     if not found:
         return
@@ -690,16 +757,37 @@ def _asset_text(report: Report, ar, rel: str, resources: list[Resource], source_
 def _why_nothing(files, resources: list[Resource], engine_ids: set[str], chosen: bool) -> str:
     """Why an Unreal game's text was not found, or only part of it (so the user is not left with a generic
     hint). '' when the scan has nothing specific to say."""
-    if not engine_ids & {"unreal4", "unreal5"} and not any(r.container == "ue_pak" for r in resources):
+    if not engine_ids & {"unreal4", "unreal5"} and not any(r.container in ("ue_pak", "ue_iostore") for r in resources):
         return ""
-    locked = [r for r in resources if r.container == "ue_pak" and r.support == "detected" and "encrypted" in r.why]
+    no_crypto = [r for r in resources if r.container in ("ue_pak", "ue_iostore") and r.support == "detected"
+                 and "cryptography" in r.why]
+    if no_crypto:
+        return (("Some of the game's encrypted archives could not be opened: " if chosen else "")
+                + "install the AES library once with '.venv\\Scripts\\python.exe -m pip install cryptography' "
+                "and scan again.")
+    locked = [r for r in resources if r.container in ("ue_pak", "ue_iostore") and r.support == "detected"
+              and "encrypted" in r.why and "cryptography" not in r.why]
     if locked:
+        has_pak = any(r.container == "ue_pak" for r in locked)
+        has_utoc = any(r.container == "ue_iostore" for r in locked)
+        if has_pak and has_utoc:
+            kind_label = ".pak / .utoc archives"
+        elif has_utoc:
+            kind_label = ".utoc containers"
+        else:
+            kind_label = ".pak archives"
         return (("Most of the game's text is probably not in this list: " if chosen else "")
-                + f"{len(locked)} of the game's .pak archives {'is' if len(locked) == 1 else 'are'} encrypted and "
+                + f"{len(locked)} of the game's {kind_label} {'is' if len(locked) == 1 else 'are'} encrypted and "
                 "Localie did not find the key in the game's program. With the key (0x + 64 hex digits) in a file "
                 "named aes.key next to the .pak files, scan again.")
     if chosen:
         return ""
+    failed_containers = [r for r in resources if r.container in ("ue_pak", "ue_iostore")
+                         and r.support == "detected" and not r.member and r.why]
+    if failed_containers:
+        first = failed_containers[0].why
+        extra = f" ({len(failed_containers) - 1} more archive error(s) listed below)" if len(failed_containers) > 1 else ""
+        return f"Could not read the game's archive: {first}{extra}"
     game_tables = [r for r in resources if (r.member or r.path).lower().endswith(".locres")
                    and not ENGINE_TEXT.search(r.member or r.path)]
     if not game_tables and any(r.lower().endswith((".utoc", ".ucas", ".pak")) for r, _ in files):

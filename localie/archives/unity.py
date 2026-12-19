@@ -305,6 +305,11 @@ class UnityAssets(Archive):
             gen = _generator(self.root, obj.assets_file.unity_version)
             if gen is not None and key[0]:
                 nodes = gen.nodes(*key)
+                err = getattr(gen, "error", "")
+                if err:
+                    msg = f"layout worker failed ({err})"
+                    if msg not in self.problems:
+                        self.problems.append(msg)
             self._nodes[key] = nodes
         return self._nodes[key]
 
@@ -456,10 +461,15 @@ class UnityAssets(Archive):
                     rows.append(row)
         else:
             only = UI_CLASSES.get(spec["class"])
+            failed = 0
+            first_err = ""
             for obj in spec["objs"]:
                 try:
                     tree = self._tree(obj, spec["nodes"])
-                except Exception:
+                except Exception as exc:
+                    failed += 1
+                    if not first_err:
+                        first_err = str(exc)[:200]
                     continue
                 found: list = []
                 _strings(tree, "", found)
@@ -474,6 +484,11 @@ class UnityAssets(Archive):
                     if name:
                         row["n"] = name
                     rows.append(row)
+            if failed:
+                cls = spec.get("class") or "MonoBehaviour"
+                msg = f"{self.path.name}: {failed} {cls} object(s) could not be read ({first_err})"
+                if msg not in self.problems:
+                    self.problems.append(msg)
             _lang_fields(rows)
         doc["rows"] = rows
         return doc

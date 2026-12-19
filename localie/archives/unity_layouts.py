@@ -29,22 +29,30 @@ class Layouts:
         self._lock = threading.Lock()
         self._restarts = 0
         self.dead = False
+        self.error: str = ""
 
     def _start(self) -> bool:
         if self.dead or self._restarts > MAX_RESTARTS:
+            if self._restarts > MAX_RESTARTS and not self.error:
+                self.error = "layout worker restarted too many times"
             self.dead = True
             return False
         self._restarts += 1
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        launch_err = ""
         try:
             self._proc = subprocess.Popen(
                 [sys.executable, "-m", "localie.archives.unity_layouts", str(self.root), self.version],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=flags,
                 cwd=str(Path(__file__).resolve().parents[2]))
             ready = json.loads(self._proc.stdout.readline() or b"{}")
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
             ready = {}
+            launch_err = str(exc)[:300]
         if not ready.get("ready"):
+            err = str(ready.get("error") or launch_err or "layout worker failed to start").strip()[:300]
+            if err:
+                self.error = err
             self.close()
             self.dead = True          # the game's code cannot be loaded at all
             return False
