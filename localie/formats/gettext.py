@@ -15,6 +15,7 @@ from .base import (PH_BRACES, PH_PRINTF, PH_TAGS, BinaryReader, Entry, Format, F
 
 _KW = re.compile(r'^(msgctxt|msgid_plural|msgid|msgstr(?:\[\d+\])?)\s+(".*")\s*$')
 _CONT = re.compile(r'^\s*(".*")\s*$')
+_PO_CHARSET = re.compile(r'(Content-Type:\s*[^"\r\n;]+;\s*charset=)([\w-]+)', re.I)
 _ESC = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\", "a": "\a", "b": "\b", "f": "\f", "v": "\v"}
 
 
@@ -150,8 +151,26 @@ class PoFormat(Format):
                 targets = ["msgstr"] if "msgstr" in e.fields else []
             for t in targets:
                 _, s, end = e.fields[t]
-                edits.append((s, end, new))
-        return encode(doc, splice(doc.text, edits))[0]
+                if new != doc.text[s:end]:
+                    edits.append((s, end, new))
+        if not edits:
+            return data
+        updated = splice(doc.text, edits)
+        raw, used_enc = encode(doc, updated)
+        if used_enc == "utf-8" and (used_enc != doc.encoding or not updated.isascii()):
+            hdr = next((e for e in _parse_po(doc.text) if e.fields["msgid"][0] == "" and "msgstr" in e.fields), None)
+            if hdr is not None:
+                _, hs, hend = hdr.fields["msgstr"]
+                hdr_raw = doc.text[hs:hend]
+                new_hdr = _PO_CHARSET.sub(
+                    lambda m: m.group(1) + "UTF-8" if m.group(2).lower() != "utf-8" else m.group(0),
+                    hdr_raw,
+                    count=1,
+                )
+                if new_hdr != hdr_raw:
+                    edits.append((hs, hend, new_hdr))
+                    raw = encode(doc, splice(doc.text, edits))[0]
+        return raw
 
 
 class MoFormat(Format):

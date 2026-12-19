@@ -28,43 +28,100 @@ CODES = {
 }
 # problems a new translation fixes; strings flagged with them can be sent back to the queue
 RETRANSLATE = ("shifted", "markup", "script", "newlines", "untranslated", "empty", "format")
+# issue codes that are always hard errors and can never be dismissed
+ERROR_CODES = frozenset({"empty", "markup", "format", "script", "untranslated", "shifted"})
 
 PAGE_SIZE = 2000
 WRITE_CHUNK = 500
 _TRANSLATED_SQL = "('translated','checked','reviewed')"
+
+target_hash = db.target_hash
 
 
 def _dump_flags(issues: list[dict]) -> str | None:
     return json.dumps(issues, ensure_ascii=False) if issues else None
 
 
+def active_dismissed_codes(conn, unit_id: int, target: str | None) -> set[str]:
+    """Return warning codes currently dismissed for ``unit_id`` matching ``target``'s hash."""
+    th = db.target_hash(target)
+    if not th:
+        return set()
+    return {
+        r[0]
+        for r in conn.execute(
+            "SELECT code FROM dismissed_flags WHERE unit_id=? AND target_hash=?",
+            (unit_id, th),
+        )
+    }
+
+
+def partition_issues(
+    issues: list[dict], dismissed_codes: set[str] | None
+) -> tuple[list[dict], list[dict]]:
+    """Split ``issues`` into (active, dismissed). Only warning-level issues can be dismissed."""
+    if not dismissed_codes:
+        return list(issues), []
+    active: list[dict] = []
+    dismissed: list[dict] = []
+    for item in issues:
+        if item.get("level") == markup.WARNING and item.get("code") in dismissed_codes:
+            dismissed.append(item)
+        else:
+            active.append(item)
+    return active, dismissed
+
+
+def dismissed_counts(conn) -> dict[str, int]:
+    """Count translated units with active (hash-matching) dismissed warnings per code."""
+    rows = conn.execute(
+        f"SELECT df.code, count(DISTINCT df.unit_id) "
+        f"FROM dismissed_flags df JOIN units u ON u.id = df.unit_id "
+        f"WHERE u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL "
+        f"AND df.target_hash = target_hash(u.target) "
+        f"GROUP BY df.code"
+    ).fetchall()
+    return {r[0]: int(r[1]) for r in rows}
+
+
+def prune_stale_dismissals(conn) -> int:
+    """Remove dismissed_flags rows whose unit is missing, untranslated, or has a different target hash."""
+    cur = conn.execute(
+        f"DELETE FROM dismissed_flags WHERE NOT EXISTS ("
+        f"SELECT 1 FROM units u WHERE u.id = dismissed_flags.unit_id "
+        f"AND u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL "
+        f"AND dismissed_flags.target_hash = target_hash(u.target))"
+    )
+    return cur.rowcount
+
+
 def _inconsistent_counts(conn) -> tuple[int, dict[str, int]]:
-    """Lightweight keyset-paginated read pass to count translated rows and detect inconsistent source_hashes."""
-    total = 0
+    """Count translated rows and detect inconsistent source_hashes via SQLite pre-filtering."""
+    total = conn.execute(
+        f"SELECT count(*) FROM units WHERE status IN {_TRANSLATED_SQL} AND target IS NOT NULL"
+    ).fetchone()[0]
     seen: dict[str, str | set[str]] = {}
-    last_id = 0
-    while True:
-        page = conn.execute(
-            f"SELECT id, source_hash, target FROM units "
-            f"WHERE id > ? AND status IN {_TRANSLATED_SQL} AND target IS NOT NULL "
-            f"ORDER BY id LIMIT ?",
-            (last_id, PAGE_SIZE),
-        ).fetchall()
-        if not page:
-            break
-        total += len(page)
-        for r in page:
-            sh = r["source_hash"]
-            folded = langs.fold(r["target"].strip())
-            prev = seen.get(sh)
-            if prev is None:
-                seen[sh] = folded
-            elif isinstance(prev, str):
-                if prev != folded:
-                    seen[sh] = {prev, folded}
-            else:
-                prev.add(folded)
-        last_id = page[-1]["id"]
+    for r in conn.execute(
+        f"SELECT DISTINCT u.source_hash, u.target "
+        f"FROM units u "
+        f"JOIN ("
+        f"    SELECT source_hash FROM units "
+        f"    WHERE status IN {_TRANSLATED_SQL} AND target IS NOT NULL "
+        f"    GROUP BY source_hash "
+        f"    HAVING min(target) != max(target)"
+        f") dup ON u.source_hash = dup.source_hash "
+        f"WHERE u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL"
+    ):
+        sh = r["source_hash"]
+        folded = langs.fold(r["target"].strip())
+        prev = seen.get(sh)
+        if prev is None:
+            seen[sh] = folded
+        elif isinstance(prev, str):
+            if prev != folded:
+                seen[sh] = {prev, folded}
+        else:
+            prev.add(folded)
     inconsistent = {h: len(v) for h, v in seen.items() if isinstance(v, set)}
     return total, inconsistent
 
@@ -92,7 +149,9 @@ def _validate_unit(
         issues = [i for i in issues if i["code"] not in ("untranslated", "kept")]
         issues.append(markup.issue(markup.WARNING, "kept", "left unchanged — check that it should stay in the original language"))
     if tgt_stripped != src_stripped:  # a line kept as it is has no renderings to check
-        issues += glossary.check_terms(tgt, matcher.find(src), project.lang)
+        hits = matcher.find(src)
+        if hits:
+            issues += glossary.check_terms(tgt, hits, project.lang)
     n_diff = inconsistent.get(r["source_hash"])
     if n_diff:
         issues.append(markup.issue(markup.WARNING, "inconsistent",
@@ -121,11 +180,21 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
             f"SELECT id FROM units WHERE risk != 0 AND status NOT IN {_TRANSLATED_SQL}"
         )
     ]
+    dismissed_map: dict[int, set[str]] = defaultdict(set)
+    for r in conn.execute(
+        f"SELECT df.unit_id, df.code "
+        f"FROM dismissed_flags df JOIN units u ON u.id = df.unit_id "
+        f"WHERE u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL "
+        f"AND df.target_hash = target_hash(u.target)"
+    ):
+        dismissed_map[r[0]].add(r[1])
 
     checked = 0
     flagged = 0
     errors = 0
+    ignored_units = 0
     counts: Counter[str] = Counter()
+    ignored_counts: Counter[str] = Counter()
     bands = {"high": 0, "medium": 0, "low": 0, "none": 0}
     error_ids: set[int] = set()
     # unit_id -> (flags_json, new_risk, expected_target, expected_status)
@@ -162,7 +231,17 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
                 progress(f"Checked {checked:,} / {total:,}…")
             checked += 1
 
-            issues = _validate_unit(r, project, val_ctx, m, free, inconsistent)
+            raw_issues = _validate_unit(r, project, val_ctx, m, free, inconsistent)
+            unit_dismissed = dismissed_map.get(uid_id)
+            issues, ignored_here = (
+                partition_issues(raw_issues, unit_dismissed)
+                if unit_dismissed
+                else (raw_issues, [])
+            )
+            if ignored_here:
+                ignored_units += 1
+                for code in {x["code"] for x in ignored_here}:
+                    ignored_counts[code] += 1
             if issues:
                 flagged += 1
                 if markup.has_errors(issues):
@@ -212,8 +291,10 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
             ):
                 unit_id = r["id"]
                 hist = 2 if unit_id in retranslated else 0
-                base_issues = _validate_unit(r, project, val_ctx, m, free, inconsistent)
-                merged_issues = base_issues + extra_issues[unit_id]
+                unit_dismissed = dismissed_map.get(unit_id)
+                raw_base = _validate_unit(r, project, val_ctx, m, free, inconsistent)
+                base_issues, _ = partition_issues(raw_base, unit_dismissed)
+                merged_issues, _ = partition_issues(raw_base + extra_issues[unit_id], unit_dismissed)
 
                 old_flagged = bool(base_issues)
                 old_err = markup.has_errors(base_issues)
@@ -283,10 +364,13 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
         "flagged": flagged,
         "errors": errors,
         "by_code": dict(counts),
+        "ignored": ignored_units,
+        "ignored_by_code": dict(ignored_counts),
         "risk": bands,
         "at": stamp,
     }
     with db.Tx(conn):
+        prune_stale_dismissals(conn)
         db.set_meta(conn, "risk_scored", stamp)
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('qa_last', ?)", (json.dumps(summary),))
     return summary

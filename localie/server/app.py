@@ -5,11 +5,13 @@ import asyncio
 import base64
 import concurrent.futures
 import hmac
-import io
+import ipaddress
 import json
+import ntpath
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -17,18 +19,21 @@ import threading
 import time
 import webbrowser
 import zipfile
+from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
+import regex as _regex
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 from .. import __version__, adapters, paths
 from ..adapters.bg3 import lslib
 from ..core import build as builder
-from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, qa, retention, sections, tasks
+from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, prompts, qa, retention, risk, sections, tasks, tm
 from ..formats.base import FormatError
 from ..core.project import (
     DEFAULT_SETTINGS,
@@ -43,7 +48,7 @@ from ..core.project import (
 )
 from ..engines import api as api_engine
 from ..paths import LSLIB_DIVINE, PROJECTS_DIR, STATIC_DIR
-from . import jobs, runner
+from . import file_picker, jobs, runner, subprocess_supervisor
 
 
 @asynccontextmanager
@@ -62,58 +67,267 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 API_TOKEN = secrets.token_urlsafe(24)                 # new on every start; the page carries it to the API
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
 LOCAL_HOSTS |= {h.strip().lower() for h in os.environ.get("LOCALIE_ALLOWED_HOSTS", "").split(",") if h.strip()}
+BOUND_PORT: int | None = None
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self'; "
+        "connect-src 'self'; "
+        "img-src 'self' data:; "
+        "frame-ancestors 'none'"
+    ),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
+
+def _host_and_port(value: str) -> tuple[str, int | None]:
+    """'127.0.0.1:8765' -> ('127.0.0.1', 8765); '[::1]:8765' -> ('[::1]', 8765); lower case."""
+    s = (value or "").strip().lower()
+    if not s:
+        return "", None
+    if s.startswith("["):
+        end = s.find("]")
+        if end == -1:
+            return s, None
+        host = s[: end + 1]
+        rest = s[end + 1 :]
+        if not rest:
+            return host, None
+        if rest.startswith(":") and rest[1:].isdigit():
+            port = int(rest[1:])
+            if 1 <= port <= 65535:
+                return host, port
+        return s, None
+    host, sep, port_str = s.rpartition(":")
+    if sep and port_str.isdigit():
+        port = int(port_str)
+        if 1 <= port <= 65535:
+            return host, port
+    return s, None
 
 
 def _host_name(value: str) -> str:
     """'127.0.0.1:8765' -> '127.0.0.1'; '[::1]:8765' -> '[::1]'; lower case."""
-    s = (value or "").strip().lower()
-    if not s:
-        return ""
-    if s.startswith("["):
-        end = s.find("]")
-        return s[: end + 1] if end != -1 else s
-    host, sep, port = s.rpartition(":")
-    if sep and port.isdigit():
-        return host
-    return s
+    return _host_and_port(value)[0]
+
+
+def _default_port(scheme: str) -> int:
+    return 443 if scheme == "https" else 80
+
+
+def _expected_port(request: Request) -> int | None:
+    if BOUND_PORT is not None:
+        return BOUND_PORT
+    server_info = request.scope.get("server")
+    if isinstance(server_info, (tuple, list)) and len(server_info) >= 2 and isinstance(server_info[1], int):
+        return server_info[1]
+    return None
+
+
+def _is_loopback_host(host: str) -> bool:
+    clean = (host or "").strip().lower()
+    if clean.startswith("[") and clean.endswith("]"):
+        clean = clean[1:-1]
+    if clean == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(clean).is_loopback
+    except ValueError:
+        return False
+
+
+def _with_security_headers(response: Response) -> Response:
+    for key, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(key, value)
+    return response
 
 TARGET_LANGUAGES = langs.target_languages()
-USER_ERRORS = (ValueError, LookupError, FileNotFoundError, FileExistsError, tasks.TaskError, KeyError, db.SchemaError, FormatError)
+USER_ERRORS = (
+    ValueError,
+    LookupError,
+    FileNotFoundError,
+    FileExistsError,
+    tasks.TaskError,
+    db.SchemaError,
+    FormatError,
+    gamefiles.GameBusy,
+    gamefiles.GameLocked,
+)
+
+
+@app.exception_handler(tasks.TaskNotFoundError)
+async def _task_not_found(request: Request, exc: tasks.TaskNotFoundError):
+    return JSONResponse({"error": str(exc) or "task not found"}, status_code=404)
+
+
+DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+_UPLOAD_CHUNK_SIZE = 1024 * 1024
+_CD_UNSAFE = re.compile(r'[\x00-\x1f\x7f"\\/;]+')
+
+
+def _max_upload_bytes() -> int:
+    raw = os.environ.get("LOCALIE_MAX_UPLOAD_BYTES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_MAX_UPLOAD_BYTES
+
+
+async def _read_upload_bounded(file: UploadFile, max_bytes: int | None = None) -> bytes:
+    """Read an uploaded file in chunks up to ``max_bytes``, raising HTTP 413 as soon as exceeded."""
+    limit = _max_upload_bytes() if max_bytes is None else max_bytes
+    buf = bytearray()
+    try:
+        while True:
+            remaining = limit - len(buf)
+            chunk = await file.read(min(_UPLOAD_CHUNK_SIZE, remaining + 1))
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > limit:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded file exceeds maximum allowed size of {limit} bytes.",
+                )
+    finally:
+        await file.close()
+    return bytes(buf)
+
+
+def _safe_download_filename(filename: str, fallback: str = "download") -> str:
+    clean = _CD_UNSAFE.sub("", filename or "").strip(". ")
+    return clean or fallback
+
+
+def _content_disposition(filename: str) -> str:
+    safe = _safe_download_filename(filename)
+    try:
+        safe.encode("ascii")
+        return f'attachment; filename="{safe}"'
+    except UnicodeEncodeError:
+        ascii_fallback = _safe_download_filename(safe.encode("ascii", "ignore").decode("ascii"))
+        encoded = quote(safe, safe="")
+        return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 @app.exception_handler(Exception)
 async def _errors(request: Request, exc: Exception):
-    status = 400 if isinstance(exc, USER_ERRORS) else 500
-    return JSONResponse({"error": str(exc) or exc.__class__.__name__}, status_code=status)
+    if isinstance(exc, USER_ERRORS) and not isinstance(exc, KeyError):
+        return JSONResponse({"error": str(exc) or exc.__class__.__name__}, status_code=400)
+    return JSONResponse({"error": "Internal server error"}, status_code=500)
 
 
 @app.middleware("http")
 async def _guard(request: Request, call_next):
     """Serve only this computer's own page: a local Host, and for the API the page's token and origin."""
-    host = _host_name(request.headers.get("host", ""))
-    if host not in LOCAL_HOSTS:
-        return JSONResponse({"error": "Localie only answers requests made to this computer."}, status_code=400)
+    expected_scheme = (request.scope.get("scheme") or "http").lower()
+    expected_port = _expected_port(request)
+    host, host_port = _host_and_port(request.headers.get("host", ""))
+    effective_host_port = host_port if host_port is not None else _default_port(expected_scheme)
+    if host not in LOCAL_HOSTS or (expected_port is not None and effective_host_port != expected_port):
+        return _with_security_headers(
+            JSONResponse({"error": "Localie only answers requests made to this computer."}, status_code=400)
+        )
     if request.url.path.startswith("/api/"):
         origin = request.headers.get("origin")
         if origin is not None:
-            raw_host = (urlsplit(origin).hostname or "").lower()
-            orig_host = f"[{raw_host}]" if ":" in raw_host and not raw_host.startswith("[") else raw_host
-            if origin == "null" or (orig_host not in LOCAL_HOSTS and raw_host not in LOCAL_HOSTS):
-                return JSONResponse({"error": "This request did not come from the Localie page."}, status_code=403)
+            origin_valid = False
+            if origin != "null" and origin.strip():
+                parsed = urlsplit(origin)
+                orig_scheme = (parsed.scheme or "").lower()
+                raw_host = (parsed.hostname or "").lower()
+                orig_host = f"[{raw_host}]" if ":" in raw_host and not raw_host.startswith("[") else raw_host
+                try:
+                    orig_port = parsed.port if parsed.port is not None else _default_port(orig_scheme)
+                except ValueError:
+                    orig_port = None
+                no_extra = (
+                    parsed.username is None
+                    and parsed.password is None
+                    and not parsed.path
+                    and not parsed.query
+                    and not parsed.fragment
+                )
+                host_ok = bool(raw_host) and (orig_host in LOCAL_HOSTS or raw_host in LOCAL_HOSTS)
+                scheme_ok = orig_scheme in ("http", "https") and orig_scheme == expected_scheme
+                port_ok = orig_port is not None and (expected_port is None or orig_port == expected_port)
+                origin_valid = no_extra and host_ok and scheme_ok and port_ok
+            if not origin_valid:
+                return _with_security_headers(
+                    JSONResponse({"error": "This request did not come from the Localie page."}, status_code=403)
+                )
         token = request.headers.get("x-localie-token", "")
         if not hmac.compare_digest(token.encode(), API_TOKEN.encode()):
-            return JSONResponse(
-                {"error": "Reload the Localie page (its session token is missing or out of date)."},
-                status_code=403,
+            return _with_security_headers(
+                JSONResponse(
+                    {
+                        "error": "Reload the Localie page (its session token is missing or out of date).",
+                        "code": "session_expired",
+                    },
+                    status_code=403,
+                )
             )
-    return await call_next(request)
+    response = await call_next(request)
+    return _with_security_headers(response)
+
+
+_DELETING_SLUGS: set[str] = set()
+_DELETING_LOCK = threading.Lock()
+DELETE_JOB_TIMEOUT = 10.0
+
+
+def _is_deleting(slug: str) -> bool:
+    with _DELETING_LOCK:
+        return slug in _DELETING_SLUGS
+
+
+def resolve_project_dir(slug: str) -> Path:
+    """Validate a project slug and return its resolved folder strictly inside PROJECTS_DIR."""
+    if (
+        not isinstance(slug, str)
+        or not slug
+        or "\x00" in slug
+        or "/" in slug
+        or "\\" in slug
+        or ":" in slug
+        or ntpath.splitdrive(slug)[0]
+        or slug in (".", "..")
+    ):
+        raise HTTPException(400, f"invalid project name '{slug}'")
+    projects_root = PROJECTS_DIR.resolve()
+    try:
+        folder = (PROJECTS_DIR / slug).resolve()
+    except OSError:
+        raise HTTPException(400, f"invalid project name '{slug}'")
+    if folder.parent != projects_root:
+        raise HTTPException(400, f"invalid project name '{slug}'")
+    return folder
+
+
+def _require_project_dir(slug: str) -> Path:
+    folder = resolve_project_dir(slug)
+    if _is_deleting(slug) or not (folder / "project.json").is_file():
+        raise HTTPException(404, f"no project '{slug}'")
+    return folder
 
 
 def proj(slug: str) -> Project:
-    folder = PROJECTS_DIR / slug
-    if not (folder / "project.json").is_file():
-        raise HTTPException(404, f"no project '{slug}'")
-    return Project(folder)
+    return Project(_require_project_dir(slug))
 
 
 class opened:
@@ -137,7 +351,7 @@ def index():
         stamp = int((STATIC_DIR / name).stat().st_mtime)
         html = html.replace(f"/static/{name}", f"/static/{name}?v={stamp}")
     html = html.replace("</head>", f'  <meta name="localie-token" content="{API_TOKEN}">\n</head>', 1)
-    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 
 _DOCTOR_GROUP_BY_NAME = {
@@ -148,12 +362,40 @@ _DOCTOR_GROUP_BY_NAME = {
     "gemini": "agents",
 }
 
+_CLI_LOGIN_COMMANDS = {
+    "antigravity": "agy login",
+    "claude": "claude login",
+    "gemini": "gemini",
+}
+
+
+def _provider_cache_snapshot() -> dict[tuple[str, str], dict]:
+    with _PROVIDER_CACHE_LOCK:
+        return dict(_PROVIDER_TEST_CACHE)
+
+
+def _cli_auth_status(name: str, installed: bool, cache_snap: dict[tuple[str, str], dict]) -> str:
+    if not installed:
+        return "not_installed"
+    last = cache_snap.get(("cli", name))
+    if not last:
+        return "unverified"
+    status = last.get("status")
+    if status == "ok" or last.get("ok") is True:
+        return "ready"
+    if status == "auth_error":
+        return "auth_error"
+    if status == "unreachable":
+        return "unreachable"
+    return "unverified"
+
 
 def _doctor_payload() -> dict:
     from ..cli import doctor_report
 
     raw = doctor_report()
     eng = runner.engine_status()
+    cache_snap = _provider_cache_snapshot()
     groups: dict[str, list[dict]] = {
         "runtime": [],
         "agents": [],
@@ -167,16 +409,27 @@ def _doctor_payload() -> dict:
             "ok": bool(item["ok"]),
             "detail": item["detail"],
             "fix": item["fix"],
+            "fix_command": item.get("fix_command"),
+            "fix_instruction": item.get("fix_instruction"),
         }
         group = _DOCTOR_GROUP_BY_NAME.get(entry["name"], "extractors")
-        if group == "agents" and not entry["ok"] and eng.get(entry["name"]):
-            entry["ok"] = True
-            entry["detail"] = eng[entry["name"]]
-            entry["fix"] = ""
+        if group == "agents":
+            if not entry["ok"] and eng.get(entry["name"]):
+                entry["ok"] = True
+                entry["detail"] = eng[entry["name"]]
+                entry["fix"] = ""
+                entry["fix_command"] = None
+                entry["fix_instruction"] = None
+            auth_status = _cli_auth_status(entry["name"], entry["ok"], cache_snap)
+            entry["auth_status"] = auth_status
+            entry["login_command"] = _CLI_LOGIN_COMMANDS.get(entry["name"])
+            if auth_status in ("auth_error", "unreachable"):
+                entry["ok"] = False
         groups[group].append(entry)
         checks.append(entry)
 
-    agents_ready = any(c["ok"] for c in groups["agents"])
+    agents_ready = any(c["auth_status"] in ("ready", "unverified") for c in groups["agents"])
+    agents_verified = any(c["auth_status"] == "ready" for c in groups["agents"])
     runtime_missing = sum(1 for c in groups["runtime"] if not c["ok"])
     storage_missing = sum(1 for c in groups["storage"] if not c["ok"])
     missing_required = runtime_missing + storage_missing + (0 if agents_ready else 1)
@@ -190,6 +443,7 @@ def _doctor_payload() -> dict:
         "storage": groups["storage"],
         "checks": checks,
         "agents_ready": agents_ready,
+        "agents_verified": agents_verified,
         "required_ok": required_ok,
         "missing_required": missing_required,
         "missing_optional": missing_optional,
@@ -208,7 +462,13 @@ def _default_antigravity_model(models: list[dict] | None = None) -> str:
 @app.get("/api/meta")
 def meta():
     eng = runner.engine_status()
-    agents_ready = any(bool(eng.get(k)) for k in ("antigravity", "claude", "gemini"))
+    cache_snap = _provider_cache_snapshot()
+    cli_auth_states = [
+        _cli_auth_status(k, bool(eng.get(k)), cache_snap)
+        for k in ("antigravity", "claude", "gemini")
+    ]
+    agents_ready = any(st in ("ready", "unverified") for st in cli_auth_states)
+    agents_verified = any(st == "ready" for st in cli_auth_states)
     from .. import paths
     from ..archives import base as abase, oodle
     eng["zstd"] = "installed" if abase.has_zstd() else None
@@ -221,6 +481,7 @@ def meta():
                 "default_antigravity": _default_antigravity_model(agy_models),
             },
             "agents_ready": agents_ready,
+            "agents_verified": agents_verified,
             "tools": {
                 "lslib": str(LSLIB_DIVINE) if lslib.available() else None,
                 "aesdumpster": paths.aesdumpster_exe(),
@@ -298,9 +559,10 @@ def save_provider(provider: str, body: dict = Body(...)):
     if "base_url" in body and body["base_url"] is not None:
         raw_url = str(body["base_url"]).strip()
         if raw_url:
-            if not (raw_url.startswith("http://") or raw_url.startswith("https://")):
-                raise HTTPException(400, "Base URL must start with http:// or https://")
-            keys[f"{p}_base_url"] = raw_url.rstrip("/")
+            try:
+                keys[f"{p}_base_url"] = api_engine.validate_base_url(raw_url)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc))
         else:
             keys.pop(f"{p}_base_url", None)
         changed = True
@@ -384,6 +646,10 @@ def test_provider(body: dict = Body(default={})):
 def list_projects():
     out = []
     for item in Project.all_safe():
+        if _is_deleting(item.slug):
+            if isinstance(item, Project):
+                item.close()
+            continue
         if isinstance(item, ProjectLoadError):
             out.append(item.to_dict())
             continue
@@ -450,7 +716,7 @@ def create_project(body: dict = Body(...)):
             if reference:
                 res["reference"] = pp.import_reference(progress=progress, as_editable=as_editable)
             return res
-    return {"slug": slug, "job": jobs.start("import", work)}
+    return {"slug": slug, "job": jobs.start("import", work, project=slug)}
 
 
 @app.post("/api/scan")
@@ -490,7 +756,8 @@ def create_from_scan(body: dict = Body(...)):
     resources = [r for r in body.get("resources") or [] if r.get("format") and not r.get("engine_text")]
     if not resources:
         raise ValueError("choose at least one file to translate")
-    if (PROJECTS_DIR / slugify(name)).exists():
+    slug = slugify(name)
+    if (PROJECTS_DIR / slug).exists():
         raise FileExistsError(f"a project named '{name}' already exists")
 
     reference_path = (body.get("reference_path") or "").strip().strip('"') or None
@@ -510,7 +777,7 @@ def create_from_scan(body: dict = Body(...)):
         if body.get("start"):
             res["started"] = start_translating(res["slug"], progress)
         return res
-    return {"job": jobs.start("import", work)}
+    return {"job": jobs.start("import", work, project=slug)}
 
 
 @app.get("/api/p/{slug}/sections")
@@ -554,24 +821,58 @@ def job_cancel(job_id: str):
     return {"ok": jobs.cancel(job_id)}
 
 
+_PICK_FILE_LOCK = threading.Lock()
+PICK_FILE_TIMEOUT = 120
+
+
 @app.post("/api/pick-file")
 def pick_file(body: dict = Body(default={})):
     """Native file dialog on this computer (Localie runs locally)."""
-    kinds = body.get("types") or [["Localization files", "*.pak *.loca *.xml *.csv *.tsv *.txt *.json *.yml *.po *.mo *.ini *.int "
-                                   "*.lang *.properties *.locres *.loc *.strings *.dlstrings *.ilstrings *.rpy *.resx *.xlf"],
-                                  ["All files", "*.*"]]
-    code = (
-        "import tkinter as t, tkinter.filedialog as f, json, sys\n"
-        "r = t.Tk(); r.withdraw(); r.attributes('-topmost', 1)\n"
-        f"p = f.askopenfilename(title={json.dumps(body.get('title') or 'Choose a file')}, filetypes={json.dumps(kinds)})\n"
-        "sys.stdout.write(p or '')\n"
-    )
-    if body.get("folder"):
-        code = ("import tkinter as t, tkinter.filedialog as f, sys\n"
-                "r = t.Tk(); r.withdraw(); r.attributes('-topmost', 1)\n"
-                "sys.stdout.write(f.askdirectory(title='Choose a folder') or '')\n")
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600)
-    return {"path": str(Path(out.stdout.strip())) if out.stdout.strip() else ""}
+    try:
+        params = file_picker.validate_request(body if body is not None else {})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    if not _PICK_FILE_LOCK.acquire(blocking=False):
+        raise HTTPException(409, "A file picker dialog is already open.")
+
+    payload = {
+        "folder": params["folder"],
+        "title": params["title"],
+        "types": [list(pair) for pair in params["filetypes"]],
+    }
+    try:
+        out = subprocess_supervisor.run_captured(
+            [sys.executable, "-m", "localie.server.file_picker"],
+            stdin_text=json.dumps(payload, ensure_ascii=False),
+            timeout=PICK_FILE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, "File picker timed out before a selection was made.")
+    except OSError as exc:
+        raise HTTPException(500, f"Could not launch file picker: {exc}") from exc
+    finally:
+        _PICK_FILE_LOCK.release()
+
+    if out.returncode != 0:
+        err = (out.stderr or out.stdout or "").strip()[:400] or f"File picker exited with code {out.returncode}"
+        return JSONResponse(
+            status_code=500,
+            content={"error": err, "detail": err, "returncode": out.returncode},
+        )
+
+    raw_out = (out.stdout or "").strip()
+    chosen = ""
+    if raw_out:
+        try:
+            parsed = json.loads(raw_out)
+            if isinstance(parsed, dict) and isinstance(parsed.get("path"), str):
+                chosen = parsed["path"].strip()
+            else:
+                chosen = raw_out
+        except json.JSONDecodeError:
+            chosen = raw_out
+    return {"path": str(Path(chosen)) if chosen else ""}
 
 
 # ---- one project ----------------------------------------------------------------------------
@@ -641,34 +942,68 @@ def migrate_model(slug: str, body: dict = Body(default={})):
 
 
 @app.delete("/api/p/{slug}")
-def delete_one_project(slug: str, restore: bool = False, body: dict | None = Body(default=None)):
-    if not slug or "/" in slug or "\\" in slug or slug in (".", ".."):
-        raise HTTPException(400, f"invalid project name '{slug}'")
-    projects_root = PROJECTS_DIR.resolve()
-    folder = (PROJECTS_DIR / slug).resolve()
-    if folder.parent != projects_root or not folder.is_dir():
+def delete_one_project(
+    slug: str,
+    restore: bool = False,
+    force_delete_without_restore: bool = False,
+    body: dict | None = Body(default=None),
+):
+    folder = resolve_project_dir(slug)
+    if not folder.is_dir():
         raise HTTPException(404, f"no project '{slug}'")
-    do_restore = bool(restore or (body or {}).get("restore"))
+    payload = body if isinstance(body, dict) else {}
+    do_restore = bool(restore or payload.get("restore"))
+    force_delete = bool(force_delete_without_restore or payload.get("force_delete_without_restore"))
+    runner.drop(slug)
     restored = None
     if do_restore and (folder / "project.json").is_file():
         try:
             with opened(slug) as p:
-                restored = gamefiles.restore_original(p)
+                _ = p.conn  # fail fast on corrupt/future-schema projects before restore
+                restored = gamefiles.restore_original(p, wait=True)
+        except (FileNotFoundError, ValueError, gamefiles.GameLocked) as exc:
+            if not force_delete:
+                msg = str(exc) or "Could not restore original game files before deleting the project."
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": msg,
+                        "detail": msg,
+                        "code": "restore_failed",
+                        "can_force_delete": True,
+                    },
+                )
+            restored = None
         except Exception:
             restored = None
-    # Remove project.json first so /api/events and /api/projects stop re-opening localie.db.
+    with _DELETING_LOCK:
+        if slug in _DELETING_SLUGS:
+            raise HTTPException(409, f"project '{slug}' is already being deleted")
+        _DELETING_SLUGS.add(slug)
     try:
-        (folder / "project.json").unlink(missing_ok=True)
-    except OSError:
-        pass
-    runner.drop(slug)
-    delete_project(folder)
+        runner.drop(slug)
+        if not jobs.cancel_and_wait(slug, timeout=DELETE_JOB_TIMEOUT):
+            raise HTTPException(
+                409,
+                f"project '{slug}' has active background jobs still running; retry deletion once they finish",
+            )
+        try:
+            delete_project(folder)
+        except PermissionError as exc:
+            raise HTTPException(
+                409,
+                f"project '{slug}' could not be deleted because a file is still in use ({exc}); retry later",
+            ) from exc
+    finally:
+        with _DELETING_LOCK:
+            _DELETING_SLUGS.discard(slug)
     return {"ok": True, "deleted": slug, "restored": restored}
 
 
 @app.get("/api/events")
 async def events(request: Request, slug: str = "", since: int = 0, limit: int = 0):
     """Server-Sent Events stream for live runner, lane, and project stats updates."""
+    folder = resolve_project_dir(slug) if slug else None
     log_cursor = since
     last_state_key: tuple | None = None
     last_stats: dict | None = None
@@ -682,7 +1017,7 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
                 "lanes_active": sum(1 for l in list(r.lanes.values()) if l.get("state") == "working"),
             }
             for s, r in list(runner._RUNNERS.items())
-            if r.running()
+            if r.running() and not _is_deleting(s)
         ]
         has_project = False
         info: dict | None = None
@@ -690,9 +1025,9 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
         new_logs: list[dict] = []
         runner_state: dict | None = None
 
-        if slug and (PROJECTS_DIR / slug / "project.json").is_file():
+        if folder is not None and not _is_deleting(slug) and (folder / "project.json").is_file():
             try:
-                r = runner.get(PROJECTS_DIR / slug)
+                r = runner.get(folder)
                 info = r.info(log_since=log_cursor)
                 with opened(slug) as p:
                     stats = p.stats(max_age=2)
@@ -749,17 +1084,35 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
 
 @app.post("/api/p/{slug}/import")
 def reimport(slug: str, body: dict = Body(default={})):
+    _require_project_dir(slug)
     source = (body.get("source_path") or "").strip().strip('"') or None
     reference = (body.get("reference_path") or "").strip().strip('"') or None
     as_editable = bool(body.get("import_reference_as_editable"))
+    dry_run = bool(body.get("dry_run", False))
+    keep_uids = body.get("keep_uids")
+    keep_all = bool(body.get("keep_all", False))
+    exclude_uids = body.get("exclude_uids")
+    keep_approvals = bool(body.get("keep_approvals", False))
+    diff_offset = int(body.get("diff_offset", 0) or 0)
+    diff_limit = int(body.get("diff_limit", 200) or 200)
 
     def work(progress):
         with opened(slug) as p:
-            res = p.import_source(source, progress=progress)
-            if reference or p.config.get("reference_path"):
+            res = p.import_source(
+                source,
+                progress=progress,
+                dry_run=dry_run,
+                keep_uids=keep_uids,
+                keep_all=keep_all,
+                exclude_uids=exclude_uids,
+                keep_approvals=keep_approvals,
+                diff_offset=diff_offset,
+                diff_limit=diff_limit,
+            )
+            if not dry_run and (reference or p.config.get("reference_path")):
                 res["reference"] = p.import_reference(reference, progress=progress, as_editable=as_editable)
             return res
-    return {"job": jobs.start("import", work)}
+    return {"job": jobs.start("import", work, project=slug)}
 
 
 @app.get("/api/p/{slug}/docs/{name}")
@@ -807,14 +1160,34 @@ def _decode_cursor(cursor: str, expected_len: int) -> list | None:
     raise HTTPException(400, "invalid cursor")
 
 
+_VALID_UNIT_SORTS = {"", "default", "risk", "updated_desc", "updated_asc", "grp_ord"}
+_SAVED_FILTER_KEYS = (
+    "q", "field", "status", "kind", "flagged", "code",
+    "grp", "speaker", "origin", "has_note", "include_obsolete", "sort",
+)
+
+
+def _as_bool(raw) -> bool:
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes")
+    return bool(raw)
+
+
 def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "both",
-                 flagged: bool = False, code: str = "", sort: str = "") -> tuple[str, list[str], list]:
-    where, params = ["u.status != 'obsolete'"], []
+                 flagged: bool = False, ignored: bool = False, code: str = "", sort: str = "",
+                 grp: str = "", speaker: str = "", origin: str = "",
+                 has_note: bool = False, include_obsolete: bool = False) -> tuple[str, list[str], list]:
+    where: list[str] = []
+    params: list = []
+    if not include_obsolete and status != "obsolete":
+        where.append("u.status != 'obsolete'")
     from_sql = "units u"
     if sort == "risk":       # the review queue for people: what a model translated, most doubtful first
         where.append("u.status IN ('translated','checked') AND u.risk > 0")
     if status == "stuck":
         where.append(f"u.status='new' AND u.attempts >= {STUCK_AFTER}")
+    elif status == "source_changed":
+        where.append("u.previous_source IS NOT NULL")
     elif status in STATUS_GROUPS:
         where.append(f"u.status IN ({','.join('?' * len(STATUS_GROUPS[status]))})")
         params += STATUS_GROUPS[status]
@@ -824,7 +1197,24 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
     if kind:
         where.append("u.kind = ?")
         params.append(kind)
-    if code:
+    if grp:
+        where.append("u.grp = ?")
+        params.append(grp)
+    if speaker:
+        where.append("u.speaker = ?")
+        params.append(speaker)
+    if origin:
+        where.append("u.origin = ?")
+        params.append(origin)
+    if has_note:
+        where.append("u.note IS NOT NULL AND u.note != ''")
+    if ignored:
+        if code:
+            where.append("u.id IN (SELECT unit_id FROM dismissed_flags WHERE code = ?)")
+            params.append(code)
+        else:
+            where.append("u.id IN (SELECT unit_id FROM dismissed_flags)")
+    elif code:
         where.append("u.id IN (SELECT unit_id FROM unit_flags WHERE code = ?)")
         params.append(code)
     elif flagged:
@@ -834,6 +1224,9 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
         if field == "uid":
             where.append("u.uid LIKE ?")
             params.append(q + "%")
+        elif field == "note":
+            where.append("fold(coalesce(u.note, '')) LIKE ?")
+            params.append(f"%{langs.fold(q)}%")
         else:
             cols = _UNIT_FTS_COLS.get(field, ("source", "target", "ref"))
             match_expr = db.fts_query(q, cols)
@@ -859,19 +1252,26 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
 
 @app.get("/api/p/{slug}/units")
 def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str = "both", flagged: bool = False,
-          code: str = "", offset: int = 0, limit: int = 50, sort: str = "",
+          ignored: bool = False,
+          code: str = "", grp: str = "", speaker: str = "", origin: str = "",
+          has_note: bool = False, include_obsolete: bool = False,
+          offset: int = 0, limit: int = 50, sort: str = "",
           cursor: str = "", direction: str = "next", include_total: bool = True):
     if direction not in ("next", "prev"):
         raise HTTPException(400, "invalid direction")
+    if sort not in _VALID_UNIT_SORTS:
+        raise HTTPException(400, "invalid sort")
+    norm_sort = "" if sort == "default" else sort
     from_sql, where, params = _units_query(
-        status=status, kind=kind, q=q, field=field, flagged=flagged, code=code, sort=sort
+        status=status, kind=kind, q=q, field=field, flagged=flagged, ignored=ignored, code=code, sort=norm_sort,
+        grp=grp, speaker=speaker, origin=origin, has_note=has_note, include_obsolete=include_obsolete,
     )
     page_limit = max(1, min(limit, 500))
-    base_where = " AND ".join(where)
+    base_where = " AND ".join(where) or "1=1"
     page_where = list(where)
     page_params = list(params)
 
-    if sort == "risk":
+    if norm_sort == "risk":
         cur_vals = _decode_cursor(cursor, 2)
         key_fn = lambda r: [r["risk"], r["id"]]
         if cur_vals is not None:
@@ -885,6 +1285,58 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
             page_params += [c_risk, c_risk, c_id]
         else:
             order_sql = "u.risk DESC, u.id ASC"
+    elif norm_sort == "updated_desc":
+        cur_vals = _decode_cursor(cursor, 2)
+        key_fn = lambda r: [r["updated_at"] or "", r["id"]]
+        if cur_vals is not None:
+            c_upd, c_id = cur_vals
+            if direction == "prev":
+                page_where.append("(coalesce(u.updated_at, '') > ? OR (coalesce(u.updated_at, '') = ? AND u.id < ?))")
+                order_sql = "coalesce(u.updated_at, '') ASC, u.id DESC"
+            else:
+                page_where.append("(coalesce(u.updated_at, '') < ? OR (coalesce(u.updated_at, '') = ? AND u.id > ?))")
+                order_sql = "coalesce(u.updated_at, '') DESC, u.id ASC"
+            page_params += [c_upd, c_upd, c_id]
+        else:
+            order_sql = "coalesce(u.updated_at, '') DESC, u.id ASC"
+    elif norm_sort == "updated_asc":
+        cur_vals = _decode_cursor(cursor, 3)
+        key_fn = lambda r: [1 if not r["updated_at"] else 0, r["updated_at"] or "", r["id"]]
+        if cur_vals is not None:
+            c_null, c_upd, c_id = cur_vals
+            if direction == "prev":
+                page_where.append("((u.updated_at IS NULL OR u.updated_at = ''), coalesce(u.updated_at, ''), u.id) < (?, ?, ?)")
+                order_sql = "(u.updated_at IS NULL OR u.updated_at = '') DESC, coalesce(u.updated_at, '') DESC, u.id DESC"
+            else:
+                page_where.append("((u.updated_at IS NULL OR u.updated_at = ''), coalesce(u.updated_at, ''), u.id) > (?, ?, ?)")
+                order_sql = "(u.updated_at IS NULL OR u.updated_at = '') ASC, coalesce(u.updated_at, '') ASC, u.id ASC"
+            page_params += [c_null, c_upd, c_id]
+        else:
+            order_sql = "(u.updated_at IS NULL OR u.updated_at = '') ASC, coalesce(u.updated_at, '') ASC, u.id ASC"
+    elif norm_sort == "grp_ord":
+        cur_vals = _decode_cursor(cursor, 5)
+        key_fn = lambda r: [
+            1 if not r["grp"] else 0,
+            r["grp"] or "",
+            1 if r["ord"] is None else 0,
+            r["ord"] if r["ord"] is not None else 0,
+            r["id"],
+        ]
+        if cur_vals is not None:
+            c_gnull, c_grp, c_onull, c_ord, c_id = cur_vals
+            if direction == "prev":
+                page_where.append(
+                    "((u.grp IS NULL OR u.grp = ''), coalesce(u.grp, ''), (u.ord IS NULL), coalesce(u.ord, 0), u.id) < (?, ?, ?, ?, ?)"
+                )
+                order_sql = "(u.grp IS NULL OR u.grp = '') DESC, coalesce(u.grp, '') DESC, (u.ord IS NULL) DESC, coalesce(u.ord, 0) DESC, u.id DESC"
+            else:
+                page_where.append(
+                    "((u.grp IS NULL OR u.grp = ''), coalesce(u.grp, ''), (u.ord IS NULL), coalesce(u.ord, 0), u.id) > (?, ?, ?, ?, ?)"
+                )
+                order_sql = "(u.grp IS NULL OR u.grp = '') ASC, coalesce(u.grp, '') ASC, (u.ord IS NULL) ASC, coalesce(u.ord, 0) ASC, u.id ASC"
+            page_params += [c_gnull, c_grp, c_onull, c_ord, c_id]
+        else:
+            order_sql = "(u.grp IS NULL OR u.grp = '') ASC, coalesce(u.grp, '') ASC, (u.ord IS NULL) ASC, coalesce(u.ord, 0) ASC, u.id ASC"
     else:
         cur_vals = _decode_cursor(cursor, 1)
         key_fn = lambda r: [r["id"]]
@@ -900,18 +1352,23 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
         else:
             order_sql = "u.id ASC"
 
-    sql_page_where = " AND ".join(page_where)
+    sql_page_where = " AND ".join(page_where) or "1=1"
+    select_cols = (
+        "u.id, u.uid, u.kind, u.status, u.source, u.target, u.ref, u.flags, "
+        "u.origin, u.task_id, u.risk, u.grp, u.ord, u.speaker, u.note, u.updated_at, "
+        "u.previous_source, u.source_changed_at"
+    )
     with opened(slug) as p:
         total = (p.conn.execute(f"SELECT count(*) FROM {from_sql} WHERE {base_where}", params).fetchone()[0]
                  if include_total else None)
         if cur_vals is not None:
             fetched = p.conn.execute(
-                f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.ref, u.flags, u.origin, u.task_id, u.risk "
+                f"SELECT {select_cols} "
                 f"FROM {from_sql} WHERE {sql_page_where} ORDER BY {order_sql} LIMIT ?",
                 (*page_params, page_limit + 1)).fetchall()
         else:
             fetched = p.conn.execute(
-                f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.ref, u.flags, u.origin, u.task_id, u.risk "
+                f"SELECT {select_cols} "
                 f"FROM {from_sql} WHERE {sql_page_where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
                 (*page_params, page_limit + 1, max(0, offset))).fetchall()
         has_extra = len(fetched) > page_limit
@@ -938,11 +1395,142 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
         }
 
 
+@app.get("/api/p/{slug}/units/facets")
+def unit_facets(slug: str, include_obsolete: bool = False):
+    obs_sql = "" if include_obsolete else "status != 'obsolete' AND "
+    with opened(slug) as p:
+        def _facet(col: str) -> list[dict]:
+            rows = p.conn.execute(
+                f"SELECT {col} AS value, count(*) AS count FROM units "
+                f"WHERE {obs_sql}{col} IS NOT NULL AND {col} != '' "
+                f"GROUP BY {col} ORDER BY count DESC, {col} ASC LIMIT 500"
+            ).fetchall()
+            return [{"value": r["value"], "count": r["count"]} for r in rows]
+
+        return {
+            "grp": _facet("grp"),
+            "speaker": _facet("speaker"),
+            "origin": _facet("origin"),
+        }
+
+
+def _sanitize_saved_filters(raw: dict) -> dict:
+    out: dict = {}
+    for key in _SAVED_FILTER_KEYS:
+        if key not in raw:
+            continue
+        val = raw[key]
+        if key in ("flagged", "has_note", "include_obsolete"):
+            if _as_bool(val):
+                out[key] = True
+        elif isinstance(val, str):
+            v = val.strip() if key != "q" else val
+            if key == "field" and v == "both":
+                continue
+            if key == "sort" and v == "default":
+                continue
+            if v:
+                out[key] = v
+    return out
+
+
+def _saved_filter_row(r: sqlite3.Row) -> dict:
+    try:
+        flt = json.loads(r["filters"]) if r["filters"] else {}
+    except Exception:
+        flt = {}
+    return {"id": r["id"], "name": r["name"], "filters": flt, "created_at": r["created_at"]}
+
+
+@app.get("/api/p/{slug}/saved-filters")
+def list_saved_filters(slug: str):
+    with opened(slug) as p:
+        rows = p.conn.execute(
+            "SELECT id, name, filters, created_at FROM saved_filters ORDER BY name COLLATE NOCASE ASC, id ASC"
+        ).fetchall()
+        return {"views": [_saved_filter_row(r) for r in rows]}
+
+
+@app.post("/api/p/{slug}/saved-filters")
+def create_saved_filter(slug: str, body: dict = Body(...)):
+    name = (body.get("name") or "").strip() if isinstance(body.get("name"), str) else ""
+    if not name:
+        raise HTTPException(400, "view name is required")
+    if len(name) > 120:
+        raise HTTPException(400, "view name is too long")
+    raw_filters = body.get("filters")
+    if not isinstance(raw_filters, dict):
+        raise HTTPException(400, "filters object is required")
+    sort = raw_filters.get("sort") or ""
+    if not isinstance(sort, str) or sort not in _VALID_UNIT_SORTS:
+        raise HTTPException(400, "invalid sort")
+    cleaned = _sanitize_saved_filters(raw_filters)
+    stamp = db.now()
+    with opened(slug) as p:
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO saved_filters(name, filters, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET filters=excluded.filters, created_at=excluded.created_at",
+                (name, json.dumps(cleaned, ensure_ascii=False), stamp),
+            )
+        row = p.conn.execute(
+            "SELECT id, name, filters, created_at FROM saved_filters WHERE name = ?",
+            (name,),
+        ).fetchone()
+        return _saved_filter_row(row)
+
+
+@app.delete("/api/p/{slug}/saved-filters/{view_id}")
+def delete_saved_filter(slug: str, view_id: int):
+    with opened(slug) as p:
+        with db.Tx(p.conn):
+            cur = p.conn.execute("DELETE FROM saved_filters WHERE id = ?", (view_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "saved view not found")
+        return {"ok": True, "id": view_id}
+
+
 def _row(r) -> dict:
     d = dict(r)
     if "flags" in d:
         d["flags"] = json.loads(d["flags"]) if d["flags"] else []
     return d
+
+
+def _unit_raw_issues(
+    p: Project, r, matches=None, *, keep: set[str] | None = None, matcher=None
+) -> list[dict]:
+    """Compute raw QA issues for a saved unit row, including kept-unchanged conversion and stored QA-only flags."""
+    target = r["target"] or ""
+    if not target:
+        return []
+    issues = _validate(p, r["source"], target, r["kind"], matches, uid=r["uid"], keep=keep, matcher=matcher)
+    src_stripped = (r["source"] or "").strip()
+    tgt_stripped = target.strip()
+    if tgt_stripped == src_stripped and any(i["code"] == "untranslated" for i in issues):
+        issues = [i for i in issues if i["code"] not in ("untranslated", "kept", "glossary")]
+        issues.append(markup.issue(markup.WARNING, "kept", "left unchanged — check that it should stay in the original language"))
+    stored = risk._parse_flags(r["flags"]) or []
+    have_codes = {i["code"] for i in issues}
+    for s in stored:
+        if isinstance(s, dict) and s.get("code") in ("inconsistent", "shifted") and s["code"] not in have_codes:
+            issues.append(s)
+            have_codes.add(s["code"])
+    return issues
+
+
+def _partition_unit_issues(
+    conn, unit_id: int, target: str | None, raw_issues: list[dict]
+) -> tuple[list[dict], list[dict]]:
+    """Split raw_issues into (active, dismissed) and include any hash-matching dismissed QA-only codes."""
+    dismissed_codes = qa.active_dismissed_codes(conn, unit_id, target)
+    active, dismissed = qa.partition_issues(raw_issues, dismissed_codes)
+    present_dismissed = {i["code"] for i in dismissed}
+    active_error_codes = {i["code"] for i in active if i.get("level") == markup.ERROR}
+    for code in sorted(dismissed_codes):
+        if code not in present_dismissed and code not in active_error_codes and code not in qa.ERROR_CODES:
+            dismissed.append(markup.issue(markup.WARNING, code, qa.CODES.get(code, code)))
+    return active, dismissed
 
 
 @app.get("/api/p/{slug}/units/{uid}")
@@ -952,11 +1540,27 @@ def unit_detail(slug: str, uid: int):
         if r is None:
             raise HTTPException(404)
         m = glossary.matcher(p.conn, p.vocab()).find(r["source"])
-        hist = p.conn.execute("SELECT id, target, origin, at FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
-                              (uid,)).fetchall()
+        hist = p.conn.execute(
+            "SELECT id, target, target_f, status, origin, at, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
+            (uid,),
+        ).fetchall()
+        hist_list = [dict(h) for h in hist]
+        batch_ids = list({h["batch_id"] for h in hist_list if h["batch_id"]})
+        twin_counts: dict[str, int] = {}
+        if batch_ids:
+            placeholders = ",".join("?" * len(batch_ids))
+            for trow in p.conn.execute(
+                f"SELECT batch_id, COUNT(DISTINCT unit_id) AS cnt FROM history "
+                f"WHERE batch_id IN ({placeholders}) AND unit_id != ? GROUP BY batch_id",
+                (*batch_ids, uid),
+            ):
+                twin_counts[trow["batch_id"]] = trow["cnt"]
+        for h_item in hist_list:
+            h_item["batch_twins"] = twin_counts.get(h_item["batch_id"], 0) if h_item["batch_id"] else 0
         twins = p.conn.execute("SELECT count(*) FROM units WHERE source_hash=?", (r["source_hash"],)).fetchone()[0]
         similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid] if r["kind"] != "name" else []
-        issues = _validate(p, r["source"], r["target"], r["kind"], m, uid=r["uid"]) if r["target"] else []
+        raw_issues = _unit_raw_issues(p, r, m) if r["target"] else []
+        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, r["target"], raw_issues)
         conversation = None
         if r["grp"]:
             d = p.conn.execute("SELECT synopsis, trigger FROM dialogs WHERE grp=?", (r["grp"],)).fetchone()
@@ -965,8 +1569,8 @@ def unit_detail(slug: str, uid: int):
                 (r["grp"], r["ord"] or 0)).fetchall()
             conversation = {"group": r["grp"], "synopsis": d["synopsis"] if d else None, "trigger": d["trigger"] if d else None,
                             "lines": sorted((dict(x) for x in around), key=lambda x: (x["ord"] or 0, x["id"]))}
-        return {**_row(r), "glossary": m, "history": [dict(h) for h in hist], "twins": twins,
-                "similar": similar, "issues": issues, "conversation": conversation}
+        return {**_row(r), "glossary": m, "history": hist_list, "twins": twins,
+                "similar": similar, "issues": issues, "dismissed_issues": dismissed_issues, "conversation": conversation}
 
 
 def _trim_breaks(text: str, source: str) -> str:
@@ -980,19 +1584,29 @@ def _trim_breaks(text: str, source: str) -> str:
 
 
 def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid: str | None = None,
-              *, keep: set[str] | None = None, matcher=None) -> list[dict]:
+              *, keep: set[str] | None = None, matcher=None, vocab: set[str] | None = None,
+              val_ctx: markup.ValidationContext | None = None,
+              check_stored: bool = True) -> list[dict]:
     """Issues for one translation; with ``uid`` also what depends on the string's file: whether its line
     breaks are free (subtitles) and whether the file format can hold the text as written."""
-    if keep is None:
-        keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
     free = getattr(p.adapter, "free_line_breaks", None)
-    issues = markup.validate(source, target, p.adapter, p.lang, kind, allow_latin=keep, vocab=p.vocab(),
-                             strict_breaks=not (uid and free and free(uid)))
-    stored_as = getattr(p.adapter, "stored_as", None)
-    if uid and stored_as and target.strip() and target.strip() != source.strip():
-        issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
+    strict_breaks = not (uid and free and free(uid))
+    if val_ctx is not None:
+        issues = markup.validate(source, target, p.adapter, p.lang, kind,
+                                 strict_breaks=strict_breaks, ctx=val_ctx)
+    else:
+        if keep is None:
+            keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+        if vocab is None:
+            vocab = p.vocab()
+        issues = markup.validate(source, target, p.adapter, p.lang, kind, allow_latin=keep, vocab=vocab,
+                                 strict_breaks=strict_breaks)
+    if check_stored:
+        stored_as = getattr(p.adapter, "stored_as", None)
+        if uid and stored_as and target.strip() and target.strip() != source.strip():
+            issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
     if matches is None:
-        m = matcher if matcher is not None else glossary.matcher(p.conn, p.vocab())
+        m = matcher if matcher is not None else glossary.matcher(p.conn, vocab)
         matches = m.find(source)
     return issues + glossary.check_terms(target, matches, p.lang)
 
@@ -1001,11 +1615,220 @@ def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid
 def validate_unit(slug: str, uid: int, body: dict = Body(...)):
     with opened(slug) as p:
         r = p.conn.execute("SELECT uid, source, kind FROM units WHERE id=?", (uid,)).fetchone()
-        issues = _validate(p, r["source"], body.get("target", ""), r["kind"], uid=r["uid"])
+        if r is None:
+            raise HTTPException(404, f"unit {uid} not found")
+        target = body.get("target", "")
+        raw_issues = _validate(p, r["source"], target, r["kind"], uid=r["uid"])
         if body.get("target_f"):
-            issues += [dict(i, msg="feminine: " + i["msg"]) for i in
-                       markup.validate(r["source"], body["target_f"], p.adapter, p.lang, r["kind"]) if i["level"] == "error"]
-        return {"issues": issues}
+            raw_issues += [dict(i, msg="feminine: " + i["msg"]) for i in
+                           markup.validate(r["source"], body["target_f"], p.adapter, p.lang, r["kind"]) if i["level"] == "error"]
+        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, target, raw_issues)
+        return {"issues": issues, "dismissed_issues": dismissed_issues}
+
+
+@app.post("/api/p/{slug}/units/{uid}/dismissals")
+def dismiss_unit_warning(slug: str, uid: int, body: dict = Body(...)):
+    code = str(body.get("code") or "").strip()
+    if not code or code not in qa.CODES:
+        raise HTTPException(400, f"unknown warning code '{code}'")
+    if code in qa.ERROR_CODES:
+        raise HTTPException(400, f"cannot dismiss error-level issue '{code}'")
+    with opened(slug) as p:
+        r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
+        if r is None:
+            raise HTTPException(404)
+        if r["task_id"]:
+            raise HTTPException(400, f"this string is part of open task {r['task_id']}; release the task first")
+        target = r["target"] or ""
+        if not target.strip():
+            raise HTTPException(400, "cannot dismiss warnings on an untranslated string")
+        raw_issues = _unit_raw_issues(p, r)
+        if any(i["code"] == code and i["level"] == markup.ERROR for i in raw_issues):
+            raise HTTPException(400, f"cannot dismiss error-level issue '{code}'")
+        th = db.target_hash(target)
+        stamp = db.now()
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT OR IGNORE INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                (uid, code, th, stamp),
+            )
+            active_issues, dismissed_issues = _partition_unit_issues(p.conn, uid, target, raw_issues)
+            p.conn.execute(
+                "UPDATE units SET flags=? WHERE id=?",
+                (qa._dump_flags(active_issues), uid),
+            )
+            risk.rescore(p.conn, [uid])
+            new_risk = int(p.conn.execute("SELECT risk FROM units WHERE id=?", (uid,)).fetchone()[0])
+        return {
+            "ok": True,
+            "code": code,
+            "issues": active_issues,
+            "dismissed_issues": dismissed_issues,
+            "flags": active_issues,
+            "risk": new_risk,
+        }
+
+
+@app.delete("/api/p/{slug}/units/{uid}/dismissals")
+def restore_unit_warning(slug: str, uid: int, code: str = "", body: dict | None = Body(default=None)):
+    target_code = (code or (body.get("code") if isinstance(body, dict) else "") or "").strip()
+    if not target_code:
+        raise HTTPException(400, "warning code is required")
+    with opened(slug) as p:
+        r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
+        if r is None:
+            raise HTTPException(404)
+        if r["task_id"]:
+            raise HTTPException(400, f"this string is part of open task {r['task_id']}; release the task first")
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "DELETE FROM dismissed_flags WHERE unit_id=? AND code=?",
+                (uid, target_code),
+            )
+            raw_issues = _unit_raw_issues(p, r) if r["target"] else []
+            active_issues, dismissed_issues = _partition_unit_issues(p.conn, uid, r["target"], raw_issues)
+            p.conn.execute(
+                "UPDATE units SET flags=? WHERE id=?",
+                (qa._dump_flags(active_issues), uid),
+            )
+            risk.rescore(p.conn, [uid])
+            new_risk = int(p.conn.execute("SELECT risk FROM units WHERE id=?", (uid,)).fetchone()[0])
+        return {
+            "ok": True,
+            "code": target_code,
+            "issues": active_issues,
+            "dismissed_issues": dismissed_issues,
+            "flags": active_issues,
+            "risk": new_risk,
+        }
+
+
+def _pick_suggest_model(rn: runner.Runner, settings: dict) -> tuple[str, str, list[str] | None]:
+    """Pick the first available model for single-unit AI suggestions, enforcing cli_only and budget caps."""
+    cli_only = bool(settings.get("cli_only"))
+    engine = rn.config.get("engine") or "antigravity"
+    exe = rn.exe_override.get(engine) or runner.engine_command(engine)
+    candidates = [m.strip() for m in rn._models("translate", settings) if m and m.strip()]
+    budget = None
+    blocked_budget_reason = ""
+    for m in candidates:
+        if api_engine.is_api(m):
+            if cli_only:
+                continue
+            if budget is None:
+                budget = rn._check_budget(settings)
+            if budget["blocked"]:
+                blocked_budget_reason = budget["reason"]
+                continue
+            if not api_engine.available(m):
+                continue
+            return m, "api", None
+        if exe:
+            return m, engine, exe
+    if blocked_budget_reason:
+        raise HTTPException(400, blocked_budget_reason)
+    if cli_only:
+        raise HTTPException(
+            400,
+            "No usable CLI model is available because 'CLI only' is enabled. "
+            "Configure a CLI agent (Antigravity, Claude Code, or Gemini CLI) or turn off 'CLI only' in Settings.",
+        )
+    raise HTTPException(
+        400,
+        "No AI model is available. Configure a CLI agent (Antigravity, Claude Code, or Gemini CLI) "
+        "or add an API key and API fallback model in Settings.",
+    )
+
+
+def _extract_suggestion(reply_text: str, source: str) -> tuple[str, str | None]:
+    """Parse a single-unit translation from a model reply without mutating the database."""
+    updates, _ = tasks.parse_reply(reply_text, allowed={1})
+    entry = updates.get(1) or {}
+    raw = entry.get("text")
+    if raw is None:
+        cleaned = [
+            line.strip()
+            for line in (reply_text or "").splitlines()
+            if line.strip() and not line.strip().startswith("```") and not line.strip().startswith("#")
+        ]
+        if not cleaned:
+            raise HTTPException(400, "The model returned an empty suggestion.")
+        raw = cleaned[0]
+    if raw.strip() == "=":
+        raw = source
+    suggestion = _trim_breaks(raw, source)
+    if not suggestion.strip():
+        raise HTTPException(400, "The model returned an empty suggestion.")
+    raw_f = entry.get("f")
+    suggestion_f = _trim_breaks(raw_f, source) if raw_f else None
+    return suggestion, suggestion_f
+
+
+@app.post("/api/p/{slug}/units/{uid}/suggest")
+def suggest_unit(slug: str, uid: int):
+    with opened(slug) as p:
+        r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
+        if r is None:
+            raise HTTPException(404)
+        matches = glossary.matcher(p.conn, p.vocab()).find(r["source"])
+        similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid] if r["kind"] != "name" else []
+        around = tasks._around(p, [r])
+        ctx = {
+            "glossary": matches,
+            "examples": [{"source": e["source"], "target": e["target"]} for e in similar],
+            "kinds": [r["kind"]],
+            "speakers": [r["speaker"]],
+            "groups": [r["grp"]],
+            "notes": [r["context"]] if p.settings.get("stage_notes", True) else [],
+            "note_label": getattr(p.adapter, "PROMPT_NOTE_LABEL", None) or getattr(p.adapter, "NOTE_LABEL", "context"),
+            "dialogs": tasks._dialog_info(p, [r]),
+            "group_label": tasks.group_label(p),
+            "group_titles": {r["grp"]: tasks.group_title(p, r["grp"])} if r["grp"] else {},
+            "genders": tasks._speaker_genders(p, [r]),
+            "refs": [r["ref"]] if p.settings.get("include_reference") else [],
+            "around": around,
+        }
+        prompt = prompts.translate_prompt_parts(p, ctx, [1], {1: r["source"]})
+        folder = p.folder
+        settings = dict(p.settings)
+        source = r["source"]
+        kind = r["kind"]
+        unit_uid = r["uid"]
+
+    rn = runner.get(folder)
+    model, engine, exe = _pick_suggest_model(rn, settings)
+    stop_ev = threading.Event()
+    if engine == "api":
+        reply = api_engine.call(model, prompt, stop_ev, timeout=45.0)
+        if reply.failure:
+            raise HTTPException(400, reply.message or f"AI suggestion failed ({reply.failure}).")
+        reply_text = reply.text
+    else:
+        timer = threading.Timer(45.0, stop_ev.set)
+        timer.start()
+        try:
+            reply = runner.call_model(engine, exe, model, prompt, folder, stop_ev)
+        finally:
+            timer.cancel()
+        if stop_ev.is_set() and (reply.failure == "stopped" or not (reply.text or "").strip()):
+            raise HTTPException(400, "AI suggestion timed out after 45 seconds.")
+        if reply.failure:
+            raise HTTPException(400, reply.message or f"AI suggestion failed ({reply.failure}).")
+        reply_text = reply.text
+
+    suggestion, suggestion_f = _extract_suggestion(reply_text, source)
+    with opened(slug) as p:
+        issues = _validate(p, source, suggestion, kind, matches, uid=unit_uid)
+        if suggestion_f:
+            issues += [
+                dict(i, msg="feminine: " + i["msg"])
+                for i in markup.validate(source, suggestion_f, p.adapter, p.lang, kind)
+                if i["level"] == "error"
+            ]
+    out = {"suggestion": suggestion, "model": model, "issues": issues}
+    if suggestion_f:
+        out["suggestion_f"] = suggestion_f
+    return out
 
 
 @app.put("/api/p/{slug}/units/{uid}")
@@ -1016,13 +1839,22 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
             raise HTTPException(404)
         action = body.get("action", "save")
         stamp = db.now()
+        if action == "dismiss_diff":
+            with db.Tx(p.conn):
+                p.conn.execute(
+                    "UPDATE units SET previous_source=NULL, source_changed_at=NULL, updated_at=? WHERE id=?",
+                    (stamp, uid),
+                )
+            return {"ok": True, "status": r["status"]}
         if action in ("skip", "unskip", "reset"):
             status = {"skip": "skip", "unskip": "new", "reset": "new"}[action]
             if r["task_id"]:
                 raise ValueError(f"this string is part of open task {r['task_id']}; release the task first")
-            p.conn.execute("UPDATE units SET status=?, target=CASE WHEN ?='reset' THEN NULL ELSE target END, "
-                           "target_f=CASE WHEN ?='reset' THEN NULL ELSE target_f END, flags=NULL, risk=0, updated_at=? WHERE id=?",
-                           (status, action, action, stamp, uid))
+            with db.Tx(p.conn):
+                p.conn.execute("UPDATE units SET status=?, target=CASE WHEN ?='reset' THEN NULL ELSE target END, "
+                               "target_f=CASE WHEN ?='reset' THEN NULL ELSE target_f END, flags=NULL, risk=0, updated_at=? WHERE id=?",
+                               (status, action, action, stamp, uid))
+                p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=?", (uid,))
             return {"ok": True, "status": status}
         target = _trim_breaks(body.get("target", ""), r["source"])
         if body.get("target_f"):
@@ -1031,48 +1863,125 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
         issues = _validate(p, r["source"], target, r["kind"], uid=r["uid"])
         if markup.has_errors(issues) and not body.get("force"):
             return {"ok": False, "issues": issues}
-        status = "reviewed" if body.get("approve") else ("translated" if r["status"] not in TRANSLATED else r["status"])
+        approved = bool(body.get("approve"))
+        status = "reviewed" if approved else ("translated" if r["status"] not in TRANSLATED else r["status"])
         if body.get("approve") is False and r["status"] == "reviewed":
             status = "translated"
+        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, target, issues)
         warns = [i for i in issues if i["level"] != "error"] or None
+        th = db.target_hash(target)
         with db.Tx(p.conn):
             if r["task_id"]:
                 raise ValueError(f"this string is part of open task {r['task_id']}; edit it there or release the task")
+            twin_rows = []
+            if body.get("propagate", True):
+                twin_rows = p.conn.execute(
+                    "SELECT id, target, target_f, status, origin, updated_at FROM units "
+                    "WHERE source_hash=? AND id != ? AND task_id IS NULL "
+                    "AND (status='new' OR origin='propagated')",
+                    (r["source_hash"], uid),
+                ).fetchall()
+            batch_id = secrets.token_hex(8)
             prev_history_id = None
-            if r["target"] and r["target"].strip() and r["target"] != target:
+            has_prev_target = bool(r["target"] and r["target"].strip())
+            changed = (
+                (r["target"] != target)
+                or ((r["target_f"] or None) != target_f)
+                or (r["status"] != status)
+                or bool(twin_rows)
+            )
+            if (has_prev_target and changed) or (not has_prev_target and twin_rows):
                 prev_row = p.conn.execute(
-                    "SELECT id, target FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1", (uid,)
+                    "SELECT id, target, target_f, status, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1",
+                    (uid,),
                 ).fetchone()
-                if prev_row and prev_row["target"] == r["target"]:
+                if (
+                    has_prev_target
+                    and prev_row
+                    and prev_row["target"] == r["target"]
+                    and (prev_row["target_f"] or None) == (r["target_f"] or None)
+                    and prev_row["batch_id"] is None
+                    and (prev_row["status"] is None or prev_row["status"] == r["status"])
+                ):
                     prev_history_id = prev_row["id"]
+                    p.conn.execute(
+                        "UPDATE history SET status=?, batch_id=? WHERE id=?",
+                        (r["status"], batch_id, prev_history_id),
+                    )
                 else:
                     cur = p.conn.execute(
-                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                        (uid, r["target"], r["origin"] or "human", r["updated_at"] or stamp),
+                        "INSERT INTO history(unit_id, target, target_f, status, origin, at, batch_id) VALUES (?,?,?,?,?,?,?)",
+                        (
+                            uid,
+                            r["target"],
+                            r["target_f"],
+                            r["status"],
+                            r["origin"] or ("human" if has_prev_target else None),
+                            r["updated_at"] or stamp,
+                            batch_id,
+                        ),
                     )
                     prev_history_id = cur.lastrowid
-            p.conn.execute("UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
-                           "attempts=0, risk=0 WHERE id=?", (target, target_f, status, json.dumps(warns, ensure_ascii=False) if warns else None,
-                                         body.get("note", r["note"]), stamp, uid))
-            p.conn.execute("INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)", (uid, target, "human", stamp))
+            p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (uid, th))
+            if approved:
+                p.conn.execute(
+                    "UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
+                    "attempts=0, risk=0, previous_source=NULL, source_changed_at=NULL WHERE id=?",
+                    (target, target_f, status, json.dumps(warns, ensure_ascii=False) if warns else None,
+                     body.get("note", r["note"]), stamp, uid),
+                )
+            else:
+                p.conn.execute(
+                    "UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
+                    "attempts=0, risk=0 WHERE id=?",
+                    (target, target_f, status, json.dumps(warns, ensure_ascii=False) if warns else None,
+                     body.get("note", r["note"]), stamp, uid),
+                )
+            p.conn.execute(
+                "INSERT INTO history(unit_id, target, target_f, status, origin, at) VALUES (?,?,?,?,?,?)",
+                (uid, target, target_f, status, "human", stamp),
+            )
             propagated = 0
-            if body.get("propagate", True):
+            if twin_rows:
+                twin_ids = [t["id"] for t in twin_rows]
+                p.conn.executemany(
+                    "INSERT INTO history(unit_id, target, target_f, status, origin, at, batch_id) VALUES (?,?,?,?,?,?,?)",
+                    [
+                        (t["id"], t["target"], t["target_f"], t["status"], t["origin"], t["updated_at"] or stamp, batch_id)
+                        for t in twin_rows
+                    ],
+                )
+                placeholders = ",".join("?" * len(twin_ids))
                 propagated = p.conn.execute(
                     "UPDATE units SET target=?, target_f=?, status=CASE WHEN status='new' THEN 'translated' ELSE status END, "
                     "origin='propagated', updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
                     "AND (status='new' OR origin='propagated')",
                     (target, target_f, stamp, r["source_hash"], uid)).rowcount
-        return {"ok": True, "status": status, "issues": issues, "propagated": propagated, "history_id": prev_history_id}
+        if status == "reviewed" and target.strip() and p.settings.get("share_tm", True):
+            try:
+                tm.sync_units(p, [{
+                    "source": r["source"],
+                    "source_hash": r["source_hash"],
+                    "target": target,
+                    "status": "reviewed",
+                    "origin": "human",
+                    "updated_at": stamp,
+                }])
+            except Exception:
+                pass
+        return {"ok": True, "status": status, "issues": issues, "dismissed_issues": dismissed_issues,
+                "propagated": propagated, "history_id": prev_history_id}
 
 
 @app.post("/api/p/{slug}/units/{uid}/history/{hid}/restore")
-def restore_unit_history(slug: str, uid: int, hid: int):
+def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body(default=None)):
     with opened(slug) as p:
         r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
             raise HTTPException(404)
         hist = p.conn.execute(
-            "SELECT id, target, origin, at FROM history WHERE id=? AND unit_id=?", (hid, uid)
+            "SELECT id, target, target_f, status, origin, at, batch_id FROM history WHERE id=? AND unit_id=?",
+            (hid, uid),
         ).fetchone()
         if hist is None:
             raise HTTPException(404, "history entry not found")
@@ -1080,102 +1989,476 @@ def restore_unit_history(slug: str, uid: int, hid: int):
             raise HTTPException(
                 400, f"this string is part of open task {r['task_id']}; edit it there or release the task"
             )
-        restored = hist["target"] or ""
-        issues = _validate(p, r["source"], restored, r["kind"], uid=r["uid"]) if restored else []
-        status = "translated" if r["status"] not in TRANSLATED else r["status"]
+        restored_status = hist["status"] or "translated"
+        if hist["target"] is None and restored_status == "new":
+            restored_target = None
+            restored_str = ""
+        else:
+            restored_target = hist["target"] or ""
+            restored_str = restored_target
+        restored_f = hist["target_f"] or None
+        restored_origin = hist["origin"] if (restored_target is None and restored_status == "new") else "human"
+        raw_issues = _validate(p, r["source"], restored_str, r["kind"], uid=r["uid"]) if restored_str else []
+        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, restored_str, raw_issues)
+        th = db.target_hash(restored_str)
+        revert_batch = bool((body or {}).get("revert_batch", False))
         stamp = db.now()
+        undo_history_id = None
+        reverted_twins = 0
+        skipped_locked_twins = 0
         with db.Tx(p.conn):
-            if r["target"] and r["target"].strip() and r["target"] != restored:
+            has_curr_target = bool(r["target"] and r["target"].strip())
+            state_changed = (
+                (r["target"] != restored_target)
+                or ((r["target_f"] or None) != restored_f)
+                or (r["status"] != restored_status)
+            )
+            if has_curr_target and state_changed:
                 latest = p.conn.execute(
-                    "SELECT target FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1", (uid,)
+                    "SELECT id, target, target_f, status, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1",
+                    (uid,),
                 ).fetchone()
-                if latest is None or latest["target"] != r["target"]:
-                    p.conn.execute(
-                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                        (uid, r["target"], r["origin"] or "human", r["updated_at"] or stamp),
+                if (
+                    latest
+                    and latest["target"] == r["target"]
+                    and (latest["target_f"] or None) == (r["target_f"] or None)
+                    and latest["batch_id"] is None
+                    and (latest["status"] is None or latest["status"] == r["status"])
+                ):
+                    undo_history_id = latest["id"]
+                    if latest["status"] is None:
+                        p.conn.execute("UPDATE history SET status=? WHERE id=?", (r["status"], undo_history_id))
+                else:
+                    snap_cur = p.conn.execute(
+                        "INSERT INTO history(unit_id, target, target_f, status, origin, at) VALUES (?,?,?,?,?,?)",
+                        (uid, r["target"], r["target_f"], r["status"], r["origin"] or "human", r["updated_at"] or stamp),
                     )
+                    undo_history_id = snap_cur.lastrowid
+            p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (uid, th))
             p.conn.execute(
-                "UPDATE units SET target=?, status=?, origin='human', flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
-                (restored, status, json.dumps(issues, ensure_ascii=False) if issues else None, stamp, uid),
+                "UPDATE units SET target=?, target_f=?, status=?, origin=?, flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
+                (
+                    restored_target,
+                    restored_f,
+                    restored_status,
+                    restored_origin,
+                    json.dumps(issues, ensure_ascii=False) if issues else None,
+                    stamp,
+                    uid,
+                ),
             )
             cur = p.conn.execute(
-                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                (uid, restored, "human", stamp),
+                "INSERT INTO history(unit_id, target, target_f, status, origin, at) VALUES (?,?,?,?,?,?)",
+                (uid, restored_target, restored_f, restored_status, restored_origin, stamp),
             )
-        return {"ok": True, "target": restored, "status": status, "issues": issues, "history_id": cur.lastrowid}
+            if revert_batch and hist["batch_id"]:
+                twin_hist_rows = p.conn.execute(
+                    "SELECT id, unit_id, target, target_f, status, origin FROM history "
+                    "WHERE batch_id=? AND unit_id != ? ORDER BY id ASC",
+                    (hist["batch_id"], uid),
+                ).fetchall()
+                undo_batch_id = secrets.token_hex(8) if undo_history_id is not None else None
+                seen_twins: set[int] = set()
+                for th in twin_hist_rows:
+                    tid = th["unit_id"]
+                    if tid in seen_twins:
+                        continue
+                    seen_twins.add(tid)
+                    twin = p.conn.execute("SELECT * FROM units WHERE id=?", (tid,)).fetchone()
+                    if twin is None:
+                        continue
+                    if twin["task_id"]:
+                        skipped_locked_twins += 1
+                        continue
+                    t_target = th["target"]
+                    t_target_f = th["target_f"] or None
+                    t_status = th["status"] or ("new" if not t_target else "translated")
+                    t_origin = th["origin"]
+                    t_issues = _validate(p, twin["source"], t_target, twin["kind"], uid=twin["uid"]) if t_target else []
+                    if undo_batch_id is not None:
+                        p.conn.execute(
+                            "INSERT INTO history(unit_id, target, target_f, status, origin, at, batch_id) VALUES (?,?,?,?,?,?,?)",
+                            (tid, twin["target"], twin["target_f"], twin["status"], twin["origin"], twin["updated_at"] or stamp, undo_batch_id),
+                        )
+                    p.conn.execute(
+                        "UPDATE units SET target=?, target_f=?, status=?, origin=?, flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
+                        (
+                            t_target,
+                            t_target_f,
+                            t_status,
+                            t_origin,
+                            json.dumps(t_issues, ensure_ascii=False) if t_issues else None,
+                            stamp,
+                            tid,
+                        ),
+                    )
+                    reverted_twins += 1
+                if reverted_twins > 0 and undo_history_id is not None and undo_batch_id is not None:
+                    p.conn.execute(
+                        "UPDATE history SET batch_id=? WHERE id=?",
+                        (undo_batch_id, undo_history_id),
+                    )
+        return {
+            "ok": True,
+            "target": restored_str,
+            "target_f": restored_f,
+            "status": restored_status,
+            "issues": issues,
+            "history_id": cur.lastrowid,
+            "undo_history_id": undo_history_id,
+            "reverted_twins": reverted_twins,
+            "skipped_locked_twins": skipped_locked_twins,
+        }
 
 
-def _select_bulk_units(p: Project, body: dict) -> list[sqlite3.Row]:
-    """Resolve units targeted by explicit ``ids`` or a ``filter`` object matching GET /units."""
+BULK_REGEX_MAX_LEN = 500
+BULK_REGEX_ROW_TIMEOUT = 0.1
+BULK_REPLACE_DEADLINE = 5.0
+BULK_REPLACE_MAX_ROWS = 50_000
+
+
+def _parse_int_id_list(raw, field_name: str) -> list[int]:
+    """Validate that ``raw`` is a list of non-boolean integers."""
+    if not isinstance(raw, list):
+        raise HTTPException(400, f"{field_name} must be a list of integers")
+    out: list[int] = []
+    for item in raw:
+        if not isinstance(item, int) or isinstance(item, bool):
+            raise HTTPException(400, f"{field_name} must contain only integers")
+        out.append(item)
+    return out
+
+
+def _parse_bulk_filter(flt) -> dict:
+    """Validate and normalize a bulk ``filter`` object before passing it to ``_units_query``."""
+    if not isinstance(flt, dict):
+        raise HTTPException(400, "filter must be an object")
+    parsed: dict = {}
+    for key in ("status", "kind", "q", "field", "code", "sort"):
+        val = flt.get(key)
+        if val is not None and not isinstance(val, str):
+            raise HTTPException(400, f"filter.{key} must be a string")
+        parsed[key] = val or ("both" if key == "field" else "")
+    raw_flagged = flt.get("flagged", False)
+    if raw_flagged is None:
+        parsed["flagged"] = False
+    elif isinstance(raw_flagged, bool):
+        parsed["flagged"] = raw_flagged
+    elif isinstance(raw_flagged, str):
+        parsed["flagged"] = raw_flagged.lower() in ("1", "true", "yes")
+    else:
+        raise HTTPException(400, "filter.flagged must be a boolean or string")
+    return parsed
+
+
+BULK_PAGE_SIZE = 2000
+BULK_WRITE_CHUNK = 500
+_BULK_COLUMNS = {
+    "approve": ("id", "task_id", "target"),
+    "reset": ("id", "task_id", "target"),
+    "skip": ("id", "task_id"),
+    "unskip": ("id", "task_id"),
+    "replace": ("id", "uid", "kind", "source", "target", "task_id"),
+}
+
+
+def _select_bulk_units(
+    p: Project,
+    body: dict,
+    *,
+    action: str = "replace",
+    dry_run: bool = False,
+) -> Iterator[list[sqlite3.Row]]:
+    """Stream units targeted by explicit ``ids`` or a ``filter`` object matching GET /units."""
     ids = body.get("ids")
     flt = body.get("filter")
+    cols = _BULK_COLUMNS.get(action, _BULK_COLUMNS["replace"])
+
     if ids is not None:
-        clean_ids = [int(i) for i in ids]
+        clean_ids = list(dict.fromkeys(_parse_int_id_list(ids, "ids")))
         if not clean_ids:
-            return []
-        rows: list[sqlite3.Row] = []
-        for i in range(0, len(clean_ids), 500):
-            chunk = clean_ids[i:i + 500]
-            rows += p.conn.execute(
-                f"SELECT id, uid, kind, status, source, target, target_f, origin, task_id FROM units "
-                f"WHERE status != 'obsolete' AND id IN ({','.join('?' * len(chunk))}) ORDER BY id",
-                chunk,
-            ).fetchall()
-        return rows
-    if isinstance(flt, dict):
-        raw_flagged = flt.get("flagged", False)
-        flagged = (
-            raw_flagged.lower() in ("1", "true", "yes")
-            if isinstance(raw_flagged, str)
-            else bool(raw_flagged)
-        )
-        sort = flt.get("sort") or ""
+            return iter(())
+
+        def _iter_ids() -> Iterator[list[sqlite3.Row]]:
+            for i in range(0, len(clean_ids), BULK_WRITE_CHUNK):
+                chunk = clean_ids[i:i + BULK_WRITE_CHUNK]
+                page = p.conn.execute(
+                    f"SELECT id, uid, kind, status, source, source_hash, target, target_f, origin, task_id, flags FROM units "
+                    f"WHERE status != 'obsolete' AND id IN ({','.join('?' * len(chunk))}) ORDER BY id",
+                    chunk,
+                ).fetchall()
+                if page:
+                    yield page
+
+        return _iter_ids()
+    if flt is not None:
+        pf = _parse_bulk_filter(flt)
+        flagged = pf["flagged"]
+        has_note = _as_bool(flt.get("has_note", False))
+        include_obsolete = _as_bool(flt.get("include_obsolete", False))
+        sort = pf["sort"]
+        if sort and sort not in _VALID_UNIT_SORTS:
+            raise HTTPException(400, "invalid sort")
+        norm_sort = "" if sort == "default" else sort
         from_sql, where, params = _units_query(
-            status=flt.get("status") or "",
-            kind=flt.get("kind") or "",
-            q=flt.get("q") or "",
-            field=flt.get("field") or "both",
+            status=pf["status"],
+            kind=pf["kind"],
+            q=pf["q"],
+            field=pf["field"],
             flagged=flagged,
-            code=flt.get("code") or "",
-            sort=sort,
+            ignored=_as_bool(flt.get("ignored", False)),
+            code=pf["code"],
+            sort=norm_sort,
+            grp=flt.get("grp") or "",
+            speaker=flt.get("speaker") or "",
+            origin=flt.get("origin") or "",
+            has_note=has_note,
+            include_obsolete=include_obsolete,
         )
-        sql_where = " AND ".join(where)
-        order = "u.risk DESC, u.id" if sort == "risk" else "u.id"
-        return p.conn.execute(
-            f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.target_f, u.origin, u.task_id FROM {from_sql} "
+        sql_where = " AND ".join(where) or "1=1"
+        if norm_sort == "risk":
+            order = "u.risk DESC, u.id ASC"
+        elif norm_sort == "updated_desc":
+            order = "coalesce(u.updated_at, '') DESC, u.id ASC"
+        elif norm_sort == "updated_asc":
+            order = "(u.updated_at IS NULL OR u.updated_at = '') ASC, coalesce(u.updated_at, '') ASC, u.id ASC"
+        elif norm_sort == "grp_ord":
+            order = "(u.grp IS NULL OR u.grp = '') ASC, coalesce(u.grp, '') ASC, (u.ord IS NULL) ASC, coalesce(u.ord, 0) ASC, u.id ASC"
+        else:
+            order = "u.id ASC"
+        all_rows = p.conn.execute(
+            f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.source_hash, u.target, u.target_f, u.origin, u.task_id, u.flags FROM {from_sql} "
             f"WHERE {sql_where} ORDER BY {order}",
             params,
         ).fetchall()
+
+        def _iter_filter() -> Iterator[list[sqlite3.Row]]:
+            for i in range(0, len(all_rows), BULK_PAGE_SIZE):
+                yield all_rows[i:i + BULK_PAGE_SIZE]
+
+        return _iter_filter()
     raise HTTPException(400, "either ids or filter is required")
 
 
-def _make_replacer(find: str, replace: str, *, case_sensitive: bool = True, regex: bool = False):
+def _commit_replace_chunk(
+    conn: sqlite3.Connection,
+    chunk: list[tuple[int, str, str | None]],
+    stamp: str,
+) -> tuple[int, int]:
+    """Commit one chunk of bulk replace updates and matching history rows atomically.
+
+    Returns ``(updated, skipped_locked)`` based on actual SQLite rowcount so concurrent
+    task claims that set ``task_id`` between chunks never write orphan history rows.
+    """
+    if not chunk:
+        return 0, 0
+    with db.Tx(conn):
+        cur = conn.executemany(
+            "UPDATE units SET target=?, origin='human', flags=?, risk=0, updated_at=? "
+            "WHERE id=? AND task_id IS NULL",
+            [(new_t, flags_json, stamp, uid) for uid, new_t, flags_json in chunk],
+        )
+        updated = cur.rowcount
+        skipped_locked = len(chunk) - updated
+        if updated == len(chunk):
+            conn.executemany(
+                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                [(uid, new_t, "human", stamp) for uid, new_t, _flags in chunk],
+            )
+        elif updated > 0:
+            chunk_ids = [uid for uid, _t, _f in chunk]
+            unlocked_ids = {
+                row[0] for row in conn.execute(
+                    f"SELECT id FROM units WHERE task_id IS NULL AND id IN ({','.join('?' * len(chunk_ids))})",
+                    chunk_ids,
+                )
+            }
+            conn.executemany(
+                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                [(uid, new_t, "human", stamp) for uid, new_t, _flags in chunk if uid in unlocked_ids],
+            )
+    return updated, skipped_locked
+
+
+def _make_replacer(find: str, replace: str, *, case_sensitive: bool = True, regex: bool = False,
+                   row_timeout: float = BULK_REGEX_ROW_TIMEOUT):
     if not find:
         raise HTTPException(400, "find text is empty")
     if regex:
-        flags = 0 if case_sensitive else re.IGNORECASE
+        if len(find) > BULK_REGEX_MAX_LEN:
+            raise HTTPException(
+                400, f"regular expression exceeds maximum length of {BULK_REGEX_MAX_LEN} characters"
+            )
+        flags = _regex.VERSION0 | (0 if case_sensitive else _regex.IGNORECASE)
         try:
-            pat = re.compile(find, flags)
-        except re.error as e:
+            pat = _regex.compile(find, flags)
+        except _regex.error as e:
             raise HTTPException(400, f"invalid regular expression: {e}") from e
-        return lambda text: pat.sub(replace, text)
+        return lambda text: pat.sub(replace, text, timeout=row_timeout)
     if case_sensitive:
         return lambda text: text.replace(find, replace)
-    pat = re.compile(re.escape(find), re.IGNORECASE)
-    return lambda text: pat.sub(lambda _: replace, text)
+    pat = _regex.compile(_regex.escape(find), _regex.VERSION0 | _regex.IGNORECASE)
+    return lambda text: pat.sub(lambda _: replace, text, timeout=row_timeout)
 
 
 @app.post("/api/p/{slug}/units/bulk")
 def units_bulk(slug: str, body: dict = Body(...)):
     action = body.get("action")
-    if action not in ("approve", "reset", "skip", "unskip", "replace"):
+    if not isinstance(action, str) or action not in ("approve", "reset", "skip", "unskip", "replace", "pretranslate", "dismiss_warnings", "restore_warnings"):
         raise HTTPException(400, f"unknown action {action}")
 
+    if action == "replace":
+        raw_find = body.get("find")
+        if raw_find is not None and not isinstance(raw_find, str):
+            raise HTTPException(400, "find must be a string")
+        raw_replace = body.get("replace")
+        if raw_replace is not None and not isinstance(raw_replace, str):
+            raise HTTPException(400, "replace must be a string")
+        raw_exclude = body.get("exclude_ids")
+        exclude_ids = set(_parse_int_id_list(raw_exclude, "exclude_ids")) if raw_exclude is not None else set()
+        replacer = _make_replacer(
+            raw_find or "",
+            raw_replace or "",
+            case_sensitive=bool(body.get("case_sensitive", True)),
+            regex=bool(body.get("regex", False)),
+            row_timeout=BULK_REGEX_ROW_TIMEOUT,
+        )
+        dry_run = bool(body.get("dry_run", False))
+        force = bool(body.get("force", False))
+        skip_errors = bool(body.get("skip_errors", False))
+
+        # Snapshot rows and validation metadata, then release the pooled SQLite connection
+        # before running user-supplied regex replacements and validation checks.
+        with opened(slug) as p:
+            rows = [r for page in _select_bulk_units(p, body) for r in page]
+            locked_count = sum(1 for r in rows if r["task_id"] is not None)
+            unlocked = [dict(r) for r in rows if r["task_id"] is None]
+            if len(unlocked) > BULK_REPLACE_MAX_ROWS:
+                raise HTTPException(
+                    400,
+                    f"bulk replace exceeds maximum of {BULK_REPLACE_MAX_ROWS} rows; narrow your filter",
+                )
+            keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+            vocab = p.vocab()
+            matcher = glossary.matcher(p.conn, vocab)
+
+        deadline = time.monotonic() + BULK_REPLACE_DEADLINE
+        candidates = []
+        for r in unlocked:
+            if r["id"] in exclude_ids:
+                continue
+            old_target = r["target"]
+            if not old_target:
+                continue
+            if time.monotonic() > deadline:
+                raise HTTPException(408, "bulk replace timed out; narrow your selection or simplify the pattern")
+            try:
+                replaced = replacer(old_target)
+            except TimeoutError as e:
+                raise HTTPException(408, "regular expression timed out; simplify the pattern") from e
+            except (_regex.error, re.error, IndexError) as e:
+                raise HTTPException(400, f"invalid replacement template: {e}") from e
+            new_target = _trim_breaks(replaced, r["source"])
+            if new_target == old_target:
+                continue
+            issues = _validate(
+                p, r["source"], new_target, r["kind"], uid=r["uid"], keep=keep, matcher=matcher, vocab=vocab
+            )
+            has_err = markup.has_errors(issues)
+            candidates.append((r, old_target, new_target, issues, has_err))
+
+        error_rows = [c for c in candidates if c[4]]
+        warning_rows = [c for c in candidates if not c[4] and c[3]]
+
+        if dry_run:
+            preview_limit = 200
+            preview = [
+                {
+                    "id": r["id"],
+                    "uid": r["uid"],
+                    "source": r["source"],
+                    "before": old_t,
+                    "after": new_t,
+                    "issues": issues,
+                    "has_error": has_err,
+                }
+                for r, old_t, new_t, issues, has_err in candidates[:preview_limit]
+            ]
+            return {
+                "ok": True,
+                "action": "replace",
+                "dry_run": True,
+                "matched": len(candidates),
+                "skipped_locked": locked_count,
+                "error_count": len(error_rows),
+                "warning_count": len(warning_rows),
+                "preview_truncated": len(candidates) > preview_limit,
+                "rows": preview,
+            }
+
+        if error_rows and not force and not skip_errors:
+            return {
+                "ok": False,
+                "action": "replace",
+                "updated": 0,
+                "skipped_locked": locked_count,
+                "error_count": len(error_rows),
+                "errors": [
+                    {"id": r["id"], "uid": r["uid"], "issues": issues}
+                    for r, _o, _n, issues, _e in error_rows[:50]
+                ],
+            }
+
+        to_commit = [c for c in candidates if not c[4]] if (skip_errors and not force) else candidates
+        skipped_errors = len(candidates) - len(to_commit)
+
+        updated = 0
+        if to_commit:
+            stamp = db.now()
+            with opened(slug) as p:
+                with db.Tx(p.conn):
+                    for r, _old_t, new_t, issues, _has_err in to_commit:
+                        flags_json = json.dumps(issues, ensure_ascii=False) if issues else None
+                        cur = p.conn.execute(
+                            "UPDATE units SET target=?, origin='human', flags=?, risk=0, updated_at=? "
+                            "WHERE id=? AND task_id IS NULL",
+                            (new_t, flags_json, stamp, r["id"]),
+                        )
+                        if cur.rowcount:
+                            p.conn.execute(
+                                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                                (r["id"], new_t, "human", stamp),
+                            )
+                            updated += 1
+        return {
+            "ok": True,
+            "action": "replace",
+            "updated": updated,
+            "skipped_locked": locked_count,
+            "skipped_errors": skipped_errors,
+            "error_count": len(error_rows),
+        }
+
     with opened(slug) as p:
-        rows = _select_bulk_units(p, body)
-        locked = [r for r in rows if r["task_id"] is not None]
-        unlocked = [r for r in rows if r["task_id"] is None]
+        dry_run = bool(body.get("dry_run", False)) if action == "replace" else False
+        pages = _select_bulk_units(p, body, action=action, dry_run=dry_run)
         stamp = db.now()
+        write_chunk = BULK_WRITE_CHUNK
+
+        if action == "pretranslate":
+            rows = [r for page in pages for r in page]
+            conflict_mode = str(body.get("conflict_mode") or "fill_empty")
+            if conflict_mode not in tm.PRETRANSLATE_CONFLICT_MODES:
+                raise HTTPException(400, f"invalid conflict_mode: {conflict_mode}")
+            dry_run = bool(body.get("dry_run", False))
+            exclude_ids = {int(i) for i in (body.get("exclude_ids") or [])}
+            return tm.pretranslate_units(
+                p,
+                rows,
+                conflict_mode=conflict_mode,
+                dry_run=dry_run,
+                exclude_ids=exclude_ids,
+            )
 
         if action == "replace":
             replacer = _make_replacer(
@@ -1184,80 +2467,141 @@ def units_bulk(slug: str, body: dict = Body(...)):
                 case_sensitive=bool(body.get("case_sensitive", True)),
                 regex=bool(body.get("regex", False)),
             )
-            dry_run = bool(body.get("dry_run", False))
             force = bool(body.get("force", False))
             skip_errors = bool(body.get("skip_errors", False))
-            exclude_ids = {int(i) for i in (body.get("exclude_ids") or [])}
+            exclude_ids = set(_parse_int_id_list(body.get("exclude_ids") or [], "exclude_ids"))
 
+            vocab = p.vocab()
             keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
-            matcher = glossary.matcher(p.conn, p.vocab())
+            val_ctx = markup.context(p.adapter, p.lang, allow_latin=keep, vocab=vocab)
+            matcher = glossary.matcher(p.conn, vocab)
+            stored_as = getattr(p.adapter, "stored_as", None)
 
-            candidates = []
-            for r in unlocked:
-                if r["id"] in exclude_ids:
-                    continue
-                old_target = r["target"]
-                if not old_target:
-                    continue
-                try:
-                    replaced = replacer(old_target)
-                except re.error as e:
-                    raise HTTPException(400, f"invalid replacement template: {e}") from e
-                new_target = _trim_breaks(replaced, r["source"])
-                if new_target == old_target:
-                    continue
-                issues = _validate(p, r["source"], new_target, r["kind"], uid=r["uid"], keep=keep, matcher=matcher)
-                has_err = markup.has_errors(issues)
-                candidates.append((r, old_target, new_target, issues, has_err))
+            skipped_locked = 0
+            matched = 0
+            error_count = 0
+            warning_count = 0
+            skipped_errors = 0
+            updated = 0
+            preview_limit = 200
+            preview: list[dict] = []
+            errors_sample: list[dict] = []
+            atomic_gate = not dry_run and not force and not skip_errors
+            pending_commits: list[tuple[int, str, str | None]] = []
 
-            error_rows = [c for c in candidates if c[4]]
-            warning_rows = [c for c in candidates if not c[4] and c[3]]
+            for page in pages:
+                page_candidates: list[tuple[sqlite3.Row, str, str, list[dict]]] = []
+                stored_texts: dict[str, str] = {}
+                for r in page:
+                    if r["task_id"] is not None:
+                        skipped_locked += 1
+                        continue
+                    if r["id"] in exclude_ids:
+                        continue
+                    old_target = r["target"]
+                    if not old_target:
+                        continue
+                    try:
+                        replaced = replacer(old_target)
+                    except re.error as e:
+                        raise HTTPException(400, f"invalid replacement template: {e}") from e
+                    new_target = _trim_breaks(replaced, r["source"])
+                    if new_target == old_target:
+                        continue
+                    issues = _validate(
+                        p, r["source"], new_target, r["kind"],
+                        uid=r["uid"], matcher=matcher, val_ctx=val_ctx, check_stored=False,
+                    )
+                    page_candidates.append((r, old_target, new_target, issues))
+                    if stored_as is not None and r["uid"] and new_target.strip() and new_target.strip() != r["source"].strip():
+                        stored_texts[r["uid"]] = new_target
+
+                if stored_texts and stored_as is not None:
+                    differ = stored_as(stored_texts)
+                    if differ:
+                        for r, _old_t, _new_t, issues in page_candidates:
+                            uid = r["uid"]
+                            if uid in stored_texts and uid in differ:
+                                issues.append(markup.format_issue(differ[uid]))
+
+                page_commits: list[tuple[int, str, str | None]] = []
+                for r, old_t, new_t, issues in page_candidates:
+                    has_err = markup.has_errors(issues)
+                    matched += 1
+                    if has_err:
+                        error_count += 1
+                    elif issues:
+                        warning_count += 1
+
+                    if dry_run:
+                        if len(preview) < preview_limit:
+                            preview.append({
+                                "id": r["id"],
+                                "uid": r["uid"],
+                                "source": r["source"],
+                                "before": old_t,
+                                "after": new_t,
+                                "issues": issues,
+                                "has_error": has_err,
+                            })
+                    elif atomic_gate:
+                        if has_err:
+                            pending_commits.clear()
+                            if len(errors_sample) < 50:
+                                errors_sample.append({"id": r["id"], "uid": r["uid"], "issues": issues})
+                        elif error_count == 0:
+                            flags_json = json.dumps(issues, ensure_ascii=False) if issues else None
+                            pending_commits.append((r["id"], new_t, flags_json))
+                    else:
+                        if has_err and skip_errors and not force:
+                            skipped_errors += 1
+                            continue
+                        flags_json = json.dumps(issues, ensure_ascii=False) if issues else None
+                        page_commits.append((r["id"], new_t, flags_json))
+
+                if not dry_run and not atomic_gate and page_commits:
+                    for i in range(0, len(page_commits), write_chunk):
+                        u_cnt, l_cnt = _commit_replace_chunk(p.conn, page_commits[i:i + write_chunk], stamp)
+                        updated += u_cnt
+                        skipped_locked += l_cnt
 
             if dry_run:
-                preview_limit = 200
-                preview = [
-                    {
-                        "id": r["id"],
-                        "uid": r["uid"],
-                        "source": r["source"],
-                        "before": old_t,
-                        "after": new_t,
-                        "issues": issues,
-                        "has_error": has_err,
-                    }
-                    for r, old_t, new_t, issues, has_err in candidates[:preview_limit]
-                ]
                 return {
                     "ok": True,
                     "action": "replace",
                     "dry_run": True,
-                    "matched": len(candidates),
-                    "skipped_locked": len(locked),
-                    "error_count": len(error_rows),
-                    "warning_count": len(warning_rows),
-                    "preview_truncated": len(candidates) > preview_limit,
+                    "matched": matched,
+                    "skipped_locked": skipped_locked,
+                    "error_count": error_count,
+                    "warning_count": warning_count,
+                    "preview_truncated": matched > preview_limit,
                     "rows": preview,
                 }
 
-            if error_rows and not force and not skip_errors:
-                return {
-                    "ok": False,
-                    "action": "replace",
-                    "updated": 0,
-                    "skipped_locked": len(locked),
-                    "error_count": len(error_rows),
-                    "errors": [
-                        {"id": r["id"], "uid": r["uid"], "issues": issues}
-                        for r, _o, _n, issues, _e in error_rows[:50]
-                    ],
-                }
+            if atomic_gate:
+                if error_count > 0:
+                    return {
+                        "ok": False,
+                        "action": "replace",
+                        "updated": 0,
+                        "skipped_locked": skipped_locked,
+                        "error_count": error_count,
+                        "errors": errors_sample,
+                    }
+                for i in range(0, len(pending_commits), write_chunk):
+                    u_cnt, l_cnt = _commit_replace_chunk(p.conn, pending_commits[i:i + write_chunk], stamp)
+                    updated += u_cnt
+                    skipped_locked += l_cnt
 
             to_commit = [c for c in candidates if not c[4]] if (skip_errors and not force) else candidates
             skipped_errors = len(candidates) - len(to_commit)
 
             with db.Tx(p.conn):
                 for r, _old_t, new_t, issues, _has_err in to_commit:
-                    flags_json = json.dumps(issues, ensure_ascii=False) if issues else None
+                    th = db.target_hash(new_t)
+                    p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (r["id"], th))
+                    active_issues, _ = _partition_unit_issues(p.conn, r["id"], new_t, issues)
+                    flags_json = json.dumps(active_issues, ensure_ascii=False) if active_issues else None
                     p.conn.execute(
                         "UPDATE units SET target=?, origin='human', flags=?, risk=0, updated_at=? "
                         "WHERE id=? AND task_id IS NULL",
@@ -1270,48 +2614,205 @@ def units_bulk(slug: str, body: dict = Body(...)):
             return {
                 "ok": True,
                 "action": "replace",
-                "updated": len(to_commit),
-                "skipped_locked": len(locked),
+                "updated": updated,
+                "skipped_locked": skipped_locked,
                 "skipped_errors": skipped_errors,
-                "error_count": len(error_rows),
+                "error_count": error_count,
+            }
+
+        if action == "dismiss_warnings":
+            all_bulk_rows = [r for page in pages for r in page]
+            locked = [r for r in all_bulk_rows if r["task_id"] is not None]
+            unlocked = [r for r in all_bulk_rows if r["task_id"] is None]
+            raw_code = str(body.get("code") or "").strip()
+            raw_codes = body.get("codes")
+            target_codes: set[str] | None = None
+            if raw_codes is not None:
+                target_codes = {str(c).strip() for c in raw_codes if str(c).strip()}
+            elif raw_code and raw_code != "all":
+                target_codes = {raw_code}
+            if target_codes is not None:
+                if not target_codes:
+                    raise HTTPException(400, "no warning codes specified")
+                for c in target_codes:
+                    if c not in qa.CODES:
+                        raise HTTPException(400, f"unknown warning code '{c}'")
+                    if c in qa.ERROR_CODES:
+                        raise HTTPException(400, f"cannot dismiss error-level issue '{c}'")
+            updated_ids: list[int] = []
+            dismissed_total = 0
+            with db.Tx(p.conn):
+                for r in unlocked:
+                    tgt = r["target"] or ""
+                    if not tgt.strip():
+                        continue
+                    stored_flags = risk._parse_flags(r["flags"]) or []
+                    if not stored_flags:
+                        continue
+                    error_codes_here = {
+                        i.get("code") for i in stored_flags if isinstance(i, dict) and i.get("level") == markup.ERROR
+                    }
+                    warn_codes_here = {
+                        i.get("code") for i in stored_flags
+                        if isinstance(i, dict)
+                        and i.get("level") == markup.WARNING
+                        and i.get("code")
+                        and i.get("code") not in qa.ERROR_CODES
+                        and i.get("code") not in error_codes_here
+                    }
+                    to_dismiss = (
+                        warn_codes_here & target_codes if target_codes is not None else warn_codes_here
+                    )
+                    if not to_dismiss:
+                        continue
+                    th = db.target_hash(tgt)
+                    p.conn.executemany(
+                        "INSERT OR IGNORE INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                        [(r["id"], c, th, stamp) for c in to_dismiss],
+                    )
+                    remaining = [
+                        i for i in stored_flags
+                        if not (isinstance(i, dict) and i.get("level") == markup.WARNING and i.get("code") in to_dismiss)
+                    ]
+                    p.conn.execute(
+                        "UPDATE units SET flags=? WHERE id=? AND task_id IS NULL",
+                        (qa._dump_flags(remaining), r["id"]),
+                    )
+                    updated_ids.append(r["id"])
+                    dismissed_total += len(to_dismiss)
+                if updated_ids:
+                    risk.rescore(p.conn, updated_ids)
+            return {
+                "ok": True,
+                "action": "dismiss_warnings",
+                "updated": len(updated_ids),
+                "dismissed": dismissed_total,
+                "skipped_locked": len(locked),
+            }
+
+        if action == "restore_warnings":
+            all_bulk_rows = [r for page in pages for r in page]
+            locked = [r for r in all_bulk_rows if r["task_id"] is not None]
+            unlocked = [r for r in all_bulk_rows if r["task_id"] is None]
+            raw_code = str(body.get("code") or "").strip()
+            raw_codes = body.get("codes")
+            target_codes_r: list[str] | None = None
+            if raw_codes is not None:
+                target_codes_r = [str(c).strip() for c in raw_codes if str(c).strip()]
+            elif raw_code and raw_code != "all":
+                target_codes_r = [raw_code]
+            keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+            matcher = glossary.matcher(p.conn, p.vocab())
+            updated_ids_r: list[int] = []
+            restored_total = 0
+            with db.Tx(p.conn):
+                for r in unlocked:
+                    if target_codes_r:
+                        placeholders = ",".join("?" * len(target_codes_r))
+                        cur = p.conn.execute(
+                            f"DELETE FROM dismissed_flags WHERE unit_id=? AND code IN ({placeholders})",
+                            (r["id"], *target_codes_r),
+                        )
+                    else:
+                        cur = p.conn.execute(
+                            "DELETE FROM dismissed_flags WHERE unit_id=?",
+                            (r["id"],),
+                        )
+                    if cur.rowcount <= 0:
+                        continue
+                    restored_total += cur.rowcount
+                    raw_issues = _unit_raw_issues(p, r, keep=keep, matcher=matcher) if r["target"] else []
+                    active_issues, _ = _partition_unit_issues(p.conn, r["id"], r["target"], raw_issues)
+                    p.conn.execute(
+                        "UPDATE units SET flags=? WHERE id=? AND task_id IS NULL",
+                        (qa._dump_flags(active_issues), r["id"]),
+                    )
+                    updated_ids_r.append(r["id"])
+                if updated_ids_r:
+                    risk.rescore(p.conn, updated_ids_r)
+            return {
+                "ok": True,
+                "action": "restore_warnings",
+                "updated": len(updated_ids_r),
+                "restored": restored_total,
+                "skipped_locked": len(locked),
             }
 
         # Status actions: approve, reset, skip, unskip
+        skipped_locked = 0
         skipped_untranslated = 0
         updated = 0
-        with db.Tx(p.conn):
+        for page in pages:
+            unlocked = []
+            for r in page:
+                if r["task_id"] is not None:
+                    skipped_locked += 1
+                else:
+                    unlocked.append(r)
+            if not unlocked:
+                continue
+
             if action == "approve":
                 eligible = [r for r in unlocked if r["target"] and r["target"].strip()]
                 skipped_untranslated = len(unlocked) - len(eligible)
                 p.conn.executemany(
-                    "UPDATE units SET status='reviewed', risk=0, updated_at=? WHERE id=? AND task_id IS NULL",
+                    "UPDATE units SET status='reviewed', risk=0, previous_source=NULL, source_changed_at=NULL, "
+                    "updated_at=? WHERE id=? AND task_id IS NULL",
                     [(stamp, r["id"]) for r in eligible],
                 )
                 updated = len(eligible)
             elif action == "reset":
-                hist_rows = [(r["id"], r["target"], r["origin"], stamp) for r in unlocked if r["target"]]
-                if hist_rows:
-                    p.conn.executemany(
-                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                        hist_rows,
-                    )
-                p.conn.executemany(
-                    "UPDATE units SET status='new', target=NULL, target_f=NULL, origin=NULL, flags=NULL, "
-                    "attempts=0, risk=0, updated_at=? WHERE id=? AND task_id IS NULL",
-                    [(stamp, r["id"]) for r in unlocked],
-                )
-                updated = len(unlocked)
+                for i in range(0, len(unlocked), write_chunk):
+                    chunk = unlocked[i:i + write_chunk]
+                    hist_params = [(stamp, r["id"]) for r in chunk if r["target"]]
+                    with db.Tx(p.conn):
+                        if hist_params:
+                            p.conn.executemany(
+                                "INSERT INTO history(unit_id, target, origin, at) "
+                                "SELECT id, target, origin, ? FROM units "
+                                "WHERE id=? AND task_id IS NULL AND target IS NOT NULL AND target != ''",
+                                hist_params,
+                            )
+                        cur = p.conn.executemany(
+                            "UPDATE units SET status='new', target=NULL, target_f=NULL, origin=NULL, flags=NULL, "
+                            "attempts=0, risk=0, updated_at=? WHERE id=? AND task_id IS NULL",
+                            [(stamp, r["id"]) for r in chunk],
+                        )
+                        updated += cur.rowcount
+                        skipped_locked += len(chunk) - cur.rowcount
             elif action in ("skip", "unskip"):
                 new_status = "skip" if action == "skip" else "new"
-                p.conn.executemany(
-                    "UPDATE units SET status=?, flags=NULL, risk=0, updated_at=? WHERE id=? AND task_id IS NULL",
-                    [(new_status, stamp, r["id"]) for r in unlocked],
-                )
-                updated = len(unlocked)
+                for i in range(0, len(unlocked), write_chunk):
+                    chunk = unlocked[i:i + write_chunk]
+                    with db.Tx(p.conn):
+                        cur = p.conn.executemany(
+                            "UPDATE units SET status=?, flags=NULL, risk=0, updated_at=? WHERE id=? AND task_id IS NULL",
+                            [(new_status, stamp, r["id"]) for r in chunk],
+                        )
+                        updated += cur.rowcount
+                        skipped_locked += len(chunk) - cur.rowcount
 
-        res = {"ok": True, "action": action, "updated": updated, "skipped_locked": len(locked)}
+        res = {"ok": True, "action": action, "updated": updated, "skipped_locked": skipped_locked}
         if action == "approve":
             res["skipped_untranslated"] = skipped_untranslated
+            if updated > 0 and p.settings.get("share_tm", True):
+                try:
+                    tm.sync_units(
+                        p,
+                        [
+                            {
+                                "source": r["source"],
+                                "source_hash": r["source_hash"],
+                                "target": r["target"],
+                                "status": "reviewed",
+                                "origin": r["origin"] or "human",
+                                "updated_at": stamp,
+                            }
+                            for r in eligible
+                        ],
+                    )
+                except Exception:
+                    pass
         return res
 
 
@@ -1437,21 +2938,22 @@ def glossary_list(slug: str, status: str = "", q: str = "", type: str = "", offs
         }
 
 
-_PROPAGATE_FIELDS = ("term", "translation", "status", "keep_original", "case_sensitive", "sense")
+_PROPAGATE_FIELDS = glossary.PROPAGATE_FIELDS
 
 
 def _schedule_glossary_propagation(slug: str, terms) -> str | None:
     clean = [str(t or "").strip() for t in terms if str(t or "").strip()]
     if not clean:
         return None
+    folder = resolve_project_dir(slug)
 
     def work(batch: list[str], progress):
-        if not (PROJECTS_DIR / slug / "project.json").is_file():
+        if _is_deleting(slug) or not (folder / "project.json").is_file():
             return {"terms": 0, "checked": 0, "updated": 0, "flagged": 0, "cleared": 0, "stale": {}}
         with opened(slug) as p:
             return glossary.propagate(p.conn, p.lang, ordinary=p.vocab(), terms=batch, progress=progress)
 
-    return jobs.coalesce(f"glossary_propagate:{slug}", "glossary-propagate", clean, work)
+    return jobs.coalesce(f"glossary_propagate:{slug}", "glossary-propagate", clean, work, project=slug)
 
 
 @app.post("/api/p/{slug}/glossary")
@@ -1464,12 +2966,15 @@ def glossary_add(slug: str, body: dict = Body(...)):
     status = body.get("status") or "approved"
     keep_original = int(bool(body.get("keep_original")))
     with opened(slug) as p:
-        p.conn.execute(
-            "INSERT INTO glossary(term, translation, type, gender, note, sense, status, case_sensitive, keep_original, origin, "
-            "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (term, translation, ctype, body.get("gender") or "", body.get("note") or "", body.get("sense") or "",
-             status, int(body.get("case_sensitive", ctype in glossary.CASE_SENSITIVE_TYPES)),
-             keep_original, "human", db.now()))
+        try:
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, gender, note, sense, status, case_sensitive, keep_original, origin, "
+                "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (term, translation, ctype, body.get("gender") or "", body.get("note") or "", body.get("sense") or "",
+                 status, int(body.get("case_sensitive", ctype in glossary.CASE_SENSITIVE_TYPES)),
+                 keep_original, "human", db.now()))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, f"glossary term '{term}' already exists")
     job_id = None
     if status in glossary.USABLE and (translation.strip() or keep_original):
         job_id = _schedule_glossary_propagation(slug, [term])
@@ -1480,16 +2985,19 @@ def glossary_add(slug: str, body: dict = Body(...)):
 def glossary_edit(slug: str, gid: int, body: dict = Body(...)):
     allowed = ("term", "translation", "type", "gender", "note", "sense", "status", "case_sensitive", "keep_original")
     sets = {k: body[k] for k in allowed if k in body}
-    if not sets:
-        return {"ok": True}
     for k in ("case_sensitive", "keep_original"):
         if k in sets:
             sets[k] = int(bool(sets[k]))
     affected: list[str] = []
     with opened(slug) as p:
         before = _glossary_row(p, gid)
-        p.conn.execute(f"UPDATE glossary SET {', '.join(k + '=?' for k in sets)}, origin='human', updated_at=? WHERE id=?",
-                       (*sets.values(), db.now(), gid))
+        if not sets:
+            return {"ok": True}
+        try:
+            p.conn.execute(f"UPDATE glossary SET {', '.join(k + '=?' for k in sets)}, origin='human', updated_at=? WHERE id=?",
+                           (*sets.values(), db.now(), gid))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, f"glossary term '{sets.get('term', before['term'])}' already exists")
         after = dict(p.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone())
         if any(before.get(k) != after.get(k) for k in _PROPAGATE_FIELDS if k in sets):
             affected = [before["term"], after["term"]]
@@ -1538,6 +3046,7 @@ def glossary_bulk(slug: str, body: dict = Body(...)):
 
 @app.post("/api/p/{slug}/glossary/bootstrap")
 def glossary_bootstrap(slug: str, body: dict = Body(default={})):
+    _require_project_dir(slug)
     min_freq = int(body.get("min_freq", 3))
     limit = int(body.get("limit", 4000))
 
@@ -1545,7 +3054,7 @@ def glossary_bootstrap(slug: str, body: dict = Body(default={})):
         with opened(slug) as p:
             return glossary.bootstrap(p.conn, progress, min_freq=min_freq, limit=limit,
                                       seeds=getattr(p.adapter, "GLOSSARY_SEEDS", None))
-    return {"job": jobs.start("glossary", work)}
+    return {"job": jobs.start("glossary", work, project=slug)}
 
 
 @app.get("/api/p/{slug}/glossary/export")
@@ -1555,7 +3064,7 @@ def glossary_export(slug: str, format: str = "csv", status: str = ""):
     return Response(
         content=data,
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": _content_disposition(filename)},
     )
 
 
@@ -1564,17 +3073,28 @@ async def glossary_import(
     slug: str,
     file: UploadFile = File(...),
     target_status: str = Form("proposed"),
+    conflict_mode: str = Form("preserve_approved"),
+    dry_run: bool = Form(True),
     format: str = Form(""),
 ):
-    data = await file.read()
+    data = await _read_upload_bounded(file)
     with opened(slug) as p:
-        return interchange.import_glossary(
+        res = interchange.import_glossary(
             p,
             data,
             filename=file.filename or "",
             fmt=format or None,
             target_status=target_status,
+            conflict_mode=conflict_mode,
+            dry_run=dry_run,
+            propagate=False,
         )
+    if not dry_run:
+        affected = res.pop("affected_terms", [])
+        job_id = _schedule_glossary_propagation(slug, affected) if affected else None
+        if job_id:
+            res["propagation_job"] = job_id
+    return res
 
 
 @app.post("/api/p/{slug}/glossary/{gid}/requeue")
@@ -1592,7 +3112,7 @@ def glossary_requeue(slug: str, gid: int):
 def _glossary_row(p: Project, gid: int) -> dict:
     g = p.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone()
     if g is None:
-        raise HTTPException(404)
+        raise HTTPException(404, f"glossary term {gid} not found")
     return dict(g)
 
 
@@ -1686,7 +3206,7 @@ def runner_info(slug: str, since: int = 0, quota: bool = False):
         default_models = {e: p.settings.get(f"{e}_model", "") for e in runner.ENGINES}
         if not default_models.get("antigravity"):
             default_models["antigravity"] = _default_antigravity_model()
-        info.update(usage=use, budget=use["budget"], estimate=estimate.estimate_project(p),
+        info.update(usage=use, budget=use["budget"],
                     unique_left=left, stuck=s["stuck"],
                     eta_hours=round(left / (rate * lanes), 1) if rate else None,
                     default_models=default_models)
@@ -1735,6 +3255,7 @@ def game_settings(slug: str, body: dict = Body(...)):
 
 @app.post("/api/p/{slug}/game/{action}")
 def game_action(slug: str, action: str, body: dict = Body(default={})):
+    _require_project_dir(slug)
     if action == "original":
         with opened(slug) as p:
             res = gamefiles.ensure_original(p, (body.get("candidate") or "").strip().strip('"') or None)
@@ -1747,7 +3268,7 @@ def game_action(slug: str, action: str, body: dict = Body(default={})):
                 res = gamefiles.export_to_game(p, fallback=fallback, reason="manual", progress=progress)
             runner.get(proj(slug).folder).unexported = 0
             return res
-        return {"job": jobs.start("export", work)}
+        return {"job": jobs.start("export", work, project=slug)}
     if action == "restore":
         with opened(slug) as p:
             return gamefiles.restore_original(p)
@@ -1755,13 +3276,30 @@ def game_action(slug: str, action: str, body: dict = Body(default={})):
         def work(progress):
             with opened(slug) as p:
                 return context.mine(p, progress)
-        return {"job": jobs.start("context", work)}
+        return {"job": jobs.start("context", work, project=slug)}
     if action == "rescan":   # generic projects, after a game patch
         from ..core import gamefolder
+        dry_run = bool(body.get("dry_run", False))
+        keep_uids = body.get("keep_uids")
+        keep_all = bool(body.get("keep_all", False))
+        exclude_uids = body.get("exclude_uids")
+        keep_approvals = bool(body.get("keep_approvals", False))
+        diff_offset = int(body.get("diff_offset", 0) or 0)
+        diff_limit = int(body.get("diff_limit", 200) or 200)
 
         def work(progress):
             with opened(slug) as p:
-                return gamefolder.refresh(p, progress)
+                return gamefolder.refresh(
+                    p,
+                    progress,
+                    dry_run=dry_run,
+                    keep_uids=keep_uids,
+                    keep_all=keep_all,
+                    exclude_uids=exclude_uids,
+                    keep_approvals=keep_approvals,
+                    diff_offset=diff_offset,
+                    diff_limit=diff_limit,
+                )
         return {"job": jobs.start("rescan", work)}
     raise HTTPException(404)
 
@@ -1787,27 +3325,33 @@ def project_fonts(slug: str):
 def save_project_fonts(slug: str, body: dict = Body(...)):
     from ..core import fontfix
     with opened(slug) as p:
-        saved = fontfix.save_replacements(p, body.get("replacements") or {})
+        try:
+            saved = fontfix.save_replacements(p, body.get("replacements") or {})
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
         return {"ok": True, "replacements": saved}
 
 
 @app.post("/api/p/{slug}/fonts/match")
 def match_project_fonts(slug: str):
+    _require_project_dir(slug)
     from ..core import fontfix
 
     def work(progress):
         with opened(slug) as p:
             return fontfix.match_with_ai(p, progress=progress)
-    return {"job": jobs.start("fonts", work)}
+    return {"job": jobs.start("fonts", work, project=slug)}
 
 
 # ---- QA & build ---------------------------------------------------------------------------
 @app.post("/api/p/{slug}/qa")
 def qa_run(slug: str):
+    _require_project_dir(slug)
+
     def work(progress):
         with opened(slug) as p:
             return qa.run(p, progress)
-    return {"job": jobs.start("qa", work)}
+    return {"job": jobs.start("qa", work, project=slug)}
 
 
 @app.get("/api/p/{slug}/storage")
@@ -1819,19 +3363,44 @@ def storage(slug: str):
 @app.post("/api/p/{slug}/storage/clean")
 def storage_clean(slug: str, body: dict = Body(default={})):
     """Trim and pack finished batch folders, drop old history rows and builds (per the project's settings)."""
+    _require_project_dir(slug)
+    overrides: dict[str, int] = {}
+    for key in ("keep_work_days", "keep_history", "keep_builds"):
+        if key in body and body[key] is not None and body[key] != "":
+            val = body[key]
+            if isinstance(val, bool):
+                raise HTTPException(400, f"{key} must be a non-negative integer")
+            try:
+                ival = int(val)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(400, f"{key} must be a non-negative integer") from exc
+            if ival < 0:
+                raise HTTPException(400, f"{key} must be non-negative")
+            overrides[key] = ival
+
     def work(progress):
         with opened(slug) as p:
             busy = runner.get(p.folder).running()      # compacting needs the database to itself
             if busy:
                 progress("Translation is running: the database is compacted next time.")
-            return retention.clean(p, vacuum=bool(body.get("vacuum", True)) and not busy, progress=progress)
-    return {"job": jobs.start("clean", work)}
+            return retention.clean(
+                p,
+                vacuum=bool(body.get("vacuum", True)) and not busy,
+                progress=progress,
+                **overrides,
+            )
+    return {"job": jobs.start("clean", work, project=slug)}
 
 
 @app.get("/api/p/{slug}/qa")
 def qa_info(slug: str):
     with opened(slug) as p:
-        return {"last": qa.last(p), "codes": qa.CODES, "retranslate": qa.RETRANSLATE}
+        return {
+            "last": qa.last(p),
+            "codes": qa.CODES,
+            "retranslate": qa.RETRANSLATE,
+            "ignored_by_code": qa.dismissed_counts(p.conn),
+        }
 
 
 @app.post("/api/p/{slug}/qa/send-back")
@@ -1843,11 +3412,14 @@ def qa_send_back(slug: str, body: dict = Body(...)):
 @app.get("/api/p/{slug}/interchange/export")
 def interchange_export(slug: str, format: str = "csv", scope: str = "active"):
     with opened(slug) as p:
-        data, filename, media_type, _ = interchange.export_strings(p, fmt=format, scope=scope)
+        try:
+            data, filename, media_type, _ = interchange.export_strings(p, fmt=format, scope=scope)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
     return Response(
         content=data,
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": _content_disposition(filename)},
     )
 
 
@@ -1859,15 +3431,101 @@ async def interchange_import(
     dry_run: bool = Form(True),
     format: str = Form(""),
 ):
+    data = await _read_upload_bounded(file)
+    with opened(slug) as p:
+        try:
+            return interchange.import_strings(
+                p,
+                data,
+                filename=file.filename or "",
+                fmt=format or None,
+                conflict_mode=conflict_mode,
+                dry_run=dry_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+
+@app.get("/api/p/{slug}/tm")
+def tm_info(slug: str):
+    with opened(slug) as p:
+        return tm.workspace_stats(p)
+
+
+@app.put("/api/p/{slug}/tm/settings")
+def tm_settings(slug: str, body: dict = Body(...)):
+    changes = {}
+    for key in ("share_tm", "auto_pretranslate_tm"):
+        if key in body:
+            changes[key] = bool(body[key])
+    with opened(slug) as p:
+        prev_share = bool(p.settings.get("share_tm", True))
+        if changes:
+            p.update_settings(changes)
+        if changes.get("share_tm") and not prev_share:
+            try:
+                tm.sync_project(p)
+            except Exception:
+                pass
+        return tm.workspace_stats(p)
+
+
+@app.post("/api/p/{slug}/tm/sync")
+def tm_sync(slug: str, body: dict = Body(default={})):
+    all_projects = bool(body.get("all_projects", False))
+    with opened(slug) as p:
+        if all_projects:
+            rebuilt = tm.rebuild_workspace_tm(p.folder.parent)
+            synced = rebuilt["entries"]
+        else:
+            synced = tm.sync_project(p, force=bool(body.get("force", False)))
+        stats = tm.workspace_stats(p)
+        return {"ok": True, "synced": synced, **stats}
+
+
+@app.get("/api/p/{slug}/tm/export")
+def tm_export(slug: str):
+    with opened(slug) as p:
+        data, filename, media_type, _ = interchange.export_workspace_tm_tmx(p)
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/p/{slug}/tm/import")
+async def tm_import(
+    slug: str,
+    file: UploadFile = File(...),
+    dry_run: bool = Form(True),
+):
     data = await file.read()
     with opened(slug) as p:
-        return interchange.import_strings(
+        try:
+            return interchange.import_workspace_tm_tmx(
+                p,
+                data,
+                filename=file.filename or "",
+                dry_run=dry_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+
+@app.post("/api/p/{slug}/tm/pretranslate")
+def tm_pretranslate(slug: str, body: dict = Body(default={})):
+    conflict_mode = str(body.get("conflict_mode") or "fill_empty")
+    if conflict_mode not in tm.PRETRANSLATE_CONFLICT_MODES:
+        raise HTTPException(400, f"invalid conflict_mode: {conflict_mode}")
+    dry_run = bool(body.get("dry_run", True))
+    exclude_ids = {int(i) for i in (body.get("exclude_ids") or [])}
+    with opened(slug) as p:
+        return tm.pretranslate_project(
             p,
-            data,
-            filename=file.filename or "",
-            fmt=format or None,
             conflict_mode=conflict_mode,
             dry_run=dry_run,
+            exclude_ids=exclude_ids,
         )
 
 
@@ -1885,35 +3543,33 @@ def build_download(slug: str, build_name: str):
         except FileNotFoundError:
             raise HTTPException(404, f"build '{build_name}' not found")
         if is_manifest:
-            buf = io.BytesIO()
-            build_dir = artifact.parent
-            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                zf.write(artifact, arcname="manifest.json")
-                files_dir = build_dir / "files"
-                if files_dir.is_dir():
-                    for f in sorted(files_dir.rglob("*")):
-                        if f.is_file():
-                            zf.write(f, arcname=f.relative_to(build_dir).as_posix())
-            return Response(
-                content=buf.getvalue(),
-                media_type="application/zip",
-                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-            )
+            tmp_zip = builder.build_manifest_archive(artifact)
+            try:
+                return FileResponse(
+                    path=str(tmp_zip),
+                    media_type="application/zip",
+                    headers={"Content-Disposition": _content_disposition(filename)},
+                    background=BackgroundTask(_unlink_quietly, tmp_zip),
+                )
+            except Exception:
+                _unlink_quietly(tmp_zip)
+                raise
         return FileResponse(
             path=str(artifact),
-            filename=filename,
             media_type="application/octet-stream",
+            headers={"Content-Disposition": _content_disposition(filename)},
         )
 
 
 @app.post("/api/p/{slug}/build")
 def build_run(slug: str, body: dict = Body(default={})):
+    _require_project_dir(slug)
     fallback = body.get("fallback") or None
 
     def work(progress):
         with opened(slug) as p:
             return builder.build(p, fallback=fallback, progress=progress)
-    return {"job": jobs.start("build", work)}
+    return {"job": jobs.start("build", work, project=slug)}
 
 
 @app.post("/api/p/{slug}/install")
@@ -1921,22 +3577,97 @@ def install(slug: str, body: dict = Body(...)):
     with opened(slug) as p:
         game_dir = body.get("game_dir") or p.settings.get("game_dir")
         if not game_dir:
-            raise ValueError("set the game folder first")
+            raise HTTPException(400, "set the game folder first")
         if body.get("game_dir"):
             p.update_settings({"game_dir": game_dir})
         if body.get("restore"):
-            return builder.restore(p, game_dir, Path(p.config["source_path"]).name)
-        return builder.install(p, body["path"], game_dir)
+            try:
+                return builder.restore(p, game_dir, Path(p.config["source_path"]).name)
+            except (ValueError, FileNotFoundError) as exc:
+                raise HTTPException(400, str(exc)) from exc
+        build_name = (body.get("build_name") or "").strip()
+        try:
+            if build_name:
+                artifact, _, _ = builder.resolve_build_artifact(p, build_name)
+                built = str(artifact)
+            else:
+                raw_path = body.get("path")
+                built = raw_path.strip() if isinstance(raw_path, str) else ""
+                if not built and not callable(getattr(p.adapter, "install", None)):
+                    raise HTTPException(400, "missing required field: path")
+            return builder.install(p, built, game_dir)
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 # ---- run --------------------------------------------------------------------------------------
-def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
+def _bind_socket(host: str, port: int) -> socket.socket:
+    """Bind and listen on (host, port), raising OSError if the port is unavailable."""
+    bind_host = host.strip("[]")
+    infos = socket.getaddrinfo(bind_host, port, type=socket.SOCK_STREAM)
+    last_err: OSError | None = None
+    for family, socktype, proto, _, sockaddr in infos:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            if os.name != "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(sockaddr)
+            sock.listen(128)
+            return sock
+        except OSError as exc:
+            sock.close()
+            last_err = exc
+    raise last_err or OSError(f"Could not bind to {host}:{port}")
+
+
+def serve(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    open_browser: bool = True,
+    allow_non_loopback: bool = False,
+) -> None:
+    global BOUND_PORT
+    if not _is_loopback_host(host) and not allow_non_loopback:
+        raise ValueError(
+            f"Refusing to bind Localie to non-loopback host '{host}'. "
+            "Pass allow_non_loopback=True to override."
+        )
     import uvicorn
 
-    LOCAL_HOSTS.add(host.lower())
+    clean_host = host.strip().lower()
+    if clean_host.startswith("[") and clean_host.endswith("]"):
+        LOCAL_HOSTS.add(clean_host)
+        LOCAL_HOSTS.add(clean_host[1:-1])
+    elif ":" in clean_host:
+        LOCAL_HOSTS.add(clean_host)
+        LOCAL_HOSTS.add(f"[{clean_host}]")
+    else:
+        LOCAL_HOSTS.add(clean_host)
     PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
-    url = f"http://{host}:{port}/"
+    try:
+        sock = _bind_socket(host, port)
+    except OSError as exc:
+        print(
+            f"Error: Could not start Localie on {host}:{port} ({exc}).\n"
+            f"Port {port} may already be in use. Try another port, e.g.: localie gui --port {port + 1}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from exc
+    BOUND_PORT = port
+
+    display_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    url = f"http://{display_host}:{port}/"
+    timer = None
     if open_browser:
-        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+        timer = threading.Timer(1.2, lambda: webbrowser.open(url))
+        timer.daemon = True
+        timer.start()
     print(f"Localie GUI running at {url}  (Ctrl+C to stop)")
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    try:
+        server.run(sockets=[sock])
+    finally:
+        if timer is not None:
+            timer.cancel()
+        sock.close()

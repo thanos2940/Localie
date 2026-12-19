@@ -384,3 +384,153 @@ def test_yaml_block_chomping_indentation_and_fallbacks():
         short_key = full_key.split(".", 1)[1]
         assert parsed_fb[short_key] == expected
 
+
+def test_yaml_control_chars_in_single_and_plain_scalars():
+    fmt = YamlFormat()
+    src = (
+        "en:\n"
+        "  plain_key: Hello\n"
+        "  single_key: 'World'\n"
+        "  keep: Untouched\n"
+    ).encode("utf-8")
+
+    trans = {
+        "en.plain_key": "Bell \x07 here",
+        "en.single_key": "Bell \x07 and NEL \x85",
+    }
+    out = fmt.write(src, trans)
+    fmt.validate(out)
+    out_text = out.decode("utf-8")
+    assert 'plain_key: "Bell \\x07 here"' in out_text
+    assert 'single_key: "Bell \\x07 and NEL \\x85"' in out_text
+    assert "keep: Untouched\n" in out_text
+
+    back = {e.key: e.text for e in fmt.read(out)}
+    assert back == {**trans, "en.keep": "Untouched"}
+
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        parsed = yaml.safe_load(out)
+        assert parsed == {"en": {"plain_key": trans["en.plain_key"], "single_key": trans["en.single_key"], "keep": "Untouched"}}
+
+
+def test_yaml_11_implicit_non_string_scalars_quoted():
+    fmt = YamlFormat()
+    src = (
+        "en:\n"
+        "  d1: placeholder\n"
+        "  d2: placeholder\n"
+        "  sexag: placeholder\n"
+        "  b_y: placeholder\n"
+        "  b_n: placeholder\n"
+        "  octal: placeholder\n"
+        "  under: placeholder\n"
+        "  normal: placeholder\n"
+    ).encode("utf-8")
+
+    trans = {
+        "en.d1": "2026-01-01",
+        "en.d2": "2026-01-01T12:34:56Z",
+        "en.sexag": "12:34",
+        "en.b_y": "y",
+        "en.b_n": "N",
+        "en.octal": "0123",
+        "en.under": "1_000",
+        "en.normal": "Plain text",
+    }
+    out = fmt.write(src, trans)
+    fmt.validate(out)
+    out_text = out.decode("utf-8")
+    assert 'd1: "2026-01-01"' in out_text
+    assert 'd2: "2026-01-01T12:34:56Z"' in out_text
+    assert 'sexag: "12:34"' in out_text
+    assert 'b_y: "y"' in out_text
+    assert 'b_n: "N"' in out_text
+    assert 'octal: "0123"' in out_text
+    assert 'under: "1_000"' in out_text
+    assert "normal: Plain text\n" in out_text
+
+    back = {e.key: e.text for e in fmt.read(out)}
+    assert back == trans
+
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        parsed = yaml.safe_load(out)["en"]
+        for short_key, expected in (
+            ("d1", "2026-01-01"),
+            ("d2", "2026-01-01T12:34:56Z"),
+            ("sexag", "12:34"),
+            ("b_y", "y"),
+            ("b_n", "N"),
+            ("octal", "0123"),
+            ("under", "1_000"),
+            ("normal", "Plain text"),
+        ):
+            assert isinstance(parsed[short_key], str)
+            assert parsed[short_key] == expected
+
+
+def test_yaml_sequence_item_nested_mapping_keys():
+    fmt = YamlFormat()
+    src = (
+        "items:\n"
+        "  - a:\n"
+        "      x: First\n"
+        "      y: Second\n"
+        "    b:\n"
+        "      x: Sibling\n"
+        "  - nested_seq:\n"
+        "    - One\n"
+        "    - Two\n"
+        "    after: Three\n"
+    ).encode("utf-8")
+
+    entries = fmt.read(src)
+    by_key = {e.key: e.text for e in entries}
+    assert by_key == {
+        "items.0.a.x": "First",
+        "items.0.a.y": "Second",
+        "items.0.b.x": "Sibling",
+        "items.1.nested_seq.0": "One",
+        "items.1.nested_seq.1": "Two",
+        "items.1.after": "Three",
+    }
+
+    trans = {
+        "items.0.a.x": "Πρώτο",
+        "items.0.b.x": "Αδελφό",
+        "items.1.nested_seq.0": "Ένα",
+        "items.1.after": "Τρία",
+    }
+    out = fmt.write(src, trans)
+    fmt.validate(out)
+    back = {e.key: e.text for e in fmt.read(out)}
+    assert back == {
+        "items.0.a.x": "Πρώτο",
+        "items.0.a.y": "Second",
+        "items.0.b.x": "Αδελφό",
+        "items.1.nested_seq.0": "Ένα",
+        "items.1.nested_seq.1": "Two",
+        "items.1.after": "Τρία",
+    }
+
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        parsed = yaml.safe_load(out)
+        assert parsed == {
+            "items": [
+                {"a": {"x": "Πρώτο", "y": "Second"}, "b": {"x": "Αδελφό"}},
+                {"nested_seq": ["Ένα", "Two"], "after": "Τρία"},
+            ]
+        }
+
+

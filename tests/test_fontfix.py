@@ -478,6 +478,39 @@ def test_script_mappings_and_non_latin_coverage():
             assert fontscan.coverage(data, "japanese") < fontfix.COVERAGE_OK
 
 
+def test_vietnamese_script_mapping_and_coverage(tmp_path: Path):
+    assert fontscan.script_for("vi") == "vietnamese"
+    assert fontscan.script_for("VI") == "vietnamese"
+    assert fontscan.script_for("vi-VN") == "vietnamese"
+
+    vi_sample = fontscan.SAMPLES["vietnamese"]
+    assert all(cp <= 0xFFFF for cp in vi_sample)
+
+    # PressStart2P-Regular lacks Vietnamese diacritics and must not pass coverage or scanner checks
+    press_start = fontfix.font_bytes("press-start-2p")
+    cov = fontscan.coverage(press_start, "vietnamese")
+    assert cov is not None and cov < fontfix.COVERAGE_OK
+
+    font_report = scanner._fonts(tmp_path, [], [("PressStart2P-Regular.ttf", press_start)], "vi")
+    assert font_report["script"] == "vietnamese"
+    assert font_report["verdict"] == "missing"
+
+    # Bundled library filtering for Vietnamese excludes incomplete fonts and keeps full-coverage fonts
+    vi_lib_ids = {item["id"] for item in fontfix.library("vietnamese")}
+    assert "press-start-2p" not in vi_lib_ids
+    assert "caudex-regular" not in vi_lib_ids
+    assert "caudex-bold" not in vi_lib_ids
+    assert "noto-sans-regular" in vi_lib_ids
+
+    # Full Vietnamese coverage scores 1.0 for both bundled and synthetic Format 4 / Format 12 fonts
+    assert fontscan.coverage(fontfix.font_bytes("noto-sans-regular"), "vietnamese") == 1.0
+    sorted_vi = sorted(vi_sample)
+    fmt4_font = _build_sfnt(_cmap_table([(3, 1, _cmap_fmt4([(cp, cp, 1 + i) for i, cp in enumerate(sorted_vi)]))]))
+    fmt12_font = _build_sfnt(_cmap_table([(3, 10, _cmap_fmt12([(cp, cp, 1 + i) for i, cp in enumerate(sorted_vi)]))]))
+    assert fontscan.coverage(fmt4_font, "vietnamese") == 1.0
+    assert fontscan.coverage(fmt12_font, "vietnamese") == 1.0
+
+
 def test_library_rejects_unreadable_catalog_font_and_handles_missing_keys(tmp_path: Path, monkeypatch):
     fdir = tmp_path / "fonts"
     fdir.mkdir()
@@ -726,4 +759,305 @@ def test_scan_unity_fonts_resolves_cross_file_source_font(tmp_path: Path, monkey
     assert fb_entries[0]["font_file_idx"] == 1
     assert fb_entries[0]["fallback_file_idx"] == 0
     assert fb_entries[0]["settings_file_idx"] == 0
+
+
+def test_save_replacements_rejects_traversal_and_invalid_modes(tmp_path: Path, monkeypatch):
+    import pytest
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    (game_dir / "localization").mkdir(parents=True)
+    (game_dir / "localization" / "en.json").write_text(json.dumps({"k1": "Hello world"}), encoding="utf-8")
+    outside_font = tmp_path / "outside.ttf"
+    outside_font.write_bytes(b"OUTSIDE_SECRET_FONT")
+
+    rep = scanner.scan(game_dir, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("FontContainment", "Greek", "el", str(game_dir),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        # Test lexical validation even when game_dir is NOT configured
+        saved_game_dir = p.settings.get("game_dir")
+        p.settings["game_dir"] = ""
+        p.adapter.manifest["game_dir"] = ""
+
+        # Invalid install mode
+        with pytest.raises(ValueError, match="install"):
+            fontfix.save_replacements(p, {
+                "bad": {"font_id": "noto-sans-regular", "path": "fonts/ui.ttf", "install": "loose"}
+            })
+
+        # Bad paths for replace and unity-font
+        for bad_path in (
+            "",
+            ".",
+            "../outside.ttf",
+            "fonts/../../outside.ttf",
+            "..\\outside.ttf",
+            "/etc/passwd",
+            "\\etc\\passwd",
+            "C:/Windows/win.ini",
+            "C:\\Windows\\win.ini",
+            "c:relative.ttf",
+            "fonts/bad\x00.ttf",
+        ):
+            for install in ("replace", "unity-font"):
+                with pytest.raises(ValueError):
+                    fontfix.save_replacements(p, {
+                        "k": {"font_id": "noto-sans-regular", "path": bad_path, "install": install}
+                    })
+
+        # Bad patch-pak member paths
+        for bad_member in (
+            "",
+            ".",
+            "../evil.ufont",
+            "Game/../../evil.ufont",
+            "/etc/passwd",
+            "C:/evil.ufont",
+            "Game/Fonts/a\x00.ufont",
+        ):
+            with pytest.raises(ValueError):
+                fontfix.save_replacements(p, {
+                    "k": {"font_id": "noto-sans-regular", "path": "", "member": bad_member, "install": "patch-pak"}
+                })
+
+        # Bad non-empty patch-pak path
+        with pytest.raises(ValueError):
+            fontfix.save_replacements(p, {
+                "k": {"font_id": "noto-sans-regular", "path": "../evil.pak",
+                      "member": "Game/Fonts/UI.ufont", "install": "patch-pak"}
+            })
+
+        # Valid patch-pak with empty path succeeds even without game_dir
+        ok = fontfix.save_replacements(p, {
+            "k": {"font_id": "noto-sans-regular", "path": "",
+                  "member": "Game\\Fonts\\UI.ufont", "install": "patch-pak"}
+        })
+        assert ok["k"]["member"] == "Game/Fonts/UI.ufont"
+
+        # Restore game_dir and test canonical symlink containment
+        p.settings["game_dir"] = saved_game_dir
+        p.adapter.manifest["game_dir"] = saved_game_dir
+
+        fonts_dir = game_dir / "fonts"
+        fonts_dir.mkdir(parents=True, exist_ok=True)
+        good_font = fonts_dir / "good.ttf"
+        good_font.write_bytes(b"GOOD_FONT")
+        sym_font = fonts_dir / "sym_escape.ttf"
+        sym_bak = fonts_dir / "good.ttf.localie-original"
+        try:
+            sym_font.symlink_to(outside_font)
+            sym_bak.symlink_to(outside_font)
+        except OSError as exc:
+            pytest.skip(f"symlinks not supported: {exc}")
+
+        # Symlinked live font pointing outside game_dir is rejected (with or without sha1)
+        with pytest.raises(ValueError, match="escapes"):
+            fontfix.save_replacements(p, {
+                "sym": {"font_id": "noto-sans-regular", "path": "fonts/sym_escape.ttf", "install": "replace"}
+            })
+        with pytest.raises(ValueError, match="escapes"):
+            fontfix.save_replacements(p, {
+                "sym": {"font_id": "noto-sans-regular", "path": "fonts/sym_escape.ttf",
+                        "install": "replace", "sha1": "0" * 40}
+            })
+
+        # Symlinked .localie-original backup pointing outside game_dir is rejected
+        with pytest.raises(ValueError, match="escapes"):
+            fontfix.save_replacements(p, {
+                "bak": {"font_id": "noto-sans-regular", "path": "fonts/good.ttf", "install": "replace"}
+            })
+    finally:
+        p.close()
+        db.close_all_pools()
+
+
+def test_put_fonts_api_rejects_traversal_with_400(tmp_path: Path, monkeypatch):
+    from starlette.testclient import TestClient
+
+    from localie.server import app as server_app
+
+    projects_dir = tmp_path / "projects"
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(server_app, "PROJECTS_DIR", projects_dir)
+
+    game_dir = tmp_path / "game"
+    (game_dir / "localization").mkdir(parents=True)
+    (game_dir / "localization" / "en.json").write_text(json.dumps({"k1": "Hello world"}), encoding="utf-8")
+    (game_dir / "fonts").mkdir(parents=True)
+    (game_dir / "fonts" / "ui.ttf").write_bytes(b"UI_FONT")
+
+    rep = scanner.scan(game_dir, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("FontApiTest", "Greek", "el", str(game_dir),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    slug = res["slug"]
+    try:
+        client = TestClient(
+            server_app.app,
+            base_url="http://127.0.0.1:8765",
+            headers={"X-Localie-Token": server_app.API_TOKEN},
+        )
+        for bad_payload in (
+            {"k": {"font_id": "noto-sans-regular", "path": "../outside.ttf", "install": "replace"}},
+            {"k": {"font_id": "noto-sans-regular", "path": "/etc/passwd", "install": "replace"}},
+            {"k": {"font_id": "noto-sans-regular", "path": "C:/Windows/win.ini", "install": "replace"}},
+            {"k": {"font_id": "noto-sans-regular", "path": "fonts/a\x00.ttf", "install": "replace"}},
+            {"k": {"font_id": "noto-sans-regular", "path": "fonts/ui.ttf", "install": "bogus"}},
+            {"k": {"font_id": "noto-sans-regular", "path": "", "member": "../../evil.ufont", "install": "patch-pak"}},
+        ):
+            r = client.put(f"/api/p/{slug}/fonts", json={"replacements": bad_payload})
+            assert r.status_code == 400, (bad_payload, r.status_code, r.text)
+            assert "detail" in r.json(), r.text
+
+        # Valid payload succeeds with 200
+        ok = client.put(f"/api/p/{slug}/fonts", json={
+            "replacements": {
+                "fonts/ui.ttf": {
+                    "font_id": "noto-sans-regular",
+                    "path": "fonts/ui.ttf",
+                    "install": "replace",
+                    "name": "UI",
+                }
+            }
+        })
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["ok"] is True
+        assert ok.json()["replacements"]["fonts/ui.ttf"]["path"] == "fonts/ui.ttf"
+    finally:
+        db.close_all_pools()
+def test_scan_unity_fonts_filters_unreachable_cross_file_fallbacks_and_prefers_same_file(tmp_path: Path, monkeypatch):
+    from localie.archives import unity
+
+    game_dir = tmp_path / "game"
+    data_dir = game_dir / "Game_Data"
+    data_dir.mkdir(parents=True)
+    for name in ("unreach.bundle", "cross_ok.bundle", "prefer_same.bundle"):
+        (data_dir / name).write_bytes(b"\x00" * 300)
+
+    greek_ttf = fontfix.font_bytes("noto-sans-regular")
+
+    def _static_tmp(pid: int) -> dict:
+        return {
+            "path_id": pid, "file_idx": 0, "file_name": "cab-settings", "name": "StaticHUD SDF",
+            "chars": {65, 66}, "pop_mode": 0, "multi_atlas": False,
+            "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 0,
+            "src_font": {}, "src_font_file": "", "fallbacks": [],
+        }
+
+    inventories = {
+        # Case 1: Only dynamic TMP is in file_idx=1, NOT in TMP_Settings.externals -> no fallback emitted
+        "unreach.bundle": {
+            "fonts": [{"path_id": 10, "file_idx": 1, "file_name": "cab-dyn",
+                       "name": "DynFont", "ttf_name": "DynFont", "data": greek_ttf, "size": len(greek_ttf)}],
+            "tmp_fonts": [
+                _static_tmp(100),
+                {
+                    "path_id": 101, "file_idx": 1, "file_name": "cab-dyn", "name": "FallbackDyn SDF",
+                    "chars": set(), "pop_mode": 1, "multi_atlas": False,
+                    "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 50,
+                    "src_font": {"m_FileID": 0, "m_PathID": 10}, "src_font_file": "", "fallbacks": [],
+                },
+            ],
+            "tmp_settings": {
+                "path_id": 300, "file_idx": 0, "file_name": "cab-settings",
+                "externals": [], "default_font": {}, "fallbacks": [],
+            },
+            "multi_file": True,
+            "file_names": {0: "cab-settings", 1: "cab-dyn"},
+        },
+        # Case 2: Dynamic TMP in file_idx=1 IS referenced by TMP_Settings.externals -> emitted
+        "cross_ok.bundle": {
+            "fonts": [{"path_id": 10, "file_idx": 1, "file_name": "cab-dyn",
+                       "name": "DynFont", "ttf_name": "DynFont", "data": greek_ttf, "size": len(greek_ttf)}],
+            "tmp_fonts": [
+                _static_tmp(100),
+                {
+                    "path_id": 102, "file_idx": 1, "file_name": "cab-dyn", "name": "FallbackDyn SDF",
+                    "chars": set(), "pop_mode": 1, "multi_atlas": False,
+                    "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 50,
+                    "src_font": {"m_FileID": 0, "m_PathID": 10}, "src_font_file": "", "fallbacks": [],
+                },
+            ],
+            "tmp_settings": {
+                "path_id": 301, "file_idx": 0, "file_name": "cab-settings",
+                "externals": ["cab-dyn"], "default_font": {}, "fallbacks": [],
+            },
+            "multi_file": True,
+            "file_names": {0: "cab-settings", 1: "cab-dyn"},
+        },
+        # Case 3: Both same-file and cross-file reachable dynamic TMPs exist -> same-file wins even without "fallback" in name
+        "prefer_same.bundle": {
+            "fonts": [
+                {"path_id": 10, "file_idx": 0, "file_name": "cab-settings",
+                 "name": "SameFont", "ttf_name": "SameFont", "data": greek_ttf, "size": len(greek_ttf)},
+                {"path_id": 11, "file_idx": 1, "file_name": "cab-dyn",
+                 "name": "CrossFont", "ttf_name": "CrossFont", "data": greek_ttf, "size": len(greek_ttf)},
+            ],
+            "tmp_fonts": [
+                _static_tmp(100),
+                {
+                    "path_id": 103, "file_idx": 1, "file_name": "cab-dyn", "name": "GlobalFallback SDF",
+                    "chars": set(), "pop_mode": 1, "multi_atlas": False,
+                    "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 50,
+                    "src_font": {"m_FileID": 0, "m_PathID": 11}, "src_font_file": "", "fallbacks": [],
+                },
+                {
+                    "path_id": 104, "file_idx": 0, "file_name": "cab-settings", "name": "BodyUI SDF",
+                    "chars": {65, 66}, "pop_mode": 1, "multi_atlas": False,
+                    "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 50,
+                    "src_font": {"m_FileID": 0, "m_PathID": 10}, "src_font_file": "", "fallbacks": [],
+                },
+            ],
+            "tmp_settings": {
+                "path_id": 302, "file_idx": 0, "file_name": "cab-settings",
+                "externals": ["cab-dyn"], "default_font": {}, "fallbacks": [],
+            },
+            "multi_file": True,
+            "file_names": {0: "cab-settings", 1: "cab-dyn"},
+        },
+    }
+
+    class FakeUnity:
+        collect_on_close = True
+
+        def __init__(self, path: Path):
+            self.path = Path(path)
+
+        def font_inventory(self):
+            return inventories[self.path.name]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(unity, "have_unitypy", lambda: True)
+    monkeypatch.setattr(unity, "UnityAssets", FakeUnity)
+
+    # 1. Unreachable cross-file bundle emits no tmp_global_fallback
+    monkeypatch.setattr(fontfix, "_unity_font_candidates", lambda *a, **kw: ["Game_Data/unreach.bundle"])
+    found: list[dict] = []
+    fontfix._scan_unity_fonts(game_dir, {}, "greek", found, set(), lambda m: None)
+    assert [f for f in found if f.get("action") == "tmp_global_fallback"] == []
+
+    # 2. Reachable cross-file bundle emits tmp_global_fallback pointing to file_idx=1
+    monkeypatch.setattr(fontfix, "_unity_font_candidates", lambda *a, **kw: ["Game_Data/cross_ok.bundle"])
+    found = []
+    fontfix._scan_unity_fonts(game_dir, {}, "greek", found, set(), lambda m: None)
+    fb = [f for f in found if f.get("action") == "tmp_global_fallback"]
+    assert len(fb) == 1
+    assert fb[0]["fallback_path_id"] == 102
+    assert fb[0]["fallback_file_idx"] == 1
+    assert fb[0]["settings_file_idx"] == 0
+
+    # 3. Same-file candidate is sorted ahead of cross-file candidate
+    monkeypatch.setattr(fontfix, "_unity_font_candidates", lambda *a, **kw: ["Game_Data/prefer_same.bundle"])
+    found = []
+    fontfix._scan_unity_fonts(game_dir, {}, "greek", found, set(), lambda m: None)
+    fb = [f for f in found if f.get("action") == "tmp_global_fallback"]
+    assert len(fb) == 1
+    assert fb[0]["fallback_path_id"] == 104
+    assert fb[0]["fallback_file_idx"] == 0
+
 

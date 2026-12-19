@@ -19,7 +19,7 @@ _HEX4 = re.compile(r"[0-9a-fA-F]{4}")
 
 class Value:
     """A parsed JSON value with its position in the text."""
-    __slots__ = ("kind", "start", "end", "value", "items")
+    __slots__ = ("kind", "start", "end", "value", "items", "_index")
 
     def __init__(self, kind: str, start: int, end: int, value=None, items=None):
         self.kind = kind        # object, array, string, number, literal
@@ -27,12 +27,17 @@ class Value:
         self.end = end          # index after the last character
         self.value = value      # python value for scalars
         self.items = items      # object: list[(key, keystart, Value)]; array: list[Value]
+        self._index = None      # lazy dict[str, Value] for object lookups (first-key-wins)
 
     def get(self, key, default=None):
         if self.kind == "object":
-            for k, _, v in self.items:
-                if k == key:
-                    return v
+            idx = self._index
+            if idx is None:
+                idx = {}
+                for k, _, v in self.items:
+                    idx.setdefault(k, v)
+                self._index = idx
+            return idx.get(key, default)
         return default
 
     def py(self):

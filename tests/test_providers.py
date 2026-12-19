@@ -123,8 +123,13 @@ def test_save_config_atomic_and_permissions(isolated_config: Path):
     paths.save_config(keys={"gemini_api_key": "AIzaSecret1234"})
     loaded = paths.load_config()
     assert loaded["projects_dir"] == "/tmp/my-projects"
-    assert loaded["keys"]["gemini_api_key"] == "AIzaSecret1234"
-    if os.name != "nt":
+    if os.name == "nt":
+        assert loaded["keys"]["gemini_api_key"].startswith(paths.DPAPI_PREFIX)
+        assert "AIzaSecret1234" not in isolated_config.read_text(encoding="utf-8")
+        assert api_engine.setting("GEMINI_API_KEY") == "AIzaSecret1234"
+        assert api_engine.key_for("gemini") == "AIzaSecret1234"
+    else:
+        assert loaded["keys"]["gemini_api_key"] == "AIzaSecret1234"
         mode = stat.S_IMODE(isolated_config.stat().st_mode)
         assert mode == 0o600
 
@@ -186,7 +191,11 @@ def test_save_mask_get_and_delete_provider_preserves_other_config(isolated_confi
     cfg = paths.load_config()
     assert cfg["projects_dir"] == "/custom/projects"
     assert "gemini_api_key" not in cfg["keys"]
-    assert cfg["keys"]["openai_api_key"] == "sk-keep-9999"
+    if os.name == "nt":
+        assert cfg["keys"]["openai_api_key"].startswith(paths.DPAPI_PREFIX)
+        assert api_engine.key_for("openai") == "sk-keep-9999"
+    else:
+        assert cfg["keys"]["openai_api_key"] == "sk-keep-9999"
 
 
 def test_env_var_precedence_over_localie_json(monkeypatch):
@@ -210,10 +219,31 @@ def test_provider_validation_errors():
     assert status == 400
     status, _ = _call("DELETE", "/api/providers/unknown", AUTH)
     assert status == 400
-    status, _ = _call("PUT", "/api/providers/openai", AUTH, {"base_url": "ftp://bad-scheme"})
-    assert status == 400
+    for bad_url in (
+        "ftp://bad-scheme",
+        "file:///etc/passwd",
+        "http://example.com/v1",
+        "http://192.168.1.50:8080/v1",
+        "http://",
+        "https://",
+        "https:///v1",
+        "http://user:pass@127.0.0.1:8080/v1",
+        "https://user:pass@api.openai.com/v1",
+    ):
+        status, _ = _call("PUT", "/api/providers/openai", AUTH, {"base_url": bad_url})
+        assert status == 400, f"expected 400 for {bad_url!r}, got {status}"
     status, _ = _call("PUT", "/api/providers/openai", AUTH, {})
     assert status == 400
+
+    for good_url in (
+        "https://api.example.com/v1/",
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:8080/v1",
+        "http://[::1]:11434/v1",
+    ):
+        status, body = _call("PUT", "/api/providers/openai", AUTH, {"base_url": good_url})
+        assert status == 200, f"expected 200 for {good_url!r}, got {status}: {body!r}"
+        assert json.loads(body)["base_url"] == good_url.rstrip("/")
 
 
 def test_api_connection_tests_and_scrubbing(fake_api_server):
@@ -336,3 +366,182 @@ def test_mask_key_edge_cases():
     assert api_engine.mask_key("abc") == "••••"
     assert api_engine.mask_key("1234") == "••••"
     assert api_engine.mask_key("sk-1234567890abcd") == "••••••••••••abcd"
+
+
+def test_windows_dpapi_encryption_migration_and_acl(isolated_config: Path, monkeypatch):
+    """Simulate Windows DPAPI protection, legacy plaintext migration, and ACL hardening."""
+    acl_calls: list[Path] = []
+
+    def fake_protect(data: bytes) -> bytes:
+        return b"ENC:" + data[::-1]
+
+    def fake_unprotect(data: bytes) -> bytes:
+        if not data.startswith(b"ENC:"):
+            raise paths.SecretDecryptError("bad blob")
+        return data[4:][::-1]
+
+    monkeypatch.setattr(paths, "_is_windows", lambda: True)
+    monkeypatch.setattr(paths, "_dpapi_protect", fake_protect)
+    monkeypatch.setattr(paths, "_dpapi_unprotect", fake_unprotect)
+    monkeypatch.setattr(paths, "_restrict_windows_acl", lambda p: acl_calls.append(Path(p)))
+
+    # 1. Legacy plaintext key remains readable before re-save
+    isolated_config.write_text(
+        json.dumps({
+            "projects_dir": "C:/Games/Projects",
+            "keys": {
+                "openai_api_key": "sk-legacy-plain-1234",
+                "openai_base_url": "http://localhost:11434/v1",
+            },
+        }),
+        encoding="utf-8",
+    )
+    assert api_engine.setting("OPENAI_API_KEY") == "sk-legacy-plain-1234"
+    assert api_engine.key_for("openai") == "sk-legacy-plain-1234"
+    assert api_engine.provider_info("openai")["masked_key"].endswith("1234")
+
+    # 2. Saving provider settings encrypts both new and legacy secret keys, leaving non-secrets readable
+    status, body = _call("PUT", "/api/providers/gemini", AUTH, {"api_key": "AIzaWinSecret5678"})
+    assert status == 200
+    assert b"AIzaWinSecret5678" not in body
+    assert json.loads(body)["masked_key"].endswith("5678")
+
+    raw_text = isolated_config.read_text(encoding="utf-8")
+    assert "AIzaWinSecret5678" not in raw_text
+    assert "sk-legacy-plain-1234" not in raw_text
+    assert "C:/Games/Projects" in raw_text
+    assert "http://localhost:11434/v1" in raw_text
+
+    on_disk = json.loads(raw_text)
+    assert on_disk["keys"]["gemini_api_key"].startswith(paths.DPAPI_PREFIX)
+    assert on_disk["keys"]["openai_api_key"].startswith(paths.DPAPI_PREFIX)
+    assert on_disk["keys"]["openai_base_url"] == "http://localhost:11434/v1"
+
+    # Both keys decrypt accurately in setting() and key_for()
+    assert api_engine.setting("GEMINI_API_KEY") == "AIzaWinSecret5678"
+    assert api_engine.key_for("gemini") == "AIzaWinSecret5678"
+    assert api_engine.setting("OPENAI_API_KEY") == "sk-legacy-plain-1234"
+    assert api_engine.key_for("openai") == "sk-legacy-plain-1234"
+
+    # Windows ACL helper was called for temp file and final config file
+    assert isolated_config in acl_calls
+    assert len(acl_calls) >= 2
+
+
+def test_dpapi_decrypt_failure_returns_safe_error(isolated_config: Path, monkeypatch):
+    """Corrupt or undecryptable DPAPI entries must not crash startup, provider_info, test_connection, or call."""
+    isolated_config.write_text(
+        json.dumps({"keys": {"gemini_api_key": "dpapi:!!!not-valid-base64!!!"}}),
+        encoding="utf-8",
+    )
+
+    assert api_engine.setting("GEMINI_API_KEY") == ""
+    assert api_engine.key_for("gemini") == ""
+    assert api_engine.available("api:gemini:gemini-2.5-flash") is False
+
+    info = api_engine.provider_info("gemini")
+    assert info["configured"] is False
+    assert info["masked_key"] == ""
+    assert info["has_stored_key"] is True
+    assert "decrypted" in info["key_error"].lower()
+
+    res = api_engine.test_connection("gemini")
+    assert res["ok"] is False
+    assert res["status"] == "auth_error"
+    assert "decrypted" in res["message"].lower()
+
+    reply = api_engine.call("api:gemini:gemini-2.5-flash", "hello")
+    assert reply.failure == "auth"
+    assert "decrypted" in reply.message.lower()
+
+    # Environment variable still takes precedence over a broken stored DPAPI key
+    monkeypatch.setenv("GEMINI_API_KEY", "env-key-override-7777")
+    assert api_engine.key_for("gemini") == "env-key-override-7777"
+    info_env = api_engine.provider_info("gemini")
+    assert info_env["configured"] is True
+    assert info_env["source"] == "env"
+    assert "key_error" not in info_env
+
+
+def test_connection_rejects_redirects_without_forwarding_auth_headers():
+    """HTTP 301/302 responses must fail without following redirects or leaking auth headers."""
+    requests_seen: list[tuple[str, dict[str, str]]] = []
+    status_to_return = [301]
+    lock = threading.Lock()
+
+    class RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            headers = {k.lower(): v for k, v in self.headers.items()}
+            with lock:
+                requests_seen.append((self.path, headers))
+                code = status_to_return[0]
+            if self.path.startswith("/leaked"):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
+            self.send_response(code)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/leaked")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    srv.daemon_threads = True
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        secret = "sk-redirect-secret-4242"
+        status, _ = _call("PUT", "/api/providers/openai", AUTH, {"api_key": secret, "base_url": base})
+        assert status == 200
+
+        for code in (301, 302):
+            requests_seen.clear()
+            status_to_return[0] = code
+            res = api_engine.test_connection("openai")
+            assert res["ok"] is False
+            assert res["status"] == "unreachable"
+            assert str(code) in res["message"]
+            assert len(requests_seen) == 1
+            assert requests_seen[0][0] == "/models"
+            assert not any(path.startswith("/leaked") for path, _ in requests_seen)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+def test_env_key_allows_saving_custom_base_url(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-only-1234")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env-5678")
+
+    status, body = _call("PUT", "/api/providers/openai", AUTH, {"base_url": "https://proxy.example.com/v1/"})
+    assert status == 200
+    data = json.loads(body)
+    assert data["source"] == "env"
+    assert data["env_var"] == "OPENAI_API_KEY"
+    assert data["base_url"] == "https://proxy.example.com/v1"
+    assert data["base_url_source"] == "localie.json"
+    assert data["has_stored_url"] is True
+
+    status_a, body_a = _call("PUT", "/api/providers/anthropic", AUTH, {"base_url": "https://ant-proxy.example.com"})
+    assert status_a == 200
+    data_a = json.loads(body_a)
+    assert data_a["source"] == "env"
+    assert data_a["base_url"] == "https://ant-proxy.example.com"
+    assert data_a["has_stored_url"] is True
+
+    cfg = paths.load_config()
+    assert cfg["keys"]["openai_base_url"] == "https://proxy.example.com/v1"
+    assert cfg["keys"]["anthropic_base_url"] == "https://ant-proxy.example.com"
+    assert "openai_api_key" not in cfg["keys"]
+    assert "anthropic_api_key" not in cfg["keys"]
+
+
+def test_static_providers_module_served():
+    status, body = _call("GET", "/static/js/providers.js", {"Host": "127.0.0.1:8765"})
+    assert status == 200
+    assert b"export async function providersPage" in body
+    assert b"export function createProvidersSummaryCard" in body
+

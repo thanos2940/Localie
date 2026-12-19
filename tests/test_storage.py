@@ -19,7 +19,7 @@ def projects(tmp_path, monkeypatch):
 
 
 def _make_game_a(root: Path) -> tuple[Project, Path]:
-    """Unreal 3 style INI (.int, UTF-16 with BOM) where double quotes in values become single quotes."""
+    """Unreal 3 style INI (.int, UTF-16 with BOM) where embedded newlines are escaped to \\n on write."""
     game_dir = root / "game_a"
     rel = "Localization/INT/Core.int"
     file_path = game_dir / rel
@@ -95,10 +95,10 @@ def test_stored_as_reports_changed_text(projects):
     p, _ = _make_game_a(projects)
     try:
         got = p.adapter.stored_as({
-            "r01:Errors/Bad": 'Κάτι "πήγε" στραβά',
+            "r01:Errors/Bad": "Κάτι\nπήγε στραβά",
             "r01:Errors/Worse": "Είναι πολύ άσχημα",
         })
-        assert got == {"r01:Errors/Bad": "Κάτι 'πήγε' στραβά"}
+        assert got == {"r01:Errors/Bad": "Κάτι\\nπήγε στραβά"}
     finally:
         p.close()
 
@@ -115,19 +115,37 @@ def test_free_line_breaks_by_format(projects):
 
 
 def test_check_flags_text_the_file_cannot_hold(projects):
-    p, _ = _make_game_a(projects)
+    game_dir = projects / "game_tsv"
+    rel = "Data/dialog.tsv"
+    file_path = game_dir / rel
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    data = b"id\ttext\nBad\tSomething went wrong here\nWorse\tIt is very bad today\n"
+    file_path.write_bytes(data)
+    fmt = formats.get("csv")
+    resource = {
+        "id": "r01",
+        "path": rel,
+        "format": "csv",
+        "options": fmt.detect(data, rel, "en"),
+        "language": "en",
+        "install": "replace",
+        "strings": 2,
+    }
+    res = gamefolder.create_project("Game TSV", "Greek", "el", str(game_dir), [resource], "Test",
+                                    {"id": "unknown", "name": "Test"})
+    p = Project(projects / "projects" / res["slug"])
     try:
         info = tasks.claim(p)
         sources = tasks._manifest(Path(info["path"]))["sources"]
         n_bad = next(int(n) for n, src in sources.items() if "Something went wrong here" in src)
         n_worse = next(int(n) for n, src in sources.items() if "It is very bad today" in src)
         tasks.apply_lines(info["path"], "translate", {
-            n_bad: {"text": 'Κάτι "πήγε" στραβά εδώ'},
+            n_bad: {"text": "Κάτι\tπήγε στραβά εδώ"},
             n_worse: {"text": "Είναι πολύ άσχημα σήμερα"},
         })
         report = tasks.check(p, info["id"])
         assert n_bad in report["errors"]
-        assert any(i["code"] == "format" and "'πήγε'" in i["msg"] for i in report["errors"][n_bad])
+        assert any(i["code"] == "format" for i in report["errors"][n_bad])
         assert n_worse not in report["errors"]
     finally:
         p.close()
@@ -158,7 +176,7 @@ def test_export_keeps_going_and_names_what_was_lost(projects):
         with db.Tx(p.conn):
             p.conn.execute(
                 "UPDATE units SET target=?, status='translated', origin='test' WHERE uid=?",
-                ('Κάτι "πήγε" στραβά εδώ', "r01:Errors/Bad"),
+                ("Κάτι\nπήγε στραβά εδώ", "r01:Errors/Bad"),
             )
             p.conn.execute(
                 "UPDATE units SET target=?, status='translated', origin='test' WHERE uid=?",
@@ -206,7 +224,7 @@ def test_qa_reports_format(projects):
         with db.Tx(p.conn):
             p.conn.execute(
                 "UPDATE units SET target=?, status='translated', origin='test' WHERE uid=?",
-                ('Κάτι "πήγε" στραβά εδώ', "r01:Errors/Bad"),
+                ("Κάτι\nπήγε στραβά εδώ", "r01:Errors/Bad"),
             )
             p.conn.execute(
                 "UPDATE units SET target=?, status='translated', origin='test' WHERE uid=?",

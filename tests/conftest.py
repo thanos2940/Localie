@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from localie.server import runner as runner_mod
+from localie.server import app as server_app, runner as runner_mod
 
 
 @pytest.fixture(autouse=True)
@@ -15,3 +15,4 @@ def _isolate_host_agent_clis(monkeypatch):
     """
     monkeypatch.setattr(runner_mod, "_MODELS_CACHE", None)
     monkeypatch.setattr(runner_mod, "engine_command", lambda eng: None)
+    monkeypatch.setattr(server_app, "BOUND_PORT", None)
