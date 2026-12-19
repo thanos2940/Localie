@@ -1,7 +1,9 @@
 # The GUI and the core
 fastapi>=0.115
+python-multipart>=0.0.9
 uvicorn[standard]>=0.30
 lz4>=4.3
+regex>=2024.11
 
 # Readers for specific engines. Each is optional (the scan says when one is missing), but together
 # they are what makes "point Localie at a game folder" work for most games.

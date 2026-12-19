@@ -287,7 +287,7 @@ def test_build_calls_verify_build_when_present_and_skips_when_absent(tmp_path, m
 
 def test_bg3_verify_build_handles_lslib_availability_and_errors(monkeypatch, tmp_path):
     dummy = tmp_path / "English.pak"
-    dummy.write_bytes(b"")
+    dummy.write_bytes(b"LSPK")
 
     monkeypatch.setattr(lslib, "available", lambda: False)
     assert bg3.verify_build(dummy) == {}

@@ -21,8 +21,10 @@ the ``TypeTreeGeneratorAPI`` package. Needs ``UnityPy``; both are optional insta
 from __future__ import annotations
 
 import json
+import os
 import re
 import struct
+import tempfile
 from pathlib import Path
 
 from ..formats import language
@@ -174,7 +176,7 @@ def _lang_fields(rows: list[dict]) -> None:
         parent, _, last = r["p"].rpartition(".")
         code = language.from_token(last.lower())
         if code and parent:
-            groups.setdefault((r["o"], parent), []).append((r, code))
+            groups.setdefault((r.get("f", 0), r["o"], parent), []).append((r, code))
     per_language = set()
     for key, members in groups.items():
         if len({c for _, c in members}) >= 2:
@@ -183,7 +185,7 @@ def _lang_fields(rows: list[dict]) -> None:
                 r["l"] = code
     for r in rows:      # a sibling of language fields with a name this module does not know: still not the source
         parent, _, last = r["p"].rpartition(".")
-        if "l" not in r and (r["o"], parent) in per_language:
+        if "l" not in r and (r.get("f", 0), r["o"], parent) in per_language:
             r["l"] = "?" + last.lower()
 
 
@@ -207,6 +209,8 @@ class UnityAssets(Archive):
     install = "archive"
 
     collect_on_close = True    # a scan of hundreds of files sets this to False and collects once at the end
+    _script_errors = 0
+    _reported_script_errors = 0
 
     def __init__(self, path):
         super().__init__(path)
@@ -233,16 +237,35 @@ class UnityAssets(Archive):
         self.file = loaded
         self.root = game_root(self.path)
         self.problems: list[str] = []
+        self._script_errors = 0
+        self._reported_script_errors = 0
         self._index: dict[str, dict] | None = None
+        self._file_idx: dict[int, int] = {}
         self._scripts: dict[tuple, tuple] = {}
         self._obj_script: dict[tuple, tuple | None] = {}
         self._nodes: dict[tuple, object] = {}
+
+    def _record_problem(self, msg: str) -> None:
+        if msg and msg not in self.problems and len(self.problems) < 12:
+            self.problems.append(msg)
+
+    def _record_skips(self, label: str, count: int) -> None:
+        if count > 0:
+            noun = label if count == 1 else f"{label}s"
+            self._record_problem(f"{self.path.name}: skipped {count} unreadable {noun}")
+
+    def _flush_script_errors(self) -> None:
+        delta = self._script_errors - self._reported_script_errors
+        if delta > 0:
+            self._reported_script_errors = self._script_errors
+            self._record_skips("script reference", delta)
 
     def close(self) -> None:
         """Let go of the files UnityPy opened (this one's neighbours) so they can be replaced or deleted."""
         import gc
         self.env = self.file = None
         self._index = None
+        self._file_idx.clear()
         self._scripts.clear()
         self._obj_script.clear()
         self._nodes.clear()
@@ -273,6 +296,7 @@ class UnityAssets(Archive):
                         _SCRIPT_NAMES[shared] = self._scripts[key]
             found = self._scripts[key]
         except Exception:
+            self._script_errors += 1
             found = None
         self._obj_script[own] = found
         return found
@@ -303,38 +327,67 @@ class UnityAssets(Archive):
             gen = _generator(self.root, obj.assets_file.unity_version)
             if gen is not None and key[0]:
                 nodes = gen.nodes(*key)
+                err = getattr(gen, "error", "")
+                if err:
+                    self._record_problem(f"TypeTreeGenerator: {err}")
             self._nodes[key] = nodes
         return self._nodes[key]
 
     def _unique_objects(self):
-        """Iterate objects in this asset file or bundle once (``env.objects`` can yield duplicates)."""
+        """Iterate objects in this asset file or bundle once (``env.objects`` can yield duplicates)
+        and assign a deterministic ``file_idx`` per ``SerializedFile``."""
         if hasattr(self.file, "objects") and isinstance(self.file.objects, dict):
-            return list(self.file.objects.values())
+            file_idx: dict[int, int] = {id(self.file): 0}
+            objs = list(self.file.objects.values())
+            for obj in objs:
+                af = getattr(obj, "assets_file", None)
+                if af is not None and id(af) not in file_idx:
+                    file_idx[id(af)] = 0
+            self._file_idx = file_idx
+            return objs
+        file_idx = {}
         seen: set[tuple[int, int]] = set()
         out = []
         for obj in self.env.objects:
-            key = (id(obj.assets_file), obj.path_id)
+            af = getattr(obj, "assets_file", None)
+            af_id = id(af)
+            if af_id not in file_idx:
+                file_idx[af_id] = len(file_idx)
+            key = (af_id, obj.path_id)
             if key not in seen:
                 seen.add(key)
                 out.append(obj)
+        self._file_idx = file_idx
         return out
+
+    def _obj_file_idx(self, obj) -> int:
+        return self._file_idx.get(id(getattr(obj, "assets_file", None)), 0)
+
+    def _is_multi_file(self) -> bool:
+        return len(self._file_idx) > 1
 
     def _scan(self) -> dict[str, dict]:
         if self._index is not None:
             return self._index
         index: dict[str, dict] = {}
         no_layout: set[str] = set()
-        for obj in self._unique_objects():
+        skipped_text_assets = 0
+        skipped_mono_headers = 0
+        objs = self._unique_objects()
+        multi = self._is_multi_file()
+        for obj in objs:
             tname = obj.type.name
+            id_tag = f"{self._obj_file_idx(obj)}.{obj.path_id}" if multi else str(obj.path_id)
             if tname == "TextAsset":
                 try:
                     asset = obj.read()
                     raw = asset.m_Script
                     data = raw.encode("utf-8", "surrogateescape") if isinstance(raw, str) else bytes(raw)
                 except Exception:
+                    skipped_text_assets += 1
                     continue
                 if 16 <= len(data) <= MAX_TEXT_ASSET and b"\0" not in data[:4096]:
-                    name = f"TextAsset/{_safe(asset.m_Name)}.{obj.path_id}{_guess_ext(data)}"
+                    name = f"TextAsset/{_safe(asset.m_Name)}.{id_tag}{_guess_ext(data)}"
                     index[name] = {"type": "textasset", "objs": [obj], "size": len(data)}
             elif tname in NATIVE_TEXT_TYPES:
                 spec = index.setdefault(f"UIText/{tname}{DOC_EXT}", {"type": "mono", "class": tname, "objs": [], "nodes": None})
@@ -349,6 +402,7 @@ class UnityAssets(Archive):
                     try:
                         sid = obj.read(check_read=False).m_Script.m_PathID
                     except Exception:
+                        skipped_mono_headers += 1
                         continue
                     script = ("", f"Script{sid}", f"Script{sid}")
                 cls = script[2]
@@ -359,10 +413,10 @@ class UnityAssets(Archive):
                     continue
                 fields = self._fields(script, nodes)
                 if any(f.endswith("mTerms.*.Term") for f in fields) and any(f.endswith("mTerms.*.Languages.*") for f in fields):
-                    name = f"I2/{_safe(obj.peek_name() or cls)}.{obj.path_id}{DOC_EXT}"
+                    name = f"I2/{_safe(obj.peek_name() or cls)}.{id_tag}{DOC_EXT}"
                     index[name] = {"type": "i2", "class": cls, "objs": [obj], "nodes": nodes}
                 elif any(f == "m_TableData.*.m_Localized" for f in fields):
-                    name = f"StringTable/{_safe(obj.peek_name() or cls)}.{obj.path_id}{DOC_EXT}"
+                    name = f"StringTable/{_safe(obj.peek_name() or cls)}.{id_tag}{DOC_EXT}"
                     index[name] = {"type": "stringtable", "class": cls, "objs": [obj], "nodes": nodes}
                 elif cls in UI_CLASSES:
                     spec = index.setdefault(f"UIText/{cls}{DOC_EXT}", {"type": "mono", "class": cls, "objs": [], "nodes": nodes})
@@ -374,8 +428,11 @@ class UnityAssets(Archive):
                                              "per_language": sum(1 for f in last if language.from_token(f)) >= 2})
                     spec["objs"].append(obj)
         if no_layout:
-            self.problems.append("no layout for the script classes " + ", ".join(sorted(no_layout)[:8])
+            self._record_problem("no layout for the script classes " + ", ".join(sorted(no_layout)[:8])
                                  + " (the game's code could not be read)")
+        self._record_skips("TextAsset object", skipped_text_assets)
+        self._record_skips("MonoBehaviour header", skipped_mono_headers)
+        self._flush_script_errors()
         self._index = index
         return index
 
@@ -401,8 +458,10 @@ class UnityAssets(Archive):
     def _doc(self, spec: dict) -> dict:
         rows: list[dict] = []
         doc: dict = {"unity": 1, "type": spec["type"], "class": spec.get("class", "")}
+        multi = self._is_multi_file()
         if spec["type"] == "i2":
             obj = spec["objs"][0]
+            fidx = self._obj_file_idx(obj)
             tree = self._tree(obj, spec["nodes"])
             src = tree.get("mSource") if isinstance(tree.get("mSource"), dict) else tree
             langs = [{"name": l.get("Name", ""), "code": _i2_code(l)} for l in src.get("mLanguages", [])]
@@ -410,33 +469,52 @@ class UnityAssets(Archive):
             for term in src.get("mTerms", []):
                 for i, text in enumerate(term.get("Languages", [])):
                     if i < len(langs) and isinstance(text, str) and text.strip():
-                        rows.append({"o": obj.path_id, "p": term.get("Term", ""), "l": langs[i]["code"], "v": text})
+                        row = {"o": obj.path_id, "p": term.get("Term", ""), "l": langs[i]["code"], "v": text}
+                        if multi:
+                            row["f"] = fidx
+                        rows.append(row)
         elif spec["type"] == "stringtable":
             obj = spec["objs"][0]
+            fidx = self._obj_file_idx(obj)
             tree = self._tree(obj, spec["nodes"])
             code = ((tree.get("m_LocaleId") or {}).get("m_Code") or "").lower()
             doc["lang"] = language.from_token(code) or code
             doc["name"] = tree.get("m_Name", "")
             for e in tree.get("m_TableData", []):
                 if isinstance(e.get("m_Localized"), str) and e["m_Localized"].strip():
-                    rows.append({"o": obj.path_id, "p": str(e.get("m_Id")), "v": e["m_Localized"]})
+                    row = {"o": obj.path_id, "p": str(e.get("m_Id")), "v": e["m_Localized"]}
+                    if multi:
+                        row["f"] = fidx
+                    rows.append(row)
         else:
             only = UI_CLASSES.get(spec["class"])
+            failed = 0
+            first_err = ""
             for obj in spec["objs"]:
                 try:
                     tree = self._tree(obj, spec["nodes"])
-                except Exception:
+                except Exception as exc:
+                    failed += 1
+                    if not first_err:
+                        first_err = str(exc)[:200]
                     continue
                 found: list = []
                 _strings(tree, "", found)
                 name = tree.get("m_Name") or ""
+                fidx = self._obj_file_idx(obj)
                 for path, text in found:
                     if only and path not in only:
                         continue
                     row = {"o": obj.path_id, "p": path, "v": text}
+                    if multi:
+                        row["f"] = fidx
                     if name:
                         row["n"] = name
                     rows.append(row)
+            if failed:
+                cls = spec.get("class") or "MonoBehaviour"
+                msg = f"{self.path.name}: {failed} {cls} object(s) could not be read ({first_err})"
+                self._record_problem(msg)
             _lang_fields(rows)
         doc["rows"] = rows
         return doc
@@ -471,12 +549,16 @@ class UnityAssets(Archive):
             asset.save()
             return 1
         doc = json.loads(data)
-        by_obj: dict[int, list[dict]] = {}
-        for row in doc.get("rows", []):
-            by_obj.setdefault(row["o"], []).append(row)
+        doc_rows = doc.get("rows", [])
+        has_file_idx = any("f" in row for row in doc_rows)
+        by_obj: dict[tuple[int, int], list[dict]] = {}
+        for row in doc_rows:
+            key = (int(row.get("f", 0)), row["o"])
+            by_obj.setdefault(key, []).append(row)
         changed = 0
         for obj in spec["objs"]:
-            rows = by_obj.get(obj.path_id)
+            key = (self._obj_file_idx(obj), obj.path_id) if has_file_idx else (0, obj.path_id)
+            rows = by_obj.get(key)
             if not rows:
                 continue
             tree = self._tree(obj, spec["nodes"])
@@ -531,25 +613,55 @@ class UnityAssets(Archive):
                 out = f.save(packer="lz4") if type(f).__name__ == "BundleFile" else f.save()
         except Exception as exc:
             raise ArchiveError(f"{self.path.name}: could not be written back ({exc})") from None
-        Path(out_path).write_bytes(out)
+        target = Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            try:
+                fh = os.fdopen(fd, "wb")
+            except Exception:
+                os.close(fd)
+                raise
+            with fh:
+                fh.write(out)
+            os.replace(tmp_path, target)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return {"path": str(out_path), "replaced": len(replace), "strings": changed, "fonts": fonts_changed}
+
+    def _record_problem(self, message: str) -> None:
+        if message not in self.problems:
+            self.problems.append(message)
+
+    def _record_object_problem(self, obj, obj_type: str, exc: Exception, file_idx: int | None = None) -> None:
+        fidx = self._obj_file_idx(obj) if file_idx is None else int(file_idx)
+        pid = getattr(obj, "path_id", "?")
+        exc_summary = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        self._record_problem(
+            f"{self.path.name}: failed to read {obj_type} (file_idx={fidx}, path_id={pid}): {exc_summary}"
+        )
 
     # ---- fonts --------------------------------------------------------------------------------------
     def fonts(self, limit: int = 40) -> list[dict]:
         """Fonts in this file: ``{"name", "data"}`` for fonts that carry their TTF/OTF, ``{"name", "chars"}``
         (the code points) for TextMesh Pro font assets."""
         out: list[dict] = []
+        skipped_fonts = 0
         for obj in self._unique_objects():
             if len(out) >= limit:
                 break
+            obj_type = getattr(getattr(obj, "type", None), "name", "Object")
             try:
                 if obj.type.name == "Font":
-                    name, data = _font_blob(bytes(obj.get_raw_data()))
+                    name, data = _font_blob(bytes(obj.get_raw_data()), endian=_obj_endian(obj))
                     if data:
                         out.append({"name": name, "data": data})
                 elif obj.type.name == "MonoBehaviour":
                     script = self._script(obj)
                     if script and script[2] == "TMP_FontAsset":
+                        obj_type = "TMP_FontAsset"
                         nodes = self._class_nodes(obj, script)
                         tree = self._tree(obj, nodes) if nodes is not None else None
                         if tree:
@@ -557,8 +669,12 @@ class UnityAssets(Archive):
                             chars = {c.get("m_Unicode", c.get("id", 0)) for c in table if isinstance(c, dict)}
                             if chars:
                                 out.append({"name": tree.get("m_Name", ""), "chars": chars})
-            except Exception:
+            except Exception as exc:
+                skipped_fonts += 1
+                self._record_object_problem(obj, obj_type, exc)
                 continue
+        self._record_skips("font object", skipped_fonts)
+        self._flush_script_errors()
         return out
 
     def font_inventory(self) -> dict:
@@ -567,13 +683,24 @@ class UnityAssets(Archive):
         fonts_list: list[dict] = []
         tmp_fonts: list[dict] = []
         tmp_settings: dict | None = None
-        for obj in self._unique_objects():
+        skipped_fonts = 0
+        file_names: dict[int, str] = {}
+        objs = self._unique_objects()
+        multi = self._is_multi_file()
+        for obj in objs:
+            fidx = self._obj_file_idx(obj)
+            fname = _assets_file_name(getattr(obj, "assets_file", None))
+            if fname and fidx not in file_names:
+                file_names[fidx] = fname
+            obj_type = getattr(getattr(obj, "type", None), "name", "Object")
             try:
                 if obj.type.name == "Font":
-                    name, data = _font_blob(bytes(obj.get_raw_data()))
+                    name, data = _font_blob(bytes(obj.get_raw_data()), endian=_obj_endian(obj))
                     if data:
                         fonts_list.append({
                             "path_id": obj.path_id,
+                            "file_idx": fidx,
+                            "file_name": fname,
                             "name": name,
                             "ttf_name": fontscan.font_name(data),
                             "data": data,
@@ -585,6 +712,7 @@ class UnityAssets(Archive):
                         continue
                     cls = script[2]
                     if cls == "TMP_FontAsset":
+                        obj_type = "TMP_FontAsset"
                         nodes = self._class_nodes(obj, script)
                         tree = self._tree(obj, nodes) if nodes is not None else None
                         if not tree:
@@ -598,8 +726,13 @@ class UnityAssets(Archive):
                             1 for r in free_rects
                             if isinstance(r, dict) and (r.get("m_Width") or 0) >= min_dim and (r.get("m_Height") or 0) >= min_dim
                         )
+                        src_font = tree.get("m_SourceFontFile") or {}
+                        src_fid = int(src_font.get("m_FileID") or 0)
+                        src_font_file = _resolve_external_name(obj, src_fid) if src_fid > 0 else ""
                         tmp_fonts.append({
                             "path_id": obj.path_id,
+                            "file_idx": fidx,
+                            "file_name": fname,
                             "name": tree.get("m_Name", ""),
                             "chars": chars,
                             "pop_mode": int(tree.get("m_AtlasPopulationMode") or 0),
@@ -608,49 +741,90 @@ class UnityAssets(Archive):
                             "atlas_h": int(tree.get("m_AtlasHeight") or 0),
                             "point_size": ps,
                             "free_big_rects": free_big,
-                            "src_font": tree.get("m_SourceFontFile") or {},
+                            "src_font": src_font,
+                            "src_font_file": src_font_file or "",
                             "fallbacks": list(tree.get("m_FallbackFontAssetTable") or tree.get("fallbackFontAssets") or []),
                         })
                     elif cls == "TMP_Settings" and tmp_settings is None:
+                        obj_type = "TMP_Settings"
                         nodes = self._class_nodes(obj, script)
                         tree = self._tree(obj, nodes) if nodes is not None else None
                         if tree:
                             tmp_settings = {
                                 "path_id": obj.path_id,
+                                "file_idx": fidx,
+                                "file_name": fname,
+                                "externals": _external_names(getattr(obj, "assets_file", None)),
                                 "default_font": tree.get("m_defaultFontAsset") or {},
                                 "fallbacks": list(tree.get("m_fallbackFontAssets") or []),
                             }
-            except Exception:
+            except Exception as exc:
+                skipped_fonts += 1
+                self._record_object_problem(obj, obj_type, exc, file_idx=fidx)
                 continue
-        return {"fonts": fonts_list, "tmp_fonts": tmp_fonts, "tmp_settings": tmp_settings}
+        self._record_skips("font object", skipped_fonts)
+        self._flush_script_errors()
+        return {
+            "fonts": fonts_list,
+            "tmp_fonts": tmp_fonts,
+            "tmp_settings": tmp_settings,
+            "multi_file": multi,
+            "file_names": file_names,
+        }
 
     def patch_fonts(self, patches: list[dict]) -> int:
         """Apply font and TextMeshPro patches to objects in this file."""
         if not patches:
             return 0
-        objs = {obj.path_id: obj for obj in self._unique_objects()}
-        tmp_by_src: dict[int, list] = {}
-        for obj in objs.values():
+        objs: dict[tuple[int, int], object] = {}
+        file_by_name: dict[str, int] = {}
+        name_by_file: dict[int, str] = {}
+        for obj in self._unique_objects():
+            fidx = self._obj_file_idx(obj)
+            objs[(fidx, obj.path_id)] = obj
+            fname = _assets_file_name(obj.assets_file)
+            if fname:
+                if fname not in file_by_name:
+                    file_by_name[fname] = fidx
+                if fidx not in name_by_file:
+                    name_by_file[fidx] = fname
+
+        tmp_by_src: dict[tuple[int, int], list] = {}
+        for (fidx, _), obj in objs.items():
             if obj.type.name != "MonoBehaviour":
                 continue
-            script = self._script(obj)
-            if not script or script[2] != "TMP_FontAsset":
+            obj_type = "MonoBehaviour"
+            try:
+                script = self._script(obj)
+                if not script or script[2] != "TMP_FontAsset":
+                    continue
+                obj_type = "TMP_FontAsset"
+                nodes = self._class_nodes(obj, script)
+                tree = self._tree(obj, nodes) if nodes is not None else None
+            except Exception as exc:
+                self._record_object_problem(obj, obj_type, exc, file_idx=fidx)
                 continue
-            nodes = self._class_nodes(obj, script)
-            tree = self._tree(obj, nodes) if nodes is not None else None
             if not tree:
                 continue
             src = tree.get("m_SourceFontFile") or {}
-            if src.get("m_FileID", 0) == 0 and src.get("m_PathID"):
-                tmp_by_src.setdefault(int(src["m_PathID"]), []).append((obj, nodes, tree))
+            src_pid = int(src.get("m_PathID") or 0)
+            src_fid = int(src.get("m_FileID") or 0)
+            if not src_pid:
+                continue
+            if src_fid == 0:
+                tmp_by_src.setdefault((fidx, src_pid), []).append((obj, nodes, tree))
+            else:
+                ext_name = _resolve_external_name(obj, src_fid)
+                if ext_name and ext_name in file_by_name:
+                    tmp_by_src.setdefault((file_by_name[ext_name], src_pid), []).append((obj, nodes, tree))
 
-        def _apply_replace_font(pid: int, new_data: bytes) -> bool:
-            fobj = objs.get(pid)
+        def _apply_replace_font(key: tuple[int, int], new_data: bytes) -> bool:
+            fobj = objs.get(key)
             if fobj is None or fobj.type.name != "Font":
-                raise ArchiveError(f"Font object {pid} not found in {self.path.name}")
-            patched = patch_font_raw(bytes(fobj.get_raw_data()), new_data)
+                raise ArchiveError(f"Font object {key[1]} not found in {self.path.name}")
+            patched = patch_font_raw(bytes(fobj.get_raw_data()), new_data, endian=_obj_endian(fobj))
             fobj.set_raw_data(patched)
-            for tobj, tnodes, ttree in tmp_by_src.get(pid, ()):
+            for tobj, tnodes, ttree in tmp_by_src.get(key, ()):
                 _reset_tmp_dynamic(ttree)
                 if tnodes is not None:
                     tobj.save_typetree(ttree, tnodes)
@@ -662,18 +836,24 @@ class UnityAssets(Archive):
         for p in patches:
             action = p.get("action")
             if action == "replace_font":
-                if _apply_replace_font(int(p["path_id"]), p["data"]):
+                key = (int(p.get("file_idx", 0)), int(p["path_id"]))
+                if _apply_replace_font(key, p["data"]):
                     changed += 1
             elif action == "tmp_multi_atlas":
                 pid = int(p["path_id"])
-                tobj = objs.get(pid)
+                fidx = int(p.get("file_idx", 0))
+                tobj = objs.get((fidx, pid))
                 if tobj is None or tobj.type.name != "MonoBehaviour":
                     raise ArchiveError(f"TMP_FontAsset {pid} not found in {self.path.name}")
                 script = self._script(tobj)
                 nodes = self._class_nodes(tobj, script) if script else None
                 if nodes is None and not (tobj.serialized_type and getattr(tobj.serialized_type, "node", None)):
                     raise ArchiveError(f"No type layout available for TMP_FontAsset {pid}")
-                tree = self._tree(tobj, nodes)
+                try:
+                    tree = self._tree(tobj, nodes)
+                except Exception as exc:
+                    self._record_object_problem(tobj, "TMP_FontAsset", exc, file_idx=fidx)
+                    raise
                 tree["m_IsMultiAtlasTexturesEnabled"] = True
                 src = tree.get("m_SourceFontFile") or {}
                 if src.get("m_PathID"):
@@ -687,39 +867,260 @@ class UnityAssets(Archive):
                 font_pid = int(p["font_path_id"])
                 fb_pid = int(p["fallback_path_id"])
                 settings_pid = int(p["settings_path_id"])
-                _apply_replace_font(font_pid, p["data"])
-                if not any(tobj.path_id == fb_pid for tobj, _, _ in tmp_by_src.get(font_pid, ())):
-                    fb_obj = objs.get(fb_pid)
+                default_fidx = int(p.get("file_idx", 0))
+                font_fidx = int(p.get("font_file_idx", default_fidx))
+                fb_fidx = int(p.get("fallback_file_idx", default_fidx))
+                settings_fidx = int(p.get("settings_file_idx", default_fidx))
+                sobj = objs.get((settings_fidx, settings_pid))
+                if sobj is None or sobj.type.name != "MonoBehaviour":
+                    raise ArchiveError(f"TMP_Settings {settings_pid} not found in {self.path.name}")
+                fb_file_id = _resolve_external_file_id(sobj, settings_fidx, fb_fidx, name_by_file)
+                if fb_file_id is None:
+                    raise ArchiveError(
+                        f"TMP_Settings {settings_pid} (file_idx={settings_fidx}) has no external reference "
+                        f"to fallback file_idx={fb_fidx} in {self.path.name}"
+                    )
+                font_key = (font_fidx, font_pid)
+                _apply_replace_font(font_key, p["data"])
+                if not any(self._obj_file_idx(tobj) == fb_fidx and tobj.path_id == fb_pid for tobj, _, _ in tmp_by_src.get(font_key, ())):
+                    fb_obj = objs.get((fb_fidx, fb_pid))
                     if fb_obj is None or fb_obj.type.name != "MonoBehaviour":
                         raise ArchiveError(f"Fallback TMP_FontAsset {fb_pid} not found in {self.path.name}")
                     fb_script = self._script(fb_obj)
                     fb_nodes = self._class_nodes(fb_obj, fb_script) if fb_script else None
                     if fb_nodes is None and not (fb_obj.serialized_type and getattr(fb_obj.serialized_type, "node", None)):
                         raise ArchiveError(f"No type layout available for fallback TMP_FontAsset {fb_pid}")
-                    fb_tree = self._tree(fb_obj, fb_nodes)
+                    try:
+                        fb_tree = self._tree(fb_obj, fb_nodes)
+                    except Exception as exc:
+                        self._record_object_problem(fb_obj, "TMP_FontAsset", exc, file_idx=fb_fidx)
+                        raise
                     _reset_tmp_dynamic(fb_tree)
                     if fb_nodes is not None:
                         fb_obj.save_typetree(fb_tree, fb_nodes)
                     else:
                         fb_obj.save_typetree(fb_tree)
-                sobj = objs.get(settings_pid)
-                if sobj is None or sobj.type.name != "MonoBehaviour":
-                    raise ArchiveError(f"TMP_Settings {settings_pid} not found in {self.path.name}")
                 sscript = self._script(sobj)
                 snodes = self._class_nodes(sobj, sscript) if sscript else None
                 if snodes is None and not (sobj.serialized_type and getattr(sobj.serialized_type, "node", None)):
                     raise ArchiveError(f"No type layout available for TMP_Settings {settings_pid}")
-                stree = self._tree(sobj, snodes)
+                try:
+                    stree = self._tree(sobj, snodes)
+                except Exception as exc:
+                    self._record_object_problem(sobj, "TMP_Settings", exc, file_idx=settings_fidx)
+                    raise
                 fbs = list(stree.get("m_fallbackFontAssets") or [])
-                if not any(isinstance(x, dict) and x.get("m_FileID", 0) == 0 and x.get("m_PathID") == fb_pid for x in fbs):
-                    fbs.append({"m_FileID": 0, "m_PathID": fb_pid})
+                if not any(
+                    isinstance(x, dict)
+                    and int(x.get("m_FileID") or 0) == fb_file_id
+                    and int(x.get("m_PathID") or 0) == fb_pid
+                    for x in fbs
+                ):
+                    fbs.append({"m_FileID": fb_file_id, "m_PathID": fb_pid})
                 stree["m_fallbackFontAssets"] = fbs
                 if snodes is not None:
                     sobj.save_typetree(stree, snodes)
                 else:
                     sobj.save_typetree(stree)
                 changed += 1
+            else:
+                raise ArchiveError(f"unknown Unity font patch action: {action!r}")
         return changed
+
+    def verify_font_patches(self, patches: list[dict]) -> list[str]:
+        """Confirm each applied font / TMP patch is present in this re-opened archive. Returns error strings."""
+        errors: list[str] = []
+        if not patches:
+            return errors
+        objs: dict[tuple[int, int], object] = {}
+        name_by_file: dict[int, str] = {}
+        for obj in self._unique_objects():
+            fidx = self._obj_file_idx(obj)
+            objs[(fidx, obj.path_id)] = obj
+            fname = _assets_file_name(obj.assets_file)
+            if fname and fidx not in name_by_file:
+                name_by_file[fidx] = fname
+        for p in patches:
+            action = p.get("action")
+            if action == "replace_font":
+                key = (int(p.get("file_idx", 0)), int(p["path_id"]))
+                fobj = objs.get(key)
+                if fobj is None or fobj.type.name != "Font":
+                    errors.append(f"Font {key[1]} missing")
+                    continue
+                _, blob = _font_blob(bytes(fobj.get_raw_data()), endian=_obj_endian(fobj))
+                if blob != p["data"]:
+                    errors.append(f"Font {key[1]} bytes mismatch")
+            elif action == "tmp_multi_atlas":
+                key = (int(p.get("file_idx", 0)), int(p["path_id"]))
+                tobj = objs.get(key)
+                if tobj is None or tobj.type.name != "MonoBehaviour":
+                    errors.append(f"TMP_FontAsset {key[1]} missing")
+                    continue
+                try:
+                    script = self._script(tobj)
+                    nodes = self._class_nodes(tobj, script) if script else None
+                    tree = self._tree(tobj, nodes)
+                except Exception as exc:
+                    errors.append(f"TMP_FontAsset {key[1]} unreadable ({exc})")
+                    continue
+                if not tree.get("m_IsMultiAtlasTexturesEnabled"):
+                    errors.append(f"TMP_FontAsset {key[1]} multi-atlas not enabled")
+                src = tree.get("m_SourceFontFile") or {}
+                if src.get("m_PathID") and int(tree.get("m_AtlasPopulationMode") or 0) != 1:
+                    errors.append(f"TMP_FontAsset {key[1]} atlas mode not dynamic")
+            elif action == "tmp_global_fallback":
+                default_fidx = int(p.get("file_idx", 0))
+                font_key = (int(p.get("font_file_idx", default_fidx)), int(p["font_path_id"]))
+                fb_key = (int(p.get("fallback_file_idx", default_fidx)), int(p["fallback_path_id"]))
+                settings_key = (int(p.get("settings_file_idx", default_fidx)), int(p["settings_path_id"]))
+                fobj = objs.get(font_key)
+                if fobj is None or fobj.type.name != "Font":
+                    errors.append(f"Font {font_key[1]} missing")
+                else:
+                    _, blob = _font_blob(bytes(fobj.get_raw_data()), endian=_obj_endian(fobj))
+                    if blob != p["data"]:
+                        errors.append(f"Font {font_key[1]} bytes mismatch")
+                fb_obj = objs.get(fb_key)
+                if fb_obj is None or fb_obj.type.name != "MonoBehaviour":
+                    errors.append(f"Fallback TMP_FontAsset {fb_key[1]} missing")
+                else:
+                    try:
+                        fb_script = self._script(fb_obj)
+                        fb_nodes = self._class_nodes(fb_obj, fb_script) if fb_script else None
+                        fb_tree = self._tree(fb_obj, fb_nodes)
+                        if not fb_tree.get("m_IsMultiAtlasTexturesEnabled") or int(fb_tree.get("m_AtlasPopulationMode") or 0) != 1:
+                            errors.append(f"Fallback TMP_FontAsset {fb_key[1]} not dynamic multi-atlas")
+                    except Exception as exc:
+                        errors.append(f"Fallback TMP_FontAsset {fb_key[1]} unreadable ({exc})")
+                sobj = objs.get(settings_key)
+                if sobj is None or sobj.type.name != "MonoBehaviour":
+                    errors.append(f"TMP_Settings {settings_key[1]} missing")
+                else:
+                    expected_fid = _resolve_external_file_id(sobj, settings_key[0], fb_key[0], name_by_file)
+                    if expected_fid is None:
+                        errors.append(
+                            f"TMP_Settings {settings_key[1]} (file_idx={settings_key[0]}) has no external reference "
+                            f"to fallback file_idx={fb_key[0]}"
+                        )
+                    else:
+                        try:
+                            sscript = self._script(sobj)
+                            snodes = self._class_nodes(sobj, sscript) if sscript else None
+                            stree = self._tree(sobj, snodes)
+                            fbs = stree.get("m_fallbackFontAssets") or []
+                            if not any(
+                                isinstance(x, dict)
+                                and int(x.get("m_FileID") or 0) == expected_fid
+                                and int(x.get("m_PathID") or 0) == fb_key[1]
+                                for x in fbs
+                            ):
+                                errors.append(
+                                    f"TMP_Settings {settings_key[1]} missing fallback "
+                                    f"(m_FileID={expected_fid}, m_PathID={fb_key[1]})"
+                                )
+                        except Exception as exc:
+                            errors.append(f"TMP_Settings {settings_key[1]} unreadable ({exc})")
+            else:
+                errors.append(f"unknown Unity font patch action: {action!r}")
+        return errors
+
+
+def verify_font_inventory(inv: dict, patches: list[dict]) -> list[str]:
+    """Check that every patch in ``patches`` took effect in a rebuilt archive's ``font_inventory()``.
+
+    Returns a list of error strings (empty when all patched fonts and TextMeshPro targets verified).
+    """
+    errors: list[str] = []
+    fonts_by_id = {
+        (int(f.get("file_idx") or 0), int(f["path_id"])): f
+        for f in (inv.get("fonts") or [])
+        if "path_id" in f
+    }
+    tmp_by_id = {
+        (int(t.get("file_idx") or 0), int(t["path_id"])): t
+        for t in (inv.get("tmp_fonts") or [])
+        if "path_id" in t
+    }
+    tmp_settings = inv.get("tmp_settings")
+    file_names: dict[int, str] = {
+        int(k): str(v) for k, v in (inv.get("file_names") or {}).items()
+    }
+    for item in (inv.get("fonts") or []) + (inv.get("tmp_fonts") or []):
+        fname = item.get("file_name")
+        if fname:
+            file_names.setdefault(int(item.get("file_idx") or 0), str(fname))
+
+    for p in patches:
+        action = p.get("action")
+        if action == "replace_font":
+            key = (int(p.get("file_idx", 0)), int(p["path_id"]))
+            f = fonts_by_id.get(key)
+            if f is None:
+                errors.append(f"Font object {key[1]} (file_idx={key[0]}) missing after rebuild")
+            elif f.get("data") != p["data"]:
+                errors.append(f"Font object {key[1]} (file_idx={key[0]}) data mismatch after rebuild")
+        elif action == "tmp_multi_atlas":
+            key = (int(p.get("file_idx", 0)), int(p["path_id"]))
+            t = tmp_by_id.get(key)
+            if t is None:
+                errors.append(f"TMP_FontAsset {key[1]} (file_idx={key[0]}) missing after rebuild")
+            else:
+                if not t.get("multi_atlas"):
+                    errors.append(f"TMP_FontAsset {key[1]} (file_idx={key[0]}) multi-atlas not enabled after rebuild")
+                src = t.get("src_font") or {}
+                if src.get("m_PathID") and int(t.get("pop_mode") or 0) != 1:
+                    errors.append(f"TMP_FontAsset {key[1]} (file_idx={key[0]}) atlas population mode not dynamic after rebuild")
+        elif action == "tmp_global_fallback":
+            default_fidx = int(p.get("file_idx", 0))
+            font_key = (int(p.get("font_file_idx", default_fidx)), int(p["font_path_id"]))
+            fb_key = (int(p.get("fallback_file_idx", default_fidx)), int(p["fallback_path_id"]))
+            settings_key = (int(p.get("settings_file_idx", default_fidx)), int(p["settings_path_id"]))
+            f = fonts_by_id.get(font_key)
+            if f is None:
+                errors.append(f"Fallback Font object {font_key[1]} (file_idx={font_key[0]}) missing after rebuild")
+            elif f.get("data") != p["data"]:
+                errors.append(f"Fallback Font object {font_key[1]} (file_idx={font_key[0]}) data mismatch after rebuild")
+            t = tmp_by_id.get(fb_key)
+            if t is None:
+                errors.append(f"Fallback TMP_FontAsset {fb_key[1]} (file_idx={fb_key[0]}) missing after rebuild")
+            else:
+                if int(t.get("pop_mode") or 0) != 1 or not t.get("multi_atlas"):
+                    errors.append(f"Fallback TMP_FontAsset {fb_key[1]} (file_idx={fb_key[0]}) not dynamic multi-atlas after rebuild")
+            if (
+                not tmp_settings
+                or int(tmp_settings.get("file_idx") or 0) != settings_key[0]
+                or int(tmp_settings.get("path_id") or 0) != settings_key[1]
+            ):
+                errors.append(f"TMP_Settings {settings_key[1]} (file_idx={settings_key[0]}) missing after rebuild")
+            else:
+                fb_file_name = (t.get("file_name") if t else "") or file_names.get(fb_key[0], "")
+                expected_fid = resolve_inventory_file_id(
+                    tmp_settings.get("externals"),
+                    settings_key[0],
+                    fb_key[0],
+                    fb_file_name,
+                )
+                if expected_fid is None:
+                    errors.append(
+                        f"TMP_Settings {settings_key[1]} (file_idx={settings_key[0]}) has no external reference "
+                        f"to fallback file_idx={fb_key[0]}"
+                    )
+                else:
+                    wired = any(
+                        isinstance(x, dict)
+                        and int(x.get("m_FileID") or 0) == expected_fid
+                        and int(x.get("m_PathID") or 0) == fb_key[1]
+                        for x in (tmp_settings.get("fallbacks") or [])
+                    )
+                    if not wired:
+                        errors.append(
+                            f"TMP_Settings {settings_key[1]} does not reference fallback TMP_FontAsset "
+                            f"(m_FileID={expected_fid}, m_PathID={fb_key[1]})"
+                        )
+        else:
+            errors.append(f"unknown Unity font patch action: {action!r}")
+    return errors
 
 
 def _reset_tmp_dynamic(tree: dict) -> None:
@@ -728,6 +1129,8 @@ def _reset_tmp_dynamic(tree: dict) -> None:
     tree["m_IsMultiAtlasTexturesEnabled"] = True
     tree["m_CharacterTable"] = []
     tree["m_GlyphTable"] = []
+    if "m_glyphInfoList" in tree and isinstance(tree["m_glyphInfoList"], list):
+        tree["m_glyphInfoList"] = []
     tree["m_UsedGlyphRects"] = []
     w = int(tree.get("m_AtlasWidth") or 512)
     h = int(tree.get("m_AtlasHeight") or 512)
@@ -743,54 +1146,188 @@ _SCRIPT_NAMES: dict[tuple, tuple] = {}     # (game folder, script file, id) -> (
 _FONT_MAGIC = (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf")
 
 
+def _assets_file_name(assets_file) -> str:
+    name = getattr(assets_file, "name", "") or ""
+    return name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _resolve_external_name(obj, file_id: int) -> str | None:
+    """Basename (lowercased) of the file referenced by ``m_FileID`` on ``obj``, or ``None``."""
+    try:
+        af = getattr(obj, "assets_file", None)
+        if af is None:
+            return None
+        if file_id == 0:
+            name = _assets_file_name(af)
+            return name or None
+        if file_id < 0:
+            return None
+        externals = getattr(af, "externals", None) or []
+        if file_id > len(externals):
+            return None
+        ext = externals[file_id - 1]
+        raw = getattr(ext, "path", "") or getattr(ext, "name", "") or ""
+        name = raw.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        return name or None
+    except Exception:
+        return None
+
+
+def _external_names(assets_file) -> list[str]:
+    """Lowercased basenames of ``assets_file.externals`` in 0-based order (1-based ``m_FileID``)."""
+    out: list[str] = []
+    for ext in getattr(assets_file, "externals", None) or []:
+        if isinstance(ext, str):
+            raw = ext
+        else:
+            raw = getattr(ext, "path", "") or getattr(ext, "name", "") or ""
+        out.append(raw.replace("\\", "/").rsplit("/", 1)[-1].lower())
+    return out
+
+
+def resolve_inventory_file_id(
+    src_externals: list[str] | None,
+    src_file_idx: int,
+    target_file_idx: int,
+    target_file_name: str,
+) -> int | None:
+    """Resolve the ``m_FileID`` from ``src_file_idx`` to ``target_file_idx`` using ``src_externals``.
+
+    Returns ``0`` when both share the same ``file_idx``, the 1-based index into ``src_externals`` when
+    the lowercased target basename matches, or ``None`` when no external reference exists.
+    """
+    if int(src_file_idx) == int(target_file_idx):
+        return 0
+    target_name = (target_file_name or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if not target_name or not src_externals:
+        return None
+    for idx, raw in enumerate(src_externals, start=1):
+        ext_name = str(raw or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if ext_name and ext_name == target_name:
+            return idx
+    return None
+
+
+def _resolve_external_file_id(
+    src_obj,
+    src_file_idx: int,
+    target_file_idx: int,
+    file_names: dict[int, str],
+) -> int | None:
+    """Inverse of ``_resolve_external_name``: resolve ``m_FileID`` from ``src_obj`` to ``target_file_idx``."""
+    if int(src_file_idx) == int(target_file_idx):
+        return 0
+    try:
+        af = getattr(src_obj, "assets_file", None)
+        if af is None:
+            return None
+        return resolve_inventory_file_id(
+            _external_names(af),
+            src_file_idx,
+            target_file_idx,
+            file_names.get(int(target_file_idx), ""),
+        )
+    except Exception:
+        return None
+
+
+def _obj_endian(obj) -> str:
+    """Byte order ('<' or '>') of the SerializedFile owning ``obj``, defaulting to '<'."""
+    header = getattr(getattr(obj, "assets_file", None), "header", None)
+    if header is None:
+        return "<"
+    for attr in ("endian", "endianness"):
+        val = getattr(header, attr, None)
+        if val in ("<", ">"):
+            return val
+        if isinstance(val, (bool, int)):
+            return ">" if val else "<"
+    return "<"
+
+
+def _sfnt_bounds(blob: bytes) -> tuple[int, int] | None:
+    """Return ``(max_end, max_padded_end)`` across SFNT/TTC table entries, or ``None`` if malformed."""
+    blen = len(blob)
+    if blen < 16 or blob[:4] not in _FONT_MAGIC:
+        return None
+    if blob[:4] == b"ttcf":
+        num_fonts = struct.unpack_from(">I", blob, 8)[0]
+        if not (1 <= num_fonts <= 64) or 12 + 4 * num_fonts > blen:
+            return None
+        bases = struct.unpack_from(f">{num_fonts}I", blob, 12)
+    else:
+        bases = (0,)
+    max_end = 0
+    max_padded = 0
+    for base in bases:
+        if base + 12 > blen:
+            return None
+        num_tables = struct.unpack_from(">H", blob, base + 4)[0]
+        dir_end = base + 12 + 16 * num_tables
+        if not (4 <= num_tables <= 80) or dir_end > blen:
+            return None
+        for i in range(num_tables):
+            _, _, off, length = struct.unpack_from(">4sIII", blob, base + 12 + 16 * i)
+            end = off + length
+            if end > blen or (length > 0 and off < dir_end and base == 0):
+                return None
+            if end > max_end:
+                max_end = end
+            padded = end + ((-length) & 3)
+            if padded > max_padded:
+                max_padded = padded
+    return (max_end, max_padded) if max_end > 0 else None
+
+
 def _is_valid_sfnt(blob: bytes) -> bool:
-    if len(blob) < 16 or blob[:4] not in _FONT_MAGIC:
+    bounds = _sfnt_bounds(blob)
+    if bounds is None:
         return False
-    if blob[:4] != b"ttcf":
-        num_tables = struct.unpack_from(">H", blob, 4)[0]
-        if not (4 <= num_tables <= 80) or 12 + 16 * num_tables > len(blob):
-            return False
+    max_end, max_padded = bounds
+    if not (max_end <= len(blob) <= max_padded):
+        return False
     from ..scan import fonts as fontscan
     return fontscan.coverage(blob, "greek") is not None
 
 
-def _font_blob_span(raw: bytes) -> tuple[str, bytes, int, int, str]:
+def _font_blob_span(raw: bytes, endian: str | None = None) -> tuple[str, bytes, int, int, str]:
     """``(name, font bytes, offset, size, endian)`` from a Unity Font object's raw bytes."""
+    order = endian if endian in ("<", ">") else "<"
     name = ""
-    for order in ("<", ">"):
-        n = struct.unpack_from(order + "i", raw, 0)[0] if len(raw) >= 4 else -1
+    if len(raw) >= 4:
+        n = struct.unpack_from(order + "i", raw, 0)[0]
         if 0 < n <= 200 and 4 + n <= len(raw):
             name = raw[4:4 + n].decode("utf-8", "replace")
-            break
-    best: tuple[bool, int, int, str] | None = None
+    best: tuple[int, int] | None = None
     for magic in _FONT_MAGIC:
         at = raw.find(magic, 8)
         while at != -1:
             if at % 4 == 0:
-                for order in ("<", ">"):
-                    size = struct.unpack_from(order + "I", raw, at - 4)[0]
-                    if 1000 < size <= len(raw) - at:
-                        cand = (bool(_is_valid_sfnt(raw[at:at + size])), size, at, order)
-                        if best is None or cand[:2] > best[:2]:
-                            best = cand
+                size = struct.unpack_from(order + "I", raw, at - 4)[0]
+                if 1000 < size <= len(raw) - at and _is_valid_sfnt(raw[at:at + size]):
+                    cand = (size, at)
+                    if best is None or cand[0] > best[0]:
+                        best = cand
             at = raw.find(magic, at + 1)
     if best is None:
-        return name, b"", -1, 0, "<"
-    _, size, at, order = best
+        return name, b"", -1, 0, order
+    size, at = best
     return name, raw[at:at + size], at, size, order
 
 
-def _font_blob(raw: bytes) -> tuple[str, bytes]:
+def _font_blob(raw: bytes, endian: str | None = None) -> tuple[str, bytes]:
     """``(name, font file)`` from a Font object's bytes, without walking its fields: the embedded TTF/OTF is a
     byte array (length, then the file), found by the file's signature right after a matching length. Reading it
     field by field costs one call per byte. ``("", b"")`` when the font carries no file (a system font)."""
-    name, data, _, _, _ = _font_blob_span(raw)
+    name, data, _, _, _ = _font_blob_span(raw, endian=endian)
     return name, data
 
 
-def patch_font_raw(raw: bytes, new_font_bytes: bytes) -> bytes:
+def patch_font_raw(raw: bytes, new_font_bytes: bytes, endian: str | None = None) -> bytes:
     """Replace the embedded TTF/OTF blob inside a Unity Font object's raw bytes, preserving 4-byte alignment."""
-    _, data, at, old_size, order = _font_blob_span(raw)
+    if not _is_valid_sfnt(new_font_bytes):
+        raise ArchiveError("Replacement font is not a valid SFNT (TTF/OTF/TTC) font")
+    _, data, at, old_size, order = _font_blob_span(raw, endian=endian)
     if not data or at < 4:
         raise ArchiveError("Font object has no embedded TTF/OTF data")
     old_pad = (-old_size) & 3
@@ -809,11 +1346,23 @@ _CRC = re.compile(rb'"\x00m\x00_\x00C\x00r\x00c\x00"\x00:\x00((?:[0-9]\x00)+)')
 
 def catalog_for(game_dir: Path, rel: str) -> Path | None:
     """The Addressables catalog that lists a bundle under ``StreamingAssets/aa/``, if there is one."""
-    low = rel.replace("\\", "/").lower()
+    if not isinstance(rel, str) or not rel or "\x00" in rel:
+        raise ValueError(f"invalid catalog path: {rel!r}")
+    cleaned = rel.replace("\\", "/")
+    if cleaned.startswith("/"):
+        raise ValueError(f"catalog path escapes game folder: {rel!r}")
+    if len(cleaned) >= 2 and cleaned[0].isascii() and cleaned[0].isalpha() and cleaned[1] == ":":
+        raise ValueError(f"catalog path escapes game folder: {rel!r}")
+    if any(part == ".." for part in cleaned.split("/")):
+        raise ValueError(f"catalog path escapes game folder: {rel!r}")
+    low = cleaned.lower()
     i = low.find("/aa/")
     if i < 0:
         return None
-    catalog = Path(game_dir) / rel.replace("\\", "/")[:i + 3] / "catalog.json"
+    root = Path(game_dir).resolve()
+    catalog = (root / cleaned[:i + 3] / "catalog.json").resolve()
+    if catalog == root or not catalog.is_relative_to(root):
+        raise ValueError(f"catalog path escapes game folder: {rel!r}")
     return catalog if catalog.is_file() else None
 
 

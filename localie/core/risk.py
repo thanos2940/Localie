@@ -5,6 +5,8 @@ import json
 import sqlite3
 from typing import Callable
 
+from .project import STUCK_AFTER
+
 # Chance that a string with this QA issue needs a change (judgement values, not measurements).
 WEIGHTS: dict[str, float] = {
     "empty": 1.0, "shifted": 0.9, "markup": 0.8, "format": 0.8, "script": 0.7, "untranslated": 0.7,
@@ -146,7 +148,9 @@ def threshold(conn: sqlite3.Connection, share: float) -> int:
     return max(1, val)
 
 
-_WAITING_SQL = "status='translated' AND coalesce(origin, '') != 'human'"   # what a review batch can take
+_WAITING_SQL = (
+    f"status='translated' AND coalesce(origin, '') != 'human' AND attempts < {STUCK_AFTER}"
+)   # what a review batch can take
 
 
 def review_floor(conn: sqlite3.Connection, share: float) -> int:

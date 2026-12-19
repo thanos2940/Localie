@@ -1,5 +1,5 @@
 import {
-  antigravityModelSelect, api, bar, every, fail, field, fill, fmt, h, head, main, modal, pill, select, state, toast,
+  antigravityModelSelect, api, bar, confirmDialog, every, fail, field, fill, fmt, h, head, main, modal, pill, select, state, toast,
 } from './core.js';
 import { ensureDoctor, renderMissingEngineCallout } from './doctor.js';
 
@@ -252,7 +252,12 @@ export async function agentsPage() {
     class: 'danger small',
     title: 'Also cut off requests that are running (their finished lines are kept)',
     onclick: async () => {
-      if (!confirm('Stop now? Requests that are still running are cut off and their tokens are lost.')) return;
+      if (!(await confirmDialog({
+        title: 'Stop agents now?',
+        message: 'Requests that are still running will be cut off and their tokens will be lost. Finished lines are kept.',
+        confirmLabel: 'Stop now',
+        danger: true,
+      }))) return;
       try { await api(`/p/${slug}/runner/stop-now`, { method: 'POST' }); refresh(); } catch (e) { fail(e); }
     },
   }, 'Stop now');
@@ -401,16 +406,31 @@ export async function agentsPage() {
       if (lim.tokens_project > 0) capParts.push(`Project cap: ${tok(apiSpend.project_tokens)} / ${tok(lim.tokens_project)} tok`);
       if (lim.cost_project > 0) capParts.push(`Project cost cap: ${usd(apiSpend.project_cost)} / ${usd(lim.cost_project)}`);
 
-      const spendBanner = (apiSpend.project_tokens > 0 || apiSpend.project_cost > 0 || hasBudget)
+      const projectUnpriced = Number(apiSpend.project_unpriced_tokens || 0);
+      const todayUnpriced = Number(apiSpend.today_unpriced_tokens || 0);
+      const hasUnknownCost = Boolean(b?.has_unknown_cost) || projectUnpriced > 0;
+      const spendPill = b?.blocked
+        ? h('span', { class: 'pill error' }, 'Budget reached')
+        : hasUnknownCost
+          ? h('span', { class: 'pill warning' }, 'Partial cost')
+          : hasBudget
+            ? h('span', { class: 'pill approved' }, 'Within budget')
+            : null;
+
+      const spendBanner = (apiSpend.project_tokens > 0 || apiSpend.project_cost > 0 || projectUnpriced > 0 || hasUnknownCost || hasBudget)
         ? h('div', { class: 'card', style: { padding: '9px 12px', marginBottom: '10px', background: 'var(--panel-2)' } },
             h('div', { class: 'row between', style: { gap: '8px' } },
               h('div', { class: 'small' },
                 h('b', {}, 'API spend: '),
                 `Today ${usd(apiSpend.today_cost)} (${tok(apiSpend.today_tokens)} tok) · `,
                 `Project ${usd(apiSpend.project_cost)} (${tok(apiSpend.project_tokens)} tok)`),
-              hasBudget
-                ? h('span', { class: `pill ${b?.blocked ? 'error' : 'approved'}` }, b?.blocked ? 'Budget reached' : 'Within budget')
-                : null),
+              spendPill),
+            hasUnknownCost
+              ? h('div', { class: 'small', style: { marginTop: '4px', color: 'var(--warn)' } },
+                  `Tracked USD excludes ${tok(projectUnpriced)} unpriced API token${projectUnpriced === 1 ? '' : 's'}`
+                  + (todayUnpriced > 0 ? ` (${tok(todayUnpriced)} today)` : '')
+                  + ' from unlisted model(s).')
+              : null,
             capParts.length
               ? h('div', { class: 'small muted', style: { marginTop: '4px' } },
                   capParts.join(' · '),
@@ -472,7 +492,17 @@ export async function agentsPage() {
         h('td', {}, x.status === 'open' ? h('div', { class: 'row', style: { flexWrap: 'nowrap' } },
           h('button', { class: 'small', onclick: () => taskAction(x.id, 'check') }, 'Check'),
           h('button', { class: 'small', onclick: () => taskAction(x.id, 'submit') }, 'Submit'),
-          h('button', { class: 'small danger', onclick: () => confirm('Release this task? Its strings go back to the queue (edits in the work file are not saved).') && taskAction(x.id, 'release') }, 'Release')) : null));
+          h('button', {
+            class: 'small danger',
+            onclick: async () => {
+              if (await confirmDialog({
+                title: `Release task ${x.id}?`,
+                message: 'Its strings go back to the queue and unsaved edits in the work file are not saved.',
+                confirmLabel: 'Release task',
+                danger: true,
+              })) taskAction(x.id, 'release');
+            },
+          }, 'Release')) : null));
     }) : [h('tr', {}, h('td', { colspan: 7, class: 'muted' }, 'No tasks yet.'))]));
   }
 
@@ -555,7 +585,7 @@ export async function agentsPage() {
       h('div', { style: { marginTop: '10px' } },
         field('Fallback models', h('div', { class: 'stack', style: { gap: '4px' } }, fallbacks, fallbackChipsHost),
           'Used in order while the main model is out of quota. Click chips to toggle.')),
-      h('div', { class: 'grid g3', style: { marginTop: '10px' } },
+      h('div', { class: 'grid g3 agents-model-row', style: { marginTop: '10px' } },
         field('Review model', reviewHost, 'A stronger model here improves the review pass.'),
         field('Kind of text', unitKind),
         field('Stop after batches (0 = until done)', maxBatches)),

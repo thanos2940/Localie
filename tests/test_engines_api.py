@@ -225,18 +225,72 @@ def test_openai_success_filter_and_no_key(fake_server, monkeypatch):
 def test_http_errors(fake_server):
     _, _, queue = fake_server
     cases = [
-        (429, {"Retry-After": "37"}, {"error": {"message": "Quota exceeded for this project"}}, "quota", 37.0),
-        (429, {}, {"error": "slow down"}, "rate", None),
-        (401, {}, {"error": "unauthorized"}, "auth", None),
-        (503, {}, {"error": "unavailable"}, "rate", None),
-        (400, {}, {"error": "blocked by safety filter"}, "blocked", None),
-        (404, {}, {"error": "not found"}, "error", None),
+        ("api:gemini:x", 429, {"Retry-After": "37"}, {"error": {"message": "Quota exceeded for this project"}}, "quota", 37.0),
+        ("api:gemini:x", 429, {}, {"error": "slow down"}, "rate", None),
+        ("api:gemini:x", 401, {}, {"error": "unauthorized"}, "auth", None),
+        ("api:gemini:x", 503, {}, {"error": "unavailable"}, "rate", None),
+        ("api:gemini:x", 400, {}, {"error": "blocked by safety filter"}, "blocked", None),
+        (
+            "api:gemini:x",
+            400,
+            {},
+            {
+                "error": {
+                    "code": 400,
+                    "message": "API key not valid. Please pass a valid API key.",
+                    "status": "INVALID_ARGUMENT",
+                    "details": [{"reason": "API_KEY_INVALID"}],
+                }
+            },
+            "auth",
+            None,
+        ),
+        (
+            "api:anthropic:claude-sonnet-5-5",
+            400,
+            {},
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Your credit balance is too low to access the Anthropic API.",
+                },
+            },
+            "quota",
+            None,
+        ),
+        ("api:openai:gpt-4o-mini", 402, {}, {"error": {"message": "Insufficient credits"}}, "quota", None),
+        ("api:openai:gpt-4o-mini", 402, {}, {}, "quota", None),
+        ("api:gemini:x", 400, {}, {"error": {"message": "API key is blocked"}}, "auth", None),
+        (
+            "api:anthropic:claude-sonnet-5-5",
+            400,
+            {},
+            {"error": {"message": "Billing account blocked due to insufficient credit"}},
+            "quota",
+            None,
+        ),
+        ("api:gemini:x", 400, {}, {"error": {"message": "Invalid JSON payload"}}, "error", None),
+        ("api:gemini:x", 404, {}, {"error": "not found"}, "error", None),
+        ("api:gemini:x", 429, {"Retry-After": "37"}, {"error": {"message": "Quota exceeded for this project"}}, "quota", 37.0),
+        ("api:gemini:x", 429, {}, {"error": "slow down"}, "rate", None),
+        ("api:gemini:x", 401, {}, {"error": "unauthorized"}, "auth", None),
+        ("api:gemini:x", 503, {}, {"error": "unavailable"}, "rate", None),
+        ("api:gemini:x", 400, {}, {"error": "blocked by safety filter"}, "blocked", None),
+        ("api:gemini:x", 400, {}, {"error": "PROHIBITED_CONTENT"}, "blocked", None),
+        ("api:gemini:x", 400, {}, {"error": "content_filter triggered"}, "blocked", None),
+        ("api:gemini:x", 400, {}, {"error": "policy violation"}, "blocked", None),
+        ("api:gemini:x", 400, {}, {"error": "violates content policy"}, "blocked", None),
+        ("api:gemini:x", 404, {}, {"error": "not found"}, "error", None),
     ]
-    for status, hdrs, body, expected_failure, expected_wait in cases:
+    for model, status, hdrs, body, expected_failure, expected_wait in cases:
         queue.append((status, hdrs, body))
-        reply = call("api:gemini:x", "hi")
+        reply = call(model, "hi")
         assert reply.failure == expected_failure
         assert reply.wait == expected_wait
+
+    assert api._classify(402, "") == "quota"
+    assert api._classify(402, "payment required") == "quota"
 
 
 def test_no_key_makes_no_request(fake_server, monkeypatch):
@@ -536,3 +590,187 @@ def test_price_table_cached_tokens_and_unlisted_models(fake_server):
     assert ru.tokens_out == 100
     assert ru.cost_usd is None
     assert ru.cost_unknown is True
+
+
+def test_anthropic_cache_write_pricing_at_1_25x(fake_server):
+    _, _, queue = fake_server
+    # Direct _parse_anthropic check
+    parsed = api._parse_anthropic({
+        "content": [{"type": "text", "text": "1| Γειά"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 1000,
+            "cache_creation_input_tokens": 4000,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 500,
+        },
+    })
+    assert parsed.tokens_in == 1000
+    assert parsed.cache_write_in == 4000
+    assert parsed.cached_in == 0
+    assert parsed.tokens_out == 500
+
+    # Direct calculate_cost check: $0.025500 (1000*3.0 + 4000*3.75 + 500*15.0) / 1M, not $0.022500
+    cost = api.calculate_cost(
+        "anthropic", "claude-sonnet-4-5",
+        parsed.tokens_in, parsed.tokens_out, parsed.cached_in, parsed.cache_write_in,
+    )
+    assert cost == pytest.approx(0.025500)
+    # Backward-compatible call without cache_write_in
+    assert api.calculate_cost("anthropic", "claude-sonnet-4-5", 1000, 500) == pytest.approx(0.010500)
+
+    # End-to-end api.call check
+def test_validate_base_url_and_rejection_in_call_and_test_connection(monkeypatch):
+    for good in (
+        "https://api.openai.com/v1",
+        "https://api.openai.com/v1/",
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:8080/v1",
+        "http://127.0.0.2:8080/v1",
+        "http://[::1]:11434/v1",
+    ):
+        assert api.validate_base_url(good) == good.rstrip("/")
+
+    bad_urls = (
+        "file:///etc/passwd",
+        "http://api.openai.com/v1",
+        "http://192.168.1.10:8080/v1",
+        "http://",
+        "https://",
+        "https:///v1",
+        "http://user:pass@127.0.0.1:8080/v1",
+        "https://user:pass@api.openai.com/v1",
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "k-oai")
+    for bad in bad_urls:
+        with pytest.raises(ValueError):
+            api.validate_base_url(bad)
+        monkeypatch.setenv("OPENAI_BASE_URL", bad)
+        reply = call("api:openai:gpt-4o-mini", "hi")
+        assert reply.failure == "error", f"call() should reject {bad!r}"
+        res = api.test_connection("openai")
+        assert res["ok"] is False, f"test_connection() should reject {bad!r}"
+        assert res["status"] == "unreachable"
+
+
+def test_gemini_model_name_is_url_encoded(fake_server):
+    _, recorded, queue = fake_server
+    queue.append((
+        200,
+        {},
+        {
+            "content": [{"type": "text", "text": "1| Γειά"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 1000,
+                "cache_creation_input_tokens": 4000,
+                "output_tokens": 500,
+            },
+        },
+    ))
+    reply = call("api:anthropic:claude-sonnet-4-5", "Translate")
+    assert reply.failure == ""
+    assert reply.tokens_in == 1000
+    assert reply.cache_write_in == 4000
+    assert reply.cached_in == 0
+    assert reply.tokens_out == 500
+    assert reply.cost_unknown is False
+    assert reply.cost_usd == pytest.approx(0.025500)
+def test_price_for_canonicalizes_prefixes():
+    flash = api.price_for("gemini", "gemini-2.5-flash")
+    assert flash is not None
+    assert api.price_for("gemini", "models/gemini-2.5-flash") == flash
+    assert api.price_for("gemini", "google/gemini-2.5-flash") == flash
+    assert api.price_for("gemini", "gemini/gemini-2.5-flash") == flash
+    assert api.price_for("gemini", "google/models/gemini-2.5-flash-001") == flash
+    assert api.calculate_cost("gemini", "models/gemini-2.5-flash", 1000, 200, 500) == pytest.approx(
+        api.calculate_cost("gemini", "gemini-2.5-flash", 1000, 200, 500)
+    )
+
+    mini = api.price_for("openai", "gpt-4o-mini")
+    assert mini is not None
+    assert api.price_for("openai", "openai/gpt-4o-mini") == mini
+    assert api.price_for("openai", "OPENAI/GPT-4O-MINI-2024-07-18") == mini
+
+    sonnet = api.price_for("anthropic", "claude-sonnet-4-5")
+    assert sonnet is not None
+    assert api.price_for("anthropic", "anthropic/claude-sonnet-4-5-20250929") == sonnet
+
+    assert api.price_for("openai", "deepseek-chat") is None
+    assert api.price_for("anthropic", "claude-opus-4-7") is None
+    assert api.price_for("openai", "openai/") is None
+
+
+def test_gemini_model_name_is_url_encoded(fake_server):
+    _, recorded, queue = fake_server
+    queue.append((
+        200,
+        {},
+        {
+            "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2},
+        },
+    ))
+    reply = call("api:gemini:models/foo?bar=1#frag", "Translate")
+    assert reply.failure == ""
+    path, _, _ = recorded[0]
+    assert path == "/v1beta/models/models%2Ffoo%3Fbar%3D1%23frag:generateContent"
+
+
+def test_call_rejects_oversized_2xx_response_without_reading_full_stream(clean_env, monkeypatch):
+    bytes_sent = 0
+    total_payload_size = 512 * 1024  # 512 KiB
+    cap = 1024
+
+    class OversizedHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal bytes_sent
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(total_payload_size))
+            self.end_headers()
+            chunk = b"a" * 4096
+            sent = 0
+            try:
+                while sent < total_payload_size:
+                    to_send = chunk[: min(len(chunk), total_payload_size - sent)]
+                    self.wfile.write(to_send)
+                    self.wfile.flush()
+                    sent += len(to_send)
+            except OSError:
+                pass
+            bytes_sent = sent
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OversizedHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_address[1]}")
+    monkeypatch.setenv("OPENAI_API_KEY", "k-oai")
+    monkeypatch.setenv("LOCALIE_API_MAX_RESPONSE_BYTES", str(cap))
+
+    read_sizes: list[int | None] = []
+    orig_read = api.http.client.HTTPResponse.read
+
+    def spy_read(self, amt=None):
+        read_sizes.append(amt)
+        return orig_read(self, amt)
+
+    monkeypatch.setattr(api.http.client.HTTPResponse, "read", spy_read)
+
+    try:
+        reply = call("api:openai:gpt-4o-mini", "hi")
+        assert reply.failure == "error"
+        assert str(cap) in reply.message
+        assert "exceeded" in reply.message.lower()
+        assert read_sizes == [cap + 1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

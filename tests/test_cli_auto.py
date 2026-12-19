@@ -122,11 +122,19 @@ def test_doctor_report_and_cmd_doctor(setup_env, capsys):
     assert expected.issubset(names)
 
     for item in report:
-        assert set(item.keys()) == {"name", "ok", "detail", "fix"}
+        assert set(item.keys()) == {"name", "ok", "detail", "fix", "fix_command", "fix_instruction"}
         assert isinstance(item["name"], str)
         assert isinstance(item["ok"], bool)
         assert isinstance(item["detail"], str)
         assert isinstance(item["fix"], str)
+        assert item["fix_command"] is None or isinstance(item["fix_command"], str)
+        assert item["fix_instruction"] is None or isinstance(item["fix_instruction"], str)
+        if item["ok"]:
+            assert item["fix"] == ""
+            assert item["fix_command"] is None
+            assert item["fix_instruction"] is None
+        else:
+            assert bool(item["fix_command"]) ^ bool(item["fix_instruction"])
 
     # Python check must be ok on 3.11+
     py_check = next(r for r in report if r["name"] == "Python")

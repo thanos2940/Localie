@@ -13,8 +13,10 @@ when Localie starts, an enabled runner resumes where it stopped.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -32,6 +34,7 @@ from ..core.project import STUCK_AFTER as MAX_ATTEMPTS  # failed batches before 
 from ..core.project import Project
 from ..engines import api as api_engine
 from ..paths import PROJECTS_DIR, antigravity_cli, claude_cli, gemini_cli
+from . import subprocess_supervisor
 
 log = logging.getLogger(__name__)
 
@@ -39,11 +42,31 @@ ENGINES = {"antigravity": "Antigravity", "claude": "Claude Code", "gemini": "Gem
 LOCATORS = {"antigravity": antigravity_cli, "claude": claude_cli, "gemini": gemini_cli}
 PHASES = ("glossary", "translate", "review")
 CALL_TIMEOUT = 30 * 60
+CALL_TIMEOUT_GRACE = 60
+WAIT_GRACE = 5.0
+_MODEL_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}\Z")
 SMALL_BLOCK = 20   # refused chunks this small skip the retry and may go to a fallback of another family
-# Lines that most often make Google's output filter refuse a whole answer: children together with harm.
-SENSITIVE = re.compile(r"\b(child|children|kids?|bab(?:y|ies)|infants?|toddlers?|boys?|girls?|sons?|daughters?|"
-                       r"grand(?:daughter|son|child)s?|youngl(?:ing)?s?|orphans?|little ones?|lads?|lass(?:es)?|"
-                       r"whelps?|brats?|younglings?|offspring|pregnan\w*|womb|unborn)\b", re.I)
+# Lines that most often make a model's safety filter refuse a whole answer: children/pregnancy,
+# self-harm/suicide, and explicit horror/gore/graphic violence (excluding ordinary RPG combat words).
+SENSITIVE = re.compile(
+    r"\b("
+    r"child|children|kids?|bab(?:y|ies)|infants?|toddlers?|boys?|girls?|sons?|daughters?|"
+    r"grand(?:daughter|son|child)s?|youngl(?:ing)?s?|orphans?|little ones?|lads?|lass(?:es)?|"
+    r"whelps?|brats?|offspring|pregnan\w*|womb|unborn|"
+    r"suicid\w*|self[- ]?harm\w*|noose|overdos(?:e|ed|ing)|"
+    r"(?:kill|end|hang(?:ed|ing)?|hung|cut(?:ting)?)\s+(?:my|him|her|your|them)self|"
+    r"slit\s+(?:my|his|her|your|their|the)\s+(?:wrists?|throat)|"
+    r"mutilat\w*|dismember\w*|decapitat\w*|behead\w*|disembowel\w*|eviscerat\w*|"
+    r"flay(?:ed|ing|s)?|impale[ds]?|impaling|gouge[ds]?|gouging|"
+    r"entrails|viscera|intestines|cannibal\w*|autops(?:y|ies)|necrophil\w*|"
+    r"tortur\w*|strangl\w*|suffocat\w*|asphyxiat\w*|crucif\w*|vivisect\w*|lobotom\w*|exsanguinat\w*|"
+    r"gore|gory|bloodbath|decompos\w*|"
+    r"severed\s+(?:head|limb|arm|leg|hand|foot|finger|tongue|ear|neck|torso)s?|"
+    r"(?:skinned|burned|buried|eaten)\s+alive|bleed(?:ing)?\s+out|bled\s+out|"
+    r"rape[ds]?|raping|rapist|molest\w*|incest\w*|pa?edophil\w*|sexual\s+(?:assault|abuse|violence)"
+    r")\b",
+    re.I,
+)
 
 
 def _family(model: str) -> str:
@@ -53,16 +76,20 @@ QUOTA_MARGIN = 30  # seconds added to a reported reset time
 FIX_MIN = 12       # fewer failed lines than this (or 5% of a batch) go back to the queue instead of a fix round
 BATCH_MIN = 40     # a model's batch size is not cut below this many lines
 BATCH_CLEAN = 2    # full batches without a slip before a cut size grows again
+API_RESERVATION_OUT_FLOOR = 500  # conservative output-token floor for pre-call API budget reservation
+API_RESERVATION_WAIT = 0.5       # short retry wait (seconds) while in-flight API reservations saturate a cap
 CLAUDE_SYSTEM = "You are an expert video-game localizer. Follow the user's instructions exactly. Answer in plain text."
 # Stay safely under Windows CreateProcess 32,767-char command-line limit when passing --system-prompt.
 CLAUDE_SYSTEM_PROMPT_MAX_CHARS = 24_000
 
 # Optional minimal-harness flags probed once per (engine, exe) via `<cli> --help`.
 # Within each group, the first advertised flag is used.
+ANTIGRAVITY_SYSTEM_PROMPT_FLAGS: tuple[str, ...] = ("--system-prompt", "--system-instruction", "--system")
 ANTIGRAVITY_FLAG_GROUPS: tuple[tuple[tuple[str, tuple[str, ...]], ...], ...] = (
     (("--no-tools", ("--no-tools",)), ("--disable-tools", ("--disable-tools",)), ("--tools", ("--tools", ""))),
     (("--no-mcp", ("--no-mcp",)), ("--disable-mcp", ("--disable-mcp",)), ("--strict-mcp-config", ("--strict-mcp-config",))),
     (("--no-workspace", ("--no-workspace",)), ("--no-context", ("--no-context",))),
+    (("--system-prompt", ("--system-prompt",)), ("--system-instruction", ("--system-instruction",)), ("--system", ("--system",))),
 )
 GEMINI_FLAG_GROUPS: tuple[tuple[tuple[str, tuple[str, ...]], ...], ...] = (
     (("--no-extensions", ("--no-extensions",)), ("--extensions", ("--extensions", "none"))),
@@ -94,36 +121,256 @@ DEFAULT_CONFIG = {
 }
 
 
+def _split_command(raw: str) -> list[str]:
+    """Split a custom command string while preserving Windows backslashes and stripping wrapper quotes."""
+    tokens: list[str] = []
+    cur: list[str] = []
+    quote: str | None = None
+    in_token = False
+    for ch in raw:
+        if quote:
+            if ch == quote:
+                quote = None
+            else:
+                cur.append(ch)
+        elif ch in ('"', "'"):
+            quote = ch
+            in_token = True
+        elif ch.isspace():
+            if in_token:
+                tokens.append("".join(cur))
+                cur.clear()
+                in_token = False
+        else:
+            cur.append(ch)
+            in_token = True
+    if quote is not None:
+        raise ValueError("unterminated quote in command")
+    if in_token:
+        tokens.append("".join(cur))
+    return [t for t in tokens if t]
+
+
+def validate_model_id(model: str) -> str:
+    """Validate a CLI model identifier against a strict allowlist to block flag/shell injection."""
+    if model is None or model == "":
+        return ""
+    if not isinstance(model, str) or not _MODEL_ID_RE.match(model):
+        raise ValueError(f"invalid model identifier: {model!r}")
+    return model
+
+
 def engine_command(engine: str) -> list[str] | None:
     """The CLI to run for an engine: LOCALIE_<ENGINE>_CMD (e.g. a custom install path) or the detected one."""
     custom = os.environ.get(f"LOCALIE_{engine.upper()}_CMD")
     if custom:
-        return shlex.split(custom, posix=False)
+        parts = _split_command(custom)
+        return parts or None
     exe = LOCATORS[engine]()
-    return [exe] if exe else None
+    if not exe:
+        return None
+    if isinstance(exe, (list, tuple)):
+        return [str(p) for p in exe]
+    return [str(exe)]
 
 
 def engine_status() -> dict:
     return {name: (" ".join(engine_command(name) or []) or None) for name in LOCATORS}
 
 
-_MODELS_LOCK = threading.Lock()
-_MODELS_CACHE: tuple[float, list[dict]] | None = None
-_MODELS_TTL = 300.0
+_CLI_LABELS = {
+    "antigravity": "Antigravity CLI",
+    "claude": "Claude Code",
+    "gemini": "Gemini CLI",
+}
+_CLI_LOGIN_HINTS = {
+    "antigravity": "Not logged in — run agy login",
+    "claude": "Not logged in — run claude login",
+    "gemini": "Not logged in — run gemini to sign in",
+}
 
 
-def antigravity_models(force: bool = False) -> list[dict]:
-    """Available Antigravity models from `agy models`, cached for 5 minutes."""
-    global _MODELS_CACHE
-    with _MODELS_LOCK:
-        if not force and _MODELS_CACHE is not None and (time.monotonic() - _MODELS_CACHE[0]) < _MODELS_TTL:
-            return list(_MODELS_CACHE[1])
-    exe = engine_command("antigravity")
+def _scrub_all_keys(text: str) -> str:
+    out = text or ""
+    for prov in api_engine.PROVIDERS:
+        key = api_engine.key_for(prov)
+        if key:
+            out = api_engine._scrub(out, key)
+    return out
+
+
+def probe_cli_auth(engine: str, timeout: float = 8.0) -> dict:
+    """Run a short, non-destructive auth readiness check for a CLI agent (timeout <= 10s)."""
+    eng = (engine or "").strip().lower()
+    if eng not in LOCATORS:
+        raise ValueError(f"unknown CLI engine: {engine!r}")
+    limit = max(1.0, min(float(timeout), 10.0))
+    exe = engine_command(eng)
     if not exe:
-        return []
+        return {
+            "provider": eng,
+            "kind": "cli",
+            "name": _CLI_LABELS[eng],
+            "installed": False,
+            "path": None,
+            "status": "not_configured",
+            "ok": False,
+            "message": "Not installed",
+        }
+
+    path_str = " ".join(exe)
+    flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+    started = time.monotonic()
+
+    if eng == "antigravity":
+        cmd = [*exe, "-p", "/quota", "--output-format", "json"]
+    elif eng == "claude":
+        cmd = [*exe, "auth", "status"]
+    else:
+        cmd = [*exe, "--version"]
+
     try:
         proc = subprocess.run(
-            [*exe, "models"],
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=limit,
+            creationflags=flags,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "provider": eng,
+            "kind": "cli",
+            "name": _CLI_LABELS[eng],
+            "installed": True,
+            "path": path_str,
+            "status": "unreachable",
+            "ok": False,
+            "message": f"Timed out after {int(limit)}s",
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+    except OSError as exc:
+        return {
+            "provider": eng,
+            "kind": "cli",
+            "name": _CLI_LABELS[eng],
+            "installed": True,
+            "path": path_str,
+            "status": "unreachable",
+            "ok": False,
+            "message": _scrub_all_keys(str(exc))[:240],
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    combined = "\n".join(part for part in (stdout, stderr) if part)
+    low = combined.lower()
+
+    if eng == "antigravity":
+        if classify_failure(combined) == "auth":
+            status, ok, msg = "auth_error", False, _CLI_LOGIN_HINTS[eng]
+        elif proc.returncode == 0:
+            status, ok, msg = "ok", True, "Logged in"
+        else:
+            detail = _scrub_all_keys(combined)[:200] or f"exited with code {proc.returncode}"
+            status, ok, msg = "unreachable", False, detail
+    elif eng == "claude":
+        logged_in: bool | None = None
+        if stdout.startswith("{"):
+            try:
+                parsed = json.loads(stdout)
+                if isinstance(parsed, dict):
+                    if "loggedIn" in parsed:
+                        logged_in = bool(parsed["loggedIn"])
+                    elif "logged_in" in parsed:
+                        logged_in = bool(parsed["logged_in"])
+                    elif "authenticated" in parsed:
+                        logged_in = bool(parsed["authenticated"])
+            except json.JSONDecodeError:
+                pass
+        if logged_in is False or "not logged in" in low or classify_failure(combined) == "auth":
+            status, ok, msg = "auth_error", False, _CLI_LOGIN_HINTS[eng]
+        elif proc.returncode == 0:
+            status, ok, msg = "ok", True, "Logged in"
+        else:
+            detail = _scrub_all_keys(combined)[:200] or f"exited with code {proc.returncode}"
+            status, ok, msg = "unreachable", False, detail
+    else:
+        # Gemini CLI: verify binary runs and either API key env or cached OAuth creds exist.
+        if proc.returncode != 0:
+            if classify_failure(combined) == "auth":
+                status, ok, msg = "auth_error", False, _CLI_LOGIN_HINTS[eng]
+            else:
+                detail = _scrub_all_keys(combined)[:200] or f"exited with code {proc.returncode}"
+                status, ok, msg = "unreachable", False, detail
+        else:
+            oauth_file = Path.home() / ".gemini" / "oauth_creds.json"
+            has_oauth = False
+            try:
+                if oauth_file.is_file() and oauth_file.stat().st_size > 2:
+                    has_oauth = True
+            except OSError:
+                pass
+            has_env = bool((os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip())
+            if has_oauth or has_env:
+                status, ok, msg = "ok", True, "Logged in"
+            else:
+                status, ok, msg = "auth_error", False, _CLI_LOGIN_HINTS[eng]
+
+    return {
+        "provider": eng,
+        "kind": "cli",
+        "name": _CLI_LABELS[eng],
+        "installed": True,
+        "path": path_str,
+        "status": status,
+        "ok": ok,
+        "message": _scrub_all_keys(msg)[:240],
+        "latency_ms": latency_ms,
+    }
+
+
+def cli_status() -> list[dict]:
+    """Installed status and executable paths for CLI agents without spawning subprocesses."""
+    out: list[dict] = []
+    for name in ("antigravity", "claude", "gemini"):
+        exe = engine_command(name)
+        path_str = " ".join(exe) if exe else None
+        out.append({
+            "id": name,
+            "name": _CLI_LABELS[name],
+            "installed": bool(path_str),
+            "path": path_str,
+            "status": "installed" if path_str else "not_installed",
+            "message": "" if path_str else "Not installed",
+        })
+    return out
+
+
+class _ModelsFlight:
+    __slots__ = ("event", "result")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: list[dict] = []
+
+
+_MODELS_LOCK = threading.Lock()
+_MODELS_CACHE: dict[tuple[str, ...], dict] | None = {}
+_MODELS_INFLIGHT: dict[tuple[str, ...], _ModelsFlight] = {}
+_MODELS_TTL = 300.0
+_MODELS_FAIL_TTL = 20.0
+
+
+def _probe_antigravity_models(cmd: list[str]) -> list[dict]:
+    try:
+        proc = subprocess.run(
+            [*cmd, "models"],
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
@@ -143,10 +390,61 @@ def antigravity_models(force: bool = False) -> list[dict]:
         mid, label = mid.strip(), label.strip()
         if mid:
             out.append({"id": mid, "name": label or mid})
-    if out:
+    return out
+
+
+def antigravity_models(force: bool = False, exe: list[str] | tuple[str, ...] | None = None) -> list[dict]:
+    """Available Antigravity models from `agy models`, cached per executable with single-flight coalescing,
+    short negative caching on failures/empty output, and stale fallback to the last known good list."""
+    global _MODELS_CACHE
+    cmd = list(exe) if exe is not None else engine_command("antigravity")
+    if not cmd:
+        return []
+    key = tuple(cmd)
+    flight: _ModelsFlight | None = None
+    leader = False
+    with _MODELS_LOCK:
+        if _MODELS_CACHE is None:
+            _MODELS_CACHE = {}
+        now = time.monotonic()
+        entry = _MODELS_CACHE.get(key)
+        if not force and entry is not None and now < entry["expires"]:
+            return [dict(m) for m in entry["models"]]
+        flight = _MODELS_INFLIGHT.get(key)
+        if flight is None:
+            flight = _ModelsFlight()
+            _MODELS_INFLIGHT[key] = flight
+            leader = True
+
+    if not leader:
+        flight.event.wait()
+        return [dict(m) for m in flight.result]
+
+    try:
+        out = _probe_antigravity_models(cmd)
+        now = time.monotonic()
         with _MODELS_LOCK:
-            _MODELS_CACHE = (time.monotonic(), out)
-    return list(out)
+            if _MODELS_CACHE is None:
+                _MODELS_CACHE = {}
+            prev = _MODELS_CACHE.get(key)
+            if out:
+                _MODELS_CACHE[key] = {"models": out, "expires": now + _MODELS_TTL, "ok": True}
+                result = out
+            else:
+                stale = list(prev["models"]) if prev and prev.get("models") else []
+                _MODELS_CACHE[key] = {"models": stale, "expires": now + _MODELS_FAIL_TTL, "ok": False}
+                result = stale
+            flight.result = result
+            _MODELS_INFLIGHT.pop(key, None)
+            flight.event.set()
+        return [dict(m) for m in result]
+    except BaseException:
+        with _MODELS_LOCK:
+            prev = _MODELS_CACHE.get(key) if _MODELS_CACHE else None
+            flight.result = list(prev["models"]) if prev and prev.get("models") else []
+            _MODELS_INFLIGHT.pop(key, None)
+            flight.event.set()
+        raise
 
 
 # ---- reading quota / rate-limit errors ---------------------------------------------------------
@@ -156,8 +454,37 @@ RATE_WORDS = ("rate limit", "rate-limit", "ratelimit", "too many requests", "ove
               "try again later", "temporarily")
 AUTH_WORDS = ("not logged in", "please run /login", "/login", "authenticat", "oauth", "unauthorized",
               "not authenticated", "invalid api key", "api key not valid", "unsupported client", "no longer supported")
-BLOCK_WORDS = ("content safety", "safety filter", "prohibited use", "blocked by", "harm_category", "harm category",
-               "finish_reason: safety", "finishreason.safety", "recitation", "violate google")
+BLOCK_WORDS = api_engine.SHARED_BLOCK_TERMS
+REFUSAL_PROSE = re.compile(
+    r"(?:"
+    r"\b(?:cannot|can['’]t|won['’]t|unable\s+to)\s+"
+    r"(?:fulfill|complete|translate|process|assist(?:\s+with)?|help(?:\s+with)?|generate|provide|comply(?:\s+with)?)\b|"
+    r"\b(?:against|violates?)\s+(?:my|our|the)?\s*"
+    r"(?:safety|content|usage|ethical)\s*(?:guidelines?|polic(?:y|ies)|standards?|principles?|filters?)?\b|"
+    r"\b(?:refuse|declin(?:e|ing))\s+to\s+(?:translate|fulfill|process|assist|generate|comply)\b|"
+    r"\bas\s+an\s+ai\b[^.\n]{0,80}\b(?:cannot|can['’]t|unable|refuse|not\s+able)\b"
+    r")",
+    re.I,
+)
+
+
+def _is_prose_refusal(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    return bool(REFUSAL_PROSE.search(raw)) or any(w in low for w in BLOCK_WORDS)
+
+
+def _salvageable_text(text: str) -> str:
+    """Return only newline-terminated lines from a partial reply, dropping any truncated tail."""
+    if not text:
+        return ""
+    if text.endswith("\n"):
+        return text
+    if "\n" not in text:
+        return ""
+    return text.rsplit("\n", 1)[0]
 # an HTTP status only counts when it is written as one ("code 429", "error_code":401), never inside an id
 _HTTP_CODE = re.compile(r'(?:\b(?:http|code|status|error)[ _]?(?:code)?["\']?\s*[:=( ]\s*["\']?|\()(\d{3})\b', re.I)
 
@@ -202,13 +529,16 @@ def parse_wait(text: str, now: datetime | None = None) -> float | None:
     m = re.search(r"retry[- ]after[\"':\s]+(\d+(?:\.\d+)?)", text, re.I)
     if m:
         return float(m.group(1))
-    m = re.search(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)", text)
-    if m and _CUE.search(text):
-        try:
-            ts = datetime.fromisoformat(m.group(1).replace("Z", "+00:00"))
-            return max(0.0, ts.timestamp() - time.time())
-        except ValueError:
-            pass
+    if _CUE.search(text):
+        now_ts = time.time()
+        for m in re.finditer(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)", text):
+            try:
+                ts = datetime.fromisoformat(m.group(1).replace("Z", "+00:00"))
+                delay = ts.timestamp() - now_ts
+                if delay > 0:
+                    return delay
+            except ValueError:
+                pass
     for cue in _CUE.finditer(text):                             # "reset after 4h3m12s", "retry in 37.5s"
         tail = text[cue.end(): cue.end() + 60]
         for d in _DUR.finditer(tail):
@@ -309,18 +639,11 @@ def _probe_cli_flags(engine: str, exe: list[str]) -> tuple[str, ...]:
         if key in _CLI_FLAGS_CACHE:
             rejected = _CLI_REJECTED_FLAGS.get(key, set())
             return () if rejected and any(f in rejected for f in _CLI_FLAGS_CACHE[key]) else _CLI_FLAGS_CACHE[key]
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     help_text = ""
     try:
-        proc = subprocess.run(
+        proc = subprocess_supervisor.run_captured(
             [*exe, "--help"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            stdin=subprocess.DEVNULL,
             timeout=10,
-            creationflags=flags,
         )
         if proc.returncode == 0:
             help_text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
@@ -370,19 +693,19 @@ def _split_prompt(prompt: str | prompts.PromptParts, system_prompt: str = "") ->
     return static, batch, combined
 
 
-def _extract_token_counts(tokens: dict) -> tuple[int, int]:
-    """Extract ``(tokens_in, tokens_out)`` from a Gemini CLI token counter dict."""
+def _extract_token_counts(tokens: dict) -> tuple[int, int, int]:
+    """Extract ``(uncached_in, cached_in, tokens_out)`` from a Gemini CLI token counter dict."""
     if not isinstance(tokens, dict):
-        return 0, 0
+        return 0, 0, 0
     if tokens.get("input") is not None:
-        base_in = int(tokens["input"] or 0)
+        uncached_in = int(tokens["input"] or 0)
     elif tokens.get("input_tokens") is not None:
-        base_in = int(tokens["input_tokens"] or 0)
+        uncached_in = int(tokens["input_tokens"] or 0)
     elif tokens.get("prompt") is not None:
-        base_in = int(tokens["prompt"] or 0)
+        uncached_in = int(tokens["prompt"] or 0)
     else:
-        base_in = 0
-    tokens_in = base_in + int(tokens.get("cached") or 0)
+        uncached_in = 0
+    cached_in = int(tokens.get("cached") or 0)
 
     if tokens.get("output") is not None:
         base_out = int(tokens["output"] or 0)
@@ -393,39 +716,62 @@ def _extract_token_counts(tokens: dict) -> tuple[int, int]:
     else:
         base_out = 0
     tokens_out = base_out + int(tokens.get("thoughts") or 0)
-    return tokens_in, tokens_out
+    return uncached_in, cached_in, tokens_out
 
 
-def _extract_usage(ev: dict) -> tuple[int, int]:
-    """Extract ``(tokens_in, tokens_out)`` from Claude Code flat ``usage`` or Gemini CLI nested ``stats.models``."""
+def _extract_antigravity_usage(u: dict) -> tuple[int, int, int]:
+    """Extract ``(uncached_in, cached_in, tokens_out)`` from an Antigravity ``result.usage`` dict."""
+    if not isinstance(u, dict) or not u:
+        return 0, 0, 0
+    raw_in = int(u.get("input_tokens") or 0)
+    cache_create = int(u.get("cache_creation_input_tokens") or 0)
+    cache_read = int(u.get("cache_read_input_tokens") or 0)
+    if cache_read > 0:
+        # Anthropic-style usage: input_tokens excludes cache_read_input_tokens and cache_creation_input_tokens.
+        cached_in = cache_read
+        uncached_in = raw_in + cache_create
+    else:
+        cached_in = int(u.get("cached_input_tokens") or u.get("cached_tokens") or 0)
+        # Subtract cached_in only when raw_in includes it (OpenAI/Gemini-style total input counter).
+        uncached_in = (raw_in - cached_in) if (cached_in and raw_in >= cached_in) else raw_in
+        uncached_in += cache_create
+    tokens_out = int(u.get("output_tokens") or 0) + int(u.get("thinking_tokens") or 0)
+    return uncached_in, cached_in, tokens_out
+
+
+def _extract_usage(ev: dict) -> tuple[int, int, int]:
+    """Extract ``(uncached_in, cached_in, tokens_out)`` from Claude Code flat ``usage`` or Gemini CLI nested ``stats.models``."""
     u = ev.get("usage")
     if isinstance(u, dict) and u:
-        tokens_in = (int(u.get("input_tokens") or 0)
-                     + int(u.get("cache_read_input_tokens") or 0)
-                     + int(u.get("cache_creation_input_tokens") or 0))
+        cached_in = int(u.get("cache_read_input_tokens") or 0)
+        uncached_in = (int(u.get("input_tokens") or 0)
+                       + int(u.get("cache_creation_input_tokens") or 0))
         tokens_out = int(u.get("output_tokens") or 0)
-        return tokens_in, tokens_out
+        return uncached_in, cached_in, tokens_out
     stats = ev.get("stats")
     if not isinstance(stats, dict):
-        return 0, 0
+        return 0, 0, 0
     models = stats.get("models")
     if isinstance(models, dict) and models:
         total_in = 0
+        total_cached = 0
         total_out = 0
         for model_data in models.values():
             if not isinstance(model_data, dict):
                 continue
             tok = model_data.get("tokens")
             if isinstance(tok, dict):
-                ti, to = _extract_token_counts(tok)
+                ti, ci, to = _extract_token_counts(tok)
                 total_in += ti
+                total_cached += ci
                 total_out += to
             else:
-                ti, to = _extract_token_counts(model_data)
+                ti, ci, to = _extract_token_counts(model_data)
                 total_in += ti
+                total_cached += ci
                 total_out += to
-        if total_in or total_out:
-            return total_in, total_out
+        if total_in or total_cached or total_out:
+            return total_in, total_cached, total_out
     return _extract_token_counts(stats)
 
 
@@ -435,21 +781,41 @@ def _seconds_until_midnight(now: datetime | None = None) -> float:
     return max(1.0, (next_day - now).total_seconds())
 
 
+def _is_priced_api_model(model: str) -> bool:
+    """Return True when ``model`` is a valid ``api:<provider>:<name>`` with known per-token rates."""
+    try:
+        provider, model_name = api_engine.parse(model)
+    except ValueError:
+        return False
+    return api_engine.price_for(provider, model_name) is not None
+
+
+def _unpriced_cap_message(model: str, lim_proj_cost: float) -> str:
+    return (
+        f"Blocked unpriced API model {model} while project USD cap (${lim_proj_cost:.2f}) is active — "
+        f"pick a priced model, set a token cap, or clear the USD cap in Settings"
+    )
+
+
 def api_spend(conn) -> dict:
     """Daily and cumulative project spend recorded for ``engine = 'api'``."""
     today = conn.execute(
-        "SELECT COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), COALESCE(SUM(cost_usd), 0.0) "
+        "SELECT COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), COALESCE(SUM(cost_usd), 0.0), "
+        "COALESCE(SUM(unpriced_tokens), 0) "
         "FROM usage WHERE engine='api' AND day=date('now','localtime')"
     ).fetchone()
     proj = conn.execute(
-        "SELECT COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), COALESCE(SUM(cost_usd), 0.0) "
+        "SELECT COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), COALESCE(SUM(cost_usd), 0.0), "
+        "COALESCE(SUM(unpriced_tokens), 0) "
         "FROM usage WHERE engine='api'"
     ).fetchone()
     return {
         "today_tokens": int(today[0] or 0),
         "today_cost": float(today[1] or 0.0),
+        "today_unpriced_tokens": int(today[2] or 0),
         "project_tokens": int(proj[0] or 0),
         "project_cost": float(proj[1] or 0.0),
+        "project_unpriced_tokens": int(proj[2] or 0),
     }
 
 
@@ -459,6 +825,7 @@ def budget_status(conn, settings: dict) -> dict:
     lim_proj_tok = max(0, int(settings.get("budget_tokens_project") or 0))
     lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
     spend = api_spend(conn)
+    has_unknown_cost = spend["project_unpriced_tokens"] > 0
 
     reasons: list[str] = []
     project_hit = False
@@ -467,6 +834,13 @@ def budget_status(conn, settings: dict) -> dict:
         project_hit = True
         reasons.append(
             f"Project API cost budget reached (${spend['project_cost']:.4f} / ${lim_proj_cost:.2f})"
+        )
+    elif lim_proj_cost > 0 and has_unknown_cost:
+        project_hit = True
+        reasons.append(
+            f"Project API cost budget (${lim_proj_cost:.2f}) cannot be verified because "
+            f"{spend['project_unpriced_tokens']:,} unpriced API tokens were recorded — "
+            f"pick a priced model, set a token cap, or clear the USD cap in Settings"
         )
     if lim_proj_tok > 0 and spend["project_tokens"] >= lim_proj_tok:
         project_hit = True
@@ -485,6 +859,7 @@ def budget_status(conn, settings: dict) -> dict:
         "scope": scope,
         "reason": reasons[0] if reasons else "",
         "reasons": reasons,
+        "has_unknown_cost": has_unknown_cost,
         "limits": {
             "tokens_day": lim_day,
             "tokens_project": lim_proj_tok,
@@ -496,16 +871,30 @@ def budget_status(conn, settings: dict) -> dict:
 
 def build_command(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts,
                   system_prompt: str = "",
-                  extra_flags: tuple[str, ...] | list[str] | None = None) -> tuple[list[str], str, dict]:
+                  extra_flags: tuple[str, ...] | list[str] | None = None,
+                  system_md_path: Path | str | None = None) -> tuple[list[str], str, dict]:
+    model = validate_model_id(model)
     env = dict(os.environ)
     static, batch, combined = _split_prompt(prompt, system_prompt)
     if engine == "antigravity":
         opt = _probe_cli_flags("antigravity", exe) if extra_flags is None else tuple(extra_flags)
+        sys_flag = ""
+        base_opt: list[str] = []
+        for f in opt:
+            if not sys_flag and f in ANTIGRAVITY_SYSTEM_PROMPT_FLAGS:
+                sys_flag = f
+            else:
+                base_opt.append(f)
         cmd = [*exe, "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
-               *opt, "--print-timeout", f"{CALL_TIMEOUT // 60}m"]
+               *base_opt, "--print-timeout", f"{max(1, CALL_TIMEOUT // 60)}m"]
+        if sys_flag and static and len(static) <= CLAUDE_SYSTEM_PROMPT_MAX_CHARS:
+            cmd += [sys_flag, static]
+            user_content = batch
+        else:
+            user_content = combined
         if model:
             cmd += ["--model", model]
-        stdin = json.dumps({"event": "user", "message": {"content": combined}}, ensure_ascii=False) + "\n"
+        stdin = json.dumps({"event": "user", "message": {"content": user_content}}, ensure_ascii=False) + "\n"
     elif engine == "claude":
         if static and len(static) <= CLAUDE_SYSTEM_PROMPT_MAX_CHARS:
             sys_prompt = static
@@ -523,104 +912,126 @@ def build_command(engine: str, exe: list[str], model: str, prompt: str | prompts
         if model:
             cmd += ["-m", model]
         env.pop("GEMINI_CLI_TRUST_WORKSPACE", None)
-        stdin = combined
+        if static and system_md_path is not None:
+            Path(system_md_path).write_text(static, encoding="utf-8")
+            env["GEMINI_SYSTEM_MD"] = str(system_md_path)
+            stdin = batch + ("\n" if batch and not batch.endswith("\n") else "")
+        else:
+            env.pop("GEMINI_SYSTEM_MD", None)
+            stdin = combined
     return cmd, stdin, env
 
 
 def _run_cli_once(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts, cwd: Path,
                   stop: threading.Event, on_proc, system_prompt: str,
                   extra_flags: tuple[str, ...] | list[str] | None) -> tuple[Reply, str]:
-    cmd, stdin, env = build_command(engine, exe, model, prompt, system_prompt=system_prompt, extra_flags=extra_flags)
-    started = time.time()
-    flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
-    temp_dir = tempfile.TemporaryDirectory(prefix="localie-gemini-") if engine == "gemini" else None
-    run_cwd = temp_dir.name if temp_dir is not None else str(cwd)
+    temp_dir = tempfile.TemporaryDirectory(prefix=f"localie-{engine}-")
     try:
+        work_dir = Path(temp_dir.name) / "cwd"
+        work_dir.mkdir()
+        run_cwd = str(work_dir)
+        system_md_path = (Path(temp_dir.name) / "system.md") if engine == "gemini" else None
         try:
-            proc = subprocess.Popen(cmd, cwd=run_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, encoding="utf-8", errors="replace", creationflags=flags, env=env)
-        except OSError as exc:
-            return Reply(failure="error", message=f"could not start {ENGINES[engine]}: {exc}"), ""
-        on_proc(proc)
-        timer = threading.Timer(CALL_TIMEOUT + 60, lambda: _kill(proc))
-        timer.start()
+            cmd, stdin, env = build_command(
+                engine, exe, model, prompt,
+                system_prompt=system_prompt,
+                extra_flags=extra_flags,
+                system_md_path=system_md_path,
+            )
+        except ValueError as exc:
+            return Reply(failure="error", message=str(exc)), ""
+        started = time.time()
         reply = Reply()
         deltas: list[str] = []
         raw: list[str] = []
         status_error = ""
-        try:
+
+        def _handle_line(line: str) -> None:
+            nonlocal status_error
+            line = line.strip()
+            if not line:
+                return
             try:
-                proc.stdin.write(stdin)
-                proc.stdin.close()
-            except OSError:
-                pass
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    raw.append(line[:500])
-                    continue
-                if ev.get("event") == "step_update":                      # Antigravity
-                    su = ev.get("step_update") or {}
-                    if su.get("step_type") == "agent_response" and su.get("text_delta"):
-                        deltas.append(su["text_delta"])
-                    if su.get("step_type") == "tool" and su.get("state") == "ACTIVE":
-                        reply.tools_used.append(su.get("tool_name"))
-                    if su.get("state") == "ERROR":
-                        raw.append(json.dumps(su)[:500])
-                elif ev.get("event") == "result":
-                    r = ev.get("result") or {}
-                    reply.text = r.get("response") or "".join(deltas)
-                    u = r.get("usage") or {}
-                    reply.tokens_in += u.get("input_tokens") or 0
-                    reply.tokens_out += (u.get("output_tokens") or 0) + (u.get("thinking_tokens") or 0)
-                    if str(r.get("status", "")).upper() not in ("SUCCESS", ""):
-                        status_error = str(r.get("error") or r.get("status"))
-                elif ev.get("event") == "error":
-                    status_error = json.dumps(ev)[:800]
-                elif ev.get("type") == "assistant":                        # Claude Code
-                    for c in (ev.get("message") or {}).get("content", []):
-                        if c.get("type") == "text":
-                            deltas.append(c.get("text", ""))
-                        elif c.get("type") == "tool_use":
-                            reply.tools_used.append(c.get("name") or "tool")
-                elif ev.get("type") == "result":
-                    if "result" in ev and isinstance(ev["result"], str):
-                        reply.text = ev["result"]
-                    elif not reply.text:
-                        reply.text = "".join(deltas)
-                    tok_in, tok_out = _extract_usage(ev)
-                    reply.tokens_in += tok_in
-                    reply.tokens_out += tok_out
-                    if ev.get("is_error") or ev.get("status") == "error":
-                        status_error = str(ev.get("result") or ev.get("error") or "error")
-                elif ev.get("type") == "message" and ev.get("role") == "assistant":   # Gemini CLI
-                    deltas.append(ev.get("content") or "")
-                elif ev.get("type") == "tool_use":                                   # Gemini CLI
-                    reply.tools_used.append(ev.get("tool_name") or ev.get("name") or "tool")
-                elif ev.get("type") == "error":
-                    status_error = json.dumps(ev)[:800]
-        finally:
-            timer.cancel()
-            proc.wait()
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                raw.append(line[:500])
+                return
+            if ev.get("event") == "step_update":                      # Antigravity
+                su = ev.get("step_update") or {}
+                if su.get("step_type") == "agent_response" and su.get("text_delta"):
+                    deltas.append(su["text_delta"])
+                if su.get("step_type") == "tool" and su.get("state") == "ACTIVE":
+                    reply.tools_used.append(su.get("tool_name"))
+                if su.get("state") == "ERROR":
+                    raw.append(json.dumps(su)[:500])
+            elif ev.get("event") == "result":
+                r = ev.get("result") or {}
+                reply.text = r.get("response") or "".join(deltas)
+                tok_in, cached_in, tok_out = _extract_antigravity_usage(r.get("usage") or {})
+                reply.tokens_in += tok_in
+                reply.cached_in += cached_in
+                reply.cached_tokens += cached_in
+                reply.tokens_out += tok_out
+                if str(r.get("status", "")).upper() not in ("SUCCESS", ""):
+                    status_error = str(r.get("error") or r.get("status"))
+            elif ev.get("event") == "error":
+                status_error = json.dumps(ev)[:800]
+            elif ev.get("type") == "assistant":                        # Claude Code
+                for c in (ev.get("message") or {}).get("content", []):
+                    if c.get("type") == "text":
+                        deltas.append(c.get("text", ""))
+                    elif c.get("type") == "tool_use":
+                        reply.tools_used.append(c.get("name") or "tool")
+            elif ev.get("type") == "result":
+                if "result" in ev and isinstance(ev["result"], str):
+                    reply.text = ev["result"]
+                elif not reply.text:
+                    reply.text = "".join(deltas)
+                tok_in, cached_in, tok_out = _extract_usage(ev)
+                reply.tokens_in += tok_in
+                reply.cached_in += cached_in
+                reply.cached_tokens += cached_in
+                reply.tokens_out += tok_out
+                if ev.get("is_error") or ev.get("status") == "error":
+                    status_error = str(ev.get("result") or ev.get("error") or "error")
+            elif ev.get("type") == "message" and ev.get("role") == "assistant":   # Gemini CLI
+                deltas.append(ev.get("content") or "")
+            elif ev.get("type") == "tool_use":                                   # Gemini CLI
+                reply.tools_used.append(ev.get("tool_name") or ev.get("name") or "tool")
+            elif ev.get("type") == "error":
+                status_error = json.dumps(ev)[:800]
+
+        try:
+            returncode, timed_out = subprocess_supervisor.run_streaming(
+                cmd,
+                stdin_text=stdin,
+                cwd=run_cwd,
+                env=env,
+                timeout=CALL_TIMEOUT + CALL_TIMEOUT_GRACE,
+                stop=stop,
+                on_proc=on_proc,
+                on_line=_handle_line,
+                wait_grace=WAIT_GRACE,
+            )
+        except OSError as exc:
+            return Reply(failure="error", message=f"could not start {ENGINES[engine]}: {exc}"), ""
+
         if not reply.text:
             reply.text = "".join(deltas)
         reply.seconds = time.time() - started
-        if stop.is_set() and (proc.returncode != 0 or not reply.text.strip()):
+        if stop.is_set() and (returncode != 0 or not reply.text.strip()):
             reply.failure = "stopped"  # cut off; an answer that did arrive is kept and used
             return reply, ""
+        if timed_out and not status_error:
+            status_error = f"{ENGINES[engine]} timed out after {CALL_TIMEOUT + CALL_TIMEOUT_GRACE}s"
         blob = " ".join([status_error, *raw[-20:]])
-        if proc.returncode != 0 or status_error:
+        if returncode != 0 or status_error:
             reply.failure = classify_failure(blob)
-            reply.message = (status_error or " ".join(raw[-5:]) or f"exit code {proc.returncode}")[:600]
+            reply.message = (status_error or " ".join(raw[-5:]) or f"exit code {returncode}")[:600]
             reply.wait = parse_wait(blob)
         return reply, blob
     finally:
-        if temp_dir is not None:
-            temp_dir.cleanup()
+        temp_dir.cleanup()
 
 
 def call_model(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts, cwd: Path,
@@ -636,10 +1047,7 @@ def call_model(engine: str, exe: list[str], model: str, prompt: str | prompts.Pr
 def _kill(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
-    try:
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=20)
-    except Exception:
-        proc.kill()
+    subprocess_supervisor.terminate_tree(proc)
 
 
 # ---- the runner -----------------------------------------------------------------------------------
@@ -669,6 +1077,9 @@ class Runner:
                         "cached_in": 0, "cost_usd": 0.0, "calls": 0, "quota_hits": 0}
         self._budget_paused: set[str] = set()
         self._budget_logged: str | None = None
+        self._api_reservations: dict[int, dict] = {}
+        self._api_reservation_seq: int = 0
+        self._api_recent_out: deque[int] = deque(maxlen=16)
         self.consecutive_errors = 0
         state = self._load()
         self.enabled = bool(state.get("enabled"))
@@ -749,60 +1160,78 @@ class Runner:
                     self.config.update({k: v for k, v in config.items() if k in DEFAULT_CONFIG})
                     self._model_warnings.clear()
                     updated = True
-                if not updated:
-                    return self.info()
+                already_running = not updated
+                target_engine = None
             else:
                 updated = None
+                already_running = False
+                if config:
+                    target_engine = config.get("engine") if "engine" in config else DEFAULT_CONFIG["engine"]
+                else:
+                    target_engine = self.config.get("engine")
+        if already_running:
+            return self.info()
         if updated:
             self._save()
             return self.info()
+        live_models = self._live_antigravity_models(engine=target_engine)
+        no_models = False
         with self.lock:
             if self.running():
-                return self.info()
-            if config:
-                self.config = {**DEFAULT_CONFIG, **{k: v for k, v in config.items() if k in DEFAULT_CONFIG}}
-            self._model_warnings.clear()
-            cfg = self.config
-            if cfg["engine"] not in ENGINES:
-                raise ValueError(f"unknown engine {cfg['engine']}")
-            if not (self.exe_override.get(cfg["engine"]) or engine_command(cfg["engine"])):
-                raise FileNotFoundError(f"{ENGINES[cfg['engine']]} is not installed")
-            cfg["phases"] = [p for p in cfg["phases"] if p in PHASES] or ["translate"]
-            cfg["lanes"] = max(1, min(6, int(cfg["lanes"] or 1)))
-            self._settings_cache = None         # settings saved just before Start apply at once
-            phase_models = {p: self._models(p) for p in cfg["phases"]}
-            if not any(phase_models.values()):
-                self.threads = []
-                self.lanes = {}
-                self._finish("error", self._no_models_message(), "error")
-                return self.info()
-            self.enabled = True
-            self.status = "running"
-            self.message = ""
-            self.stop_event = threading.Event()
-            self.draining = threading.Event()
-            self.ready = threading.Event()      # set by lane 0 once the project's guides are in place
-            self.wake_event = threading.Event()
-            self._wake_cond = threading.Condition()
-            self._wake_seq = 0
-            self._settings_cache = None         # settings saved just before Start apply at once
-            self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "tokens_out": 0,
-                            "cached_in": 0, "cost_usd": 0.0, "calls": 0, "quota_hits": 0}
-            self._budget_logged = None
-            self.started = 0
-            self.consecutive_errors = 0
-            self.held = set()
-            self.lanes = {}
-            self.threads = [threading.Thread(target=self._lane, args=(i,), name=f"runner-{self.slug}-{i}", daemon=True)
-                            for i in range(cfg["lanes"])]
-            shown = self._models("translate") or next((ms for ms in phase_models.values() if ms), [])
-            models = ", ".join(m or "default" for m in shown)
-            limit = int(cfg.get("max_batches") or 0)
-            self.log(f"{'Resumed after restart' if resumed else 'Started'}: {ENGINES[cfg['engine']]} ({models}), "
-                     f"{cfg['lanes']} lane(s), work: {', '.join(cfg['phases'])}"
-                     f"{f', stop after {limit} batch(es)' if limit else ''}.", "ok")
-            for t in self.threads:  # started under the lock: a second click cannot start a second set of lanes
-                t.start()
+                already_running = True
+            else:
+                if config:
+                    self.config = {**DEFAULT_CONFIG, **{k: v for k, v in config.items() if k in DEFAULT_CONFIG}}
+                self._model_warnings.clear()
+                cfg = self.config
+                if cfg["engine"] not in ENGINES:
+                    raise ValueError(f"unknown engine {cfg['engine']}")
+                if not (self.exe_override.get(cfg["engine"]) or engine_command(cfg["engine"])):
+                    raise FileNotFoundError(f"{ENGINES[cfg['engine']]} is not installed")
+                cfg["phases"] = [p for p in cfg["phases"] if p in PHASES] or ["translate"]
+                cfg["lanes"] = max(1, min(6, int(cfg["lanes"] or 1)))
+                self._settings_cache = None         # settings saved just before Start apply at once
+                phase_models = {p: self._models(p, live_models=live_models) for p in cfg["phases"]}
+                if not any(phase_models.values()):
+                    self.threads = []
+                    self.lanes = {}
+                    no_models = True
+                else:
+                    self.enabled = True
+                    self.status = "running"
+                    self.message = ""
+                    self.stop_event = threading.Event()
+                    self.draining = threading.Event()
+                    self.ready = threading.Event()      # set by lane 0 once the project's guides are in place
+                    self.wake_event = threading.Event()
+                    self._wake_cond = threading.Condition()
+                    self._wake_seq = 0
+                    self._settings_cache = None         # settings saved just before Start apply at once
+                    self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "tokens_out": 0,
+                                    "cached_in": 0, "cost_usd": 0.0, "calls": 0, "quota_hits": 0}
+                    self._budget_logged = None
+                    self._api_reservations.clear()
+                    self._api_reservation_seq = 0
+                    self._api_recent_out.clear()
+                    self.started = 0
+                    self.consecutive_errors = 0
+                    self.held = set()
+                    self.lanes = {}
+                    self.threads = [threading.Thread(target=self._lane, args=(i,), name=f"runner-{self.slug}-{i}", daemon=True)
+                                    for i in range(cfg["lanes"])]
+                    shown = self._models("translate", live_models=live_models) or next((ms for ms in phase_models.values() if ms), [])
+                    models = ", ".join(m or "default" for m in shown)
+                    limit = int(cfg.get("max_batches") or 0)
+                    self.log(f"{'Resumed after restart' if resumed else 'Started'}: {ENGINES[cfg['engine']]} ({models}), "
+                             f"{cfg['lanes']} lane(s), work: {', '.join(cfg['phases'])}"
+                             f"{f', stop after {limit} batch(es)' if limit else ''}.", "ok")
+                    for t in self.threads:  # started under the lock: a second click cannot start a second set of lanes
+                        t.start()
+        if already_running:
+            return self.info()
+        if no_models:
+            self._finish("error", self._no_models_message(), "error")
+            return self.info()
         self._save()
         return self.info()
 
@@ -843,6 +1272,8 @@ class Runner:
 
     def resume_now(self) -> dict:
         """Forget quota pauses and wake sleeping lanes immediately."""
+        with self.quota_lock:
+            self.quota = None
         with self.lock:
             self.pauses.clear()
             self.recovering.clear()
@@ -956,7 +1387,26 @@ class Runner:
             self._model_warnings.add(key)
         self.log(message, "warn")
 
-    def _models(self, phase: str, settings: dict | None = None) -> list[str]:
+    def _live_antigravity_models(self, engine: str | None = None) -> list[str]:
+        """Resolve live Antigravity model IDs outside ``self.lock``, honoring ``self.exe_override``."""
+        eng = self.config.get("engine") if engine is None else engine
+        if eng != "antigravity":
+            return []
+        exe = self.exe_override.get("antigravity")
+        if exe:
+            try:
+                params = inspect.signature(antigravity_models).parameters
+                accepts_exe = "exe" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_exe = False
+            raw = antigravity_models(exe=exe) if accepts_exe else antigravity_models()
+        else:
+            raw = antigravity_models()
+        return [m["id"] for m in raw if isinstance(m, dict) and m.get("id")]
+
+    def _models(self, phase: str, settings: dict | None = None, live_models: list[str] | None = None) -> list[str]:
         """Models for ``phase`` in the order they are tried: the main model, its CLI fallbacks, then the
         API fallbacks. With "CLI only", API models are left out even when the user typed one."""
         s = self._settings() if settings is None else settings
@@ -966,9 +1416,12 @@ class Runner:
             or (self.config.get("model") or "").strip()
             or self._default_model(s).strip()
         )
-        live_ids: list[str] = []
-        if self.config.get("engine") == "antigravity":
-            live_ids = [m["id"] for m in antigravity_models() if m.get("id")]
+        if live_models is not None:
+            live_ids = list(live_models)
+        elif self.config.get("engine") == "antigravity":
+            live_ids = self._live_antigravity_models()
+        else:
+            live_ids = []
         live_set = set(live_ids)
         if live_set:
             first_live = live_ids[0]
@@ -999,20 +1452,98 @@ class Runner:
             out.append(m)
         return out
 
-    def _all_api_models(self, settings: dict | None = None) -> list[str]:
+    def _all_api_models(self, settings: dict | None = None, live_models: list[str] | None = None) -> list[str]:
+        if live_models is None:
+            live_models = self._live_antigravity_models()
         seen: list[str] = []
         for p in PHASES:
-            for m in self._models(p, settings):
+            for m in self._models(p, settings, live_models=live_models):
                 if api_engine.is_api(m) and m not in seen:
                     seen.append(m)
         return seen
 
-    def _check_budget(self, settings: dict | None = None) -> dict:
-        """Check API-only budget caps and pause/unpause configured ``api:`` models accordingly."""
-        s = self._settings() if settings is None else settings
-        with self._conn() as conn:
-            status = budget_status(conn, s)
-        api_models = self._all_api_models(s)
+    def _reserved_spend(self) -> dict:
+        """Aggregate active in-flight API budget reservations under ``self.lock``."""
+        with self.lock:
+            today_tokens = sum(int(r["tokens_day"]) for r in self._api_reservations.values())
+            project_tokens = sum(int(r["tokens_project"]) for r in self._api_reservations.values())
+            project_cost = sum(float(r["cost_usd"]) for r in self._api_reservations.values())
+            in_flight = len(self._api_reservations)
+            cost_unknown = any(bool(r["cost_unknown"]) for r in self._api_reservations.values())
+        return {
+            "today_tokens": today_tokens,
+            "project_tokens": project_tokens,
+            "project_cost": project_cost,
+            "in_flight": in_flight,
+            "cost_unknown": cost_unknown,
+        }
+
+    @staticmethod
+    def _model_cost_unknown(model: str | None) -> bool:
+        if not model or not api_engine.is_api(model):
+            return False
+        try:
+            provider, model_name = api_engine.parse(model)
+        except ValueError:
+            return True
+        return api_engine.price_for(provider, model_name) is None
+
+    def _estimate_api_call(self, model: str, prompt: str | prompts.PromptParts) -> dict:
+        """Conservative pre-call token and USD estimate for an API request."""
+        if isinstance(prompt, prompts.PromptParts):
+            total_chars = len(prompt.static) + len(prompt.dynamic)
+            dynamic_chars = len(prompt.dynamic)
+        else:
+            text = str(prompt or "")
+            total_chars = len(text)
+            dynamic_chars = total_chars
+        tokens_in = max(1, math.ceil(total_chars / 4.0))
+        dynamic_out = math.ceil(dynamic_chars / 3.5) if dynamic_chars else 0
+        with self.lock:
+            recent = list(self._api_recent_out)
+        recent_out = math.ceil(sum(recent) / len(recent)) if recent else 0
+        tokens_out = max(API_RESERVATION_OUT_FLOOR, recent_out, dynamic_out)
+        total_tokens = tokens_in + tokens_out
+
+        cost_usd: float | None = None
+        try:
+            provider, model_name = api_engine.parse(model)
+        except ValueError:
+            cost_usd = None
+        else:
+            cost_usd = api_engine.calculate_cost(provider, model_name, tokens_in, tokens_out)
+        cost_unknown = cost_usd is None
+        return {
+            "model": model,
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+            "tokens_day": total_tokens,
+            "tokens_project": total_tokens,
+            "cost_usd": 0.0 if cost_unknown else float(cost_usd),
+            "cost_unknown": cost_unknown,
+        }
+
+    def _is_reservation_saturated(self, budget: dict, model: str | None = None) -> bool:
+        """Return True when active in-flight reservations currently saturate a configured API cap."""
+        lim = budget["limits"]
+        committed = budget["spend"]
+        with self.lock:
+            reserved = self._reserved_spend()
+        if reserved["in_flight"] <= 0:
+            return False
+        if lim["cost_project"] > 0 and (reserved["cost_unknown"] or self._model_cost_unknown(model)):
+            return True
+        if lim["cost_project"] > 0 and committed["project_cost"] + reserved["project_cost"] >= lim["cost_project"]:
+            return True
+        if lim["tokens_project"] > 0 and committed["project_tokens"] + reserved["project_tokens"] >= lim["tokens_project"]:
+            return True
+        if lim["tokens_day"] > 0 and committed["today_tokens"] + reserved["today_tokens"] >= lim["tokens_day"]:
+            return True
+        return False
+
+    def _apply_budget_status(self, status: dict, settings: dict, live_models: list[str] | None = None) -> None:
+        """Update committed-cap pause state and logging without holding ``self.lock`` during I/O."""
+        api_models = self._all_api_models(settings, live_models=live_models)
         save_needed = False
         log_msg = ""
         with self.lock:
@@ -1047,31 +1578,133 @@ class Runner:
             self._save()
         if log_msg:
             self.log(log_msg, "warn")
+
+    def _check_budget(self, settings: dict | None = None, live_models: list[str] | None = None) -> dict:
+        """Check API-only budget caps and pause/unpause configured ``api:`` models accordingly."""
+        s = self._settings() if settings is None else settings
+        with self._conn() as conn:
+            status = budget_status(conn, s)
+        self._apply_budget_status(status, s, live_models=live_models)
         return status
+
+    def _reserve_api_budget(
+        self,
+        model: str,
+        prompt: str | prompts.PromptParts,
+        settings: dict | None = None,
+    ) -> tuple[int | None, str, bool]:
+        """Atomically check committed + reserved API spend under ``self.lock`` and record a reservation.
+
+        Returns ``(reservation_id, reason, saturated)``. When ``reservation_id`` is None and
+        ``saturated`` is True, committed spend is still below all caps and only in-flight
+        reservations saturate the remaining headroom.
+        """
+        s = self._settings() if settings is None else settings
+        est = self._estimate_api_call(model, prompt)
+        blocked_status: dict | None = None
+        unpause_status: dict | None = None
+        with self.lock:
+            with self._conn() as conn:
+                status = budget_status(conn, s)
+            if status["blocked"]:
+                blocked_status = status
+            else:
+                if self._budget_paused:
+                    unpause_status = status
+                reserved = self._reserved_spend()
+                lim = status["limits"]
+                committed = status["spend"]
+                admit = False
+                if reserved["in_flight"] == 0:
+                    admit = True
+                else:
+                    cost_serial = lim["cost_project"] > 0 and (est["cost_unknown"] or reserved["cost_unknown"])
+                    cost_ok = (
+                        lim["cost_project"] <= 0
+                        or committed["project_cost"] + reserved["project_cost"] + est["cost_usd"] <= lim["cost_project"] + 1e-12
+                    )
+                    proj_tok_ok = (
+                        lim["tokens_project"] <= 0
+                        or committed["project_tokens"] + reserved["project_tokens"] + est["tokens_project"] <= lim["tokens_project"]
+                    )
+                    day_tok_ok = (
+                        lim["tokens_day"] <= 0
+                        or committed["today_tokens"] + reserved["today_tokens"] + est["tokens_day"] <= lim["tokens_day"]
+                    )
+                    admit = (not cost_serial) and cost_ok and proj_tok_ok and day_tok_ok
+                if admit:
+                    self._api_reservation_seq += 1
+                    call_id = self._api_reservation_seq
+                    self._api_reservations[call_id] = {
+                        "model": model,
+                        "tokens_day": est["tokens_day"],
+                        "tokens_project": est["tokens_project"],
+                        "cost_usd": est["cost_usd"],
+                        "cost_unknown": est["cost_unknown"],
+                    }
+                    if unpause_status is None:
+                        return call_id, "", False
+                    admitted_id: int | None = call_id
+                else:
+                    admitted_id = None
+        if blocked_status is not None:
+            self._apply_budget_status(blocked_status, s)
+            return None, blocked_status["reason"], False
+        if unpause_status is not None:
+            self._apply_budget_status(unpause_status, s)
+        if admitted_id is not None:
+            return admitted_id, "", False
+        return None, "API budget headroom is currently reserved by in-flight requests.", True
+
+    def _release_api_reservation(self, call_id: int) -> None:
+        with self.lock:
+            removed = self._api_reservations.pop(call_id, None) is not None
+        if removed:
+            self._wake()
 
     def refresh_budget(self) -> dict:
         """Reload settings from disk and re-evaluate budget caps immediately."""
         self._settings_cache = None
-        return self._check_budget()
+        status = self._check_budget()
+        self._wake()
+        return status
 
-    def _pick(self, phase: str, lane: int | None = None, settings: dict | None = None) -> tuple[str | None, float]:
+    def _pick(self, phase: str, lane: int | None = None, settings: dict | None = None,
+              check_quota: bool = True, live_models: list[str] | None = None) -> tuple[str | None, float]:
         """The first usable model for ``phase``. With ``lane`` (about to start a batch): after a pause,
         only one lane may test a model until that test succeeds, and the provider's quota is checked first."""
         s = self._settings() if settings is None else settings
-        if lane is not None:
-            self._check_quota(phase, settings=s)
-        budget = self._check_budget(s)
+        if live_models is None:
+            live_models = self._live_antigravity_models()
+        if lane is not None and check_quota:
+            self._check_quota(phase, settings=s, live_models=live_models)
+        budget = self._check_budget(s, live_models=live_models)
+        models = self._models(phase, s, live_models=live_models)
+        lim_proj_cost = max(0.0, float(s.get("budget_cost_project") or 0.0))
         now = time.time()
+        unpriced_log = ""
+        unpriced_skipped = False
         with self.lock:
-            models = self._models(phase, s)
             if not models:
                 return None, 0.0
             waits = []
             for m in models:
-                if api_engine.is_api(m) and budget["blocked"]:
-                    if budget["scope"] == "day":
-                        waits.append(_seconds_until_midnight())
-                    continue
+                if api_engine.is_api(m):
+                    if budget["blocked"]:
+                        if budget["scope"] == "day":
+                            waits.append(_seconds_until_midnight())
+                        continue
+                    if lim_proj_cost > 0 and not _is_priced_api_model(m):
+                        unpriced_skipped = True
+                        self._budget_paused.add(m)
+                        msg = _unpriced_cap_message(m, lim_proj_cost)
+                        if self._budget_logged != msg:
+                            self._budget_logged = msg
+                            unpriced_log = msg
+                        continue
+                    if self._is_reservation_saturated(budget, model=m):
+                        waits.append(API_RESERVATION_WAIT)
+                        continue
                 key = m or "default"
                 until = self.pauses.get(key, 0)
                 if until > now:
@@ -1085,9 +1718,11 @@ class Runner:
                     if lane is not None:
                         self.recovering[key] = lane
                 return m, 0.0
+        if unpriced_log:
+            self.log(f"{unpriced_log}.", "warn")
         if waits:
             return None, min(waits)
-        if budget["blocked"] and budget["scope"] == "project":
+        if (budget["blocked"] and budget["scope"] == "project") or unpriced_skipped:
             return None, 0.0
         return None, 60.0
 
@@ -1116,20 +1751,27 @@ class Runner:
     def quota_status(self, force: bool = False) -> dict | None:
         if self.config.get("engine") != "antigravity":
             return None
-        with self.quota_lock:
+        if not self.quota_lock.acquire(blocking=force):
+            q = self.quota
+            return q if q and q["groups"] else None
+        try:
             fresh = self.quota and time.time() - self.quota["fetched"] < QUOTA_CACHE_SECONDS
             if force or not fresh:
                 exe = self.exe_override.get("antigravity") or engine_command("antigravity")
                 groups = antigravity_quota(exe) if exe else None
                 self.quota = {"groups": groups or [], "fetched": time.time()}  # failures are cached too
             return self.quota if self.quota and self.quota["groups"] else None
+        finally:
+            self.quota_lock.release()
 
-    def _configured_models(self, settings: dict | None = None) -> set[str]:
+    def _configured_models(self, settings: dict | None = None, live_models: list[str] | None = None) -> set[str]:
         s = self._settings() if settings is None else settings
-        return {m for p in PHASES for m in self._models(p, s)}
+        if live_models is None:
+            live_models = self._live_antigravity_models()
+        return {m for p in PHASES for m in self._models(p, s, live_models=live_models)}
 
     def _quota_group(self, model: str, configured: set[str] | None = None,
-                     settings: dict | None = None) -> tuple[dict | None, list[str]]:
+                     settings: dict | None = None, live_models: list[str] | None = None) -> tuple[dict | None, list[str]]:
         """The provider's quota group for ``model`` and the configured models that share it."""
         if api_engine.is_api(model):
             return None, [model]
@@ -1140,22 +1782,24 @@ class Runner:
         if not group:
             return None, [model]
         if configured is None:
-            configured = self._configured_models(settings)
+            configured = self._configured_models(settings, live_models=live_models)
         configured = {m for m in configured if not api_engine.is_api(m)}
         return group, sorted(m for m in configured if group_of(m, q["groups"]) is group) or [model]
 
-    def _check_quota(self, phase: str, settings: dict | None = None) -> None:
+    def _check_quota(self, phase: str, settings: dict | None = None, live_models: list[str] | None = None) -> None:
         """Pause models whose quota group the provider reports as used up (no request is spent)."""
         s = self._settings() if settings is None else settings
+        if live_models is None:
+            live_models = self._live_antigravity_models()
         configured: set[str] | None = None
-        for m in self._models(phase, s):
+        for m in self._models(phase, s, live_models=live_models):
             if api_engine.is_api(m):
                 continue
             if self.pauses.get(m or "default", 0) > time.time():
                 continue
             if configured is None:
-                configured = self._configured_models(s)
-            group, members = self._quota_group(m, configured=configured, settings=s)
+                configured = self._configured_models(s, live_models=live_models)
+            group, members = self._quota_group(m, configured=configured, settings=s, live_models=live_models)
             until = exhausted_until(group) if group else None
             if until and until > time.time():
                 self._pause(m, until - time.time() + QUOTA_MARGIN, f"{group['name']}: quota used up (reported by Antigravity)",
@@ -1174,11 +1818,13 @@ class Runner:
             rec = self.batch_sizes.get(model or "default")
         return max(1, min(ceiling, int(rec["size"]))) if rec else ceiling
 
-    def _adapt_batch_size(self, model: str | None, sent: int, back: int, slipped: bool) -> None:
+    def _adapt_batch_size(self, model: str | None, sent: int, back: int, slipped: bool,
+                          char_capped: bool = False) -> None:
         """After a translation batch's first answer: ``sent`` lines asked, ``back`` answered, ``slipped`` when
-        the answers had to be moved back to their lines. Halve the size immediately after a slip or severe
-        shortfall (< 80%); for minor shortfalls (80%–95%) shrink by 0.75x after two consecutive misses (not
-        below ``BATCH_MIN``); after ``BATCH_CLEAN`` full batches without any, grow a quarter towards the setting."""
+        the answers had to be moved back to their lines, ``char_capped`` when the batch saturated ``batch_chars``.
+        Halve the size immediately after a slip or severe shortfall (< 80%); for minor shortfalls (80%–95%) shrink
+        by 0.75x after two consecutive misses (not below ``BATCH_MIN``); after ``BATCH_CLEAN`` full (or char-capped)
+        batches without any, grow a quarter towards the setting."""
         key = model or "default"
         ceiling = self._batch_ceiling()
         with self.lock:
@@ -1193,7 +1839,7 @@ class Runner:
                 strikes += 1
                 if strikes >= 2:
                     new, strikes = max(min(BATCH_MIN, size), size * 3 // 4), 0
-            elif sent >= 0.8 * size:      # a short last batch says nothing about the size
+            elif sent >= 0.8 * size or (char_capped and sent >= 20):      # a short non-capped tail says nothing
                 strikes = 0
                 clean += 1
                 if clean >= BATCH_CLEAN and size < ceiling:
@@ -1230,7 +1876,8 @@ class Runner:
         return floor
 
     # ---- work selection ---------------------------------------------------------------------------
-    def _next(self, project: Project, lane: int, settings: dict | None = None) -> tuple:
+    def _next(self, project: Project, lane: int, settings: dict | None = None,
+              live_models: list[str] | None = None) -> tuple:
         """(task_row, phase, wait, model) — unfinished batches of this runner first, then new work by phase.
         ``wait`` > 0 means there may be work but its models are paused."""
         wait = 0.0
@@ -1238,6 +1885,14 @@ class Runner:
             if self._no_new_work():
                 return None, None, 0.0, None
         s = self._settings() if settings is None else settings
+        if live_models is None:
+            live_models = self._live_antigravity_models()
+        phases_to_check = list(self.config["phases"])
+        for t in tasks.open_runner_tasks(project):
+            if t["kind"] not in phases_to_check:
+                phases_to_check.append(t["kind"])
+        for phase in phases_to_check:
+            self._check_quota(phase, settings=s, live_models=live_models)
         pending_workspace: tuple[str, str, list, set[str], str | None] | None = None
         with self.claim_lock:
             with self.lock:
@@ -1247,7 +1902,7 @@ class Runner:
                 with self.lock:
                     if t["id"] in self.held:
                         continue
-                model, w = self._pick(t["kind"], lane, settings=s)
+                model, w = self._pick(t["kind"], lane, settings=s, check_quota=False, live_models=live_models)
                 if model is None:
                     wait = max(wait, w)
                     continue
@@ -1259,7 +1914,7 @@ class Runner:
                     self.started += 1
                 return t, t["kind"], 0.0, model
             for phase in self.config["phases"]:
-                model, w = self._pick(phase, lane, settings=s)
+                model, w = self._pick(phase, lane, settings=s, check_quota=False, live_models=live_models)
                 if model is None:
                     wait = max(wait, w)
                     continue
@@ -1302,6 +1957,7 @@ class Runner:
             except Exception:
                 with self.lock:
                     self.held.discard(task_id)
+                    self.started = max(0, self.started - 1)
                 self._release_probe(model, lane)
                 raise
             return project.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone(), phase, 0.0, model
@@ -1329,32 +1985,48 @@ class Runner:
                     self.maybe_export(settings=settings)  # 'interval' mode exports on a timer
                 if self._no_new_work():
                     break  # stopping gracefully or batch limit reached; running batches finish in other lanes
-                if not any(self._models(p, settings) for p in self.config["phases"]):
+                live_models = self._live_antigravity_models()
+                if not any(self._models(p, settings, live_models=live_models) for p in self.config["phases"]):
                     self._finish("error", self._no_models_message(settings), "error")
                     break
-                phase_models = [self._pick(p, settings=settings) for p in self.config["phases"]]
+                phase_models = [self._pick(p, settings=settings, live_models=live_models) for p in self.config["phases"]]
                 if all(m is None for m, _ in phase_models):
                     wait = min(w for _, w in phase_models)
                     if wait <= 0:
-                        budget = self._check_budget(settings)
-                        msg = budget["reason"] or "API budget reached and no usable models remain."
+                        budget = self._check_budget(settings, live_models=live_models)
+                        msg = budget["reason"]
+                        if not msg:
+                            lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
+                            unpriced = [
+                                m for p in self.config["phases"]
+                                for m in self._models(p, settings, live_models=live_models)
+                                if api_engine.is_api(m) and not _is_priced_api_model(m)
+                            ]
+                            if lim_proj_cost > 0 and unpriced:
+                                msg = _unpriced_cap_message(unpriced[0], lim_proj_cost)
+                        msg = msg or "API budget reached and no usable models remain."
                         self._finish("stopped", msg, "warn")
                         break
                     with self.lock:
-                        self.status = "waiting"
-                        self.message = f"All models are paused (see the log). Resuming at {datetime.now() + timedelta(seconds=wait):%H:%M}."
+                        has_reserved = bool(self._api_reservations)
+                        if not has_reserved:
+                            self.status = "waiting"
+                            self.message = f"All models are paused (see the log). Resuming at {datetime.now() + timedelta(seconds=wait):%H:%M}."
                     self.lanes[lane].update(state="waiting", task=None)
-                    self._sleep(min(wait + 1, 60))
+                    self._sleep(min(wait, 2.0) if has_reserved else min(wait + 1, 60))
                     continue
-                task, phase, wait, model = self._next(project, lane, settings=settings)
+                task, phase, wait, model = self._next(project, lane, settings=settings, live_models=live_models)
                 if task is None:
                     if self._no_new_work():
                         break
-                    if wait > 0:  # work exists, but its models are paused
+                    if wait > 0:  # work exists, but its models are paused or budget-reserved
+                        with self.lock:
+                            has_reserved = bool(self._api_reservations)
                         self.lanes[lane].update(state="waiting", task=None)
-                        self._sleep(min(wait + 1, 60))
+                        self._sleep(min(wait, 2.0) if has_reserved else min(wait + 1, 60))
                         continue
-                    busy = any(l.get("task") for i, l in self.lanes.items() if i != lane)
+                    with self.lock:
+                        busy = bool(self.held) or any(l.get("task") for i, l in self.lanes.items() if i != lane)
                     if not busy:
                         self._finish("done", "Nothing left to do for the selected work. Runner stopped.")
                         break
@@ -1365,7 +2037,7 @@ class Runner:
                     if self.status != "running":
                         self.status, self.message = "running", ""
                 try:
-                    self._batch(project, lane, task, phase, model)
+                    self._batch(project, lane, task, phase, model, live_models=live_models)
                 finally:
                     with self.lock:
                         self.held.discard(task["id"])
@@ -1435,11 +2107,12 @@ class Runner:
 
             def _call_ai(prompt: str) -> tuple[str, str]:
                 now = time.time()
+                live_models = self._live_antigravity_models()
                 candidates: list[str] = []
-                first, _ = self._pick("translate")
+                first, _ = self._pick("translate", live_models=live_models)
                 if first is not None:
                     candidates.append(first)
-                for m in self._models("translate"):
+                for m in self._models("translate", live_models=live_models):
                     if m not in candidates and self.pauses.get(m or "default", 0) <= now:
                         candidates.append(m)
                 for model in candidates:
@@ -1467,13 +2140,14 @@ class Runner:
         current = {n: line.get("text") for n, line in report["lines"].items()} if phase != "glossary" else {}
         if phase == "translate":
             if all(n in report["remaining"] for n in chunk):
-                return prompts.translate_prompt_parts(project, ctx, chunk, sources)
+                chunk_ctx = self._chunk_ctx(project, ctx, chunk, sources) if len(chunk) < len(sources) else ctx
+                return prompts.translate_prompt_parts(project, chunk_ctx, chunk, sources)
             return prompts.fix_prompt_parts(project, "translate", ctx, sub, sources, current)
         if phase == "review":
             if round_no == 0:
                 flags = {n: json.loads(r["flags"] or "[]") for n, r in self._unit_rows(project, manifest).items()}
                 return prompts.review_prompt_parts(project, ctx, chunk, sources, self._current_targets(folder), flags)
-            return prompts.fix_prompt_parts(project, "translate", ctx, sub, sources, current)
+            return prompts.fix_prompt_parts(project, "review", ctx, sub, sources, current)
         if all(n in report["remaining"] for n in chunk):
             return prompts.glossary_prompt_parts(project, self._glossary_rows(project, manifest), chunk)
         return prompts.fix_prompt_parts(project, "glossary", ctx, sub, sources, {})
@@ -1499,37 +2173,66 @@ class Runner:
     def _call(self, lane: int, engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts,
               folder: Path) -> Reply:
         model = (model or "").strip()
+        reservation_id: int | None = None
         if api_engine.is_api(model):       # a fallback model reached over HTTP, not through the agent CLI
-            if bool(self._settings().get("cli_only")):
+            settings = self._settings()
+            if bool(settings.get("cli_only")):
                 msg = f"Blocked API model {model} because 'CLI only' is enabled."
                 self.log(f"Lane {lane + 1}: {msg}", "warn")
                 return Reply(failure="error", message=msg)
-            budget = self._check_budget()
-            if budget["blocked"]:
-                return Reply(failure="budget", message=budget["reason"])
-            r = api_engine.call(model, prompt, self.stop_event)
-            cached = r.cached_in or r.cached_tokens
-            reply = Reply(text=r.text, tokens_in=r.tokens_in, tokens_out=r.tokens_out,
-                          cached_tokens=cached, cached_in=cached,
-                          cost_usd=r.cost_usd, cost_unknown=r.cost_unknown, seconds=r.seconds,
-                          failure=r.failure, message=r.message, wait=r.wait)
-            engine = "api"
-        else:
-            reply = call_model(engine, exe, model, prompt, folder, self.stop_event,
-                               on_proc=lambda p: self.procs.__setitem__(lane, p))
-            self.procs.pop(lane, None)
-        cost = float(reply.cost_usd or 0.0)
-        cached_val = reply.cached_in or reply.cached_tokens
-        with self.lock:
-            self.session["calls"] += 1
-            self.session["tokens_in"] += reply.tokens_in
-            self.session["cached_in"] += cached_val
-            self.session["tokens_out"] += reply.tokens_out
-            self.session["cost_usd"] += cost
-        self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
-                    cached_in=cached_val, cost_usd=cost, seconds=reply.seconds,
-                    failures=int(bool(reply.failure) and reply.failure not in ("stopped", "blocked")),
-                    quota_hits=int(reply.failure == "quota"))
+            lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
+            if lim_proj_cost > 0 and not _is_priced_api_model(model):
+                msg = _unpriced_cap_message(model, lim_proj_cost)
+                with self.lock:
+                    self._budget_paused.add(model)
+                self.log(f"Lane {lane + 1}: {msg}.", "warn")
+                return Reply(failure="budget", message=msg)
+            reservation_id, reason, _saturated = self._reserve_api_budget(model, prompt)
+            if reservation_id is None:
+                return Reply(failure="budget", message=reason)
+        try:
+            if api_engine.is_api(model):
+                r = api_engine.call(model, prompt, self.stop_event)
+                cached = r.cached_in or r.cached_tokens
+                reply = Reply(text=r.text, tokens_in=r.tokens_in, tokens_out=r.tokens_out,
+                              cached_tokens=cached, cached_in=cached,
+                              cost_usd=r.cost_usd, cost_unknown=r.cost_unknown, seconds=r.seconds,
+                              failure=r.failure, message=r.message, wait=r.wait)
+                engine = "api"
+            else:
+                def _on_proc(proc: subprocess.Popen) -> None:
+                    kill_now = False
+                    with self.lock:
+                        if self.stop_event.is_set():
+                            kill_now = True
+                        else:
+                            self.procs[lane] = proc
+                    if kill_now:
+                        _kill(proc)
+
+                try:
+                    reply = call_model(engine, exe, model, prompt, folder, self.stop_event, on_proc=_on_proc)
+                finally:
+                    with self.lock:
+                        self.procs.pop(lane, None)
+            cost = float(reply.cost_usd or 0.0)
+            cached_val = reply.cached_in or reply.cached_tokens
+            unpriced = (reply.tokens_in + reply.tokens_out + cached_val) if (engine == "api" and reply.cost_unknown) else 0
+            with self.lock:
+                self.session["calls"] += 1
+                self.session["tokens_in"] += reply.tokens_in
+                self.session["cached_in"] += cached_val
+                self.session["tokens_out"] += reply.tokens_out
+                self.session["cost_usd"] += cost
+                if engine == "api" and reply.tokens_out > 0:
+                    self._api_recent_out.append(int(reply.tokens_out))
+            self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
+                        cached_in=cached_val, cost_usd=cost, unpriced_tokens=unpriced, seconds=reply.seconds,
+                        failures=int(bool(reply.failure) and reply.failure not in ("stopped", "blocked")),
+                        quota_hits=int(reply.failure == "quota"))
+        finally:
+            if reservation_id is not None:
+                self._release_api_reservation(reservation_id)
         if engine == "api":
             self._check_budget()
         if reply.tools_used:
@@ -1537,15 +2240,41 @@ class Runner:
                      f"still read from its reply.", "warn")
         return reply
 
-    def _batch(self, project: Project, lane: int, task, phase: str, model: str) -> None:
+    def _batch(self, project: Project, lane: int, task, phase: str, model: str,
+               live_models: list[str] | None = None) -> None:
+        try:
+            self._run_batch(project, lane, task, phase, model, live_models=live_models)
+        finally:
+            self._release_probe(model, lane)
+
+    def _run_batch(self, project: Project, lane: int, task, phase: str, model: str,
+                   live_models: list[str] | None = None) -> None:
         cfg = self.config
         engine = cfg["engine"]
         exe = self.exe_override.get(engine) or engine_command(engine)
-        models = self._models(phase)
+        models = self._models(phase, live_models=live_models)
         task_id = task["id"]
         folder = Path(task["path"])
-        manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
-        sources = {int(k): v for k, v in manifest["sources"].items()}
+        manifest_path = folder / tasks.MANIFEST
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("sources"), dict):
+                raise ValueError("manifest missing 'sources' mapping")
+            sources = {int(k): v for k, v in manifest["sources"].items()}
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            self.log(
+                f"Lane {lane + 1}: {task_id} workspace manifest is missing or corrupted ({exc}); "
+                f"releasing orphaned task back to the queue.",
+                "warn",
+            )
+            try:
+                tasks.release(project, task_id)
+            except Exception as rel_exc:
+                self.log(f"Lane {lane + 1}: failed to release orphaned task {task_id}: {rel_exc}", "warn")
+            with self.lock:
+                self.started = max(0, self.started - 1)
+            self._release_probe(model, lane)
+            return
         items_all = sorted(sources)
         ctx = tasks.batch_context(task)
         self.lanes[lane].update(state="working", task=task_id, phase=phase, model=model, items=len(items_all),
@@ -1555,7 +2284,7 @@ class Runner:
         blocked: set[int] = set()
         producers: dict[int, tuple[str, str]] = {}
         interrupted = False
-        first = {"sent": 0, "back": 0, "plain": True}   # the first answer of a translation batch, for the batch size
+        first = {"sent": 0, "back": 0, "chars": 0, "plain": True}   # the first answer of a translation batch, for the batch size
         for round_no in range(1 + int(cfg.get("fix_rounds", 2))):
             if self.stop_event.is_set():
                 break
@@ -1570,10 +2299,14 @@ class Runner:
                          f"(cheaper than a separate fix round).")
                 break
             # a round is one request; it is only split when a safety filter refuses it
-            chunks = [{"items": todo, "model": model, "tries": 0}]
+            ch0: dict = {"items": todo, "model": model, "tries": 0}
+            if len(todo) < len(items_all):
+                ch0["ctx"] = self._chunk_ctx(project, ctx, todo, sources)
+            chunks = [ch0]
             while chunks and not self.stop_event.is_set():
                 ch = chunks.pop(0)
-                prompt = self._prompt(project, phase, round_no, ch["items"], ch.get("ctx") or ctx, sources, report, manifest, folder)
+                ch_ctx = ch["ctx"] if ch.get("ctx") is not None else ctx
+                prompt = self._prompt(project, phase, round_no, ch["items"], ch_ctx, sources, report, manifest, folder)
                 self.lanes[lane].update(state=f"round {round_no + 1}: {len(ch['items'])} lines", model=ch["model"])
                 reply = self._call(lane, engine, exe, ch["model"], prompt, folder)
                 tokens[0] += reply.tokens_in
@@ -1583,7 +2316,35 @@ class Runner:
                     break
                 if reply.failure == "blocked":
                     first["plain"] = False      # a refused answer says nothing about how long a batch may be
-                    nxt = self._after_block(ch, models, lane, sources, project=project, ctx=ctx)
+                    salvaged = False
+                    safe_text = _salvageable_text(reply.text)
+                    if safe_text:
+                        updates, terms = tasks.parse_reply(safe_text, allowed=set(ch["items"]))
+                        if updates or terms:
+                            if phase != "glossary" and updates:
+                                tasks.mark_kept(updates, sources, project.adapter, project.vocab())
+                            chunk_engine = "api" if api_engine.is_api(ch["model"]) else engine
+                            if updates:
+                                tasks.apply_lines(folder, phase, updates)
+                                for n, upd in updates.items():
+                                    if "text" in upd:
+                                        producers[n] = (chunk_engine, ch["model"])
+                            added = tasks.append_terms(folder, terms)
+                            salvaged_ids = {n for n, upd in updates.items() if "text" in upd}
+                            if salvaged_ids:
+                                salvaged = True
+                                remaining_items = [n for n in ch["items"] if n not in salvaged_ids]
+                                self.log(
+                                    f"Lane {lane + 1}: salvaged {len(salvaged_ids)}/{len(ch['items'])} streamed line(s)"
+                                    f"{f', {added} new terms' if added else ''} before safety filter abort."
+                                )
+                                if not remaining_items:
+                                    continue
+                                base_ctx = ch.get("ctx") if ch.get("ctx") is not None else ctx
+                                ch = {**ch, "items": remaining_items}
+                                if base_ctx is not None:
+                                    ch["ctx"] = self._chunk_ctx(project, base_ctx, remaining_items, sources)
+                    nxt = self._after_block(ch, self._models(phase), lane, sources, project=project, ctx=ctx, salvaged=salvaged)
                     if nxt:
                         chunks[:0] = nxt
                     else:
@@ -1594,6 +2355,9 @@ class Runner:
                 if reply.failure:
                     self._failure(reply, ch["model"], lane, task_id)
                     self._release_probe(ch["model"], lane)
+                    if reply.failure == "budget" and tokens == [0, 0]:
+                        with self.lock:
+                            self.started = max(0, self.started - 1)
                     if self.stop_event.is_set():
                         interrupted = True
                         break
@@ -1601,11 +2365,23 @@ class Runner:
                 self.consecutive_errors = 0
                 self._recovered(ch["model"])
                 updates, terms = tasks.parse_reply(reply.text, allowed=set(ch["items"]))
+                if not updates and phase != "review" and _is_prose_refusal(reply.text):
+                    first["plain"] = False
+                    self.log(f"Lane {lane + 1}: the model refused in plain text; treating as a safety block.", "warn")
+                    nxt = self._after_block(ch, models, lane, sources, project=project, ctx=ctx)
+                    if nxt:
+                        chunks[:0] = nxt
+                    else:
+                        blocked.add(ch["items"][0])
+                        self.log(f"Lane {lane + 1}: line {ch['items'][0]} is refused by the model's safety filter; "
+                                 f"leaving it for later or for you.", "warn")
+                    continue
                 if phase == "translate" or (phase == "review" and round_no > 0):
                     updates = self._realign(project, lane, ch["items"], updates, reply.text, sources, manifest)
                 if phase == "translate" and round_no == 0 and ch["model"] == model:
                     first["sent"] += len(ch["items"])
                     first["back"] += len(updates)
+                    first["chars"] += sum(len(sources[n]) for n in ch["items"])
                 if phase != "glossary":
                     tasks.mark_kept(updates, sources, project.adapter, project.vocab())
                 chunk_engine = "api" if api_engine.is_api(ch["model"]) else engine
@@ -1629,8 +2405,8 @@ class Runner:
                 break
         stopped = interrupted or self.stop_event.is_set()
         res = tasks.submit(project, task_id, partial=True, agent=f"{engine}/{model or 'default'}",
-                           count_untranslated=not stopped)
-        saved_lines = [n for n in items_all if n in res["lines"] and (phase == "glossary" or n not in res["errors"])]
+                           count_untranslated=not stopped, blocked=blocked or None)
+        saved_lines = [n for n in items_all if n in res["lines"] and n not in blocked and (phase == "glossary" or n not in res["errors"])]
         default_producer = ("api" if api_engine.is_api(model) else engine, model)
         saved_by: dict[tuple[str, str], int] = {}
         for n in saved_lines:
@@ -1640,17 +2416,14 @@ class Runner:
             self._usage(eng, mod, saved=count)
         with self.lock:
             self.unexported += res["saved"] if phase != "glossary" else 0
-        if blocked:
-            ids = [manifest["items"][str(n)] for n in blocked]
-            note = json.dumps([{"level": "warning", "code": "blocked",
-                                "msg": "the model refused this line (safety filter); try another model or translate it yourself"}])
-            project.conn.executemany("UPDATE units SET flags=?, attempts=? WHERE id=? AND status='new'",
-                                     [(note, MAX_ATTEMPTS, i) for i in ids])
         if stopped:
             self.log(f"Lane {lane + 1}: kept {res['saved']} finished lines of {task_id}.", "ok")
             return
         if phase == "translate" and first["plain"] and first["sent"]:
-            self._adapt_batch_size(model, first["sent"], first["back"], bool(self.lanes[lane].get("slipped")))
+            batch_chars = int(self._settings().get("batch_chars") or 20000)
+            char_capped = first["sent"] >= 20 and batch_chars > 0 and first["chars"] >= 0.8 * batch_chars
+            self._adapt_batch_size(model, first["sent"], first["back"], bool(self.lanes[lane].get("slipped")),
+                                   char_capped=char_capped)
         with self.lock:
             self.session["batches"] += 1
             self.session["saved"] += res["saved"]
@@ -1694,7 +2467,7 @@ class Runner:
                 self.log("Export: " + "; ".join(res["problems"][:3]), "warn")
             self.log(f"Exported to the game: {c['translated']:,} translated strings → {where}"
                      f"{' (the game had been updated; source re-imported)' if res.get('game_updated') else ''}.", "ok")
-        except gamefiles.GameLocked as exc:
+        except (gamefiles.GameLocked, gamefiles.GameBusy) as exc:
             self.log(f"Export postponed: {exc}", "warn")
         except Exception as exc:
             self.log(f"Export failed: {exc}", "error")
@@ -1706,12 +2479,12 @@ class Runner:
         """Keep only translation-memory examples that overlap with at least one line in ``items``."""
         if not examples or not items:
             return []
-        line_words = [w for n in items if (w := tasks._plain_words(sources.get(n, "")))]
+        line_words = [w for n in items if (w := tasks._content_words(sources.get(n, "")))]
         if not line_words:
             return []
         kept = []
         for ex in examples:
-            theirs = tasks._plain_words(ex.get("source", ""))
+            theirs = tasks._content_words(ex.get("source", ""))
             if not theirs:
                 continue
             if any(len(mine & theirs) / max(1, len(mine | theirs)) >= 0.3 for mine in line_words):
@@ -1728,59 +2501,99 @@ class Runner:
             out["examples"] = cls._filter_examples(ctx.get("examples") or [], items, sources)
         return out
 
+    def _pick_block_fallback(self, current_model: str, tried: tuple[str, ...], models: list[str],
+                             budget: dict) -> tuple[str | None, tuple[str, ...] | None, bool]:
+        """Return ``(model, next_tried, is_api)`` for a small refused chunk, preferring cross-family CLI."""
+        family = _family(current_model)
+        for alt in models:
+            if (not api_engine.is_api(alt) and alt != current_model and _family(alt) != family
+                    and self._available(alt) and alt not in tried):
+                return alt, (*tried, current_model), False
+        lim_proj_cost = max(0.0, float(self._settings().get("budget_cost_project") or 0.0))
+        if not budget["blocked"] and not self._settings().get("cli_only"):
+            for alt in models:
+                if (api_engine.is_api(alt) and alt != current_model and api_engine.available(alt)
+                        and (lim_proj_cost <= 0 or _is_priced_api_model(alt))
+                        and not self._is_reservation_saturated(budget, model=alt)
+                        and self._available(alt) and alt not in tried):
+                    return alt, (*tried, current_model, alt), True
+        return None, None, False
+
     def _after_block(self, ch: dict, models: list[str], lane: int, sources: dict[int, str],
-                     project: Project | None = None, ctx: dict | None = None) -> list[dict]:
+                     project: Project | None = None, ctx: dict | None = None,
+                     salvaged: bool = False) -> list[dict]:
         """A provider's safety filter refused a whole answer because of one or a few lines.
-        1. big request: retry once (passes about a third of the time — answers vary);
-        2. pull the lines that usually trigger it (children + harm) into their own small request,
-           so the rest goes through in one call;
+        1. big zero-output request with no SENSITIVE matches: retry once (answers vary);
+        2. pull lines matching SENSITIVE into their own chunk, keeping the rest on the primary
+           model and routing small risky chunks directly to a cross-family CLI or API fallback;
         3. a small refused chunk goes to a CLI fallback of another family (no such filter there),
-           or to an available API fallback if no CLI fallback can take it;
+           or to an available within-budget API fallback if no CLI fallback can take it;
         4. otherwise split it in half on the CLI model; a single refused line is left for a person."""
         items = ch["items"]
-        if ch["tries"] == 0 and len(items) > SMALL_BLOCK:
+        settings = self._settings()
+        cli_only = bool(settings.get("cli_only"))
+        budget = self._check_budget(settings)
+
+        def usable(m: str) -> bool:
+            if not self._available(m):
+                return False
+            if api_engine.is_api(m):
+                return (
+                    not cli_only
+                    and not budget["blocked"]
+                    and not self._is_reservation_saturated(budget, model=m)
+                    and api_engine.available(m)
+                )
+            return True
+
+        first = next((m for m in models if usable(m)), ch["model"])
+        active = ch["model"] if usable(ch["model"]) else first
+        plain = {n: re.sub(r"<[^>]+>", " ", sources.get(n, "")) for n in items}
+        risky = [n for n in items if SENSITIVE.search(plain[n])]
+        rest = [n for n in items if n not in risky]
+        if ch["tries"] == 0 and len(items) > SMALL_BLOCK and not salvaged and not ch.get("salvaged") and not risky:
             self.log(f"Lane {lane + 1}: the safety filter refused {len(items)} lines; retrying once.", "warn")
-            return [{**ch, "tries": 1}]
+            return [{**ch, "model": active, "tries": 1}]
         base_ctx = ch.get("ctx") if ch.get("ctx") is not None else ctx
-        budget = self._check_budget()
-        if len(items) > 1 and not ch.get("isolated"):
-            plain = {n: re.sub(r"<[^>]+>", " ", sources.get(n, "")) for n in items}
-            risky = [n for n in items if SENSITIVE.search(plain[n])]
-            rest = [n for n in items if n not in risky]
-            if risky and rest:
-                self.log(f"Lane {lane + 1}: setting aside {len(risky)} line(s) that usually trip the filter; "
-                         f"sending the other {len(rest)} on their own.", "warn")
-                out = [{"items": rest, "model": ch["model"], "tries": 1, "isolated": True},
-                       {"items": risky, "model": ch["model"], "tries": 1, "isolated": True}]
-                if project is not None and base_ctx is not None:
-                    for sub in out:
-                        sub["ctx"] = self._chunk_ctx(project, base_ctx, sub["items"], sources)
-                return out
+        if len(items) > 1 and not ch.get("isolated") and risky and rest:
+            risky_model = active
+            risky_tried = (*ch.get("tried", ()), ch["model"])
+            routed_note = ""
+            if len(risky) <= SMALL_BLOCK:
+                alt, next_tried, alt_is_api = self._pick_block_fallback(
+                    ch["model"], ch.get("tried", ()), [m for m in models if usable(m)], budget
+                )
+                if alt is not None and next_tried is not None:
+                    risky_model = alt
+                    risky_tried = next_tried
+                    routed_note = (f" and sending the {len(risky)} refused line(s) to {alt}" if alt_is_api
+                                   else f" and trying {alt} for the {len(risky)} refused line(s)")
+            self.log(f"Lane {lane + 1}: setting aside {len(risky)} line(s) that usually trip the filter; "
+                     f"sending the other {len(rest)} on their own{routed_note}.", "warn")
+            out = [
+                {"items": rest, "model": active, "tries": 1, "isolated": True},
+                {"items": risky, "model": risky_model, "tries": 1, "isolated": True, "tried": risky_tried},
+            ]
+            if project is not None and base_ctx is not None:
+                for sub in out:
+                    sub["ctx"] = self._chunk_ctx(project, base_ctx, sub["items"], sources)
+            return out
         if len(items) <= SMALL_BLOCK:
-            family = _family(ch["model"])
-            for alt in models:
-                if (not api_engine.is_api(alt) and alt != ch["model"] and _family(alt) != family
-                        and self._available(alt) and alt not in ch.get("tried", ())):
+            alt, next_tried, alt_is_api = self._pick_block_fallback(
+                ch["model"], ch.get("tried", ()), [m for m in models if usable(m)], budget
+            )
+            if alt is not None and next_tried is not None:
+                if alt_is_api:
+                    self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
+                else:
                     self.log(f"Lane {lane + 1}: trying {alt} for {len(items)} refused line(s).", "warn")
-                    nxt = {"items": items, "model": alt, "tries": 1, "isolated": True,
-                           "tried": (*ch.get("tried", ()), ch["model"])}
-                    if "ctx" in ch:
-                        nxt["ctx"] = ch["ctx"]
-                    return [nxt]
-            if not budget["blocked"]:
-                for alt in models:
-                    if (api_engine.is_api(alt) and alt != ch["model"] and api_engine.available(alt)
-                            and self._available(alt) and alt not in ch.get("tried", ())):
-                        self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
-                        nxt = {"items": items, "model": alt, "tries": 1, "isolated": True,
-                               "tried": (*ch.get("tried", ()), ch["model"], alt)}
-                        if "ctx" in ch:
-                            nxt["ctx"] = ch["ctx"]
-                        return [nxt]
+                nxt = {"items": items, "model": alt, "tries": 1, "isolated": True, "tried": next_tried}
+                if "ctx" in ch:
+                    nxt["ctx"] = ch["ctx"]
+                return [nxt]
         if len(items) > 1:
             mid = len(items) // 2
             self.log(f"Lane {lane + 1}: splitting {len(items)} refused lines to find the one the filter objects to.", "warn")
-            first = models[0] if models else ch["model"]
             tried = tuple(m for m in (*ch.get("tried", ()), ch["model"]) if m != first)  # don't ask a refuser twice
             out = [{"items": items[:mid], "model": first, "tries": 1, "isolated": True, "tried": tried},
                    {"items": items[mid:], "model": first, "tries": 1, "isolated": True, "tried": tried}]
@@ -1861,20 +2674,23 @@ class Runner:
 
     # ---- reporting -----------------------------------------------------------------------------
     def info(self, log_since: int = 0) -> dict:
+        live_models = self._live_antigravity_models()
+        models = self._models("translate", live_models=live_models)
         now = time.time()
+        quota = self.quota
         with self.lock:
             pauses = {m: datetime.fromtimestamp(t).isoformat(timespec="seconds") for m, t in self.pauses.items() if t > now}
             out = {"enabled": self.enabled, "running": self.running(), "status": self.status, "message": self.message,
-                   "config": self.config, "lanes": [{"lane": i + 1, **v} for i, v in sorted(self.lanes.items())],
-                   "pauses": pauses, "session": dict(self.session), "models": self._models("translate"),
+                   "config": dict(self.config), "lanes": [{"lane": i + 1, **v} for i, v in sorted(self.lanes.items())],
+                   "pauses": pauses, "session": dict(self.session), "models": models,
                    "unexported": self.unexported,
                    "quota": [{"name": g.get("name"), "buckets": [
                        {"window": b.get("window"), "name": b.get("name"), "remaining": b.get("remaining_fraction"),
                         "reset": b.get("reset_time")} for b in g.get("buckets") or []]}
-                       for g in (self.quota or {}).get("groups", [])] if self.quota else None,
-                   "quota_fetched": datetime.fromtimestamp(self.quota["fetched"]).isoformat(timespec="seconds") if self.quota else None,
+                       for g in (quota or {}).get("groups", [])] if quota else None,
+                   "quota_fetched": datetime.fromtimestamp(quota["fetched"]).isoformat(timespec="seconds") if quota else None,
                    "exporting": bool(self.export_thread and self.export_thread.is_alive()),
-                   "log": [e for e in self.log_lines if e["seq"] > log_since]}
+                   "log": [] if log_since >= self.seq else [e for e in self.log_lines if e["seq"] > log_since]}
         return out
 
 
@@ -1913,6 +2729,11 @@ def drop(slug: str, wait_timeout: float = 4.0) -> None:
         rem = deadline - time.monotonic()
         if rem > 0 and t.is_alive():
             t.join(timeout=rem)
+    export_t = r.export_thread
+    if export_t is not None and export_t.is_alive():
+        rem = deadline - time.monotonic()
+        if rem > 0:
+            export_t.join(timeout=rem)
 
 
 def autostart() -> list[str]:
@@ -1940,9 +2761,11 @@ def autostart() -> list[str]:
 def stop_all() -> None:
     """Shutdown: stop the processes but leave 'enabled' set so the runner resumes next time."""
     for r in list(_RUNNERS.values()):
-        r.stop_event.set()
+        with r.lock:
+            r.stop_event.set()
+            procs = list(r.procs.values())
         r._wake()
-        for p in list(r.procs.values()):
+        for p in procs:
             _kill(p)
 
 
@@ -1958,6 +2781,8 @@ def usage_summary(project: Project) -> dict:
                 cost_unknown = api_engine.price_for(provider, model_name) is None
             except ValueError:
                 cost_unknown = True
+        if int(r.get("unpriced_tokens") or 0) > 0:
+            cost_unknown = True
         r["cost_unknown"] = cost_unknown
         today.append(r)
     week = conn.execute(

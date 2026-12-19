@@ -259,12 +259,15 @@ def clean(
     vacuum: bool = False,
     progress: Callable[[str], None] = lambda m: None,
     now: datetime | None = None,
+    keep_work_days: int | None = None,
+    keep_history: int | None = None,
+    keep_builds: int | None = None,
 ) -> dict:
-    """Run all retention steps according to the project's settings."""
+    """Run all retention steps according to the project's settings (or explicit overrides)."""
     s = project.settings
-    days = int(s.get("keep_work_days", 30))
-    keep_history = int(s.get("keep_history", 3))
-    keep_builds = int(s.get("keep_builds", 3))
+    days = int(s.get("keep_work_days", 30) if keep_work_days is None else keep_work_days)
+    keep_hist = int(s.get("keep_history", 3) if keep_history is None else keep_history)
+    keep_blds = int(s.get("keep_builds", 3) if keep_builds is None else keep_builds)
 
     before = sizes(project)
 
@@ -276,10 +279,10 @@ def clean(
 
     progress("Removing old history…")
     with db.Tx(project.conn):
-        history_rows = prune_history(project.conn, keep_history)
+        history_rows = prune_history(project.conn, keep_hist)
 
     progress("Removing old builds…")
-    builds = prune_builds(project, keep_builds)
+    builds = prune_builds(project, keep_blds)
 
     if vacuum:
         progress("Compacting the database…")

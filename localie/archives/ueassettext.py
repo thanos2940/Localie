@@ -16,6 +16,7 @@ from collections import Counter, defaultdict
 from typing import Callable
 
 from ..formats import uetext
+from .base import ArchiveError, ArchiveMissingCodecError, ArchiveMissingCompanionError
 
 _KEY = re.compile(rb"\x21\x00\x00\x00([0-9A-F]{32})\x00")
 _HEADER_EXTS = (".uasset", ".umap")
@@ -188,18 +189,33 @@ def pak_bodies(read: Callable[[str], bytes], names: list[str], progress: Callabl
     """Asset bodies of an ordinary pak: only those whose header names a text property are opened."""
     have = set(names)
     heads = [n for n in names if n.lower().endswith(_HEADER_EXTS) and not n.startswith("Engine/")]
+    attempted = 0
+    failed = 0
+    first_error: Exception | None = None
     for i, name in enumerate(heads):
         if over():
             break
         if i % 2000 == 0:
             progress(f"Looking for text in the game's assets… {i:,} / {len(heads):,}")
+        attempted += 1
         try:
-            if b"TextProperty" not in read(name):
+            header = read(name)
+            if b"TextProperty" not in header:
                 continue
             body_name = name.rsplit(".", 1)[0] + ".uexp"
-            yield name, read(body_name) if body_name in have else read(name)
-        except Exception:
+            body = read(body_name) if body_name in have else header
+        except (ArchiveMissingCodecError, ArchiveMissingCompanionError):
+            raise
+        except Exception as exc:
+            failed += 1
+            if first_error is None:
+                first_error = exc
             continue
+        yield name, body
+    if attempted > 0 and failed == attempted and first_error is not None:
+        if isinstance(first_error, ArchiveError):
+            raise first_error
+        raise ArchiveError(f"failed reading assets ({first_error})") from None
 
 
 def container_bodies(utoc, game_dir=None, progress: Callable[[str], None] = lambda m: None,
@@ -210,15 +226,29 @@ def container_bodies(utoc, game_dir=None, progress: Callable[[str], None] = lamb
 
     with iostore.IoStore(utoc, game_dir) as io:
         chunks = io.packages()
+        attempted = 0
+        failed = 0
+        first_error: Exception | None = None
         for i, chunk in enumerate(chunks):
             if over():
                 break
             if i % 500 == 0:
                 progress(f"Looking for text in the game's assets… {i:,} / {len(chunks):,}")
+            attempted += 1
             try:
-                yield io.names.get(chunk, f"package{chunk}"), io.read(chunk)
-            except Exception:
+                data = io.read(chunk)
+            except (ArchiveMissingCodecError, ArchiveMissingCompanionError):
+                raise
+            except Exception as exc:
+                failed += 1
+                if first_error is None:
+                    first_error = exc
                 continue
+            yield io.names.get(chunk, f"package{chunk}"), data
+        if attempted > 0 and failed == attempted and first_error is not None:
+            if isinstance(first_error, ArchiveError):
+                raise first_error
+            raise ArchiveError(f"{io.path.name}: failed reading container packages ({first_error})") from None
 
 
 def extract(read: Callable[[str], bytes], names: list[str], culture: str = "en",
