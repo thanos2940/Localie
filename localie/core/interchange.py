@@ -22,6 +22,7 @@ CONFLICT_MODES = ("fill_empty", "overwrite_unapproved", "overwrite_all")
 GLOSSARY_FORMATS = ("csv", "tsv", "tbx")
 GLOSSARY_STATUSES = ("candidate", "proposed", "approved", "rejected")
 GLOSSARY_IMPORT_STATUSES = ("proposed", "approved")
+GLOSSARY_CONFLICT_MODES = ("preserve_approved", "add_only", "overwrite_all")
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -561,10 +562,17 @@ def import_strings(
     unchanged = 0
     unknown_uids = 0
     invalid = 0
+    preview_total = 0
     preview: list[dict] = []
     errors: list[dict] = []
     to_apply: list[tuple] = []  # (unit_row, target, note, warns)
     seen_uids: set[str] = set()
+
+    def _add_preview(entry: dict) -> None:
+        nonlocal preview_total
+        preview_total += 1
+        if len(preview) < preview_limit:
+            preview.append(entry)
 
     for rec in records:
         uid = rec["uid"]
@@ -576,15 +584,14 @@ def import_strings(
                 uid = unit["uid"]
         if unit is None:
             unknown_uids += 1
-            if len(preview) < preview_limit:
-                preview.append({
-                    "uid": uid or "(missing)",
-                    "source": rec.get("source", ""),
-                    "old_target": "",
-                    "new_target": rec.get("target", ""),
-                    "action": "unknown",
-                    "reason": "UID not found in project",
-                })
+            _add_preview({
+                "uid": uid or "(missing)",
+                "source": rec.get("source", ""),
+                "old_target": "",
+                "new_target": rec.get("target", ""),
+                "action": "unknown",
+                "reason": "UID not found in project",
+            })
             continue
 
         if uid in seen_uids:
@@ -606,43 +613,40 @@ def import_strings(
 
         if unit["task_id"]:
             skipped += 1
-            if len(preview) < preview_limit:
-                preview.append({
-                    "uid": uid,
-                    "source": unit["source"],
-                    "old_target": old_target,
-                    "new_target": new_target,
-                    "action": "skipped",
-                    "reason": f"Locked by open task {unit['task_id']}",
-                })
+            _add_preview({
+                "uid": uid,
+                "source": unit["source"],
+                "old_target": old_target,
+                "new_target": new_target,
+                "action": "skipped",
+                "reason": f"Locked by open task {unit['task_id']}",
+            })
             continue
 
         status = unit["status"]
         if conflict_mode == "fill_empty":
             if old_target.strip() or status == "reviewed":
                 skipped += 1
-                if len(preview) < preview_limit:
-                    preview.append({
-                        "uid": uid,
-                        "source": unit["source"],
-                        "old_target": old_target,
-                        "new_target": new_target,
-                        "action": "skipped",
-                        "reason": "Already has a translation (fill empty only)",
-                    })
+                _add_preview({
+                    "uid": uid,
+                    "source": unit["source"],
+                    "old_target": old_target,
+                    "new_target": new_target,
+                    "action": "skipped",
+                    "reason": "Already has a translation (fill empty only)",
+                })
                 continue
         elif conflict_mode == "overwrite_unapproved":
             if status == "reviewed":
                 skipped += 1
-                if len(preview) < preview_limit:
-                    preview.append({
-                        "uid": uid,
-                        "source": unit["source"],
-                        "old_target": old_target,
-                        "new_target": new_target,
-                        "action": "skipped",
-                        "reason": "Approved translation protected",
-                    })
+                _add_preview({
+                    "uid": uid,
+                    "source": unit["source"],
+                    "old_target": old_target,
+                    "new_target": new_target,
+                    "action": "skipped",
+                    "reason": "Approved translation protected",
+                })
                 continue
 
         issues = validator.validate(uid, unit["source"], new_target, unit["kind"])
@@ -653,15 +657,14 @@ def import_strings(
             err_entry = {"uid": uid, "errors": err_msgs}
             if len(errors) < preview_limit:
                 errors.append(err_entry)
-            if len(preview) < preview_limit:
-                preview.append({
-                    "uid": uid,
-                    "source": unit["source"],
-                    "old_target": old_target,
-                    "new_target": new_target,
-                    "action": "invalid",
-                    "reason": "; ".join(err_msgs),
-                })
+            _add_preview({
+                "uid": uid,
+                "source": unit["source"],
+                "old_target": old_target,
+                "new_target": new_target,
+                "action": "invalid",
+                "reason": "; ".join(err_msgs),
+            })
             continue
 
         warns = [i for i in issues if i["level"] != markup.ERROR] or None
@@ -670,18 +673,15 @@ def import_strings(
             new_note = rec["note"]
         to_apply.append((unit, new_target, new_note, warns))
         updated += 1
-        if len(preview) < preview_limit:
-            entry = {
-                "uid": uid,
-                "source": unit["source"],
-                "old_target": old_target,
-                "new_target": new_target,
-                "action": "update",
-                "reason": "Fill empty" if not old_target.strip() else "Overwrite",
-            }
-            if warns:
-                entry["warnings"] = [w["msg"] for w in warns]
-            preview.append(entry)
+        _add_preview({
+            "uid": uid,
+            "source": unit["source"],
+            "old_target": old_target,
+            "new_target": new_target,
+            "action": "update",
+            "reason": "Fill empty" if not old_target.strip() else "Overwrite",
+            **({"warnings": [w["msg"] for w in warns]} if warns else {}),
+        })
 
     if not dry_run and to_apply:
         stamp = db.now()
@@ -711,7 +711,10 @@ def import_strings(
         "unknown_uids": unknown_uids,
         "invalid": invalid,
         "errors": errors,
+        "errors_truncated": invalid > len(errors),
         "preview": preview,
+        "preview_total": preview_total,
+        "preview_truncated": preview_total > len(preview),
     }
 
 
@@ -1021,14 +1024,28 @@ def import_glossary(
     *,
     fmt: str | None = None,
     target_status: str = "proposed",
+    conflict_mode: str = "preserve_approved",
+    dry_run: bool = True,
+    preview_limit: int = 50,
     propagate: bool = True,
 ) -> dict:
-    """Bulk import glossary terms from CSV, TSV, or TBX, upserting by source term."""
+    """Validate and (when ``dry_run=False``) import glossary terms from CSV, TSV, or TBX.
+
+    Conflict policies:
+    - ``preserve_approved`` (default): update matching terms' fields while preserving ``approved`` status.
+    - ``add_only``: insert only new terms and skip any term that already exists.
+    - ``overwrite_all``: update matching terms and apply ``target_status`` even if currently ``approved``.
+    """
     if not data or not data.strip():
         raise ValueError("uploaded glossary file is empty")
     status = (target_status or "proposed").strip().lower()
     if status not in GLOSSARY_IMPORT_STATUSES:
         raise ValueError(f"invalid target_status: {target_status!r} (expected proposed or approved)")
+    mode = (conflict_mode or "preserve_approved").strip().lower()
+    if mode not in GLOSSARY_CONFLICT_MODES:
+        raise ValueError(
+            f"invalid conflict_mode: {conflict_mode!r} (expected {', '.join(GLOSSARY_CONFLICT_MODES)})"
+        )
 
     detected = _detect_glossary_format(filename, data, fmt)
     if detected == "tbx":
@@ -1038,95 +1055,163 @@ def import_glossary(
         items = _parse_glossary_delimited(data, delim, project.config["target_code"], project.config["target_lang"])
 
     conn = project.conn
-    stamp = db.now()
     created = 0
     updated = 0
     skipped = 0
+    preview_total = 0
+    preview: list[dict] = []
+    to_insert: list[tuple] = []
+    to_update: list[tuple] = []
     affected_terms: list[str] = []
-    seen_affected: set[str] = set()
+    seen_terms: set[str] = set()
 
-    def _record_affected(t: str) -> None:
-        clean = (t or "").strip()
-        if clean and clean.lower() not in seen_affected:
-            seen_affected.add(clean.lower())
-            affected_terms.append(clean)
+    def _add_preview(entry: dict) -> None:
+        nonlocal preview_total
+        preview_total += 1
+        if len(preview) < preview_limit:
+            preview.append(entry)
 
-    with db.Tx(conn):
-        for it in items:
-            term = (it.get("term") or "").strip()
-            if not term:
-                skipped += 1
-                continue
-            tr = (it.get("translation") or "").strip()
-            ctype = it.get("type") or ""
-            if ctype and ctype not in glossary.TYPES:
-                ctype = ""
-            gender = it.get("gender") or ""
-            if gender and gender not in glossary.GENDERS:
-                gender = ""
-            sense = (it.get("sense") or "").strip()
-            note = (it.get("note") or "").strip()
-            raw_keep = it.get("keep_original")
-            raw_cs = it.get("case_sensitive")
-            keep_original = int(raw_keep) if raw_keep is not None else 0
-            cs = int(raw_cs) if raw_cs is not None else int(ctype in glossary.CASE_SENSITIVE_TYPES)
+    for it in items:
+        term = (it.get("term") or "").strip()
+        if not term:
+            skipped += 1
+            continue
+        term_key = term.lower()
+        if term_key in seen_terms:
+            skipped += 1
+            continue
+        seen_terms.add(term_key)
 
-            row = conn.execute("SELECT * FROM glossary WHERE lower(term)=lower(?)", (term,)).fetchone()
-            if row is None:
+        tr = (it.get("translation") or "").strip()
+        ctype = it.get("type") or ""
+        if ctype and ctype not in glossary.TYPES:
+            ctype = ""
+        gender = it.get("gender") or ""
+        if gender and gender not in glossary.GENDERS:
+            gender = ""
+        sense = (it.get("sense") or "").strip()
+        note = (it.get("note") or "").strip()
+        keep_original = int(bool(it.get("keep_original")))
+        cs = int(it["case_sensitive"]) if it.get("case_sensitive") is not None else int(ctype in glossary.CASE_SENSITIVE_TYPES)
+
+        row = conn.execute("SELECT * FROM glossary WHERE lower(term)=lower(?)", (term,)).fetchone()
+        if row is None:
+            to_insert.append((term, tr, ctype, gender, note, sense, status, cs, keep_original))
+            created += 1
+            if status in glossary.USABLE and (tr or keep_original):
+                affected_terms.append(term)
+            _add_preview({
+                "action": "create",
+                "term": term,
+                "old_translation": "",
+                "new_translation": tr,
+                "old_status": "",
+                "new_status": status,
+                "reason": "New term",
+            })
+            continue
+
+        old_tr = row["translation"] or ""
+        old_status = row["status"] or ""
+        old_type = row["type"] or ""
+        old_gender = row["gender"] or ""
+        old_note = row["note"] or ""
+        old_sense = row["sense"] or ""
+        old_keep = int(row["keep_original"] or 0)
+
+        new_tr = tr if tr else old_tr
+        new_type = ctype if ctype else old_type
+        new_gender = gender if gender else old_gender
+        new_note = note if note else old_note
+        new_sense = sense if sense else old_sense
+        new_keep = keep_original if it.get("keep_original") else old_keep
+
+        if mode == "add_only":
+            skipped += 1
+            _add_preview({
+                "action": "skipped",
+                "term": row["term"],
+                "old_translation": old_tr,
+                "new_translation": new_tr,
+                "old_status": old_status,
+                "new_status": old_status,
+                "reason": "Existing term skipped (add new only)",
+            })
+            continue
+
+        if mode == "preserve_approved" and old_status == "approved":
+            new_status = "approved"
+        else:
+            new_status = status
+
+        if old_status == "approved" and new_status == "approved" and status != "approved":
+            reason = "Approved status preserved"
+        elif old_status == "approved" and new_status != "approved":
+            reason = f"Status downgraded ({old_status} → {new_status})"
+        elif new_status != old_status:
+            reason = f"Status {old_status} → {new_status}"
+        else:
+            reason = "Updated"
+
+        to_update.append((new_tr, new_type, new_gender, new_note, new_sense, new_status, new_keep, row["id"]))
+        updated += 1
+
+        changed_for_prop = (
+            new_tr != old_tr
+            or new_status != old_status
+            or new_keep != old_keep
+            or new_sense != old_sense
+        )
+        if changed_for_prop and (
+            (new_status in glossary.USABLE and (new_tr or new_keep))
+            or (old_status in glossary.USABLE and (old_tr or old_keep))
+        ):
+            affected_terms.append(row["term"])
+
+        _add_preview({
+            "action": "update",
+            "term": row["term"],
+            "old_translation": old_tr,
+            "new_translation": new_tr,
+            "old_status": old_status,
+            "new_status": new_status,
+            "reason": reason,
+        })
+
+    if not dry_run and (to_insert or to_update):
+        stamp = db.now()
+        origin = f"import:{detected}"
+        with db.Tx(conn):
+            for term, tr, ctype, gender, note, sense, st, cs, keep_original in to_insert:
                 conn.execute(
                     "INSERT INTO glossary(term, translation, type, gender, note, sense, status, "
                     "case_sensitive, keep_original, origin, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (term, tr, ctype, gender, note, sense, status, cs, keep_original, f"import:{detected}", stamp),
+                    (term, tr, ctype, gender, note, sense, st, cs, keep_original, origin, stamp),
                 )
-                created += 1
-                if status in glossary.USABLE and (tr or keep_original):
-                    _record_affected(term)
-            else:
-                new_tr = tr if tr else (row["translation"] or "")
-                new_type = ctype if ctype else (row["type"] or "")
-                new_gender = gender if gender else (row["gender"] or "")
-                new_note = note if note else (row["note"] or "")
-                new_sense = sense if sense else (row["sense"] or "")
-                new_keep = int(raw_keep) if raw_keep is not None else row["keep_original"]
-                new_cs = int(raw_cs) if raw_cs is not None else row["case_sensitive"]
-                before_vals = {
-                    "term": row["term"],
-                    "translation": row["translation"] or "",
-                    "status": row["status"],
-                    "keep_original": int(bool(row["keep_original"])),
-                    "case_sensitive": int(bool(row["case_sensitive"])),
-                    "sense": row["sense"] or "",
-                }
-                after_vals = {
-                    "term": row["term"],
-                    "translation": new_tr,
-                    "status": status,
-                    "keep_original": int(bool(new_keep)),
-                    "case_sensitive": int(bool(new_cs)),
-                    "sense": new_sense,
-                }
+            for new_tr, new_type, new_gender, new_note, new_sense, new_status, new_keep, gid in to_update:
                 conn.execute(
                     "UPDATE glossary SET translation=?, type=?, gender=?, note=?, sense=?, status=?, "
-                    "case_sensitive=?, keep_original=?, origin=?, updated_at=? WHERE id=?",
-                    (new_tr, new_type, new_gender, new_note, new_sense, status, new_cs, new_keep,
-                     f"import:{detected}", stamp, row["id"]),
+                    "keep_original=?, origin=?, updated_at=? WHERE id=?",
+                    (new_tr, new_type, new_gender, new_note, new_sense, new_status, new_keep, origin, stamp, gid),
                 )
-                updated += 1
-                if any(before_vals[k] != after_vals[k] for k in glossary.PROPAGATE_FIELDS):
-                    _record_affected(row["term"])
+        clear_caches(project.folder)
 
     propagation = None
-    if propagate and affected_terms:
+    if propagate and not dry_run and affected_terms:
         propagation = glossary.propagate(conn, project.lang, ordinary=project.vocab(), terms=affected_terms)
 
-    clear_caches(project.folder)
     out = {
+        "dry_run": dry_run,
         "format": detected,
         "target_status": status,
+        "conflict_mode": mode,
         "total": len(items),
         "created": created,
         "updated": updated,
         "skipped": skipped,
+        "preview": preview,
+        "preview_total": preview_total,
+        "preview_truncated": preview_total > len(preview),
         "affected_terms": affected_terms,
     }
     if propagation is not None:

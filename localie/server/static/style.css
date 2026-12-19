@@ -498,4 +498,12 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--border)
 .builds-table-wrap thead th { background: var(--panel-2); text-transform: none; letter-spacing: 0; font-size: 12px; padding: 7px 10px; }
 .builds-table-wrap tbody td { padding: 8px 10px; vertical-align: middle; }
 .builds-table-wrap tbody tr:last-child td { border-bottom: none; }
-.preview-stats { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.builds-footer { margin: -4px 0 12px; display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.builds-footer:empty { display: none; }
+button.link-btn { border: none; background: transparent; padding: 0; color: var(--accent); font-weight: 600; }
+button.link-btn:hover { border-color: transparent; text-decoration: underline; }
+.preview-stats { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 4px; }
+.preview-banner { border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--border)); padding: 8px 12px; }
+.preview-old { text-decoration: line-through; }
+.preview-new { font-weight: 500; }
+.preview-err { color: var(--err); }

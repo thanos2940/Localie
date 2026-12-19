@@ -253,9 +253,12 @@ def test_glossary_import_export_csv_tsv_tbx_and_upsert(tmp_path, isolated_projec
             "Shadowheart,Σκιόκαρδη,character,feminine,,Companion\n"
             "Sword Coast,Ακτή των Ξιφών,location,feminine,,Region\n"
         ).encode("utf-8")
-        res = interchange.import_glossary(p, csv_data, "terms.csv", target_status="proposed")
+        res = interchange.import_glossary(p, csv_data, "terms.csv", target_status="proposed", dry_run=False)
+        assert res["dry_run"] is False
         assert res["created"] == 2
         assert res["updated"] == 0
+        assert res["preview_truncated"] is False
+        assert res["preview_total"] == 2
 
         # Upsert via TSV with status=approved (must NOT duplicate Shadowheart)
         tsv_data = (
@@ -263,7 +266,7 @@ def test_glossary_import_export_csv_tsv_tbx_and_upsert(tmp_path, isolated_projec
             "shadowheart\tΣαντόουχαρτ\tcharacter\tfeminine\n"
             "Mind Flayer\tΞεριζωτής Νου\tcreature\tmasculine\n"
         ).encode("utf-8")
-        res2 = interchange.import_glossary(p, tsv_data, "terms.tsv", target_status="approved")
+        res2 = interchange.import_glossary(p, tsv_data, "terms.tsv", target_status="approved", dry_run=False)
         assert res2["created"] == 1
         assert res2["updated"] == 1
         total = p.conn.execute("SELECT count(*) FROM glossary").fetchone()[0]
@@ -282,10 +285,129 @@ def test_glossary_import_export_csv_tsv_tbx_and_upsert(tmp_path, isolated_projec
         assert b"<martif" in x_bytes and b"Mind Flayer" in x_bytes
 
         # Re-import TBX -> updates all 3 with 0 duplicates
-        res_tbx = interchange.import_glossary(p, x_bytes, "export.tbx", target_status="approved")
+        res_tbx = interchange.import_glossary(p, x_bytes, "export.tbx", target_status="approved", dry_run=False)
         assert res_tbx["created"] == 0
         assert res_tbx["updated"] == 3
         assert p.conn.execute("SELECT count(*) FROM glossary").fetchone()[0] == 3
+    finally:
+        p.close()
+
+
+def test_import_strings_truncation_metadata(tmp_path, isolated_projects):
+    entries = [(f"u{i:03}", f"Line [1] number {i}") for i in range(60)]
+    src = _make_bg3_xml(tmp_path / "english.xml", entries)
+    p = Project.create("Truncate Test", "bg3", "Greek", "el", source_path=str(src))
+    p.import_source()
+    try:
+        # 55 valid updates -> preview_truncated=True, errors_truncated=False
+        lines = ["uid,source,target"]
+        for i in range(55):
+            lines.append(f'u{i:03},"Line [1] number {i}","Γραμμή [1] αριθμός {i}"')
+        res = interchange.import_strings(p, "\n".join(lines).encode("utf-8"), "many.csv", dry_run=True)
+        assert res["updated"] == 55
+        assert len(res["preview"]) == 50
+        assert res["preview_total"] == 55
+        assert res["preview_truncated"] is True
+        assert res["errors_truncated"] is False
+
+        # 55 invalid rows (missing [1] placeholder) -> both preview_truncated and errors_truncated True
+        bad_lines = ["uid,source,target"]
+        for i in range(55):
+            bad_lines.append(f'u{i:03},"Line [1] number {i}","Γραμμή χωρίς αριθμό {i}"')
+        bad_res = interchange.import_strings(p, "\n".join(bad_lines).encode("utf-8"), "bad.csv", dry_run=True)
+        assert bad_res["invalid"] == 55
+        assert len(bad_res["errors"]) == 50
+        assert bad_res["errors_truncated"] is True
+        assert bad_res["preview_total"] == 55
+        assert bad_res["preview_truncated"] is True
+
+        # Small import (<= 50) -> both flags False
+        small_lines = ["uid,source,target", 'u000,"Line [1] number 0","Γραμμή [1] μηδέν"']
+        small_res = interchange.import_strings(p, "\n".join(small_lines).encode("utf-8"), "small.csv", dry_run=True)
+        assert small_res["preview_total"] == 1
+        assert small_res["preview_truncated"] is False
+        assert small_res["errors_truncated"] is False
+    finally:
+        p.close()
+
+
+def test_import_glossary_dry_run_conflict_modes_and_truncation(tmp_path, isolated_projects):
+    p = _seed_bg3_project(tmp_path, isolated_projects)
+    try:
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, status) VALUES "
+                "('Shadowheart', 'Σκιόκαρδη', 'character', 'approved')"
+            )
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, status) VALUES "
+                "('Astarion', 'Αστάριον', 'character', 'proposed')"
+            )
+
+        csv_data = (
+            "term,translation,type\n"
+            "Shadowheart,Σάντοουχαρτ,character\n"
+            "Astarion,Ασταρίων,character\n"
+            "Gale,Γκέιλ,character\n"
+        ).encode("utf-8")
+
+        # 1) Default dry_run=True & conflict_mode='preserve_approved' must not mutate DB
+        dry = interchange.import_glossary(p, csv_data, "terms.csv", target_status="proposed")
+        assert dry["dry_run"] is True
+        assert dry["conflict_mode"] == "preserve_approved"
+        assert dry["created"] == 1
+        assert dry["updated"] == 2
+        assert dry["skipped"] == 0
+        assert dry["preview_total"] == 3
+        assert dry["preview_truncated"] is False
+        by_term = {r["term"]: r for r in dry["preview"]}
+        assert by_term["Shadowheart"]["action"] == "update"
+        assert by_term["Shadowheart"]["old_translation"] == "Σκιόκαρδη"
+        assert by_term["Shadowheart"]["new_translation"] == "Σάντοουχαρτ"
+        assert by_term["Shadowheart"]["old_status"] == "approved"
+        assert by_term["Shadowheart"]["new_status"] == "approved"
+        assert by_term["Gale"]["action"] == "create"
+        assert by_term["Gale"]["new_status"] == "proposed"
+        # DB untouched
+        assert p.conn.execute("SELECT count(*) FROM glossary").fetchone()[0] == 2
+        assert p.conn.execute("SELECT translation FROM glossary WHERE term='Shadowheart'").fetchone()[0] == "Σκιόκαρδη"
+
+        # 2) add_only skips existing terms
+        dry_add = interchange.import_glossary(p, csv_data, "terms.csv", target_status="proposed", conflict_mode="add_only", dry_run=True)
+        assert dry_add["created"] == 1
+        assert dry_add["updated"] == 0
+        assert dry_add["skipped"] == 2
+        by_term_add = {r["term"]: r for r in dry_add["preview"]}
+        assert by_term_add["Shadowheart"]["action"] == "skipped"
+        assert by_term_add["Gale"]["action"] == "create"
+
+        # 3) Commit with preserve_approved keeps Shadowheart approved while updating translation
+        applied = interchange.import_glossary(p, csv_data, "terms.csv", target_status="proposed", conflict_mode="preserve_approved", dry_run=False)
+        assert applied["dry_run"] is False
+        sh = p.conn.execute("SELECT translation, status FROM glossary WHERE term='Shadowheart'").fetchone()
+        assert sh["translation"] == "Σάντοουχαρτ"
+        assert sh["status"] == "approved"
+        assert p.conn.execute("SELECT count(*) FROM glossary").fetchone()[0] == 3
+
+        # 4) overwrite_all downgrades approved term when target_status='proposed'
+        over = interchange.import_glossary(p, csv_data, "terms.csv", target_status="proposed", conflict_mode="overwrite_all", dry_run=False)
+        assert over["conflict_mode"] == "overwrite_all"
+        sh_after = p.conn.execute("SELECT status FROM glossary WHERE term='Shadowheart'").fetchone()
+        assert sh_after["status"] == "proposed"
+        by_term_over = {r["term"]: r for r in over["preview"]}
+        assert by_term_over["Shadowheart"]["old_status"] == "approved"
+        assert by_term_over["Shadowheart"]["new_status"] == "proposed"
+
+        # 5) Truncation with >50 terms
+        many_rows = ["term,translation"] + [f"Term{i:03},Όρος{i:03}" for i in range(55)]
+        trunc = interchange.import_glossary(p, "\n".join(many_rows).encode("utf-8"), "many.csv", dry_run=True)
+        assert len(trunc["preview"]) == 50
+        assert trunc["preview_total"] == 55
+        assert trunc["preview_truncated"] is True
+
+        # 6) Invalid conflict_mode rejected
+        with pytest.raises(ValueError):
+            interchange.import_glossary(p, csv_data, "terms.csv", conflict_mode="bad_mode")
     finally:
         p.close()
 
@@ -420,19 +542,39 @@ def test_api_interchange_glossary_and_standalone_builds(tmp_path, isolated_proje
     assert r_app.status_code == 200
     assert r_app.json()["updated"] == 1
 
-    # Glossary import + export via API
+    # Glossary import (dry-run default, then commit with propagation_job) + export via API
+    r_gi_dry = client.post(
+        f"/api/p/{slug}/glossary/import",
+        headers=_headers(),
+        files={"file": ("g.csv", b"term,translation\nStart,\xce\x95\xce\xba\xce\xba\xce\xaf\xce\xbd\xce\xb7\xcf\x83\xce\xb7\n", "text/csv")},
+        data={"target_status": "approved"},
+    )
+    assert r_gi_dry.status_code == 200
+    dry_body = r_gi_dry.json()
+    assert dry_body["dry_run"] is True
+    assert dry_body["conflict_mode"] == "preserve_approved"
+    assert dry_body["created"] == 1
+    assert "propagation_job" not in dry_body
+
     r_gi = client.post(
         f"/api/p/{slug}/glossary/import",
         headers=_headers(),
-        files={"file": ("g.csv", b"term,translation\nStart,\xce\x88\xce\xbd\xce\xb1\xcf\x81\xce\xbe\xce\xb7\n", "text/csv")},
-        data={"target_status": "approved"},
+        files={"file": ("g.csv", b"term,translation\nStart,\xce\x95\xce\xba\xce\xba\xce\xaf\xce\xbd\xce\xb7\xcf\x83\xce\xb7\n", "text/csv")},
+        data={"target_status": "approved", "dry_run": "false"},
     )
     assert r_gi.status_code == 200
-    assert r_gi.json()["created"] == 1
+    gi_body = r_gi.json()
+    assert gi_body["dry_run"] is False
+    assert gi_body["created"] == 1
+    assert gi_body.get("propagation_job")
+    prop_res = _wait_job(client, gi_body["propagation_job"])
+    assert prop_res["terms"] >= 1
+    assert prop_res["flagged"] >= 1
 
     r_ge = client.get(f"/api/p/{slug}/glossary/export?format=tbx", headers=_headers())
     assert r_ge.status_code == 200
     assert b"<martif" in r_ge.content
+    assert b"Start" in r_ge.content
 
     # Standalone build creation, listing, and safe download
     r_b = client.post(f"/api/p/{slug}/build", headers=_headers(), json={"fallback": "source"})

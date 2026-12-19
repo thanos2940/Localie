@@ -2144,6 +2144,8 @@ async def glossary_import(
     slug: str,
     file: UploadFile = File(...),
     target_status: str = Form("proposed"),
+    conflict_mode: str = Form("preserve_approved"),
+    dry_run: bool = Form(True),
     format: str = Form(""),
 ):
     data = await _read_upload_bounded(file)
@@ -2154,12 +2156,15 @@ async def glossary_import(
             filename=file.filename or "",
             fmt=format or None,
             target_status=target_status,
+            conflict_mode=conflict_mode,
+            dry_run=dry_run,
             propagate=False,
         )
-    affected = res.pop("affected_terms", [])
-    job_id = _schedule_glossary_propagation(slug, affected) if affected else None
-    if job_id:
-        res["propagation_job"] = job_id
+    if not dry_run:
+        affected = res.pop("affected_terms", [])
+        job_id = _schedule_glossary_propagation(slug, affected) if affected else None
+        if job_id:
+            res["propagation_job"] = job_id
     return res
 
 
