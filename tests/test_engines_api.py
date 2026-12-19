@@ -225,18 +225,62 @@ def test_openai_success_filter_and_no_key(fake_server, monkeypatch):
 def test_http_errors(fake_server):
     _, _, queue = fake_server
     cases = [
-        (429, {"Retry-After": "37"}, {"error": {"message": "Quota exceeded for this project"}}, "quota", 37.0),
-        (429, {}, {"error": "slow down"}, "rate", None),
-        (401, {}, {"error": "unauthorized"}, "auth", None),
-        (503, {}, {"error": "unavailable"}, "rate", None),
-        (400, {}, {"error": "blocked by safety filter"}, "blocked", None),
-        (404, {}, {"error": "not found"}, "error", None),
+        ("api:gemini:x", 429, {"Retry-After": "37"}, {"error": {"message": "Quota exceeded for this project"}}, "quota", 37.0),
+        ("api:gemini:x", 429, {}, {"error": "slow down"}, "rate", None),
+        ("api:gemini:x", 401, {}, {"error": "unauthorized"}, "auth", None),
+        ("api:gemini:x", 503, {}, {"error": "unavailable"}, "rate", None),
+        ("api:gemini:x", 400, {}, {"error": "blocked by safety filter"}, "blocked", None),
+        (
+            "api:gemini:x",
+            400,
+            {},
+            {
+                "error": {
+                    "code": 400,
+                    "message": "API key not valid. Please pass a valid API key.",
+                    "status": "INVALID_ARGUMENT",
+                    "details": [{"reason": "API_KEY_INVALID"}],
+                }
+            },
+            "auth",
+            None,
+        ),
+        (
+            "api:anthropic:claude-sonnet-5-5",
+            400,
+            {},
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Your credit balance is too low to access the Anthropic API.",
+                },
+            },
+            "quota",
+            None,
+        ),
+        ("api:openai:gpt-4o-mini", 402, {}, {"error": {"message": "Insufficient credits"}}, "quota", None),
+        ("api:openai:gpt-4o-mini", 402, {}, {}, "quota", None),
+        ("api:gemini:x", 400, {}, {"error": {"message": "API key is blocked"}}, "auth", None),
+        (
+            "api:anthropic:claude-sonnet-5-5",
+            400,
+            {},
+            {"error": {"message": "Billing account blocked due to insufficient credit"}},
+            "quota",
+            None,
+        ),
+        ("api:gemini:x", 400, {}, {"error": {"message": "Invalid JSON payload"}}, "error", None),
+        ("api:gemini:x", 404, {}, {"error": "not found"}, "error", None),
     ]
-    for status, hdrs, body, expected_failure, expected_wait in cases:
+    for model, status, hdrs, body, expected_failure, expected_wait in cases:
         queue.append((status, hdrs, body))
-        reply = call("api:gemini:x", "hi")
+        reply = call(model, "hi")
         assert reply.failure == expected_failure
         assert reply.wait == expected_wait
+
+    assert api._classify(402, "") == "quota"
+    assert api._classify(402, "payment required") == "quota"
 
 
 def test_no_key_makes_no_request(fake_server, monkeypatch):

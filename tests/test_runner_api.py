@@ -2,9 +2,13 @@
 safety filter, or out of quota), never with "CLI only". The API itself is replaced by a stand-in."""
 from __future__ import annotations
 
+import http.server
+import json
 import re
 import sys
+import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import pytest
@@ -266,6 +270,112 @@ def test_a_rejected_api_key_pauses_that_model_only(project):
     assert r.status != "error" and not r.stop_event.is_set()
     assert API in r.pauses and "fake-1" not in r.pauses
     assert any("cannot be used" in e["text"] for e in r.log_lines)
+
+
+def test_http_400_auth_credit_and_402_isolate_failing_api_model(project, monkeypatch):
+    queue: deque[tuple[int, dict]] = deque()
+    lock = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            with lock:
+                status, resp_body = queue.popleft()
+            payload = json.dumps(resp_body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    monkeypatch.setenv("GEMINI_BASE_URL", base)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", base)
+    monkeypatch.setenv("OPENAI_BASE_URL", base)
+    monkeypatch.setenv("GEMINI_API_KEY", "k-gem")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k-ant")
+    monkeypatch.setenv("OPENAI_API_KEY", "k-oai")
+
+    gem_model = "api:gemini:test-model"
+    ant_model = "api:anthropic:claude-sonnet-5-5"
+    oai_model = "api:openai:gpt-4o-mini"
+
+    try:
+        r = Runner(project.folder, exe_override={"antigravity": FAKE})
+        r.config.update(engine="antigravity", model="fake-1")
+
+        queue.append((
+            400,
+            {
+                "error": {
+                    "code": 400,
+                    "message": "API key not valid. Please pass a valid API key.",
+                    "details": [{"reason": "API_KEY_INVALID"}],
+                }
+            },
+        ))
+        gem_api_reply = runner_mod.api_engine.call(gem_model, "Translate")
+        assert gem_api_reply.failure == "auth"
+        r._failure(
+            Reply(failure=gem_api_reply.failure, message=gem_api_reply.message, wait=gem_api_reply.wait),
+            gem_model,
+            0,
+            "t0001",
+        )
+        assert r.status != "error" and not r.stop_event.is_set()
+        assert r.consecutive_errors == 0
+        assert gem_model in r.pauses and "fake-1" not in r.pauses
+        assert any("cannot be used" in e["text"] for e in r.log_lines)
+
+        queue.append((
+            400,
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Your credit balance is too low to access the Anthropic API.",
+                },
+            },
+        ))
+        ant_api_reply = runner_mod.api_engine.call(ant_model, "Translate")
+        assert ant_api_reply.failure == "quota"
+        r._failure(
+            Reply(failure=ant_api_reply.failure, message=ant_api_reply.message, wait=ant_api_reply.wait),
+            ant_model,
+            0,
+            "t0002",
+        )
+        assert r.status != "error" and not r.stop_event.is_set()
+        assert r.consecutive_errors == 0
+        assert ant_model in r.pauses and "fake-1" not in r.pauses
+        assert any("Quota reached" in e["text"] for e in r.log_lines)
+
+        queue.append((402, {"error": {"message": "Insufficient credits"}}))
+        oai_api_reply = runner_mod.api_engine.call(oai_model, "Translate")
+        assert oai_api_reply.failure == "quota"
+        r._failure(
+            Reply(failure=oai_api_reply.failure, message=oai_api_reply.message, wait=oai_api_reply.wait),
+            oai_model,
+            0,
+            "t0003",
+        )
+        assert r.status != "error" and not r.stop_event.is_set()
+        assert r.consecutive_errors == 0
+        assert oai_model in r.pauses and "fake-1" not in r.pauses
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 def test_cli_only_filters_api_primary_models_and_keeps_cli_fallbacks(project):
