@@ -756,3 +756,477 @@ def test_restore_mid_way_gamelocked_persists_progress_and_does_not_truncate(tmp_
         assert db.get_meta(p.conn, "game_export") is None
     finally:
         p.close()
+
+
+def test_write_patch_iostore_utoc_permission_error_rolls_back_ucas(tmp_path: Path, monkeypatch):
+    from localie import paths
+    from localie.archives import iostore
+
+    mods = tmp_path / "MyGame" / "Content" / "Paks" / "~mods"
+    mods.mkdir(parents=True)
+    utoc_out = mods / "Localie_el_P.utoc"
+    ucas_out = mods / "Localie_el_P.ucas"
+    utoc_out.write_bytes(b"OLD_UTOC_V1")
+    ucas_out.write_bytes(b"OLD_UCAS_V1")
+
+    monkeypatch.setattr(paths, "retoc_exe", lambda: "fake-retoc")
+
+    def fake_run_retoc(retoc: str, args: list[str]) -> str:
+        cmd = args[0]
+        if cmd == "pack-raw":
+            out_path = Path(args[2])
+            out_path.write_bytes(b"NEW_UTOC_V2")
+            out_path.with_suffix(".ucas").write_bytes(b"NEW_UCAS_V2")
+            return ""
+        if cmd == "info":
+            return "FIoContainerId(0123456789abcdef)"
+        if cmd == "verify":
+            return "ok"
+        raise AssertionError(f"unexpected retoc command: {args}")
+
+    class OkReadbackIoStore:
+        def __init__(self, path, game_dir=None, key=None):
+            self.path = Path(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, name: str) -> bytes:
+            return b"EXPECTED_BYTES"
+
+    monkeypatch.setattr(iostore, "_run_retoc", fake_run_retoc)
+    monkeypatch.setattr(iostore, "IoStoreArchive", OkReadbackIoStore)
+
+    real_replace = os.replace
+
+    def lock_utoc(src, dst, *a, **k):
+        if Path(dst) == utoc_out:
+            raise PermissionError("utoc locked")
+        return real_replace(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "replace", lock_utoc)
+
+    cid = "b7f0e82348757be000000001"
+    member = "MyGame/Content/Data/DT_Main.uasset"
+    with pytest.raises(PermissionError, match="utoc locked"):
+        iostore.write_patch_iostore(utoc_out, {cid: (member, b"EXPECTED_BYTES")})
+
+    # Previous pair must remain intact and no temp/snapshot files may remain
+    assert ucas_out.read_bytes() == b"OLD_UCAS_V1"
+    assert utoc_out.read_bytes() == b"OLD_UTOC_V1"
+    assert sorted(p.name for p in mods.iterdir()) == ["Localie_el_P.ucas", "Localie_el_P.utoc"]
+
+    # First-time write (no prior files) must unlink partial .ucas on .utoc failure
+    utoc_out.unlink()
+    ucas_out.unlink()
+    with pytest.raises(PermissionError, match="utoc locked"):
+        iostore.write_patch_iostore(utoc_out, {cid: (member, b"EXPECTED_BYTES")})
+    assert list(mods.iterdir()) == []
+
+
+def test_patch_iostore_export_rolls_back_ucas_on_utoc_lock_and_surfaces_rollback_error(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    paks = game_dir / "MyGame" / "Content" / "Paks"
+    paks.mkdir(parents=True)
+    orig_utoc = paks / "pakchunk0-Windows.utoc"
+    orig_utoc.write_bytes(b"ORIG_UTOC")
+    (paks / "pakchunk0-Windows.ucas").write_bytes(b"ORIG_UCAS")
+    raw_asset = json.dumps({"k": "Hello UE5"}).encode("utf-8")
+
+    class FakeIoStore:
+        mount = "../../../"
+        toc_version = "PerfectHashWithOverflow"
+
+        def __init__(self, path: Path):
+            self.path = Path(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, member: str) -> bytes:
+            if self.path == orig_utoc:
+                return raw_asset
+            return self.path.with_suffix(".ucas").read_bytes()
+
+        def chunk_id_hex(self, member: str) -> str:
+            return "0123456789abcdef01234567"
+
+    real_open_archive = archives.open_archive
+
+    def fake_open_archive(path, kind=None, **kw):
+        if kind == "ue_iostore" or Path(path).suffix == ".utoc":
+            return FakeIoStore(Path(path))
+        return real_open_archive(path, kind=kind, **kw)
+
+    def fake_write_patch_iostore(out_utoc, chunks, mount="../../../", toc_version="PerfectHashWithOverflow"):
+        out_utoc = Path(out_utoc)
+        out_ucas = out_utoc.with_suffix(".ucas")
+        _, payload = next(iter(chunks.values()))
+        out_utoc.write_bytes(b"UTOC:" + payload)
+        out_ucas.write_bytes(payload)
+        return {"path": str(out_utoc), "chunks": len(chunks), "mount": mount}
+
+    monkeypatch.setattr(archives, "open_archive", fake_open_archive)
+    monkeypatch.setattr(archives, "write_patch_iostore", fake_write_patch_iostore)
+
+    resources = [
+        {
+            "id": "r_io",
+            "path": "MyGame/Content/Paks/pakchunk0-Windows.utoc",
+            "member": "MyGame/Content/Data/DT_Test.uasset",
+            "container": "ue_iostore",
+            "format": "json",
+            "install": "patch-iostore",
+            "options": {"chunk_id": "0123456789abcdef01234567"},
+            "strings": 1,
+        }
+    ]
+    res = gamefolder.create_project("IoStoreRollback", "Greek", "el", str(game_dir), resources, "IoStoreRollback", {"id": "unreal5"})
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET target='Έκδοση 1', status='translated' WHERE source='Hello UE5'")
+        gamefolder.export(p)
+
+        mods = paks / "~mods"
+        utoc_out = mods / "Localie_el_P.utoc"
+        ucas_out = mods / "Localie_el_P.ucas"
+        v1_utoc = utoc_out.read_bytes()
+        v1_ucas = ucas_out.read_bytes()
+
+        # Second export hits PermissionError on .utoc: must record both pending keys first, then roll back .ucas
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET target='Έκδοση 2', status='translated' WHERE source='Hello UE5'")
+
+        real_replace = os.replace
+        pending_at_ucas_replace = []
+
+        def lock_utoc(src, dst, *a, **k):
+            dst_p = Path(dst)
+            if dst_p == ucas_out and not str(src).endswith(".localie-prev"):
+                pending_at_ucas_replace.append(dict((db.get_meta(p.conn, "game_export") or {}).get("pending") or {}))
+            if dst_p == utoc_out:
+                raise PermissionError("utoc locked")
+            return real_replace(src, dst, *a, **k)
+
+        monkeypatch.setattr(os, "replace", lock_utoc)
+        with pytest.raises(gamefiles.GameLocked):
+            gamefolder.export(p)
+
+        ucas_key = "MyGame/Content/Paks/~mods/Localie_el_P.ucas"
+        utoc_key = "MyGame/Content/Paks/~mods/Localie_el_P.utoc"
+        assert len(pending_at_ucas_replace) == 1
+        assert set(pending_at_ucas_replace[0]) == {ucas_key, utoc_key}
+        assert ucas_out.read_bytes() == v1_ucas
+        assert utoc_out.read_bytes() == v1_utoc
+        assert not ucas_out.with_name(ucas_out.name + ".localie-prev").exists()
+        meta = db.get_meta(p.conn, "game_export")
+        assert meta["pending"] == {}
+        assert meta["files"][ucas_key] == _sha1(v1_ucas)
+        assert meta["files"][utoc_key] == _sha1(v1_utoc)
+
+        # If rollback of .ucas itself hits PermissionError, surface IoStoreRollbackError and keep recovery artifacts
+        def lock_utoc_and_rollback(src, dst, *a, **k):
+            dst_p = Path(dst)
+            if dst_p == utoc_out:
+                raise PermissionError("utoc locked")
+            if dst_p == ucas_out and str(src).endswith(".localie-prev"):
+                raise PermissionError("ucas rollback locked")
+            return real_replace(src, dst, *a, **k)
+
+        monkeypatch.setattr(os, "replace", lock_utoc_and_rollback)
+        with pytest.raises(archives.IoStoreRollbackError, match="failed to roll back"):
+            gamefolder.export(p)
+
+        prev_ucas = ucas_out.with_name(ucas_out.name + ".localie-prev")
+        assert prev_ucas.is_file() and prev_ucas.read_bytes() == v1_ucas
+        meta_after_fail = db.get_meta(p.conn, "game_export")
+        assert set(meta_after_fail["pending"]) == {ucas_key, utoc_key}
+
+        # restore() cleans up all patch-iostore artifacts including .localie-prev
+        monkeypatch.setattr(os, "replace", real_replace)
+        gamefolder.restore(p)
+        assert not utoc_out.exists()
+        assert not ucas_out.exists()
+        assert not prev_ucas.exists()
+        assert db.get_meta(p.conn, "game_export") is None
+    finally:
+        p.close()
+
+
+def test_font_export_retry_promotes_pending_for_unity_and_loose_fonts(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    bundle_dir = game_dir / "Game_Data" / "StreamingAssets"
+    fonts_dir = game_dir / "Game_Data" / "Fonts"
+    bundle_dir.mkdir(parents=True)
+    fonts_dir.mkdir(parents=True)
+
+    bundle_path = bundle_dir / "fonts.bundle"
+    bundle_orig = b"ORIG_UNITY_FONT_BUNDLE"
+    bundle_path.write_bytes(bundle_orig)
+
+    loose_font = fonts_dir / "ui.ttf"
+    loose_font_orig = b"ORIG_LOOSE_TTF"
+    loose_font.write_bytes(loose_font_orig)
+
+    text_file = game_dir / "Game_Data" / "strings.json"
+    text_file.write_text(json.dumps({"k": "Hello"}), encoding="utf-8")
+
+    class FakeUnityFontArchive:
+        def __init__(self, path: Path):
+            self.path = Path(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def rebuild(self, out_path, replace, font_patches=None):
+            Path(out_path).write_bytes(b"PATCHED_UNITY_BUNDLE_V1")
+            return {"replaced": 0}
+
+    monkeypatch.setattr(archives, "open_archive", lambda path, kind=None, **kw: FakeUnityFontArchive(Path(path)))
+
+    resources = [
+        {
+            "id": "r1",
+            "path": "Game_Data/strings.json",
+            "format": "json",
+            "install": "replace",
+            "options": {},
+            "strings": 1,
+        }
+    ]
+    res = gamefolder.create_project("FontPendingRetry", "Greek", "el", str(game_dir), resources, "FontPendingRetry", {"id": "unity"})
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET target='Γεια', status='translated' WHERE source='Hello'")
+        unity_rel = "Game_Data/StreamingAssets/fonts.bundle"
+        loose_rel = "Game_Data/Fonts/ui.ttf"
+        fontfix.save_replacements(
+            p,
+            {
+                "f_unity": {
+                    "install": "unity-font",
+                    "path": unity_rel,
+                    "path_id": 10,
+                    "font_id": "noto-sans-regular",
+                    "sha1": _sha1(bundle_orig),
+                },
+                "f_loose": {
+                    "install": "replace",
+                    "path": loose_rel,
+                    "font_id": "noto-sans-regular",
+                    "sha1": _sha1(loose_font_orig),
+                },
+            },
+        )
+
+        # Simulate interrupted export where both fonts were replaced on disk but only recorded in pending
+        bundle_path.with_name(bundle_path.name + gamefolder.BACKUP).write_bytes(bundle_orig)
+        bundle_path.write_bytes(b"PATCHED_UNITY_BUNDLE_V1")
+        loose_font.with_name(loose_font.name + gamefolder.BACKUP).write_bytes(loose_font_orig)
+        loose_font.write_bytes(fontfix.font_bytes("noto-sans-regular"))
+        db.set_meta(
+            p.conn,
+            "game_export",
+            {
+                "at": db.now(),
+                "reason": "manual",
+                "counts": {},
+                "files": {},
+                "pending": {
+                    unity_rel: _sha1(bundle_path.read_bytes()),
+                    loose_rel: _sha1(loose_font.read_bytes()),
+                },
+                "in_progress": True,
+                "problems": [],
+                "not_stored": [],
+                "fonts_applied": 0,
+            },
+        )
+
+        info = gamefolder.export(p)
+        assert not info["problems"]
+        assert info["in_progress"] is False
+        assert info["pending"] == {}
+        assert info["files"][unity_rel] == _sha1(bundle_path.read_bytes())
+        assert info["files"][loose_rel] == _sha1(loose_font.read_bytes())
+        assert info["fonts_applied"] == 2
+    finally:
+        p.close()
+
+
+def test_refresh_updates_archive_sha1_when_non_localization_member_changes(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    game_dir.mkdir(parents=True)
+    arc = game_dir / "data.zip"
+    with zipfile.ZipFile(arc, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("loc/a.json", json.dumps({"greet": "Hello archive"}))
+        z.writestr("loc/b.json", json.dumps({"bye": "Bye archive"}))
+        z.writestr("assets/texture.bin", b"TEXTURE_V1")
+
+    resources = [
+        {
+            "id": "r1",
+            "path": "data.zip",
+            "member": "loc/a.json",
+            "container": "zip",
+            "format": "json",
+            "install": "archive",
+            "options": {},
+            "strings": 1,
+        },
+        {
+            "id": "r2",
+            "path": "data.zip",
+            "member": "loc/b.json",
+            "container": "zip",
+            "format": "json",
+            "install": "archive",
+            "options": {},
+            "strings": 1,
+        },
+    ]
+    res = gamefolder.create_project("ZipPatch", "Greek", "el", str(game_dir), resources, "ZipPatch", {"id": "custom"})
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET target='Γεια αρχείο', status='translated' WHERE source='Hello archive'")
+            p.conn.execute("UPDATE units SET target='Αντίο αρχείο', status='translated' WHERE source='Bye archive'")
+
+        # Initial export succeeds
+        info1 = gamefolder.export(p)
+        assert not info1["problems"]
+        assert "data.zip" in info1["files"]
+
+        # Game patch modifies ONLY a non-localization member inside data.zip
+        with zipfile.ZipFile(arc, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("loc/a.json", json.dumps({"greet": "Hello archive"}))
+            z.writestr("loc/b.json", json.dumps({"bye": "Bye archive"}))
+            z.writestr("assets/texture.bin", b"TEXTURE_V2_PATCHED")
+        patched_zip_sha1 = _sha1(arc.read_bytes())
+
+        from localie.adapters import generic
+
+        facts_calls = 0
+        real_archive_facts = generic._archive_facts
+
+        def counting_archive_facts(gd, r):
+            nonlocal facts_calls
+            facts_calls += 1
+            return real_archive_facts(gd, r)
+
+        monkeypatch.setattr(generic, "_archive_facts", counting_archive_facts)
+
+        ref = gamefolder.refresh(p)
+        assert ref["changed"] == []
+        assert facts_calls == 1
+        assert arc.with_name(arc.name + gamefolder.BACKUP).read_bytes() == arc.read_bytes()
+
+        # Both resources in manifest.json must have updated archive sha1 and stale checkpoint entry cleared
+        saved_man = json.loads(p.adapter.manifest_path.read_text(encoding="utf-8"))
+        for r in saved_man["resources"]:
+            assert r["archive"]["sha1"] == patched_zip_sha1
+        meta_after_refresh = db.get_meta(p.conn, "game_export")
+        assert "data.zip" not in (meta_after_refresh or {}).get("files", {})
+
+        # Subsequent export succeeds cleanly with zero problems and preserves the patched texture
+        info2 = gamefolder.export(p)
+        assert not info2["problems"]
+        with zipfile.ZipFile(arc, "r") as z:
+            assert z.read("assets/texture.bin") == b"TEXTURE_V2_PATCHED"
+            assert "Γεια αρχείο" in z.read("loc/a.json").decode("utf-8")
+    finally:
+        p.close()
+
+
+def test_refresh_ue_iostore_passes_game_dir_and_updates_archive_and_chunk_id(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    paks = game_dir / "MyGame" / "Content" / "Paks"
+    paks.mkdir(parents=True)
+    orig_utoc = paks / "pakchunk0-Windows.utoc"
+    orig_utoc.write_bytes(b"IOSTORE_UTOC_V1")
+    (paks / "pakchunk0-Windows.ucas").write_bytes(b"IOSTORE_UCAS_V1")
+
+    state = {
+        "payload": json.dumps({"k": "Hello UE5"}).encode("utf-8"),
+        "chunk_id": "111111111111111111111111",
+        "toc_version": "PerfectHash",
+        "seen_game_dirs": [],
+    }
+
+    class FakeIoStore:
+        mount = "../../../"
+
+        def __init__(self, path: Path, game_dir=None):
+            self.path = Path(path)
+            self.toc_version = state["toc_version"]
+            state["seen_game_dirs"].append(game_dir)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, member: str) -> bytes:
+            return state["payload"]
+
+        def chunk_id_hex(self, member: str) -> str:
+            return state["chunk_id"]
+
+    real_open_archive = archives.open_archive
+
+    def fake_open_archive(path, kind=None, **kw):
+        if kind == "ue_iostore" or Path(path).suffix == ".utoc":
+            return FakeIoStore(Path(path), game_dir=kw.get("game_dir"))
+        return real_open_archive(path, kind=kind, **kw)
+
+    monkeypatch.setattr(archives, "open_archive", fake_open_archive)
+
+    resources = [
+        {
+            "id": "r_io",
+            "path": "MyGame/Content/Paks/pakchunk0-Windows.utoc",
+            "member": "MyGame/Content/Data/DT_Test.uasset",
+            "container": "ue_iostore",
+            "format": "json",
+            "install": "patch-iostore",
+            "options": {},
+            "strings": 1,
+        }
+    ]
+    res = gamefolder.create_project("IoStoreRefresh", "Greek", "el", str(game_dir), resources, "IoStoreRefresh", {"id": "unreal5"})
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        # Patch container bytes, chunk_id, and toc_version while keeping localization payload unchanged
+        orig_utoc.write_bytes(b"IOSTORE_UTOC_V2_PATCHED")
+        state["chunk_id"] = "222222222222222222222222"
+        state["toc_version"] = "PerfectHashWithOverflow"
+        state["seen_game_dirs"].clear()
+
+        ref = gamefolder.refresh(p)
+        assert ref["changed"] == []
+        assert state["seen_game_dirs"] and all(gd == game_dir for gd in state["seen_game_dirs"])
+
+        saved_man = json.loads(p.adapter.manifest_path.read_text(encoding="utf-8"))
+        r = saved_man["resources"][0]
+        assert r["options"]["chunk_id"] == "222222222222222222222222"
+        assert r["archive"]["sha1"] == _sha1(b"IOSTORE_UTOC_V2_PATCHED")
+        assert r["archive"]["toc_version"] == "PerfectHashWithOverflow"
+    finally:
+        p.close()
+

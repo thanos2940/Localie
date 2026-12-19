@@ -363,16 +363,30 @@ def _run_retoc(retoc: str, args: list[str]) -> str:
     return proc.stdout
 
 
-def replace_iostore_pair(stage_ucas: Path, stage_utoc: Path, out_ucas: Path, out_utoc: Path) -> None:
+class IoStoreRollbackError(RuntimeError):
+    """Rolling back a partially replaced IoStore ``.ucas`` failed; ``.localie-prev`` is preserved."""
+
+    def __init__(self, message: str, *, original_error: OSError, rollback_error: OSError):
+        super().__init__(message)
+        self.original_error = original_error
+        self.rollback_error = rollback_error
+
+
+def replace_iostore_pair(
+    stage_ucas: str | Path,
+    stage_utoc: str | Path,
+    out_ucas: str | Path,
+    out_utoc: str | Path,
+) -> None:
     """Replace an IoStore ``.ucas``/``.utoc`` pair transactionally with rollback on ``.utoc`` failure.
 
     Snapshots any existing ``out_ucas`` to a sibling ``.localie-prev`` file (hard link with copy
     fallback) before replacing ``out_ucas`` and then ``out_utoc``. If replacing ``out_utoc`` raises
     ``PermissionError`` or another ``OSError``, restores ``out_ucas`` from ``.localie-prev`` (or
-    unlinks ``out_ucas`` if no prior file existed), removes temporary files, and raises ``GameLocked``.
+    unlinks ``out_ucas`` if no prior file existed), removes temporary files, and raises ``GameLocked``
+    (or ``IoStoreRollbackError`` if rollback itself fails, preserving ``.localie-prev``).
     """
     from ..core.gamefiles import GameLocked
-
     stage_ucas = Path(stage_ucas)
     stage_utoc = Path(stage_utoc)
     out_ucas = Path(out_ucas)
@@ -381,8 +395,9 @@ def replace_iostore_pair(stage_ucas: Path, stage_utoc: Path, out_ucas: Path, out
     out_utoc.parent.mkdir(parents=True, exist_ok=True)
     prev_ucas = out_ucas.with_name(out_ucas.name + ".localie-prev")
 
-    def _cleanup_temps() -> None:
-        prev_ucas.unlink(missing_ok=True)
+    def _cleanup_temps(*, keep_prev: bool = False) -> None:
+        if not keep_prev:
+            prev_ucas.unlink(missing_ok=True)
         stage_ucas.unlink(missing_ok=True)
         stage_utoc.unlink(missing_ok=True)
 
@@ -411,7 +426,8 @@ def replace_iostore_pair(stage_ucas: Path, stage_utoc: Path, out_ucas: Path, out
         _cleanup_temps()
         raise
 
-    def _rollback_ucas() -> Exception | None:
+    def _rollback_ucas() -> OSError | None:
+        rb_err: OSError | None = None
         try:
             if had_prev and prev_ucas.is_file():
                 try:
@@ -421,22 +437,32 @@ def replace_iostore_pair(stage_ucas: Path, stage_utoc: Path, out_ucas: Path, out
                     prev_ucas.unlink(missing_ok=True)
             else:
                 out_ucas.unlink(missing_ok=True)
-            return None
         except OSError as rb_exc:
-            return rb_exc
+            rb_err = rb_exc
         finally:
-            _cleanup_temps()
+            _cleanup_temps(keep_prev=rb_err is not None and had_prev)
+        return rb_err
 
     try:
         os.replace(stage_utoc, out_utoc)
     except OSError as exc:
         rb_err = _rollback_ucas()
+        if rb_err is not None:
+            if had_prev:
+                msg = (
+                    f"failed to replace {out_utoc.name} ({exc}) and failed to roll back {out_ucas.name} "
+                    f"({rb_err}); previous snapshot preserved at {prev_ucas.name}"
+                )
+            else:
+                msg = (
+                    f"failed to replace {out_utoc.name} ({exc}) and failed to remove partial {out_ucas.name} "
+                    f"({rb_err})"
+                )
+            raise IoStoreRollbackError(msg, original_error=exc, rollback_error=rb_err) from exc
         if isinstance(exc, PermissionError):
             msg = f"{out_utoc.name} is in use — is the game running?"
         else:
             msg = f"{out_utoc.name} could not be replaced ({exc}) — is the game running?"
-        if rb_err is not None:
-            msg = f"{msg} (rollback of {out_ucas.name} also failed: {rb_err})"
         raise GameLocked(msg) from None
     except BaseException:
         _rollback_ucas()

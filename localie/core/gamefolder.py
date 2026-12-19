@@ -695,7 +695,16 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             _save_checkpoint(in_progress=True)
             try:
                 archives.replace_iostore_pair(stage_ucas, stage_utoc, ucas_out, utoc_out)
+<<<<<<< HEAD
             except GameLocked:
+=======
+            except PermissionError:
+                pending.pop(ucas_key, None)
+                pending.pop(utoc_key, None)
+                _save_checkpoint(in_progress=True)
+                raise GameLocked(f"{utoc_out.name} is in use — is the game running?") from None
+            except OSError:
+>>>>>>> 65b1073
                 pending.pop(ucas_key, None)
                 pending.pop(utoc_key, None)
                 _save_checkpoint(in_progress=True)
@@ -737,7 +746,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             atomic_copy(flive, fbackup)
         else:
             orig_sha1 = expected_sha1 or _sha1_file(fbackup)
-            if flive.is_file() and not _original_ok(flive, orig_sha1, written.get(frel)):
+            if flive.is_file() and not _original_ok(flive, orig_sha1, written.get(frel), pending.get(frel)):
                 problems.append(f"{frel}: changed by someone else since the last export — not overwritten")
                 continue
         ftmp = flive.with_name(flive.name + ".localie-build")
@@ -791,7 +800,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                 atomic_copy(flive, fbackup)
             else:
                 orig_sha1 = expected_sha1 or _sha1_file(fbackup)
-                if flive.is_file() and not _original_ok(flive, orig_sha1, written.get(frel)):
+                if flive.is_file() and not _original_ok(flive, orig_sha1, written.get(frel), pending.get(frel)):
                     problems.append(f"{frel}: changed by someone else since the last export — not overwritten")
                     continue
             target_sha1 = hashlib.sha1(fdata).hexdigest()
@@ -904,6 +913,7 @@ def restore(p: Project) -> dict:
                         p_out.unlink()
                         done.append(str(p_out.relative_to(game_dir)))
                         _persist_progress(key)
+                    p_out.with_name(p_out.name + ".localie-prev").unlink(missing_ok=True)
             elif install == "loose":
                 resolved_game_dir = game_dir.resolve()
                 for r in res:
@@ -935,18 +945,26 @@ def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dic
         man = p.adapter.manifest
         base = p.adapter.manifest_path.parent
         last_meta = db.get_meta(p.conn, "game_export") or {}
-        last_files = last_meta.get("files") or {}
-        last_pending = last_meta.get("pending") or {}
+        last_files = dict(last_meta.get("files") or {})
+        last_pending = dict(last_meta.get("pending") or {})
         in_progress = bool(last_meta.get("in_progress"))
+        meta_dirty = False
+        backup_decisions: dict[str, tuple[Path, bool]] = {}
+        live_archive_facts: dict[str, dict] = {}
         changed = []
         for r in man["resources"]:
-            live = game_dir / r["path"]
+            rel = r["path"]
+            live = game_dir / rel
             source = live
+            backup_replaced = False
             if r.get("install") in ("replace", "archive"):
-                backup = live.with_name(live.name + BACKUP)
-                if backup.is_file() and live.is_file():
-                    live_sha1 = _sha1_file(live)
-                    known_ours = {s for s in (last_files.get(r["path"]), last_pending.get(r["path"])) if s}
+                if rel in backup_decisions:
+                    source, backup_replaced = backup_decisions[rel]
+                else:
+                    backup = live.with_name(live.name + BACKUP)
+                    if backup.is_file() and live.is_file():
+                        live_sha1 = _sha1_file(live)
+                        known_ours = {s for s in (last_files.get(rel), last_pending.get(rel)) if s}
                     orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
                     if live_sha1 in known_ours:
                         source = backup                      # the game still has our export
@@ -957,20 +975,41 @@ def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dic
                             source = backup                  # incomplete export: block destructive backup overwrite
                     else:
                         atomic_copy(live, backup)            # the game put a new original in place
-            progress(f"Reading {r.get('member') or r['path']}…")
+                            backup_replaced = True
+                            if rel in last_files or rel in last_pending:
+                                last_files.pop(rel, None)
+                                last_pending.pop(rel, None)
+                                meta_dirty = True
+                    backup_decisions[rel] = (source, backup_replaced)
+            progress(f"Reading {r.get('member') or rel}…")
+            container = r.get("container") or None
             if r.get("member"):
-                with archives.open_archive(source, r.get("container") or None,
-                                           **({"game_dir": game_dir} if r.get("container") == "ue_pak" else {})) as ar:
+                open_kw = {"game_dir": game_dir} if container in ("ue_pak", "ue_iostore") else {}
+                with archives.open_archive(source, container, **open_kw) as ar:
                     data = ar.read(r["member"])
+                    if container == "ue_iostore" and source == live:
+                        new_cid = ar.chunk_id_hex(r["member"])
+                        if new_cid:
+                            r.setdefault("options", {})["chunk_id"] = new_cid
             else:
                 data = source.read_bytes()
             digest = hashlib.sha1(data).hexdigest()
             if digest != r["sha1"]:
                 (base / r["original"]).write_bytes(data)
                 r["sha1"] = digest
-                if r.get("member"):
-                    r["archive"] = generic._archive_facts(game_dir, {**r, "path": r["path"]})
-                changed.append(r.get("member") or r["path"])
+                changed.append(r.get("member") or rel)
+            if r.get("member") and source == live:
+                if rel not in live_archive_facts:
+                    live_archive_facts[rel] = generic._archive_facts(game_dir, {**r, "path": rel})
+                facts = live_archive_facts[rel]
+                if backup_replaced or r.get("archive") != facts:
+                    r["archive"] = dict(facts)
+        if meta_dirty and last_meta:
+            updated_meta = dict(last_meta)
+            updated_meta["files"] = last_files
+            if "pending" in updated_meta or last_pending:
+                updated_meta["pending"] = last_pending
+            db.set_meta(p.conn, "game_export", updated_meta)
         p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
         result = {"changed": changed}
         if changed:
