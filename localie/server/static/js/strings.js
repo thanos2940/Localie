@@ -79,28 +79,22 @@ function renderDiff(oldText, newText) {
   return frag;
 }
 
-function formatHistoryTime(iso) {
-  if (!iso) return { label: '', title: '' };
-  const raw = String(iso).trim();
-  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw)
-    ? raw.replace(' ', 'T') + 'Z'
-    : raw;
-  const d = new Date(normalized);
-  if (Number.isNaN(d.getTime())) return { label: raw, title: raw };
-  const title = d.toLocaleString();
-  const diffSec = Math.round((Date.now() - d.getTime()) / 1000);
-  let label;
-  if (diffSec < 45) label = 'Just now';
-  else if (diffSec < 3600) label = `${Math.max(1, Math.round(diffSec / 60))}m ago`;
-  else if (diffSec < 86400) label = `${Math.max(1, Math.round(diffSec / 3600))}h ago`;
-  else if (diffSec < 7 * 86400) label = `${Math.max(1, Math.round(diffSec / 86400))}d ago`;
-  else {
-    const sameYear = d.getFullYear() === new Date().getFullYear();
-    label = d.toLocaleDateString(undefined, sameYear
-      ? { month: 'short', day: 'numeric' }
-      : { month: 'short', day: 'numeric', year: 'numeric' });
-  }
-  return { label, title };
+function svgIcon(pathD, size = 14) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS(ns, 'path');
+  p.setAttribute('stroke-linecap', 'round');
+  p.setAttribute('stroke-linejoin', 'round');
+  p.setAttribute('d', pathD);
+  svg.append(p);
+  return svg;
 }
 
 export async function strings(params = {}) {
@@ -114,7 +108,12 @@ export async function strings(params = {}) {
     flagged: params.flagged === '1' || params.flagged === 'true',
     ignored: params.ignored === '1' || params.ignored === 'true',
     code: params.code || '',
-    sort: params.sort || '',
+    grp: params.grp || '',
+    speaker: params.speaker || '',
+    origin: params.origin || '',
+    has_note: params.has_note === '1' || params.has_note === 'true',
+    include_obsolete: params.include_obsolete === '1' || params.include_obsolete === 'true',
+    sort: params.sort === 'default' ? '' : (params.sort || ''),
     offset: parsedOffset,
     limit: 50,
   };
@@ -136,12 +135,20 @@ export async function strings(params = {}) {
     ['claimed', 'In a task'],
     ['stuck', 'Needs a person (agents gave up)'],
     ['skip', 'Skipped'],
+    ['obsolete', 'Obsolete'],
   ];
   const KIND_OPTS = [
     ['', 'Any kind'],
     ...i.kinds.map((k) => [k, i.kind_labels[k]]),
     ['dev', 'Developer notes'],
     ['empty', 'Symbols / numbers'],
+  ];
+  const SORT_OPTS = [
+    ['', 'Sort: Default'],
+    ['risk', 'Sort: Riskiest first'],
+    ['updated_desc', 'Sort: Recently updated'],
+    ['updated_asc', 'Sort: Oldest updated'],
+    ['grp_ord', 'Sort: File / dialogue order'],
   ];
   const labelFor = (opts, val) => (opts.find(([v]) => v === val)?.[1] || val);
 
@@ -151,15 +158,49 @@ export async function strings(params = {}) {
   let cleanupSourceSelection = null;
   let nav = { cursor: '', direction: 'next', page: 1 };
   let nextCursor = null, prevCursor = null;
+  let savedViews = [];
+  let activeViewId = null;
+  let facetsLoadedForObsolete = null;
+  let popoverOpen = false;
   const checkedIds = new Set();
   let selectAllMatching = false;
-  const q = h('input', { placeholder: 'Search text or handle…', value: f.q, style: { flex: 1, minWidth: '200px' } });
-  const fieldSel = select(FIELD_OPTS, f.field);
-  const statusSel = select(STATUS_OPTS, f.status);
-  const kindSel = select(KIND_OPTS, f.kind);
+
+  const q = h('input', { placeholder: 'Search text or handle…', value: f.q });
+  const fieldSel = select(FIELD_OPTS, f.field, { 'aria-label': 'Search scope' });
+  const statusSel = select(STATUS_OPTS, f.status, { 'aria-label': 'Filter by status' });
+  const sortSel = select(SORT_OPTS, f.sort, { 'aria-label': 'Sort order' });
+
+  const grpSel = select([['', 'Any file / section']], f.grp, { 'aria-label': 'File / section' });
+  const speakerSel = select([['', 'Any speaker']], f.speaker, { 'aria-label': 'Speaker' });
+  const originSel = select([['', 'Any origin']], f.origin, { 'aria-label': 'Origin' });
+  const kindSel = select(KIND_OPTS, f.kind, { 'aria-label': 'Kind' });
+  const hasNoteCb = h('input', { type: 'checkbox', checked: f.has_note });
   const flagged = h('input', { type: 'checkbox', checked: f.flagged });
-  const byRisk = h('input', { type: 'checkbox', checked: f.sort === 'risk' });
-  const ignoredCb = h('input', { type: 'checkbox', checked: f.ignored });
+  const includeObsoleteCb = h('input', { type: 'checkbox', checked: f.include_obsolete });
+
+  const filtersBtnLabel = h('span', {}, 'Filters');
+  const filtersBtn = h('button', {
+    type: 'button',
+    class: 'filters-trigger',
+    'aria-expanded': 'false',
+    'aria-haspopup': 'dialog',
+    'data-purpose': 'filters-trigger',
+  },
+  svgIcon('M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z', 14),
+  filtersBtnLabel);
+
+  const savedViewsSel = select([['', 'Select a view…']], '', {
+    class: 'saved-views-select',
+    'aria-label': 'Saved views',
+  });
+  const saveViewBtn = h('button', { type: 'button', class: 'small' }, 'Save view');
+  const deleteViewBtn = h('button', {
+    type: 'button',
+    class: 'icon-btn',
+    'aria-label': 'Delete saved view',
+    title: 'Delete saved view',
+    disabled: true,
+  }, svgIcon('M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16', 14));
 
   const chipsEl = h('div', { class: 'filter-chips', 'data-purpose': 'active-filter-chips' });
   const info = h('span', { class: 'muted small' });
@@ -183,6 +224,93 @@ export async function strings(params = {}) {
   const pager = h('div', { class: 'pager' });
   const bulkBar = h('div', { class: 'bulk-bar hidden', 'data-purpose': 'bulk-action-bar' });
 
+  function populateFacetSelect(el, emptyLabel, items, currentValue) {
+    const opts = [['', emptyLabel], ...(items || []).map((x) => [x.value, `${x.value} (${fmt(x.count)})`])];
+    if (currentValue && !opts.some(([v]) => v === currentValue)) {
+      opts.push([currentValue, currentValue]);
+    }
+    el.replaceChildren(...opts.map(([v, l]) => h('option', { value: v, selected: v === currentValue }, l)));
+    el.value = currentValue || '';
+  }
+
+  async function loadFacets(force = false) {
+    const wantObs = Boolean(f.include_obsolete);
+    if (!force && facetsLoadedForObsolete === wantObs) return;
+    facetsLoadedForObsolete = wantObs;
+    try {
+      const data = await api(`/p/${state.slug}/units/facets?include_obsolete=${wantObs ? '1' : '0'}`);
+      populateFacetSelect(grpSel, 'Any file / section', data.grp, f.grp);
+      populateFacetSelect(speakerSel, 'Any speaker', data.speaker, f.speaker);
+      populateFacetSelect(originSel, 'Any origin', data.origin, f.origin);
+    } catch {
+      facetsLoadedForObsolete = null;
+    }
+  }
+
+  function renderSavedViewsSelect() {
+    const opts = [['', 'Select a view…'], ...savedViews.map((v) => [String(v.id), v.name])];
+    savedViewsSel.replaceChildren(...opts.map(([v, l]) => h('option', { value: v, selected: String(activeViewId || '') === v }, l)));
+    savedViewsSel.value = activeViewId ? String(activeViewId) : '';
+    deleteViewBtn.disabled = !activeViewId;
+  }
+
+  async function loadSavedViews() {
+    try {
+      const data = await api(`/p/${state.slug}/saved-filters`);
+      savedViews = data.views || [];
+      if (activeViewId && !savedViews.some((v) => v.id === activeViewId)) {
+        activeViewId = null;
+      }
+      renderSavedViewsSelect();
+    } catch {
+      // keep existing UI if saved-filters fails transiently
+    }
+  }
+
+  function popoverFilterCount() {
+    return (f.grp ? 1 : 0)
+      + (f.speaker ? 1 : 0)
+      + (f.origin ? 1 : 0)
+      + (f.kind ? 1 : 0)
+      + (f.has_note ? 1 : 0)
+      + (f.flagged ? 1 : 0)
+      + (f.include_obsolete ? 1 : 0);
+  }
+
+  function updateFiltersBadge() {
+    const count = popoverFilterCount();
+    filtersBtnLabel.textContent = count > 0 ? `Filters (${count})` : 'Filters';
+    filtersBtn.classList.toggle('is-active', count > 0 || popoverOpen);
+  }
+
+  function syncPopoverControls() {
+    if (f.grp && ![...grpSel.options].some((o) => o.value === f.grp)) {
+      grpSel.append(h('option', { value: f.grp }, f.grp));
+    }
+    if (f.speaker && ![...speakerSel.options].some((o) => o.value === f.speaker)) {
+      speakerSel.append(h('option', { value: f.speaker }, f.speaker));
+    }
+    if (f.origin && ![...originSel.options].some((o) => o.value === f.origin)) {
+      originSel.append(h('option', { value: f.origin }, f.origin));
+    }
+    grpSel.value = f.grp;
+    speakerSel.value = f.speaker;
+    originSel.value = f.origin;
+    kindSel.value = f.kind;
+    hasNoteCb.checked = f.has_note;
+    flagged.checked = f.flagged;
+    includeObsoleteCb.checked = f.include_obsolete;
+  }
+
+  function syncAllControls() {
+    q.value = f.q;
+    fieldSel.value = f.field;
+    statusSel.value = f.status;
+    sortSel.value = f.sort;
+    syncPopoverControls();
+    updateFiltersBadge();
+  }
+
   function syncHash() {
     const qs = new URLSearchParams();
     if (f.q) qs.set('q', f.q);
@@ -192,6 +320,11 @@ export async function strings(params = {}) {
     if (f.flagged) qs.set('flagged', '1');
     if (f.ignored) qs.set('ignored', '1');
     if (f.code) qs.set('code', f.code);
+    if (f.grp) qs.set('grp', f.grp);
+    if (f.speaker) qs.set('speaker', f.speaker);
+    if (f.origin) qs.set('origin', f.origin);
+    if (f.has_note) qs.set('has_note', '1');
+    if (f.include_obsolete) qs.set('include_obsolete', '1');
     if (f.sort) qs.set('sort', f.sort);
     if (f.offset > 0) qs.set('offset', String(f.offset));
     if (selected) qs.set('id', String(selected));
@@ -216,6 +349,11 @@ export async function strings(params = {}) {
       flagged: f.flagged,
       ignored: f.ignored,
       code: f.code,
+      grp: f.grp,
+      speaker: f.speaker,
+      origin: f.origin,
+      has_note: f.has_note,
+      include_obsolete: f.include_obsolete,
       sort: f.sort,
     };
   }
@@ -238,38 +376,60 @@ export async function strings(params = {}) {
           'aria-label': `Remove ${label} filter`,
           onclick: () => {
             onRemove();
+            activeViewId = null;
+            renderSavedViewsSelect();
+            syncAllControls();
+            nav = { cursor: '', direction: 'next', page: 1 };
+            total = null;
             f.offset = 0;
             clearSelection();
-            load().catch(fail);
+            load(true).catch(fail);
           },
         }, '×')));
     };
 
-    if (f.code) addChip(`${f.ignored ? 'ignored' : 'issue'}: ${f.code}`, () => { f.code = ''; });
-    if (f.flagged) addChip('With issues', () => { f.flagged = false; flagged.checked = false; });
-    if (f.ignored) addChip('Ignored warnings', () => { f.ignored = false; ignoredCb.checked = false; });
-    if (f.sort === 'risk') addChip('Riskiest first', () => { f.sort = ''; byRisk.checked = false; });
-    if (f.status) addChip(`status: ${labelFor(STATUS_OPTS, f.status)}`, () => { f.status = ''; statusSel.value = ''; });
-    if (f.kind) addChip(`kind: ${labelFor(KIND_OPTS, f.kind)}`, () => { f.kind = ''; kindSel.value = ''; });
-    if (f.q.trim()) addChip(`search: “${f.q.trim()}”`, () => { f.q = ''; q.value = ''; });
-    if (f.field && f.field !== 'both') addChip(`in: ${labelFor(FIELD_OPTS, f.field)}`, () => { f.field = 'both'; fieldSel.value = 'both'; });
+    if (f.grp) addChip(`file: ${f.grp}`, () => { f.grp = ''; });
+    if (f.speaker) addChip(`speaker: ${f.speaker}`, () => { f.speaker = ''; });
+    if (f.origin) addChip(`origin: ${f.origin}`, () => { f.origin = ''; });
+    if (f.has_note) addChip('Has note', () => { f.has_note = false; });
+    if (f.include_obsolete) addChip('Include obsolete', () => { f.include_obsolete = false; loadFacets(true); });
+    if (f.code) addChip(`issue: ${f.code}`, () => { f.code = ''; });
+    if (f.flagged) addChip('With issues', () => { f.flagged = false; });
+    if (f.sort) addChip(`sort: ${labelFor(SORT_OPTS, f.sort).replace(/^Sort:\s*/i, '')}`, () => { f.sort = ''; });
+    if (f.status) addChip(`status: ${labelFor(STATUS_OPTS, f.status)}`, () => { f.status = ''; });
+    if (f.kind) addChip(`kind: ${labelFor(KIND_OPTS, f.kind)}`, () => { f.kind = ''; });
+    if (f.q.trim()) addChip(`search: “${f.q.trim()}”`, () => { f.q = ''; });
+    if (f.field && f.field !== 'both') addChip(`in: ${labelFor(FIELD_OPTS, f.field)}`, () => { f.field = 'both'; });
 
     if (chips.length) {
       chips.push(h('button', {
         type: 'button',
         class: 'filter-clear',
         onclick: () => {
-          f.q = ''; q.value = '';
-          f.field = 'both'; fieldSel.value = 'both';
-          f.status = ''; statusSel.value = '';
-          f.kind = ''; kindSel.value = '';
-          f.flagged = false; flagged.checked = false;
-          f.ignored = false; ignoredCb.checked = false;
-          f.code = '';
-          f.sort = ''; byRisk.checked = false;
-          f.offset = 0;
+          const hadObs = f.include_obsolete;
+          Object.assign(f, {
+            q: '',
+            field: 'both',
+            status: '',
+            kind: '',
+            flagged: false,
+            code: '',
+            grp: '',
+            speaker: '',
+            origin: '',
+            has_note: false,
+            include_obsolete: false,
+            sort: '',
+            offset: 0,
+          });
+          activeViewId = null;
+          renderSavedViewsSelect();
+          syncAllControls();
+          if (hadObs) loadFacets(true);
+          nav = { cursor: '', direction: 'next', page: 1 };
+          total = null;
           clearSelection();
-          load().catch(fail);
+          load(true).catch(fail);
         },
       }, 'Clear all'));
     }
@@ -864,11 +1024,17 @@ export async function strings(params = {}) {
       cleanupSourceSelection?.();
       cleanupSourceSelection = null;
       document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('click', onDocClick);
       window.removeEventListener('resize', onResize);
       return;
     }
-    const hasModal = Boolean(document.querySelector('dialog[open], .modal-back'));
-    if (e.key === 'Escape' && editor.classList.contains('drawer-open') && !hasModal) {
+    if (e.key === 'Escape' && popoverOpen) {
+      e.preventDefault();
+      setPopoverOpen(false);
+      filtersBtn.focus();
+      return;
+    }
+    if (e.key === 'Escape' && editor.classList.contains('drawer-open') && !document.querySelector('dialog[open], .modal-back')) {
       e.preventDefault();
       closeDrawer();
       return;
@@ -893,6 +1059,7 @@ export async function strings(params = {}) {
   const onResize = () => {
     if (!editor.isConnected) {
       document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('click', onDocClick);
       window.removeEventListener('resize', onResize);
       return;
     }
@@ -901,7 +1068,30 @@ export async function strings(params = {}) {
     }
   };
 
+  let popoverEl = null;
+  function setPopoverOpen(open) {
+    popoverOpen = Boolean(open);
+    if (popoverEl) popoverEl.classList.toggle('hidden', !popoverOpen);
+    filtersBtn.setAttribute('aria-expanded', String(popoverOpen));
+    updateFiltersBadge();
+    if (popoverOpen) {
+      syncPopoverControls();
+      loadFacets().catch(() => {});
+    }
+  }
+
+  const onDocClick = (e) => {
+    if (!editor.isConnected) {
+      document.removeEventListener('click', onDocClick);
+      return;
+    }
+    if (!popoverOpen || !popoverEl) return;
+    if (popoverEl.contains(e.target) || filtersBtn.contains(e.target)) return;
+    setPopoverOpen(false);
+  };
+
   document.addEventListener('keydown', onKeyDown);
+  document.addEventListener('click', onDocClick);
   window.addEventListener('resize', onResize);
 
   async function load(fetchTotal = true) {
@@ -909,17 +1099,26 @@ export async function strings(params = {}) {
       q: q.value,
       field: fieldSel.value,
       status: statusSel.value,
-      kind: kindSel.value,
-      flagged: flagged.checked,
-      ignored: ignoredCb.checked,
-      sort: byRisk.checked ? 'risk' : '',
+      sort: sortSel.value,
     });
     const needTotal = fetchTotal || total === null;
+    updateFiltersBadge();
     renderChips();
     syncHash();
     const qs = new URLSearchParams({
-      q: f.q, field: f.field, status: f.status, kind: f.kind,
-      flagged: f.flagged, ignored: f.ignored, code: f.code, sort: f.sort, limit: f.limit,
+      q: f.q,
+      field: f.field,
+      status: f.status,
+      kind: f.kind,
+      flagged: f.flagged,
+      code: f.code,
+      grp: f.grp,
+      speaker: f.speaker,
+      origin: f.origin,
+      has_note: f.has_note,
+      include_obsolete: f.include_obsolete,
+      sort: f.sort,
+      limit: f.limit,
       include_total: needTotal ? '1' : '0',
     });
     if (nav.cursor) {
@@ -960,7 +1159,7 @@ export async function strings(params = {}) {
         },
       });
       return h('tr', {
-        class: `clickable${selected === u.id ? ' selected' : ''}${isChecked ? ' row-checked' : ''}`,
+        class: `clickable${selected === u.id ? ' selected' : ''}${isChecked ? ' row-checked' : ''}${u.status === 'obsolete' ? ' row-obsolete' : ''}`,
         onclick: () => open(u.id),
       },
       h('td', { class: 'col-check', onclick: (e) => e.stopPropagation() }, cb),
@@ -1571,7 +1770,11 @@ export async function strings(params = {}) {
     ta.focus();
   }
 
-  const go = () => {
+  const go = (keepView = false) => {
+    if (!keepView && activeViewId !== null) {
+      activeViewId = null;
+      renderSavedViewsSelect();
+    }
     nav = { cursor: '', direction: 'next', page: 1 };
     total = null;
     f.offset = 0;
@@ -1579,7 +1782,166 @@ export async function strings(params = {}) {
     load(true).catch(fail);
   };
   q.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
-  [fieldSel, statusSel, kindSel, flagged, byRisk, ignoredCb].forEach((el) => el.addEventListener('change', go));
+  [fieldSel, statusSel, sortSel].forEach((el) => el.addEventListener('change', () => go()));
+
+  filtersBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setPopoverOpen(!popoverOpen);
+  });
+
+  const applyPopover = () => {
+    const obsChanged = f.include_obsolete !== includeObsoleteCb.checked;
+    f.grp = grpSel.value;
+    f.speaker = speakerSel.value;
+    f.origin = originSel.value;
+    f.kind = kindSel.value;
+    f.has_note = hasNoteCb.checked;
+    f.flagged = flagged.checked;
+    f.include_obsolete = includeObsoleteCb.checked;
+    setPopoverOpen(false);
+    if (obsChanged) loadFacets(true);
+    go();
+  };
+
+  const resetPopover = () => {
+    const hadObs = f.include_obsolete;
+    f.grp = '';
+    f.speaker = '';
+    f.origin = '';
+    f.kind = '';
+    f.has_note = false;
+    f.flagged = false;
+    f.include_obsolete = false;
+    syncPopoverControls();
+    setPopoverOpen(false);
+    if (hadObs) loadFacets(true);
+    go();
+  };
+
+  popoverEl = h('div', {
+    class: 'filters-popover hidden',
+    role: 'dialog',
+    'aria-label': 'Filter strings',
+    'data-purpose': 'filters-popover',
+    onclick: (e) => e.stopPropagation(),
+  },
+  field('File / section', grpSel),
+  field('Speaker', speakerSel),
+  field('Origin', originSel),
+  field('Kind', kindSel),
+  h('div', { class: 'filters-popover-checks' },
+    h('label', { class: 'check' }, hasNoteCb, 'Has note'),
+    h('label', { class: 'check' }, flagged, 'With issues'),
+    h('label', { class: 'check' }, includeObsoleteCb, 'Include obsolete')),
+  h('div', { class: 'filters-popover-footer' },
+    h('button', { type: 'button', class: 'small', onclick: resetPopover }, 'Reset'),
+    h('button', { type: 'button', class: 'primary small', onclick: applyPopover }, 'Apply')));
+
+  savedViewsSel.addEventListener('change', () => {
+    const id = Number(savedViewsSel.value);
+    if (!id) {
+      activeViewId = null;
+      deleteViewBtn.disabled = true;
+      return;
+    }
+    const view = savedViews.find((v) => v.id === id);
+    if (!view) return;
+    const vf = view.filters || {};
+    const prevObs = f.include_obsolete;
+    Object.assign(f, {
+      q: vf.q || '',
+      field: vf.field || 'both',
+      status: vf.status || '',
+      kind: vf.kind || '',
+      flagged: Boolean(vf.flagged),
+      code: vf.code || '',
+      grp: vf.grp || '',
+      speaker: vf.speaker || '',
+      origin: vf.origin || '',
+      has_note: Boolean(vf.has_note),
+      include_obsolete: Boolean(vf.include_obsolete),
+      sort: vf.sort === 'default' ? '' : (vf.sort || ''),
+    });
+    activeViewId = view.id;
+    deleteViewBtn.disabled = false;
+    syncAllControls();
+    if (prevObs !== f.include_obsolete) loadFacets(true);
+    go(true);
+  });
+
+  saveViewBtn.addEventListener('click', () => {
+    const active = savedViews.find((v) => v.id === activeViewId);
+    const nameInput = h('input', {
+      type: 'text',
+      placeholder: 'e.g. Bram - Act 1 Tavern',
+      value: active ? active.name : '',
+      maxlength: '120',
+    });
+    let closeModal = null;
+    const submit = async () => {
+      const name = nameInput.value.trim();
+      if (!name) {
+        toast('Enter a name for this view.', 'warn');
+        nameInput.focus();
+        return;
+      }
+      saveBtn.disabled = true;
+      try {
+        const saved = await api(`/p/${state.slug}/saved-filters`, {
+          method: 'POST',
+          body: { name, filters: currentFilterObj() },
+        });
+        activeViewId = saved.id;
+        await loadSavedViews();
+        toast(`Saved view “${saved.name}”.`, 'ok');
+        closeModal?.();
+      } catch (err) {
+        fail(err);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
+    const saveBtn = h('button', { type: 'button', class: 'primary', onclick: submit }, 'Save view');
+    nameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submit();
+      }
+    });
+    const body = h('div', { class: 'stack' },
+      h('p', { class: 'small muted', style: { margin: 0 } }, 'Save the current filters and sort order to this project so anyone can reload it later.'),
+      field('View name', nameInput));
+    closeModal = modal('Save filter view', body, [saveBtn], { narrow: true });
+    nameInput.focus();
+    nameInput.select();
+  });
+
+  deleteViewBtn.addEventListener('click', async () => {
+    if (!activeViewId) return;
+    const view = savedViews.find((v) => v.id === activeViewId);
+    if (!view) return;
+    deleteViewBtn.disabled = true;
+    try {
+      await api(`/p/${state.slug}/saved-filters/${view.id}`, { method: 'DELETE' });
+      activeViewId = null;
+      await loadSavedViews();
+      toast(`Deleted view “${view.name}”.`, 'ok');
+    } catch (err) {
+      fail(err);
+      deleteViewBtn.disabled = false;
+    }
+  });
+
+  const savedViewsBar = h('div', { class: 'saved-views-bar', 'data-purpose': 'saved-views-row' },
+    h('div', { class: 'saved-views-left' },
+      h('span', { class: 'saved-views-label' }, 'Saved views'),
+      savedViewsSel),
+    h('div', { class: 'saved-views-actions' },
+      saveViewBtn,
+      deleteViewBtn));
+
+  const toolbar = h('div', { class: 'strings-toolbar', 'data-purpose': 'search-toolbar' },
+    q, fieldSel, statusSel, sortSel, filtersBtn, popoverEl);
 
   main.append(
     head('Strings', `${i.source_lang} → ${i.target_lang}`,
@@ -1591,12 +1953,8 @@ export async function strings(params = {}) {
       }, '? Shortcuts')),
     h('div', { class: 'split' },
       h('div', { class: 'card strings-card' },
-        h('div', { class: 'row', style: { marginBottom: '10px' } },
-          q, fieldSel, statusSel, kindSel,
-          h('label', { class: 'check small' }, flagged, 'With issues'),
-          h('label', { class: 'check small', title: 'Model translations that show a warning sign, the most doubtful first' }, byRisk, 'Riskiest first'),
-          h('label', { class: 'check small', title: 'Strings with one or more ignored QA warnings' }, ignoredCb, 'Ignored warnings'),
-          h('button', { onclick: go }, 'Search')),
+        savedViewsBar,
+        toolbar,
         chipsEl,
         h('div', { class: 'row between' }, info),
         bannerEl,
@@ -1611,6 +1969,7 @@ export async function strings(params = {}) {
         bulkBar),
       editor),
     backdrop);
-  await load();
+  syncAllControls();
+  await Promise.all([load(), loadSavedViews(), loadFacets()]);
   if (params.id) open(Number(params.id)).catch(fail);
 }

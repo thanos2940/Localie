@@ -1143,10 +1143,27 @@ def _decode_cursor(cursor: str, expected_len: int) -> list | None:
     raise HTTPException(400, "invalid cursor")
 
 
+_VALID_UNIT_SORTS = {"", "default", "risk", "updated_desc", "updated_asc", "grp_ord"}
+_SAVED_FILTER_KEYS = (
+    "q", "field", "status", "kind", "flagged", "code",
+    "grp", "speaker", "origin", "has_note", "include_obsolete", "sort",
+)
+
+
+def _as_bool(raw) -> bool:
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes")
+    return bool(raw)
+
+
 def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "both",
                  flagged: bool = False, code: str = "", sort: str = "",
-                 ignored: bool = False) -> tuple[str, list[str], list]:
-    where, params = ["u.status != 'obsolete'"], []
+                 grp: str = "", speaker: str = "", origin: str = "",
+                 has_note: bool = False, include_obsolete: bool = False) -> tuple[str, list[str], list]:
+    where: list[str] = []
+    params: list = []
+    if not include_obsolete and status != "obsolete":
+        where.append("u.status != 'obsolete'")
     from_sql = "units u"
     if sort == "risk":       # the review queue for people: what a model translated, most doubtful first
         where.append("u.status IN ('translated','checked') AND u.risk > 0")
@@ -1161,21 +1178,18 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
     if kind:
         where.append("u.kind = ?")
         params.append(kind)
-    if ignored:
-        if code:
-            where.append(
-                "u.id IN (SELECT df.unit_id FROM dismissed_flags df JOIN units u2 ON u2.id = df.unit_id "
-                "WHERE df.code = ? AND u2.target IS NOT NULL AND df.target_hash = target_hash(u2.target))"
-            )
-            params.append(code)
-        else:
-            where.append(
-                "u.id IN (SELECT df.unit_id FROM dismissed_flags df JOIN units u2 ON u2.id = df.unit_id "
-                "WHERE u2.target IS NOT NULL AND df.target_hash = target_hash(u2.target))"
-            )
-        if flagged:
-            where.append("u.id IN (SELECT unit_id FROM unit_flags)")
-    elif code:
+    if grp:
+        where.append("u.grp = ?")
+        params.append(grp)
+    if speaker:
+        where.append("u.speaker = ?")
+        params.append(speaker)
+    if origin:
+        where.append("u.origin = ?")
+        params.append(origin)
+    if has_note:
+        where.append("u.note IS NOT NULL AND u.note != ''")
+    if code:
         where.append("u.id IN (SELECT unit_id FROM unit_flags WHERE code = ?)")
         params.append(code)
     elif flagged:
@@ -1210,19 +1224,25 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
 
 @app.get("/api/p/{slug}/units")
 def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str = "both", flagged: bool = False,
-          code: str = "", offset: int = 0, limit: int = 50, sort: str = "",
-          cursor: str = "", direction: str = "next", include_total: bool = True, ignored: bool = False):
+          code: str = "", grp: str = "", speaker: str = "", origin: str = "",
+          has_note: bool = False, include_obsolete: bool = False,
+          offset: int = 0, limit: int = 50, sort: str = "",
+          cursor: str = "", direction: str = "next", include_total: bool = True):
     if direction not in ("next", "prev"):
         raise HTTPException(400, "invalid direction")
+    if sort not in _VALID_UNIT_SORTS:
+        raise HTTPException(400, "invalid sort")
+    norm_sort = "" if sort == "default" else sort
     from_sql, where, params = _units_query(
-        status=status, kind=kind, q=q, field=field, flagged=flagged, code=code, sort=sort, ignored=ignored
+        status=status, kind=kind, q=q, field=field, flagged=flagged, code=code, sort=norm_sort,
+        grp=grp, speaker=speaker, origin=origin, has_note=has_note, include_obsolete=include_obsolete,
     )
     page_limit = max(1, min(limit, 500))
-    base_where = " AND ".join(where)
+    base_where = " AND ".join(where) or "1=1"
     page_where = list(where)
     page_params = list(params)
 
-    if sort == "risk":
+    if norm_sort == "risk":
         cur_vals = _decode_cursor(cursor, 2)
         key_fn = lambda r: [r["risk"], r["id"]]
         if cur_vals is not None:
@@ -1236,6 +1256,58 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
             page_params += [c_risk, c_risk, c_id]
         else:
             order_sql = "u.risk DESC, u.id ASC"
+    elif norm_sort == "updated_desc":
+        cur_vals = _decode_cursor(cursor, 2)
+        key_fn = lambda r: [r["updated_at"] or "", r["id"]]
+        if cur_vals is not None:
+            c_upd, c_id = cur_vals
+            if direction == "prev":
+                page_where.append("(coalesce(u.updated_at, '') > ? OR (coalesce(u.updated_at, '') = ? AND u.id < ?))")
+                order_sql = "coalesce(u.updated_at, '') ASC, u.id DESC"
+            else:
+                page_where.append("(coalesce(u.updated_at, '') < ? OR (coalesce(u.updated_at, '') = ? AND u.id > ?))")
+                order_sql = "coalesce(u.updated_at, '') DESC, u.id ASC"
+            page_params += [c_upd, c_upd, c_id]
+        else:
+            order_sql = "coalesce(u.updated_at, '') DESC, u.id ASC"
+    elif norm_sort == "updated_asc":
+        cur_vals = _decode_cursor(cursor, 3)
+        key_fn = lambda r: [1 if not r["updated_at"] else 0, r["updated_at"] or "", r["id"]]
+        if cur_vals is not None:
+            c_null, c_upd, c_id = cur_vals
+            if direction == "prev":
+                page_where.append("((u.updated_at IS NULL OR u.updated_at = ''), coalesce(u.updated_at, ''), u.id) < (?, ?, ?)")
+                order_sql = "(u.updated_at IS NULL OR u.updated_at = '') DESC, coalesce(u.updated_at, '') DESC, u.id DESC"
+            else:
+                page_where.append("((u.updated_at IS NULL OR u.updated_at = ''), coalesce(u.updated_at, ''), u.id) > (?, ?, ?)")
+                order_sql = "(u.updated_at IS NULL OR u.updated_at = '') ASC, coalesce(u.updated_at, '') ASC, u.id ASC"
+            page_params += [c_null, c_upd, c_id]
+        else:
+            order_sql = "(u.updated_at IS NULL OR u.updated_at = '') ASC, coalesce(u.updated_at, '') ASC, u.id ASC"
+    elif norm_sort == "grp_ord":
+        cur_vals = _decode_cursor(cursor, 5)
+        key_fn = lambda r: [
+            1 if not r["grp"] else 0,
+            r["grp"] or "",
+            1 if r["ord"] is None else 0,
+            r["ord"] if r["ord"] is not None else 0,
+            r["id"],
+        ]
+        if cur_vals is not None:
+            c_gnull, c_grp, c_onull, c_ord, c_id = cur_vals
+            if direction == "prev":
+                page_where.append(
+                    "((u.grp IS NULL OR u.grp = ''), coalesce(u.grp, ''), (u.ord IS NULL), coalesce(u.ord, 0), u.id) < (?, ?, ?, ?, ?)"
+                )
+                order_sql = "(u.grp IS NULL OR u.grp = '') DESC, coalesce(u.grp, '') DESC, (u.ord IS NULL) DESC, coalesce(u.ord, 0) DESC, u.id DESC"
+            else:
+                page_where.append(
+                    "((u.grp IS NULL OR u.grp = ''), coalesce(u.grp, ''), (u.ord IS NULL), coalesce(u.ord, 0), u.id) > (?, ?, ?, ?, ?)"
+                )
+                order_sql = "(u.grp IS NULL OR u.grp = '') ASC, coalesce(u.grp, '') ASC, (u.ord IS NULL) ASC, coalesce(u.ord, 0) ASC, u.id ASC"
+            page_params += [c_gnull, c_grp, c_onull, c_ord, c_id]
+        else:
+            order_sql = "(u.grp IS NULL OR u.grp = '') ASC, coalesce(u.grp, '') ASC, (u.ord IS NULL) ASC, coalesce(u.ord, 0) ASC, u.id ASC"
     else:
         cur_vals = _decode_cursor(cursor, 1)
         key_fn = lambda r: [r["id"]]
@@ -1251,18 +1323,22 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
         else:
             order_sql = "u.id ASC"
 
-    sql_page_where = " AND ".join(page_where)
+    sql_page_where = " AND ".join(page_where) or "1=1"
+    select_cols = (
+        "u.id, u.uid, u.kind, u.status, u.source, u.target, u.ref, u.flags, "
+        "u.origin, u.task_id, u.risk, u.grp, u.ord, u.speaker, u.note, u.updated_at"
+    )
     with opened(slug) as p:
         total = (p.conn.execute(f"SELECT count(*) FROM {from_sql} WHERE {base_where}", params).fetchone()[0]
                  if include_total else None)
         if cur_vals is not None:
             fetched = p.conn.execute(
-                f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.ref, u.flags, u.origin, u.task_id, u.risk "
+                f"SELECT {select_cols} "
                 f"FROM {from_sql} WHERE {sql_page_where} ORDER BY {order_sql} LIMIT ?",
                 (*page_params, page_limit + 1)).fetchall()
         else:
             fetched = p.conn.execute(
-                f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.ref, u.flags, u.origin, u.task_id, u.risk "
+                f"SELECT {select_cols} "
                 f"FROM {from_sql} WHERE {sql_page_where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
                 (*page_params, page_limit + 1, max(0, offset))).fetchall()
         has_extra = len(fetched) > page_limit
@@ -1287,6 +1363,101 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
             "prev_cursor": prev_cursor,
             "has_more": has_more,
         }
+
+
+@app.get("/api/p/{slug}/units/facets")
+def unit_facets(slug: str, include_obsolete: bool = False):
+    obs_sql = "" if include_obsolete else "status != 'obsolete' AND "
+    with opened(slug) as p:
+        def _facet(col: str) -> list[dict]:
+            rows = p.conn.execute(
+                f"SELECT {col} AS value, count(*) AS count FROM units "
+                f"WHERE {obs_sql}{col} IS NOT NULL AND {col} != '' "
+                f"GROUP BY {col} ORDER BY count DESC, {col} ASC LIMIT 500"
+            ).fetchall()
+            return [{"value": r["value"], "count": r["count"]} for r in rows]
+
+        return {
+            "grp": _facet("grp"),
+            "speaker": _facet("speaker"),
+            "origin": _facet("origin"),
+        }
+
+
+def _sanitize_saved_filters(raw: dict) -> dict:
+    out: dict = {}
+    for key in _SAVED_FILTER_KEYS:
+        if key not in raw:
+            continue
+        val = raw[key]
+        if key in ("flagged", "has_note", "include_obsolete"):
+            if _as_bool(val):
+                out[key] = True
+        elif isinstance(val, str):
+            v = val.strip() if key != "q" else val
+            if key == "field" and v == "both":
+                continue
+            if key == "sort" and v == "default":
+                continue
+            if v:
+                out[key] = v
+    return out
+
+
+def _saved_filter_row(r: sqlite3.Row) -> dict:
+    try:
+        flt = json.loads(r["filters"]) if r["filters"] else {}
+    except Exception:
+        flt = {}
+    return {"id": r["id"], "name": r["name"], "filters": flt, "created_at": r["created_at"]}
+
+
+@app.get("/api/p/{slug}/saved-filters")
+def list_saved_filters(slug: str):
+    with opened(slug) as p:
+        rows = p.conn.execute(
+            "SELECT id, name, filters, created_at FROM saved_filters ORDER BY name COLLATE NOCASE ASC, id ASC"
+        ).fetchall()
+        return {"views": [_saved_filter_row(r) for r in rows]}
+
+
+@app.post("/api/p/{slug}/saved-filters")
+def create_saved_filter(slug: str, body: dict = Body(...)):
+    name = (body.get("name") or "").strip() if isinstance(body.get("name"), str) else ""
+    if not name:
+        raise HTTPException(400, "view name is required")
+    if len(name) > 120:
+        raise HTTPException(400, "view name is too long")
+    raw_filters = body.get("filters")
+    if not isinstance(raw_filters, dict):
+        raise HTTPException(400, "filters object is required")
+    sort = raw_filters.get("sort") or ""
+    if not isinstance(sort, str) or sort not in _VALID_UNIT_SORTS:
+        raise HTTPException(400, "invalid sort")
+    cleaned = _sanitize_saved_filters(raw_filters)
+    stamp = db.now()
+    with opened(slug) as p:
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO saved_filters(name, filters, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET filters=excluded.filters, created_at=excluded.created_at",
+                (name, json.dumps(cleaned, ensure_ascii=False), stamp),
+            )
+        row = p.conn.execute(
+            "SELECT id, name, filters, created_at FROM saved_filters WHERE name = ?",
+            (name,),
+        ).fetchone()
+        return _saved_filter_row(row)
+
+
+@app.delete("/api/p/{slug}/saved-filters/{view_id}")
+def delete_saved_filter(slug: str, view_id: int):
+    with opened(slug) as p:
+        with db.Tx(p.conn):
+            cur = p.conn.execute("DELETE FROM saved_filters WHERE id = ?", (view_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "saved view not found")
+        return {"ok": True, "id": view_id}
 
 
 def _row(r) -> dict:
@@ -1982,75 +2153,56 @@ def _select_bulk_units(
     cols = _BULK_COLUMNS.get(action, _BULK_COLUMNS["replace"])
 
     if ids is not None:
-        clean_ids = list(dict.fromkeys(_parse_int_id_list(ids, "ids")))
-        col_sql = ", ".join(f"u.{c}" for c in cols)
-        id_chunk = BULK_WRITE_CHUNK
-
-        def _iter_ids() -> Iterator[list[sqlite3.Row]]:
-            for i in range(0, len(clean_ids), id_chunk):
-                chunk = clean_ids[i:i + id_chunk]
-                page = p.conn.execute(
-                    f"SELECT {col_sql} FROM units u "
-                    f"WHERE u.status != 'obsolete' AND u.id IN ({','.join('?' * len(chunk))}) ORDER BY u.id",
-                    chunk,
-                ).fetchall()
-                if page:
-                    yield page
-
-        return _iter_ids()
-
-    if flt is not None:
-        pf = _parse_bulk_filter(flt)
-        sort = pf["sort"]
-        raw_ignored = flt.get("ignored", False)
-        ignored = (
-            raw_ignored.lower() in ("1", "true", "yes")
-            if isinstance(raw_ignored, str)
-            else bool(raw_ignored)
-        )
+        clean_ids = [int(i) for i in ids]
+        if not clean_ids:
+            return []
+        rows: list[sqlite3.Row] = []
+        for i in range(0, len(clean_ids), 500):
+            chunk = clean_ids[i:i + 500]
+            rows += p.conn.execute(
+                f"SELECT id, uid, kind, status, source, target, target_f, origin, task_id FROM units "
+                f"WHERE status != 'obsolete' AND id IN ({','.join('?' * len(chunk))}) ORDER BY id",
+                chunk,
+            ).fetchall()
+        return rows
+    if isinstance(flt, dict):
+        flagged = _as_bool(flt.get("flagged", False))
+        has_note = _as_bool(flt.get("has_note", False))
+        include_obsolete = _as_bool(flt.get("include_obsolete", False))
+        sort = flt.get("sort") or ""
+        if sort not in _VALID_UNIT_SORTS:
+            raise HTTPException(400, "invalid sort")
+        norm_sort = "" if sort == "default" else sort
         from_sql, where, params = _units_query(
-            status=pf["status"],
-            kind=pf["kind"],
-            q=pf["q"],
-            field=pf["field"],
-            flagged=pf["flagged"],
-            code=pf["code"],
-            sort=sort,
-            ignored=ignored,
+            status=flt.get("status") or "",
+            kind=flt.get("kind") or "",
+            q=flt.get("q") or "",
+            field=flt.get("field") or "both",
+            flagged=flagged,
+            code=flt.get("code") or "",
+            sort=norm_sort,
+            grp=flt.get("grp") or "",
+            speaker=flt.get("speaker") or "",
+            origin=flt.get("origin") or "",
+            has_note=has_note,
+            include_obsolete=include_obsolete,
         )
-        use_risk_order = sort == "risk" and action == "replace" and dry_run
-        sel_cols = cols + (("risk",) if use_risk_order and "risk" not in cols else ())
-        col_sql = ", ".join(f"u.{c}" for c in sel_cols)
-        base_where = " AND ".join(where)
-        order_sql = "u.risk DESC, u.id ASC" if use_risk_order else "u.id ASC"
-        page_size = BULK_PAGE_SIZE
-
-        def _iter_filter() -> Iterator[list[sqlite3.Row]]:
-            last_key: tuple[int, int] | int | None = None
-            while True:
-                if last_key is None:
-                    sql_where = base_where
-                    q_params = [*params, page_size]
-                elif use_risk_order:
-                    last_risk, last_id = last_key  # type: ignore[misc]
-                    sql_where = f"{base_where} AND (u.risk < ? OR (u.risk = ? AND u.id > ?))"
-                    q_params = [*params, last_risk, last_risk, last_id, page_size]
-                else:
-                    sql_where = f"{base_where} AND u.id > ?"
-                    q_params = [*params, last_key, page_size]
-                page = p.conn.execute(
-                    f"SELECT {col_sql} FROM {from_sql} WHERE {sql_where} ORDER BY {order_sql} LIMIT ?",
-                    q_params,
-                ).fetchall()
-                if not page:
-                    break
-                yield page
-                if len(page) < page_size:
-                    break
-                last_row = page[-1]
-                last_key = (last_row["risk"], last_row["id"]) if use_risk_order else last_row["id"]
-
-        return _iter_filter()
+        sql_where = " AND ".join(where) or "1=1"
+        if norm_sort == "risk":
+            order = "u.risk DESC, u.id ASC"
+        elif norm_sort == "updated_desc":
+            order = "coalesce(u.updated_at, '') DESC, u.id ASC"
+        elif norm_sort == "updated_asc":
+            order = "(u.updated_at IS NULL OR u.updated_at = '') ASC, coalesce(u.updated_at, '') ASC, u.id ASC"
+        elif norm_sort == "grp_ord":
+            order = "(u.grp IS NULL OR u.grp = '') ASC, coalesce(u.grp, '') ASC, (u.ord IS NULL) ASC, coalesce(u.ord, 0) ASC, u.id ASC"
+        else:
+            order = "u.id ASC"
+        return p.conn.execute(
+            f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.target_f, u.origin, u.task_id FROM {from_sql} "
+            f"WHERE {sql_where} ORDER BY {order}",
+            params,
+        ).fetchall()
     raise HTTPException(400, "either ids or filter is required")
 
 

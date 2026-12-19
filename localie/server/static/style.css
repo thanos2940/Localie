@@ -374,11 +374,40 @@ tr.selected td { background: var(--accent-2); }
 .col-check { width: 34px; text-align: center; padding-left: 6px; padding-right: 6px; }
 
 /* active filter chips & selection banner */
+.saved-views-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px solid var(--border); }
+.saved-views-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.saved-views-label { font-size: 12px; font-weight: 500; color: var(--muted); white-space: nowrap; }
+.saved-views-select { font-size: 12.5px; padding: 4px 8px; background: var(--panel-2); max-width: 240px; min-width: 150px; }
+.saved-views-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.icon-btn { padding: 4px 6px; color: var(--muted); border-color: transparent; background: transparent; }
+.icon-btn:hover:not(:disabled) { color: var(--err); background: var(--err-bg); border-color: transparent; }
+
+.strings-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-bottom: 10px; position: relative; }
+.strings-toolbar > input { flex: 1 1 160px; min-width: 140px; font-size: 13px; padding: 5px 9px; }
+.strings-toolbar > select { font-size: 12.5px; padding: 5px 8px; max-width: 190px; }
+.filters-trigger { font-size: 12.5px; padding: 5px 10px; font-weight: 500; }
+.filters-trigger.is-active { background: var(--accent-2); color: var(--accent); border-color: var(--accent); font-weight: 600; }
+.filters-trigger svg { width: 14px; height: 14px; flex: none; }
+
+.filters-popover { position: absolute; right: 0; top: calc(100% + 6px); width: min(300px, calc(100vw - 48px));
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-lg);
+  padding: 14px; z-index: 30; display: flex; flex-direction: column; gap: 10px; }
+.filters-popover.hidden { display: none; }
+.filters-popover label.field { gap: 4px; font-size: 11.5px; font-weight: 600; color: var(--muted); }
+.filters-popover label.field > select { font-size: 12.5px; font-weight: 400; padding: 5px 8px; width: 100%; }
+.filters-popover-checks { display: flex; flex-direction: column; gap: 7px; padding-top: 2px; }
+.filters-popover-checks label.check { font-size: 12.5px; color: var(--text); cursor: pointer; }
+.filters-popover-checks input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; margin: 0; }
+.filters-popover-footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--border); }
+
 .filter-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 8px; }
 .filter-chips:empty { display: none; }
 .filter-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px 2px 10px; border-radius: 99px;
-  font-size: 12px; font-weight: 500; background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
-.filter-chip button { border: none; background: transparent; padding: 0 2px; font-size: 14px; line-height: 1; color: var(--muted); border-radius: 99px; }
+  font-size: 11.5px; font-weight: 500; background: var(--accent-2); color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border)); }
+.filter-chip button { border: none; background: transparent; padding: 0 2px; font-size: 14px; line-height: 1; color: var(--accent); border-radius: 99px; }
 .filter-chip button:hover { color: var(--text); border-color: transparent; }
 .filter-clear { border: none; background: transparent; padding: 2px 6px; font-size: 12px; color: var(--muted); }
 .filter-clear:hover { color: var(--text); border-color: transparent; text-decoration: underline; }
@@ -414,6 +443,8 @@ tr.selected td { background: var(--accent-2); }
 .pill.reviewed, .pill.approved, .pill.submitted, .pill.finished, .pill.done { background: var(--ok-bg); color: var(--ok); }
 .pill.skip, .pill.rejected, .pill.released, .pill.stopped, .pill.idle { background: var(--panel-2); color: var(--muted); }
 .pill.skip, .pill.rejected, .pill.released { text-decoration: line-through; }
+.pill.obsolete { background: var(--err-bg); color: var(--err); border: 1px solid color-mix(in srgb, var(--err) 30%, transparent); text-decoration: line-through; }
+tr.row-obsolete td { opacity: .68; }
 .pill.error { background: var(--err-bg); color: var(--err); }
 
 .issues { display: flex; flex-direction: column; gap: 6px; }

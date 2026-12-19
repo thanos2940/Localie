@@ -486,6 +486,7 @@ def _usage_cost(conn: sqlite3.Connection) -> None:
     _add_column(conn, "usage", "cost_usd", "REAL NOT NULL DEFAULT 0")
 
 
+<<<<<<< HEAD
 def _usage_unpriced(conn: sqlite3.Connection) -> None:
     _add_column(conn, "usage", "unpriced_tokens", "INTEGER NOT NULL DEFAULT 0")
 
@@ -520,6 +521,20 @@ def _history_metadata(conn: sqlite3.Connection) -> None:
     _add_column(conn, "history", "status", "TEXT")
     _add_column(conn, "history", "batch_id", "TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS ix_history_batch ON history(batch_id)")
+=======
+def _facets_and_saved_filters(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS saved_filters ("
+        "id INTEGER PRIMARY KEY, "
+        "name TEXT NOT NULL UNIQUE, "
+        "filters TEXT NOT NULL, "
+        "created_at TEXT NOT NULL)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_speaker ON units(speaker)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_origin ON units(origin)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_updated ON units(updated_at DESC, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_has_note ON units(id) WHERE note IS NOT NULL AND note != ''")
+>>>>>>> d174b13
 
 
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
@@ -536,9 +551,13 @@ MIGRATIONS = [
     _claim_indexes,
     _folded_fts,
     _usage_cost,
+<<<<<<< HEAD
     _usage_unpriced,
     _dismissed_flags,
     _history_metadata,
+=======
+    _facets_and_saved_filters,
+>>>>>>> d174b13
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

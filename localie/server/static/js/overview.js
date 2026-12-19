@@ -226,9 +226,12 @@ export async function overview() {
       const row = (x) => {
         const isOff = x.skipped > 0 && x.todo === 0;
         const box = h('input', { type: 'checkbox', checked: !isOff, disabled: !x.todo && !x.skipped, onchange: () => flip([x.id], !box.checked) });
+        const href = x.id.startsWith('file:')
+          ? `#/p/${state.slug}/strings?q=${encodeURIComponent(x.id.slice(5) + ':')}&field=uid`
+          : `#/p/${state.slug}/strings?grp=${encodeURIComponent(x.id)}`;
         return h('tr', { style: isOff ? { opacity: 0.55 } : {} },
           h('td', {}, box),
-          h('td', { class: 'small mono' }, x.title),
+          h('td', { class: 'small mono' }, h('a', { href }, x.title)),
           h('td', { class: 'num' }, fmt(x.total)),
           h('td', { class: 'num small muted' }, x.sentences ? `${fmt(x.sentences)} sentences` : 'labels only'),
           h('td', { class: 'small muted' }, h('div', { class: 'cell-text' }, x.sample.join(' · '))));
