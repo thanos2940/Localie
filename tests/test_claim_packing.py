@@ -1,9 +1,10 @@
 """Claim packing: balanced tail splitting, conversation-group preservation, and dedicated review_chars cap."""
 from __future__ import annotations
 
+import json
 import pytest
 
-from localie.core import db, tasks
+from localie.core import db, prompts, tasks
 from localie.core.project import DEFAULT_SETTINGS, Project
 
 from .fixtures import make_english_pak
@@ -172,3 +173,130 @@ def test_review_never_exceeds_review_chars_and_translate_keeps_batch_chars(tmp_p
         assert info_t["unit_count"] == 100
     finally:
         p2.close()
+
+
+def test_review_sparse_dialogue_prompt_budget_counts_neighbors_synopses_notes_and_flags(tmp_path, monkeypatch):
+    """150 sparse dialogue units with 4 neighbors each, synopses, notes, and flags stay within review_chars."""
+    # Each conversation has 5 lines: ord 0, 1, 2 (flagged for review), 3, 4 (all translated, 0/1/3/4 human-reviewed)
+    entries = []
+    for c in range(150):
+        for o in range(5):
+            entries.append((f"c{c:03}_o{o}", f"Conv {c:03} line {o}: " + "spoken dialogue text " * 4))
+    p = _make_project(tmp_path, monkeypatch, entries, name="Sparse Dialogue Budget")
+    try:
+        synopsis = "A tense negotiation inside the tavern cellar where both sides distrust each other. " * 4
+        stage_note = "Character speaks quietly while glancing toward the locked cellar door. " * 2
+        qa_flags = json.dumps([{"level": "warning", "code": "glossary", "msg": "Glossary term mismatch on tavern keeper title"}])
+        with db.Tx(p.conn):
+            for c in range(150):
+                grp = f"conv_{c:03}"
+                p.conn.execute("INSERT OR REPLACE INTO dialogs(grp, synopsis, lines) VALUES (?, ?, 5)", (grp, synopsis))
+                for o in range(5):
+                    uid = f"c{c:03}_o{o}"
+                    tgt = f"Συνομιλία {c:03} γραμμή {o}: " + "μεταφρασμένος διάλογος " * 4
+                    if o == 2:
+                        p.conn.execute(
+                            "UPDATE units SET kind='dialogue', grp=?, ord=?, speaker='Astarion', context=?, "
+                            "target=?, status='translated', origin='agent:test', risk=80, flags=? WHERE uid=?",
+                            (grp, o, stage_note, tgt, qa_flags, uid),
+                        )
+                    else:
+                        p.conn.execute(
+                            "UPDATE units SET kind='dialogue', grp=?, ord=?, speaker='Shadowheart', "
+                            "target=?, status='reviewed', origin='human', risk=0 WHERE uid=?",
+                            (grp, o, tgt, uid),
+                        )
+
+        review_chars = DEFAULT_SETTINGS["review_chars"]
+        total_claimed = 0
+        batch_count = 0
+        while (info := tasks.claim(p, kind="review", agent="test", commands=False)) is not None:
+            batch_count += 1
+            total_claimed += info["unit_count"]
+            assert info["id"].endswith("-review-dialog")
+            # Render the actual review prompt dynamic block and verify it stays close to review_chars
+            folder = p.path("work", info["id"])
+            manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
+            ctx = json.loads((folder / tasks.CONTEXT).read_text(encoding="utf-8"))
+            sources = {int(k): v for k, v in manifest["sources"].items()}
+            current = {int(k): v for k, v in manifest["before"].items()}
+            items = sorted(sources)
+            flags_by_n = {n: json.loads(qa_flags) for n in items}
+            parts = prompts.review_prompt_parts(p, ctx, items, sources, current, flags_by_n)
+            # Dynamic prompt must stay within review_chars plus small static/per-line header overhead (< 10%)
+            assert len(parts.batch) <= review_chars + 4000, (
+                f"batch {batch_count}: {info['unit_count']} units produced {len(parts.batch)} dynamic chars"
+            )
+            assert info["unit_count"] < 60  # far fewer than all 150 in one overflowing batch
+        assert total_claimed == 150
+        assert batch_count >= 4
+    finally:
+        p.close()
+
+
+def test_review_packs_across_risk_bands_and_lanes_in_priority_order(tmp_path, monkeypatch):
+    """168 units across 3 risk bands and 7 lanes pack into consolidated batches in strict risk-band order."""
+    lanes = [
+        ("name", None),
+        ("dialogue", "conv_band"),
+        ("rules", None),
+        ("description", None),
+        ("dialogue", None),
+        ("narration", None),
+        ("book", None),
+    ]
+    bands = [(0, 80), (1, 50), (2, 15)]  # 3 risk bands * 7 lanes * 8 units = 168 units
+    entries = []
+    meta = []
+    idx = 0
+    for band_idx, risk_score in bands:
+        for lane_idx, (ukind, grp_prefix) in enumerate(lanes):
+            for k in range(8):
+                uid = f"m{idx:03}"
+                entries.append((uid, f"Band {band_idx} lane {lane_idx} line {k}."))
+                grp = f"{grp_prefix}_{band_idx}" if grp_prefix else None
+                meta.append((uid, ukind, grp, k if grp else None, risk_score, band_idx))
+                idx += 1
+
+    p = _make_project(tmp_path, monkeypatch, entries, name="Cross Lane Review")
+    try:
+        with db.Tx(p.conn):
+            for uid, ukind, grp, order, risk_score, _ in meta:
+                p.conn.execute(
+                    "UPDATE units SET kind=?, grp=?, ord=?, target=?, status='translated', origin='agent:test', risk=? "
+                    "WHERE uid=?",
+                    (ukind, grp, order, f"Μετάφραση {uid}.", risk_score, uid),
+                )
+
+        # With default review_units=300 and review_chars=50000, all 168 pack into 1 consolidated mixed batch
+        info = tasks.claim(p, kind="review", agent="test", commands=False)
+        assert info is not None
+        assert info["unit_count"] == 168
+        assert info["id"].endswith("-review-mixed")
+        assert tasks.claim(p, kind="review", agent="test", commands=False) is None
+
+        # Verify strict highest-risk-band-first ordering across all 168 items
+        risks = [
+            r[0]
+            for r in p.conn.execute(
+                "SELECT u.risk FROM task_items t JOIN units u ON u.id=t.ref_id WHERE t.task_id=? ORDER BY t.n",
+                (info["id"],),
+            ).fetchall()
+        ]
+        assert risks == [80] * 56 + [50] * 56 + [15] * 56
+    finally:
+        p.close()
+
+    # Translate batches remain strictly single-lane on the same multi-lane queue
+    p2 = _make_project(tmp_path, monkeypatch, entries[:24], name="Single Lane Translate")
+    try:
+        with db.Tx(p2.conn):
+            for uid, ukind, grp, order, _, _ in meta[:24]:
+                p2.conn.execute("UPDATE units SET kind=?, grp=?, ord=? WHERE uid=?", (ukind, grp, order, uid))
+        t1 = tasks.claim(p2, kind="translate", agent="test", commands=False)
+        assert t1 is not None
+        assert t1["unit_count"] == 8
+        assert t1["id"].endswith("-name")
+    finally:
+        p2.close()
+

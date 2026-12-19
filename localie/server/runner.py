@@ -1399,11 +1399,13 @@ class Runner:
             rec = self.batch_sizes.get(model or "default")
         return max(1, min(ceiling, int(rec["size"]))) if rec else ceiling
 
-    def _adapt_batch_size(self, model: str | None, sent: int, back: int, slipped: bool) -> None:
+    def _adapt_batch_size(self, model: str | None, sent: int, back: int, slipped: bool,
+                          char_capped: bool = False) -> None:
         """After a translation batch's first answer: ``sent`` lines asked, ``back`` answered, ``slipped`` when
-        the answers had to be moved back to their lines. Halve the size immediately after a slip or severe
-        shortfall (< 80%); for minor shortfalls (80%–95%) shrink by 0.75x after two consecutive misses (not
-        below ``BATCH_MIN``); after ``BATCH_CLEAN`` full batches without any, grow a quarter towards the setting."""
+        the answers had to be moved back to their lines, ``char_capped`` when the batch saturated ``batch_chars``.
+        Halve the size immediately after a slip or severe shortfall (< 80%); for minor shortfalls (80%–95%) shrink
+        by 0.75x after two consecutive misses (not below ``BATCH_MIN``); after ``BATCH_CLEAN`` full (or char-capped)
+        batches without any, grow a quarter towards the setting."""
         key = model or "default"
         ceiling = self._batch_ceiling()
         with self.lock:
@@ -1418,7 +1420,7 @@ class Runner:
                 strikes += 1
                 if strikes >= 2:
                     new, strikes = max(min(BATCH_MIN, size), size * 3 // 4), 0
-            elif sent >= 0.8 * size:      # a short last batch says nothing about the size
+            elif sent >= 0.8 * size or (char_capped and sent >= 20):      # a short non-capped tail says nothing
                 strikes = 0
                 clean += 1
                 if clean >= BATCH_CLEAN and size < ceiling:
@@ -1781,7 +1783,7 @@ class Runner:
         blocked: set[int] = set()
         producers: dict[int, tuple[str, str]] = {}
         interrupted = False
-        first = {"sent": 0, "back": 0, "plain": True}   # the first answer of a translation batch, for the batch size
+        first = {"sent": 0, "back": 0, "chars": 0, "plain": True}   # the first answer of a translation batch, for the batch size
         for round_no in range(1 + int(cfg.get("fix_rounds", 2))):
             if self.stop_event.is_set():
                 break
@@ -1832,6 +1834,7 @@ class Runner:
                 if phase == "translate" and round_no == 0 and ch["model"] == model:
                     first["sent"] += len(ch["items"])
                     first["back"] += len(updates)
+                    first["chars"] += sum(len(sources[n]) for n in ch["items"])
                 if phase != "glossary":
                     tasks.mark_kept(updates, sources, project.adapter, project.vocab())
                 chunk_engine = "api" if api_engine.is_api(ch["model"]) else engine
@@ -1876,7 +1879,10 @@ class Runner:
             self.log(f"Lane {lane + 1}: kept {res['saved']} finished lines of {task_id}.", "ok")
             return
         if phase == "translate" and first["plain"] and first["sent"]:
-            self._adapt_batch_size(model, first["sent"], first["back"], bool(self.lanes[lane].get("slipped")))
+            batch_chars = int(self._settings().get("batch_chars") or 20000)
+            char_capped = first["sent"] >= 20 and batch_chars > 0 and first["chars"] >= 0.8 * batch_chars
+            self._adapt_batch_size(model, first["sent"], first["back"], bool(self.lanes[lane].get("slipped")),
+                                   char_capped=char_capped)
         with self.lock:
             self.session["batches"] += 1
             self.session["saved"] += res["saved"]

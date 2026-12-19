@@ -489,6 +489,167 @@ def _iter_other_nogrp_rows(conn, base_where: str, base_params: tuple, page_size:
         offset += len(rows)
 
 
+_REVIEW_CONTEXT_PREFIX_LEN = len("#   context: ") + 1
+_REVIEW_FLAGS_PREFIX_LEN = len("#   automatic check: ") + 1
+_REVIEW_GROUP_HEADER_OVERHEAD = len("# === Conversation:  ===\n")
+_REVIEW_SYNOPSIS_PREFIX_LEN = len("# About: ") + 1
+
+
+def _review_base_chars(r) -> int:
+    """Per-unit review prompt characters: source, target, optional context note, and optional QA flags."""
+    size = len(r["source"]) + len(r["target"] or "")
+    ctx_note = r["context"]
+    if ctx_note:
+        size += _REVIEW_CONTEXT_PREFIX_LEN + len(escape(ctx_note)[:300])
+    raw_flags = r["flags"]
+    if raw_flags:
+        try:
+            parsed = json.loads(raw_flags)
+        except (TypeError, ValueError):
+            parsed = ()
+        if isinstance(parsed, list):
+            msgs = [str(f["msg"]) for f in parsed if isinstance(f, dict) and f.get("msg")]
+            if msgs:
+                size += _REVIEW_FLAGS_PREFIX_LEN + len("; ".join(msgs)[:300])
+    return size
+
+
+def _around_line_chars(speaker: str | None, source: str, target: str) -> int:
+    sp = f"{speaker}: " if speaker else ""
+    return len(f"#   (already translated) {sp}{escape(source)} → {escape(target)}\n")
+
+
+def _prefetch_review_context(conn, lane_rows: list) -> tuple[dict[str, int], dict[str, list[tuple[int, int, int]]]]:
+    """Batch-load per-conversation header/synopsis sizes and nearby translated neighbor sizes for review rows."""
+    grps = sorted({r["grp"] for r in lane_rows if r["grp"]})
+    if not grps:
+        return {}, {}
+
+    synopses: dict[str, str] = {}
+    for start in range(0, len(grps), 500):
+        chunk = grps[start:start + 500]
+        rows = conn.execute(
+            f"SELECT grp, synopsis FROM dialogs WHERE grp IN ({','.join('?' * len(chunk))})",
+            chunk,
+        ).fetchall()
+        for row in rows:
+            if row["synopsis"]:
+                synopses[row["grp"]] = row["synopsis"]
+
+    grp_header_chars: dict[str, int] = {}
+    for grp in grps:
+        total = _REVIEW_GROUP_HEADER_OVERHEAD + len(grp)
+        syn = synopses.get(grp)
+        if syn:
+            total += _REVIEW_SYNOPSIS_PREFIX_LEN + len(escape(syn)[:500])
+        grp_header_chars[grp] = total
+
+    ord_bounds: dict[str, list[int]] = {}
+    for r in lane_rows:
+        grp, ord_val = r["grp"], r["ord"]
+        if grp and ord_val is not None:
+            bounds = ord_bounds.get(grp)
+            if bounds is None:
+                ord_bounds[grp] = [ord_val, ord_val]
+            else:
+                if ord_val < bounds[0]:
+                    bounds[0] = ord_val
+                if ord_val > bounds[1]:
+                    bounds[1] = ord_val
+
+    grp_neighbors: dict[str, list[tuple[int, int, int]]] = {}
+    range_items = [(grp, lo - AROUND, hi + AROUND) for grp, (lo, hi) in ord_bounds.items()]
+    for start in range(0, len(range_items), 250):
+        chunk = range_items[start:start + 250]
+        values_sql = ",".join("(?,?,?)" for _ in chunk)
+        params: list = []
+        for grp, lo, hi in chunk:
+            params.extend((grp, lo, hi))
+        rows = conn.execute(
+            f"WITH grp_ranges(grp, lo, hi) AS (VALUES {values_sql}) "
+            f"SELECT u.grp, u.id, u.ord, u.speaker, u.source, u.target "
+            f"FROM grp_ranges g "
+            f"JOIN units u ON u.grp = g.grp AND u.ord BETWEEN g.lo AND g.hi "
+            f"WHERE u.target IS NOT NULL AND u.status IN ('translated','checked','reviewed')",
+            params,
+        ).fetchall()
+        for row in rows:
+            grp_neighbors.setdefault(row["grp"], []).append(
+                (row["id"], row["ord"], _around_line_chars(row["speaker"], row["source"], row["target"]))
+            )
+    return grp_header_chars, grp_neighbors
+
+
+def _review_row_delta(
+    r,
+    cur_grp: str | None,
+    picked_ids: set[int],
+    picked_ords_by_grp: dict[str, set[int]],
+    counted_neighbors: dict[int, int],
+    grp_header_chars: dict[str, int],
+    grp_neighbors: dict[str, list[tuple[int, int, int]]],
+) -> tuple[int, list[tuple[int, int]]]:
+    """Return (char_delta, newly_counted_neighbors) for adding review row ``r`` to the batch."""
+    delta = _review_base_chars(r)
+    grp = r["grp"]
+    new_neighbors: list[tuple[int, int]] = []
+    if grp:
+        if grp != cur_grp:
+            delta += grp_header_chars.get(grp, _REVIEW_GROUP_HEADER_OVERHEAD + len(grp))
+        rid = r["id"]
+        if rid in counted_neighbors:
+            delta -= counted_neighbors[rid]
+        ord_val = r["ord"]
+        if ord_val is not None:
+            picked_ords = picked_ords_by_grp.get(grp)
+            lo, hi = ord_val - AROUND, ord_val + AROUND
+            for nb_id, nb_ord, nb_len in grp_neighbors.get(grp, ()):
+                if nb_ord < lo or nb_ord > hi or nb_ord == ord_val:
+                    continue
+                if nb_id == rid or nb_id in picked_ids or nb_id in counted_neighbors:
+                    continue
+                if picked_ords and nb_ord in picked_ords:
+                    continue
+                delta += nb_len
+                new_neighbors.append((nb_id, nb_len))
+    return delta, new_neighbors
+
+
+def _review_tail_fits(
+    tail_rows: list,
+    chars: int,
+    max_chars: int,
+    cur_grp: str | None,
+    picked_ids: set[int],
+    picked_ords_by_grp: dict[str, set[int]],
+    counted_neighbors: dict[int, int],
+    grp_header_chars: dict[str, int],
+    grp_neighbors: dict[str, list[tuple[int, int, int]]],
+) -> bool:
+    sim_chars = chars
+    sim_grp = cur_grp
+    sim_ids = set(picked_ids)
+    sim_ords = {g: set(ords) for g, ords in picked_ords_by_grp.items()}
+    sim_counted = dict(counted_neighbors)
+    for x in tail_rows:
+        delta, new_nbs = _review_row_delta(
+            x, sim_grp, sim_ids, sim_ords, sim_counted, grp_header_chars, grp_neighbors
+        )
+        sim_chars += delta
+        if sim_chars > max_chars:
+            return False
+        rid = x["id"]
+        sim_ids.add(rid)
+        sim_counted.pop(rid, None)
+        for nb_id, nb_len in new_nbs:
+            sim_counted[nb_id] = nb_len
+        grp = x["grp"]
+        if grp and x["ord"] is not None:
+            sim_ords.setdefault(grp, set()).add(x["ord"])
+        sim_grp = grp
+    return True
+
+
 def _select_candidates(
     conn,
     kind: str,
@@ -541,7 +702,11 @@ def _select_candidates(
 
         for tier_type, tier_kind in tiers:
             expected_lane = "dialog" if tier_type == "grp" else tier_kind
-            page_size = probe_page if (first_kind is not None and expected_lane != first_kind) else active_page
+            page_size = (
+                probe_page
+                if (kind != "review" and first_kind is not None and expected_lane != first_kind)
+                else active_page
+            )
             if tier_type == "nogrp":
                 row_iter = _iter_nogrp_rows(conn, base_where, base_params, tier_kind, page_size)
             elif tier_type == "grp":
@@ -555,7 +720,7 @@ def _select_candidates(
                 lane = "dialog" if r["grp"] else r["kind"]
                 if first_kind is None:
                     first_kind = lane
-                if lane != first_kind:
+                if kind != "review" and lane != first_kind:
                     done = True
                     break
                 lane_rows.append(r)
@@ -568,28 +733,62 @@ def _select_candidates(
         if done:
             break
 
+    grp_header_chars: dict[str, int] = {}
+    grp_neighbors: dict[str, list[tuple[int, int, int]]] = {}
+    if kind == "review" and lane_rows:
+        grp_header_chars, grp_neighbors = _prefetch_review_context(conn, lane_rows)
+
     total = len(lane_rows)
     limit = (total + 1) // 2 if max_units < total < max_units * 1.2 else max_units
     picked, hashes, chars = [], set(), 0
+    cur_grp: str | None = None
+    picked_ids: set[int] = set()
+    picked_ords_by_grp: dict[str, set[int]] = {}
+    counted_neighbors: dict[int, int] = {}
+
     for idx, r in enumerate(lane_rows):
-        size = len(r["source"]) + (len(r["target"] or "") if kind == "review" else 0)
+        if kind == "review":
+            size, new_nbs = _review_row_delta(
+                r, cur_grp, picked_ids, picked_ords_by_grp, counted_neighbors, grp_header_chars, grp_neighbors
+            )
+        else:
+            size, new_nbs = len(r["source"]), []
         if picked and (len(picked) >= limit or chars + size > max_chars):
             same_grp = bool(r["grp"] and r["grp"] == picked[-1]["grp"])
             over_review_chars = kind == "review" and chars + size > max_chars
             if over_review_chars or not same_grp or len(picked) >= max_units * 1.5:
                 rem = total - idx
-                if (not over_review_chars and not same_grp and total <= max_units * 1.1
-                        and rem < max_units * 0.2
-                        and chars + sum(len(x["source"]) + (len(x["target"] or "") if kind == "review" else 0)
-                                        for x in lane_rows[idx:]) <= max_chars):
-                    pass
-                else:
+                tail_fits = False
+                if not over_review_chars and not same_grp and total <= max_units * 1.1 and rem < max_units * 0.2:
+                    if kind == "review":
+                        tail_fits = _review_tail_fits(
+                            lane_rows[idx:], chars, max_chars, cur_grp, picked_ids,
+                            picked_ords_by_grp, counted_neighbors, grp_header_chars, grp_neighbors,
+                        )
+                    else:
+                        tail_fits = chars + sum(len(x["source"]) for x in lane_rows[idx:]) <= max_chars
+                if not tail_fits:
                     break
         picked.append(r)
         hashes.add(r["source_hash"])
         chars += size
+        if kind == "review":
+            rid = r["id"]
+            picked_ids.add(rid)
+            counted_neighbors.pop(rid, None)
+            for nb_id, nb_len in new_nbs:
+                counted_neighbors[nb_id] = nb_len
+            grp = r["grp"]
+            if grp and r["ord"] is not None:
+                picked_ords_by_grp.setdefault(grp, set()).add(r["ord"])
+            cur_grp = grp
 
-    return picked, hashes, first_kind
+    if kind == "review" and picked:
+        picked_lanes = {("dialog" if r["grp"] else r["kind"]) for r in picked}
+        batch_kind = "mixed" if len(picked_lanes) > 1 else first_kind
+    else:
+        batch_kind = first_kind
+    return picked, hashes, batch_kind
 
 
 def _claim_db(
