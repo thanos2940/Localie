@@ -23,7 +23,7 @@ from .. import archives, formats
 from ..adapters import generic
 from . import db, fontfix, markup
 from .build import collect_texts
-from .gamefiles import GameLocked, atomic_copy  # noqa: F401  (the runner waits and retries on it)
+from .gamefiles import GameLocked, _acquire_lock, atomic_copy  # noqa: F401  (the runner waits and retries on it)
 from .project import Project
 
 BACKUP = ".localie-original"
@@ -689,22 +689,22 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             ucas_sha1 = _sha1_file(stage_ucas)
             utoc_sha1 = _sha1_file(stage_utoc)
             _promote_if_live_matches(ucas_key, ucas_out)
-            _checkpoint_pending(ucas_key, ucas_sha1)
-            try:
-                os.replace(stage_ucas, ucas_out)
-            except PermissionError:
-                _clear_pending(ucas_key)
-                raise GameLocked(f"{ucas_out.name} is in use — is the game running?") from None
-            _checkpoint_commit(ucas_key, ucas_sha1)
-
             _promote_if_live_matches(utoc_key, utoc_out)
-            _checkpoint_pending(utoc_key, utoc_sha1)
+            pending[ucas_key] = ucas_sha1
+            pending[utoc_key] = utoc_sha1
+            _save_checkpoint(in_progress=True)
             try:
-                os.replace(stage_utoc, utoc_out)
-            except PermissionError:
-                _clear_pending(utoc_key)
-                raise GameLocked(f"{utoc_out.name} is in use — is the game running?") from None
-            _checkpoint_commit(utoc_key, utoc_sha1)
+                archives.replace_iostore_pair(stage_ucas, stage_utoc, ucas_out, utoc_out)
+            except GameLocked:
+                pending.pop(ucas_key, None)
+                pending.pop(utoc_key, None)
+                _save_checkpoint(in_progress=True)
+                raise
+            written[ucas_key] = ucas_sha1
+            written[utoc_key] = utoc_sha1
+            pending.pop(ucas_key, None)
+            pending.pop(utoc_key, None)
+            _save_checkpoint(in_progress=True)
         if pak_out not in wrote_patch_pak and pak_out not in patch_pak_batches:
             pak_key = str(pak_out.relative_to(game_dir)).replace("\\", "/")
             extra_fonts, n_fonts = _patch_pak_fonts(font_map, batch["rels"][0], problems)
@@ -928,53 +928,54 @@ def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dic
     """After a game patch: read every resource's original again from the game and re-import.
     Our own exports are recognised (the original is then taken from the backup); a file the game
     replaced becomes the new original (and the new backup)."""
-    game_dir = Path(p.settings.get("game_dir") or "")
-    if not game_dir.is_dir():
-        raise ValueError("set the game folder first")
-    man = p.adapter.manifest
-    base = p.adapter.manifest_path.parent
-    last_meta = db.get_meta(p.conn, "game_export") or {}
-    last_files = last_meta.get("files") or {}
-    last_pending = last_meta.get("pending") or {}
-    in_progress = bool(last_meta.get("in_progress"))
-    changed = []
-    for r in man["resources"]:
-        live = game_dir / r["path"]
-        source = live
-        if r.get("install") in ("replace", "archive"):
-            backup = live.with_name(live.name + BACKUP)
-            if backup.is_file() and live.is_file():
-                live_sha1 = _sha1_file(live)
-                known_ours = {s for s in (last_files.get(r["path"]), last_pending.get(r["path"])) if s}
-                orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
-                if live_sha1 in known_ours:
-                    source = backup                      # the game still has our export
-                elif in_progress:
-                    if live_sha1 == orig_sha1:
-                        atomic_copy(live, backup)        # live matches recorded original; non-destructive
+    with _acquire_lock(p, blocking=False, action="rescan"):
+        game_dir = Path(p.settings.get("game_dir") or "")
+        if not game_dir.is_dir():
+            raise ValueError("set the game folder first")
+        man = p.adapter.manifest
+        base = p.adapter.manifest_path.parent
+        last_meta = db.get_meta(p.conn, "game_export") or {}
+        last_files = last_meta.get("files") or {}
+        last_pending = last_meta.get("pending") or {}
+        in_progress = bool(last_meta.get("in_progress"))
+        changed = []
+        for r in man["resources"]:
+            live = game_dir / r["path"]
+            source = live
+            if r.get("install") in ("replace", "archive"):
+                backup = live.with_name(live.name + BACKUP)
+                if backup.is_file() and live.is_file():
+                    live_sha1 = _sha1_file(live)
+                    known_ours = {s for s in (last_files.get(r["path"]), last_pending.get(r["path"])) if s}
+                    orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
+                    if live_sha1 in known_ours:
+                        source = backup                      # the game still has our export
+                    elif in_progress:
+                        if live_sha1 == orig_sha1:
+                            atomic_copy(live, backup)        # live matches recorded original; non-destructive
+                        else:
+                            source = backup                  # incomplete export: block destructive backup overwrite
                     else:
-                        source = backup                  # incomplete export: block destructive backup overwrite
-                else:
-                    atomic_copy(live, backup)            # the game put a new original in place
-        progress(f"Reading {r.get('member') or r['path']}…")
-        if r.get("member"):
-            with archives.open_archive(source, r.get("container") or None,
-                                       **({"game_dir": game_dir} if r.get("container") == "ue_pak" else {})) as ar:
-                data = ar.read(r["member"])
-        else:
-            data = source.read_bytes()
-        digest = hashlib.sha1(data).hexdigest()
-        if digest != r["sha1"]:
-            (base / r["original"]).write_bytes(data)
-            r["sha1"] = digest
+                        atomic_copy(live, backup)            # the game put a new original in place
+            progress(f"Reading {r.get('member') or r['path']}…")
             if r.get("member"):
-                r["archive"] = generic._archive_facts(game_dir, {**r, "path": r["path"]})
-            changed.append(r.get("member") or r["path"])
-    p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
-    result = {"changed": changed}
-    if changed:
-        result["import"] = p.import_source(progress=progress)
-    return result
+                with archives.open_archive(source, r.get("container") or None,
+                                           **({"game_dir": game_dir} if r.get("container") == "ue_pak" else {})) as ar:
+                    data = ar.read(r["member"])
+            else:
+                data = source.read_bytes()
+            digest = hashlib.sha1(data).hexdigest()
+            if digest != r["sha1"]:
+                (base / r["original"]).write_bytes(data)
+                r["sha1"] = digest
+                if r.get("member"):
+                    r["archive"] = generic._archive_facts(game_dir, {**r, "path": r["path"]})
+                changed.append(r.get("member") or r["path"])
+        p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
+        result = {"changed": changed}
+        if changed:
+            result["import"] = p.import_source(progress=progress)
+        return result
 
 
 def manifest_json(p: Project) -> str:

@@ -538,7 +538,7 @@ def test_patch_iostore_staged_verification_preserves_valid_patch_and_checkpoints
         assert utoc_out.is_file() and utoc_out.read_bytes() == valid_utoc_bytes
         assert ucas_out.is_file() and ucas_out.read_bytes() == valid_ucas_bytes
 
-        # Now test partial GameLocked on .utoc after .ucas was replaced
+        # Now test partial GameLocked on .utoc after .ucas was replaced: .ucas must roll back
         verify_flag["ok"] = True
         with db.Tx(p.conn):
             p.conn.execute("UPDATE units SET target='Νέα μετάφραση', status='translated' WHERE source='Hello UE5'")
@@ -553,11 +553,31 @@ def test_patch_iostore_staged_verification_preserves_valid_patch_and_checkpoints
         with pytest.raises(gamefiles.GameLocked):
             gamefolder.export(p)
 
+        assert ucas_out.read_bytes() == valid_ucas_bytes
+        assert utoc_out.read_bytes() == valid_utoc_bytes
+        assert not ucas_out.with_name(ucas_out.name + ".localie-prev").exists()
+        assert not [f for f in mods.iterdir() if ".localie-" in f.name]
+
         meta = db.get_meta(p.conn, "game_export")
         assert meta["in_progress"] is True
-        assert meta["files"]["MyGame/Content/Paks/~mods/Localie_el_P.ucas"] == _sha1(ucas_out.read_bytes())
+        ucas_key = "MyGame/Content/Paks/~mods/Localie_el_P.ucas"
+        utoc_key = "MyGame/Content/Paks/~mods/Localie_el_P.utoc"
+        assert meta["files"][ucas_key] == _sha1(valid_ucas_bytes)
+        assert meta["files"][utoc_key] == _sha1(valid_utoc_bytes)
+        assert ucas_key not in (meta.get("pending") or {})
+        assert utoc_key not in (meta.get("pending") or {})
 
+        # Subsequent export after the game closes succeeds cleanly and commits both new hashes
         monkeypatch.setattr(os, "replace", real_replace)
+        info2 = gamefolder.export(p)
+        assert not info2["problems"]
+        assert ucas_out.read_bytes() != valid_ucas_bytes
+        assert utoc_out.read_bytes() != valid_utoc_bytes
+        meta2 = db.get_meta(p.conn, "game_export")
+        assert meta2["in_progress"] is False
+        assert meta2["files"][ucas_key] == _sha1(ucas_out.read_bytes())
+        assert meta2["files"][utoc_key] == _sha1(utoc_out.read_bytes())
+
         gamefolder.restore(p)
         assert not utoc_out.exists() and not ucas_out.exists()
     finally:

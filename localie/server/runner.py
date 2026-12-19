@@ -1869,7 +1869,7 @@ class Runner:
                 self.log("Export: " + "; ".join(res["problems"][:3]), "warn")
             self.log(f"Exported to the game: {c['translated']:,} translated strings → {where}"
                      f"{' (the game had been updated; source re-imported)' if res.get('game_updated') else ''}.", "ok")
-        except gamefiles.GameLocked as exc:
+        except (gamefiles.GameLocked, gamefiles.GameBusy) as exc:
             self.log(f"Export postponed: {exc}", "warn")
         except Exception as exc:
             self.log(f"Export failed: {exc}", "error")
@@ -2088,6 +2088,11 @@ def drop(slug: str, wait_timeout: float = 4.0) -> None:
         rem = deadline - time.monotonic()
         if rem > 0 and t.is_alive():
             t.join(timeout=rem)
+    export_t = r.export_thread
+    if export_t is not None and export_t.is_alive():
+        rem = deadline - time.monotonic()
+        if rem > 0:
+            export_t.join(timeout=rem)
 
 
 def autostart() -> list[str]:
