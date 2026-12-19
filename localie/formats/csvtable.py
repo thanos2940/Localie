@@ -91,7 +91,9 @@ def parse(text: str, delim: str, quoting: bool = True) -> list[list[Cell]]:
 def _quote(value: str, delim: str, was_quoted: bool, quoting: bool, newline: str) -> str:
     value = with_newlines(value, newline)
     if not quoting:
-        return value.replace(delim, " ").replace("\r", " ").replace("\n", " ")
+        if delim in value or "\r" in value or "\n" in value:
+            raise FormatError("csv: unquoted cell cannot contain raw delimiter or line break")
+        return value
     need = was_quoted or any(ch in value for ch in (delim, '"', "\n", "\r")) or value != value.strip()
     return '"' + value.replace('"', '""') + '"' if need else value
 
