@@ -11,13 +11,21 @@ Task kinds
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import tempfile
 from collections import Counter
 from pathlib import Path
 
 from . import align, db, glossary, langs, markup, retention, risk
-from .project import TRANSLATED, Project
+from .project import STUCK_AFTER, TRANSLATED, Project, text_hash
+
+_BLOCKED_FLAG = {
+    "level": "warning",
+    "code": "blocked",
+    "msg": "the model refused this line (safety filter); try another model or translate it yourself",
+}
 
 WORK = "translation.txt"
 SOURCE = "source.txt"
@@ -48,6 +56,10 @@ LINE = re.compile(r"^(\d+)(\.f)?\|[ \t]?(.*)$")
 
 
 class TaskError(Exception):
+    pass
+
+
+class TaskNotFoundError(TaskError):
     pass
 
 
@@ -126,44 +138,61 @@ def _plain_words(text: str) -> set[str]:
     return {w.lower() for w in re.findall(r"[A-Za-z]{3,}", re.sub(r"<[^>]+>", " ", text))}
 
 
-_STOP = set("that this with have from they them their there what when where which would could should about "
+_STOP = set("the and you for are not but was has had her him his she its our out who how why can may all any too "
+            "did don won now yet nor off "
+            "that this with have from they them their there what when where which would could should about "
             "your yours been were will just like into than then only some more very also here want know".split())
 
 
-def similar_examples(project: Project, units: list, limit: int, max_chars: int | None = None) -> list[dict]:
+def _content_words(text: str) -> set[str]:
+    cleaned = re.sub(r"<[^>]+>|\[[^\]]+\]|\{[^}]+\}", " ", text)
+    return {w.lower() for w in re.findall(r"[A-Za-z]{3,}", cleaned) if w.lower() not in _STOP}
+
+
+def similar_examples(project: Project, units: list, limit: int, max_chars: int | None = None,
+                     exclude_ids: set[int] | None = None) -> list[dict]:
     """Already-translated lines that share vocabulary with this batch (translation memory)."""
     if max_chars is None:
         max_chars = project.settings.get("tm_example_chars", 4000)
     if limit <= 0 or max_chars <= 0:
         return []
     conn = project.conn
-    batch_ids = {u["id"] for u in units}
-    scored: dict[int, tuple[float, dict]] = {}
+    excluded_ids = {u["id"] for u in units} | (exclude_ids or set())
+    batch_hashes = {
+        u["source_hash"] if "source_hash" in u.keys() else text_hash(u["source"])
+        for u in units
+    }
+    scored: dict[str, tuple[float, dict]] = {}
     sample = [u for u in units if u["kind"] != "name"][:80]
     for u in sample:
-        words = [w for w in _plain_words(u["source"]) if len(w) >= 4 and w not in _STOP]
+        mine = _content_words(u["source"])
+        words = [w for w in mine if len(w) >= 4]
         if len(words) < 2:
             continue
         words = sorted(words, key=len, reverse=True)[:10]
         query = "source : (" + " OR ".join(f'"{w}"' for w in words) + ")"
         try:
             rows = conn.execute(
-                "SELECT u.id, u.source, u.target, u.status FROM units_fts f JOIN units u ON u.id = f.rowid "
-                "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') ORDER BY f.rank LIMIT 4",
+                "SELECT u.id, u.source, u.target, u.status, u.source_hash FROM units_fts f JOIN units u ON u.id = f.rowid "
+                "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') "
+                "AND COALESCE(u.origin, '') != 'propagated' ORDER BY f.rank LIMIT 4",
                 (query,)).fetchall()
         except Exception:
             continue
-        mine = _plain_words(u["source"])
         for r in rows:
-            if r["id"] in batch_ids or not r["target"] or len(r["source"]) > 400:
+            if (r["id"] in excluded_ids or r["source_hash"] in batch_hashes
+                    or not r["target"] or len(r["source"]) > 400):
                 continue  # long passages make poor, expensive examples
-            theirs = _plain_words(r["source"])
+            theirs = _content_words(r["source"])
+            if not theirs:
+                continue
             sim = len(mine & theirs) / max(1, len(mine | theirs))
             if sim < 0.3:
                 continue
             bonus = {"reviewed": 0.3, "checked": 0.1}.get(r["status"], 0)
-            if r["id"] not in scored or scored[r["id"]][0] < sim + bonus:
-                scored[r["id"]] = (sim + bonus, dict(r))
+            key = r["source_hash"] or str(r["id"])
+            if key not in scored or scored[key][0] < sim + bonus:
+                scored[key] = (sim + bonus, dict(r))
     ranked = sorted(scored.values(), key=lambda x: (-x[0], x[1]["id"]))
     picked: list[dict] = []
     total_chars = 0
@@ -175,6 +204,19 @@ def similar_examples(project: Project, units: list, limit: int, max_chars: int |
         total_chars += size
         if len(picked) >= limit:
             break
+    if len(picked) < limit and total_chars < max_chars:
+        from . import tm
+
+        exclude_sources = {r["source"] for r in picked} | {u["source"] for u in units}
+        picked.extend(
+            tm.query_similar(
+                project,
+                sample,
+                limit=limit - len(picked),
+                max_chars=max_chars - total_chars,
+                exclude_sources=exclude_sources,
+            )
+        )
     return picked
 
 
@@ -297,7 +339,7 @@ def _speaker_genders(project: Project, units: list) -> dict:
 AROUND = 2  # translated lines shown before/after a line whose conversation is not all in the batch
 
 
-def _around(project: Project, units: list) -> dict[str, dict]:
+def _around(project: Project, units: list, seen_ids: set[int] | None = None) -> dict[str, dict]:
     """For a batch that holds only part of a conversation (strings sent back to be translated
     again, leftovers), the already translated lines next to each of its lines, so the model still
     sees the exchange: {n: {"before": [[speaker, source, translation], ...], "after": [...]}}."""
@@ -317,10 +359,16 @@ def _around(project: Project, units: list) -> dict[str, dict]:
         for k, (o, n) in enumerate(items):
             lo = o - AROUND if k == 0 else max(o - AROUND, items[k - 1][0] + AROUND + 1)
             hi = o + AROUND if k + 1 == len(items) else min(o + AROUND, items[k + 1][0] - 1)
-            pick = lambda a, b: [[r["speaker"] or "", r["source"], r["target"]] for r in rows if a <= r["ord"] <= b]  # noqa: E731
-            before, after = pick(lo, o - 1), pick(o + 1, hi)
-            if before or after:
-                out[str(n)] = {"before": before, "after": after}
+            before_rows = [r for r in rows if lo <= r["ord"] <= o - 1]
+            after_rows = [r for r in rows if o + 1 <= r["ord"] <= hi]
+            if before_rows or after_rows:
+                if seen_ids is not None:
+                    seen_ids.update(r["id"] for r in before_rows)
+                    seen_ids.update(r["id"] for r in after_rows)
+                out[str(n)] = {
+                    "before": [[r["speaker"] or "", r["source"], r["target"]] for r in before_rows],
+                    "after": [[r["speaker"] or "", r["source"], r["target"]] for r in after_rows],
+                }
     return out
 
 
@@ -462,6 +510,167 @@ def _iter_other_nogrp_rows(conn, base_where: str, base_params: tuple, page_size:
         offset += len(rows)
 
 
+_REVIEW_CONTEXT_PREFIX_LEN = len("#   context: ") + 1
+_REVIEW_FLAGS_PREFIX_LEN = len("#   automatic check: ") + 1
+_REVIEW_GROUP_HEADER_OVERHEAD = len("# === Conversation:  ===\n")
+_REVIEW_SYNOPSIS_PREFIX_LEN = len("# About: ") + 1
+
+
+def _review_base_chars(r) -> int:
+    """Per-unit review prompt characters: source, target, optional context note, and optional QA flags."""
+    size = len(r["source"]) + len(r["target"] or "")
+    ctx_note = r["context"]
+    if ctx_note:
+        size += _REVIEW_CONTEXT_PREFIX_LEN + len(escape(ctx_note)[:300])
+    raw_flags = r["flags"]
+    if raw_flags:
+        try:
+            parsed = json.loads(raw_flags)
+        except (TypeError, ValueError):
+            parsed = ()
+        if isinstance(parsed, list):
+            msgs = [str(f["msg"]) for f in parsed if isinstance(f, dict) and f.get("msg")]
+            if msgs:
+                size += _REVIEW_FLAGS_PREFIX_LEN + len("; ".join(msgs)[:300])
+    return size
+
+
+def _around_line_chars(speaker: str | None, source: str, target: str) -> int:
+    sp = f"{speaker}: " if speaker else ""
+    return len(f"#   (already translated) {sp}{escape(source)} → {escape(target)}\n")
+
+
+def _prefetch_review_context(conn, lane_rows: list) -> tuple[dict[str, int], dict[str, list[tuple[int, int, int]]]]:
+    """Batch-load per-conversation header/synopsis sizes and nearby translated neighbor sizes for review rows."""
+    grps = sorted({r["grp"] for r in lane_rows if r["grp"]})
+    if not grps:
+        return {}, {}
+
+    synopses: dict[str, str] = {}
+    for start in range(0, len(grps), 500):
+        chunk = grps[start:start + 500]
+        rows = conn.execute(
+            f"SELECT grp, synopsis FROM dialogs WHERE grp IN ({','.join('?' * len(chunk))})",
+            chunk,
+        ).fetchall()
+        for row in rows:
+            if row["synopsis"]:
+                synopses[row["grp"]] = row["synopsis"]
+
+    grp_header_chars: dict[str, int] = {}
+    for grp in grps:
+        total = _REVIEW_GROUP_HEADER_OVERHEAD + len(grp)
+        syn = synopses.get(grp)
+        if syn:
+            total += _REVIEW_SYNOPSIS_PREFIX_LEN + len(escape(syn)[:500])
+        grp_header_chars[grp] = total
+
+    ord_bounds: dict[str, list[int]] = {}
+    for r in lane_rows:
+        grp, ord_val = r["grp"], r["ord"]
+        if grp and ord_val is not None:
+            bounds = ord_bounds.get(grp)
+            if bounds is None:
+                ord_bounds[grp] = [ord_val, ord_val]
+            else:
+                if ord_val < bounds[0]:
+                    bounds[0] = ord_val
+                if ord_val > bounds[1]:
+                    bounds[1] = ord_val
+
+    grp_neighbors: dict[str, list[tuple[int, int, int]]] = {}
+    range_items = [(grp, lo - AROUND, hi + AROUND) for grp, (lo, hi) in ord_bounds.items()]
+    for start in range(0, len(range_items), 250):
+        chunk = range_items[start:start + 250]
+        values_sql = ",".join("(?,?,?)" for _ in chunk)
+        params: list = []
+        for grp, lo, hi in chunk:
+            params.extend((grp, lo, hi))
+        rows = conn.execute(
+            f"WITH grp_ranges(grp, lo, hi) AS (VALUES {values_sql}) "
+            f"SELECT u.grp, u.id, u.ord, u.speaker, u.source, u.target "
+            f"FROM grp_ranges g "
+            f"JOIN units u ON u.grp = g.grp AND u.ord BETWEEN g.lo AND g.hi "
+            f"WHERE u.target IS NOT NULL AND u.status IN ('translated','checked','reviewed')",
+            params,
+        ).fetchall()
+        for row in rows:
+            grp_neighbors.setdefault(row["grp"], []).append(
+                (row["id"], row["ord"], _around_line_chars(row["speaker"], row["source"], row["target"]))
+            )
+    return grp_header_chars, grp_neighbors
+
+
+def _review_row_delta(
+    r,
+    cur_grp: str | None,
+    picked_ids: set[int],
+    picked_ords_by_grp: dict[str, set[int]],
+    counted_neighbors: dict[int, int],
+    grp_header_chars: dict[str, int],
+    grp_neighbors: dict[str, list[tuple[int, int, int]]],
+) -> tuple[int, list[tuple[int, int]]]:
+    """Return (char_delta, newly_counted_neighbors) for adding review row ``r`` to the batch."""
+    delta = _review_base_chars(r)
+    grp = r["grp"]
+    new_neighbors: list[tuple[int, int]] = []
+    if grp:
+        if grp != cur_grp:
+            delta += grp_header_chars.get(grp, _REVIEW_GROUP_HEADER_OVERHEAD + len(grp))
+        rid = r["id"]
+        if rid in counted_neighbors:
+            delta -= counted_neighbors[rid]
+        ord_val = r["ord"]
+        if ord_val is not None:
+            picked_ords = picked_ords_by_grp.get(grp)
+            lo, hi = ord_val - AROUND, ord_val + AROUND
+            for nb_id, nb_ord, nb_len in grp_neighbors.get(grp, ()):
+                if nb_ord < lo or nb_ord > hi or nb_ord == ord_val:
+                    continue
+                if nb_id == rid or nb_id in picked_ids or nb_id in counted_neighbors:
+                    continue
+                if picked_ords and nb_ord in picked_ords:
+                    continue
+                delta += nb_len
+                new_neighbors.append((nb_id, nb_len))
+    return delta, new_neighbors
+
+
+def _review_tail_fits(
+    tail_rows: list,
+    chars: int,
+    max_chars: int,
+    cur_grp: str | None,
+    picked_ids: set[int],
+    picked_ords_by_grp: dict[str, set[int]],
+    counted_neighbors: dict[int, int],
+    grp_header_chars: dict[str, int],
+    grp_neighbors: dict[str, list[tuple[int, int, int]]],
+) -> bool:
+    sim_chars = chars
+    sim_grp = cur_grp
+    sim_ids = set(picked_ids)
+    sim_ords = {g: set(ords) for g, ords in picked_ords_by_grp.items()}
+    sim_counted = dict(counted_neighbors)
+    for x in tail_rows:
+        delta, new_nbs = _review_row_delta(
+            x, sim_grp, sim_ids, sim_ords, sim_counted, grp_header_chars, grp_neighbors
+        )
+        sim_chars += delta
+        if sim_chars > max_chars:
+            return False
+        rid = x["id"]
+        sim_ids.add(rid)
+        sim_counted.pop(rid, None)
+        for nb_id, nb_len in new_nbs:
+            sim_counted[nb_id] = nb_len
+        grp = x["grp"]
+        if grp and x["ord"] is not None:
+            sim_ords.setdefault(grp, set()).add(x["ord"])
+        sim_grp = grp
+    return True
+
+
 def _select_candidates(
     conn,
     kind: str,
@@ -514,7 +723,11 @@ def _select_candidates(
 
         for tier_type, tier_kind in tiers:
             expected_lane = "dialog" if tier_type == "grp" else tier_kind
-            page_size = probe_page if (first_kind is not None and expected_lane != first_kind) else active_page
+            page_size = (
+                probe_page
+                if (kind != "review" and first_kind is not None and expected_lane != first_kind)
+                else active_page
+            )
             if tier_type == "nogrp":
                 row_iter = _iter_nogrp_rows(conn, base_where, base_params, tier_kind, page_size)
             elif tier_type == "grp":
@@ -528,7 +741,7 @@ def _select_candidates(
                 lane = "dialog" if r["grp"] else r["kind"]
                 if first_kind is None:
                     first_kind = lane
-                if lane != first_kind:
+                if kind != "review" and lane != first_kind:
                     done = True
                     break
                 lane_rows.append(r)
@@ -541,28 +754,62 @@ def _select_candidates(
         if done:
             break
 
+    grp_header_chars: dict[str, int] = {}
+    grp_neighbors: dict[str, list[tuple[int, int, int]]] = {}
+    if kind == "review" and lane_rows:
+        grp_header_chars, grp_neighbors = _prefetch_review_context(conn, lane_rows)
+
     total = len(lane_rows)
     limit = (total + 1) // 2 if max_units < total < max_units * 1.2 else max_units
     picked, hashes, chars = [], set(), 0
+    cur_grp: str | None = None
+    picked_ids: set[int] = set()
+    picked_ords_by_grp: dict[str, set[int]] = {}
+    counted_neighbors: dict[int, int] = {}
+
     for idx, r in enumerate(lane_rows):
-        size = len(r["source"]) + (len(r["target"] or "") if kind == "review" else 0)
+        if kind == "review":
+            size, new_nbs = _review_row_delta(
+                r, cur_grp, picked_ids, picked_ords_by_grp, counted_neighbors, grp_header_chars, grp_neighbors
+            )
+        else:
+            size, new_nbs = len(r["source"]), []
         if picked and (len(picked) >= limit or chars + size > max_chars):
             same_grp = bool(r["grp"] and r["grp"] == picked[-1]["grp"])
             over_review_chars = kind == "review" and chars + size > max_chars
             if over_review_chars or not same_grp or len(picked) >= max_units * 1.5:
                 rem = total - idx
-                if (not over_review_chars and not same_grp and total <= max_units * 1.1
-                        and rem < max_units * 0.2
-                        and chars + sum(len(x["source"]) + (len(x["target"] or "") if kind == "review" else 0)
-                                        for x in lane_rows[idx:]) <= max_chars):
-                    pass
-                else:
+                tail_fits = False
+                if not over_review_chars and not same_grp and total <= max_units * 1.1 and rem < max_units * 0.2:
+                    if kind == "review":
+                        tail_fits = _review_tail_fits(
+                            lane_rows[idx:], chars, max_chars, cur_grp, picked_ids,
+                            picked_ords_by_grp, counted_neighbors, grp_header_chars, grp_neighbors,
+                        )
+                    else:
+                        tail_fits = chars + sum(len(x["source"]) for x in lane_rows[idx:]) <= max_chars
+                if not tail_fits:
                     break
         picked.append(r)
         hashes.add(r["source_hash"])
         chars += size
+        if kind == "review":
+            rid = r["id"]
+            picked_ids.add(rid)
+            counted_neighbors.pop(rid, None)
+            for nb_id, nb_len in new_nbs:
+                counted_neighbors[nb_id] = nb_len
+            grp = r["grp"]
+            if grp and r["ord"] is not None:
+                picked_ords_by_grp.setdefault(grp, set()).add(r["ord"])
+            cur_grp = grp
 
-    return picked, hashes, first_kind
+    if kind == "review" and picked:
+        picked_lanes = {("dialog" if r["grp"] else r["kind"]) for r in picked}
+        batch_kind = "mixed" if len(picked_lanes) > 1 else first_kind
+    else:
+        batch_kind = first_kind
+    return picked, hashes, batch_kind
 
 
 def _claim_db(
@@ -576,7 +823,7 @@ def _claim_db(
     min_risk: int = 0,
 ) -> tuple[str, list, set[str]] | None:
     """Atomically claim the next translate/review batch in SQLite without writing workspace files."""
-    if max_attempts is not None and kind == "translate" and max_attempts <= 0:
+    if max_attempts is not None and max_attempts <= 0:
         return None
     if kind == "review" and min_risk > 100:
         return None
@@ -584,14 +831,15 @@ def _claim_db(
     s = project.settings
     max_units = max_units or (s["review_units"] if kind == "review" else s["batch_units"])
     max_chars = max_chars or (s["review_chars"] if kind == "review" else s["batch_chars"])
+    want_status = "translated" if kind == "review" else "new"
     with db.Tx(conn):
         busy = {r[0] for r in conn.execute("SELECT source_hash FROM units WHERE task_id IS NOT NULL")}
-        if max_attempts is not None and kind == "translate":
+        if max_attempts is not None:
             busy |= {
                 r[0]
                 for r in conn.execute(
-                    "SELECT source_hash FROM units WHERE attempts > 0 AND attempts >= ?",
-                    (max_attempts,),
+                    "SELECT source_hash FROM units WHERE +status = ? AND attempts > 0 AND attempts >= ?",
+                    (want_status, max_attempts),
                 )
             }
         picked, hashes, first_kind = _select_candidates(
@@ -617,6 +865,25 @@ def _claim_db(
     return task_id, picked, hashes
 
 
+def _commit_staged_dir(staging: Path, target: Path) -> None:
+    """Atomically move a staged workspace directory into its final location."""
+    if target.exists():
+        shutil.rmtree(target)
+    os.rename(staging, target)
+
+
+def _rollback_claim(project: Project, task_id: str, kind: str) -> None:
+    """Remove an uncommitted/failed task claim and release its units in SQLite."""
+    conn = project.conn
+    with db.Tx(conn):
+        if kind == "translate":
+            conn.execute("UPDATE units SET task_id=NULL, status='new' WHERE task_id=?", (task_id,))
+        elif kind == "review":
+            conn.execute("UPDATE units SET task_id=NULL WHERE task_id=?", (task_id,))
+        conn.execute("DELETE FROM task_items WHERE task_id=?", (task_id,))
+        conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+
+
 def _finalize_claim(
     project: Project,
     task_id: str,
@@ -625,16 +892,23 @@ def _finalize_claim(
     hashes: set[str],
     commands: bool = True,
 ) -> dict:
-    """Build workspace files and similar-example lookups outside the DB write transaction."""
+    """Build workspace files and similar-example lookups outside the DB write transaction.
+
+    Rolls back the SQLite claim if workspace staging fails so no orphaned open task remains.
+    """
     conn = project.conn
-    twins = {
-        r[0]: r[1]
-        for r in conn.execute(
-            f"SELECT source_hash, count(*) FROM units WHERE source_hash IN ({','.join('?' * len(hashes))}) GROUP BY source_hash",
-            list(hashes),
-        )
-    }
-    _write_workspace(project, task_id, kind, picked, twins, commands)
+    try:
+        twins = {
+            r[0]: r[1]
+            for r in conn.execute(
+                f"SELECT source_hash, count(*) FROM units WHERE source_hash IN ({','.join('?' * len(hashes))}) GROUP BY source_hash",
+                list(hashes),
+            )
+        }
+        _write_workspace(project, task_id, kind, picked, twins, commands)
+    except BaseException:
+        _rollback_claim(project, task_id, kind)
+        raise
     return task_info(project, task_id)
 
 
@@ -664,109 +938,98 @@ def claim(project: Project, kind: str = "translate", unit_kind: str | None = Non
 
 
 def _write_workspace(project: Project, task_id: str, kind: str, units: list, twins: dict, commands: bool) -> None:
-    folder = project.path("work", task_id)
-    if folder.exists():
-        shutil.rmtree(folder)
-    folder.mkdir(parents=True)
-    m = glossary.matcher(project.conn, project.vocab())
-    matches: dict[int, dict] = {}
-    for u in units:
-        for hit in m.find(u["source"]):
-            matches[hit["id"]] = hit
-    examples = (similar_examples(project, units, project.settings["tm_examples"],
-                                 project.settings.get("tm_example_chars"))
-                if kind == "translate" else [])
-    around = _around(project, units)
-    (folder / BRIEF).write_text(_brief(project, task_id, kind, units, list(matches.values()), examples, commands),
-                                encoding="utf-8")
-    # what the brief was built from, so prompts for this batch (and resumed batches) stay identical
-    (folder / CONTEXT).write_text(json.dumps({
-        "glossary": list(matches.values()),
-        "examples": [{"source": e["source"], "target": e["target"]} for e in examples],
-        "kinds": [u["kind"] for u in units],
-        "speakers": [u["speaker"] for u in units],
-        "groups": [u["grp"] for u in units],
-        "notes": [u["context"] for u in units] if project.settings.get("stage_notes", True) else [],
-        "note_label": getattr(project.adapter, "PROMPT_NOTE_LABEL", None) or getattr(project.adapter, "NOTE_LABEL", "context"),
-        "dialogs": _dialog_info(project, units),
-        "group_label": group_label(project),
-        "group_titles": {g: group_title(project, g) for g in {u["grp"] for u in units if u["grp"]}},
-        "genders": _speaker_genders(project, units),
-        "refs": [u["ref"] for u in units] if project.settings.get("include_reference") else [],
-        "around": around,
-    }, ensure_ascii=False), encoding="utf-8")
-    what = "translations to review" if kind == "review" else "strings"
-    lines = _header(project, task_id, len(units), what)
-    if kind == "review":
-        lines.append(f"# Each '#   EN:' note shows the original; the 'N|' line below it is the current translation. "
-                     f"Fix the 'N|' lines that need it and leave the rest exactly as they are.")
-    else:
-        lines.append(f"# Replace the text after each 'N|' with {project.config['target_lang']}. Keep every number exactly once.")
-    lines.append("# Keep all tags/placeholders exactly. '\\n' = line break. Lines starting with # are ignored.")
-    src_lines = list(lines)
-    current_kind = current_grp = None
-    dinfo = _dialog_info(project, units)
-    for n, u in enumerate(units, 1):
-        if u["kind"] != current_kind and not u["grp"]:
-            current_kind = u["kind"]
-            count = sum(1 for x in units if x["kind"] == current_kind)
-            block = ["", f"# ===== {KIND_LABEL.get(current_kind, current_kind)} ({count}) ====="]
-            lines += block
-            src_lines += block
-        if u["grp"] and u["grp"] != current_grp:
-            current_grp = u["grp"]
-            block = ["", f"# === {group_label(project)}: {group_title(project, current_grp)} ==="]
-            info = dinfo.get(current_grp) or {}
-            if info.get("synopsis"):
-                block.append(f"# About: {escape(info['synopsis'])[:500]}")
-            lines += block
-            src_lines += block
-        near = around.get(str(n), {})
-        notes = around_lines(near.get("before", [])) + _context_notes(project, u, twins.get(u["source_hash"], 1))
+    work_root = project.path("work")
+    work_root.mkdir(parents=True, exist_ok=True)
+    target = work_root / task_id
+    staging = Path(tempfile.mkdtemp(dir=str(work_root), prefix=f".stage-{task_id}-"))
+    try:
+        m = glossary.matcher(project.conn, project.vocab())
+        matches: dict[int, dict] = {}
+        for u in units:
+            for hit in m.find(u["source"]):
+                matches[hit["id"]] = hit
+        around_ids: set[int] = set()
+        around = _around(project, units, seen_ids=around_ids)
+        examples = (similar_examples(project, units, project.settings["tm_examples"],
+                                     project.settings.get("tm_example_chars"),
+                                     exclude_ids=around_ids)
+                    if kind == "translate" else [])
+        (staging / BRIEF).write_text(_brief(project, task_id, kind, units, list(matches.values()), examples, commands),
+                                     encoding="utf-8")
+        # what the brief was built from, so prompts for this batch (and resumed batches) stay identical
+        (staging / CONTEXT).write_text(json.dumps({
+            "glossary": list(matches.values()),
+            "examples": [{"source": e["source"], "target": e["target"]} for e in examples],
+            "kinds": [u["kind"] for u in units],
+            "speakers": [u["speaker"] for u in units],
+            "groups": [u["grp"] for u in units],
+            "notes": [u["context"] for u in units] if project.settings.get("stage_notes", True) else [],
+            "note_label": getattr(project.adapter, "PROMPT_NOTE_LABEL", None) or getattr(project.adapter, "NOTE_LABEL", "context"),
+            "dialogs": _dialog_info(project, units),
+            "group_label": group_label(project),
+            "group_titles": {g: group_title(project, g) for g in {u["grp"] for u in units if u["grp"]}},
+            "genders": _speaker_genders(project, units),
+            "refs": [u["ref"] for u in units] if project.settings.get("include_reference") else [],
+            "around": around,
+        }, ensure_ascii=False), encoding="utf-8")
+        what = "translations to review" if kind == "review" else "strings"
+        lines = _header(project, task_id, len(units), what)
         if kind == "review":
-            notes.append(f"#   EN: {escape(u['source'])}")
-            body = escape(u["target"] or "")
-            if u["target_f"]:
-                body += f"\n{n}.f| {escape(u['target_f'])}"
-            flags = json.loads(u["flags"] or "[]")
-            if flags:
-                notes.append("#   QA: " + "; ".join(f["msg"] for f in flags)[:300])
+            lines.append(f"# Each '#   EN:' note shows the original; the 'N|' line below it is the current translation. "
+                         f"Fix the 'N|' lines that need it and leave the rest exactly as they are.")
         else:
-            body = escape(u["source"])
-        after = around_lines(near.get("after", []))
-        lines += notes + [f"{n}| {body}"] + after
-        src_lines += notes + [f"{n}| {escape(u['source'])}"] + after
-    (folder / WORK).write_text("\n".join(lines) + "\n", encoding="utf-8")
-    if kind == "translate":
-        (folder / SOURCE).write_text("\n".join(src_lines) + "\n", encoding="utf-8")
-    (folder / TERMS).write_text("[]\n", encoding="utf-8")
-    manifest = {"task_id": task_id, "kind": kind, "project": project.slug, "created_at": db.now(),
-                "items": {str(n): u["id"] for n, u in enumerate(units, 1)},
-                "sources": {str(n): u["source"] for n, u in enumerate(units, 1)},
-                "before": {str(n): (u["target"] or "") for n, u in enumerate(units, 1)} if kind == "review" else {}}
-    (folder / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+            lines.append(f"# Replace the text after each 'N|' with {project.config['target_lang']}. Keep every number exactly once.")
+        lines.append("# Keep all tags/placeholders exactly. '\\n' = line break. Lines starting with # are ignored.")
+        src_lines = list(lines)
+        current_kind = current_grp = None
+        dinfo = _dialog_info(project, units)
+        for n, u in enumerate(units, 1):
+            if u["kind"] != current_kind and not u["grp"]:
+                current_kind = u["kind"]
+                count = sum(1 for x in units if x["kind"] == current_kind)
+                block = ["", f"# ===== {KIND_LABEL.get(current_kind, current_kind)} ({count}) ====="]
+                lines += block
+                src_lines += block
+            if u["grp"] and u["grp"] != current_grp:
+                current_grp = u["grp"]
+                block = ["", f"# === {group_label(project)}: {group_title(project, current_grp)} ==="]
+                info = dinfo.get(current_grp) or {}
+                if info.get("synopsis"):
+                    block.append(f"# About: {escape(info['synopsis'])[:500]}")
+                lines += block
+                src_lines += block
+            near = around.get(str(n), {})
+            notes = around_lines(near.get("before", [])) + _context_notes(project, u, twins.get(u["source_hash"], 1))
+            if kind == "review":
+                notes.append(f"#   EN: {escape(u['source'])}")
+                body = escape(u["target"] or "")
+                if u["target_f"]:
+                    body += f"\n{n}.f| {escape(u['target_f'])}"
+                flags = json.loads(u["flags"] or "[]")
+                if flags:
+                    notes.append("#   QA: " + "; ".join(f["msg"] for f in flags)[:300])
+            else:
+                body = escape(u["source"])
+            after = around_lines(near.get("after", []))
+            lines += notes + [f"{n}| {body}"] + after
+            src_lines += notes + [f"{n}| {escape(u['source'])}"] + after
+        (staging / WORK).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if kind == "translate":
+            (staging / SOURCE).write_text("\n".join(src_lines) + "\n", encoding="utf-8")
+        (staging / TERMS).write_text("[]\n", encoding="utf-8")
+        manifest = {"task_id": task_id, "kind": kind, "project": project.slug, "created_at": db.now(),
+                    "items": {str(n): u["id"] for n, u in enumerate(units, 1)},
+                    "sources": {str(n): u["source"] for n, u in enumerate(units, 1)},
+                    "before": {str(n): (u["target"] or "") for n, u in enumerate(units, 1)} if kind == "review" else {}}
+        (staging / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+        _commit_staged_dir(staging, target)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
 
 
-def claim_glossary(project: Project, agent: str = "manual", max_units: int | None = None,
-                   commands: bool = True) -> dict | None:
+def _write_glossary_workspace(project: Project, task_id: str, rows: list, commands: bool, staging: Path) -> None:
     conn = project.conn
-    max_units = max_units or project.settings["glossary_units"]
-    with db.Tx(conn):
-        rows = conn.execute(
-            "SELECT * FROM glossary WHERE status='candidate' AND id NOT IN ("
-            " SELECT ti.ref_id FROM task_items ti JOIN tasks t ON t.id = ti.task_id WHERE t.kind='glossary' AND t.status='open')"
-            " ORDER BY freq DESC, term LIMIT ?", (max_units,)).fetchall()
-        if not rows:
-            return None
-        task_id = _new_task_id(conn, "glossary")
-        folder = project.path("work", task_id)
-        conn.executemany("INSERT INTO task_items(task_id, n, ref_id) VALUES (?,?,?)",
-                         [(task_id, i, r["id"]) for i, r in enumerate(rows, 1)])
-        conn.execute("INSERT INTO tasks(id, kind, status, agent, filter, unit_count, path, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                     (task_id, "glossary", "open", agent, "", len(rows), str(folder), db.now()))
-    if folder.exists():
-        shutil.rmtree(folder)
-    folder.mkdir(parents=True)
     c = project.config
     lang = c["target_lang"]
     known = conn.execute("SELECT term, translation, type, gender, status, keep_original, note, sense FROM glossary "
@@ -808,7 +1071,7 @@ def claim_glossary(project: Project, agent: str = "manual", max_units: int | Non
     if known:
         brief.append("## Terms already in the glossary (stay consistent with their style)\n")
         brief.extend(glossary.brief_lines([dict(k) for k in known]))
-    (folder / BRIEF).write_text("\n".join(brief) + "\n", encoding="utf-8")
+    (staging / BRIEF).write_text("\n".join(brief) + "\n", encoding="utf-8")
     lines = _header(project, task_id, len(rows), "glossary candidates")
     lines.append("# Replace each term with:  translation | type | gender | note | used as     ('=' keep as is, '-' reject)")
     for n, r in enumerate(rows, 1):
@@ -822,11 +1085,65 @@ def claim_glossary(project: Project, agent: str = "manual", max_units: int | Non
         for ex in json.loads(r["examples"] or "[]")[:3]:
             lines.append(f"#   e.g. {ex}")
         lines.append(f"{n}| {r['term']}")
-    (folder / GLOSSARY_WORK).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (staging / GLOSSARY_WORK).write_text("\n".join(lines) + "\n", encoding="utf-8")
     manifest = {"task_id": task_id, "kind": "glossary", "project": project.slug, "created_at": db.now(),
                 "items": {str(n): r["id"] for n, r in enumerate(rows, 1)},
                 "sources": {str(n): r["term"] for n, r in enumerate(rows, 1)}}
-    (folder / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    (staging / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def claim_glossary(project: Project, agent: str = "manual", max_units: int | None = None,
+                   commands: bool = True) -> dict | None:
+    conn = project.conn
+    max_units = max_units or project.settings["glossary_units"]
+    rows = conn.execute(
+        "SELECT * FROM glossary WHERE status='candidate' AND id NOT IN ("
+        " SELECT ti.ref_id FROM task_items ti JOIN tasks t ON t.id = ti.task_id WHERE t.kind='glossary' AND t.status='open')"
+        " ORDER BY freq DESC, term LIMIT ?", (max_units,)).fetchall()
+    if not rows:
+        return None
+    task_id = _new_task_id(conn, "glossary")
+    work_root = project.path("work")
+    work_root.mkdir(parents=True, exist_ok=True)
+    folder = work_root / task_id
+    staging = Path(tempfile.mkdtemp(dir=str(work_root), prefix=f".stage-{task_id}-"))
+    committed = False
+    try:
+        _write_glossary_workspace(project, task_id, rows, commands, staging)
+        with db.Tx(conn):
+            open_ids = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT ti.ref_id FROM task_items ti JOIN tasks t ON t.id = ti.task_id "
+                    "WHERE t.kind='glossary' AND t.status='open'"
+                )
+            }
+            fresh_rows = [r for r in rows if r["id"] not in open_ids]
+            if not fresh_rows:
+                shutil.rmtree(staging, ignore_errors=True)
+                return None
+            if len(fresh_rows) != len(rows):
+                rows = fresh_rows
+                shutil.rmtree(staging, ignore_errors=True)
+                staging = Path(tempfile.mkdtemp(dir=str(work_root), prefix=f".stage-{task_id}-"))
+                _write_glossary_workspace(project, task_id, rows, commands, staging)
+            if conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+                task_id = _new_task_id(conn, "glossary")
+                folder = work_root / task_id
+                shutil.rmtree(staging, ignore_errors=True)
+                staging = Path(tempfile.mkdtemp(dir=str(work_root), prefix=f".stage-{task_id}-"))
+                _write_glossary_workspace(project, task_id, rows, commands, staging)
+            conn.executemany("INSERT INTO task_items(task_id, n, ref_id) VALUES (?,?,?)",
+                             [(task_id, i, r["id"]) for i, r in enumerate(rows, 1)])
+            conn.execute("INSERT INTO tasks(id, kind, status, agent, filter, unit_count, path, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                         (task_id, "glossary", "open", agent, "", len(rows), str(folder), db.now()))
+            committed = True
+        _commit_staged_dir(staging, folder)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        if committed:
+            _rollback_claim(project, task_id, "glossary")
+        raise
     return task_info(project, task_id)
 
 
@@ -961,16 +1278,46 @@ def _check_alignment(project: Project, report: dict, items: dict[int, int], unit
         report["done"] -= 1
 
 
+def _merge_blocked_flags(existing_flags_json: str | None, errs: list[dict]) -> str:
+    """Combine validation errors, pre-existing flags, and a blocked warning without duplicates."""
+    merged: list[dict] = []
+    seen: set[tuple[str | None, str | None]] = set()
+
+    def _add(entry: object) -> None:
+        if not isinstance(entry, dict):
+            return
+        key = (entry.get("code"), entry.get("msg"))
+        if key not in seen:
+            seen.add(key)
+            merged.append(entry)
+
+    for e in errs:
+        _add(e)
+    if existing_flags_json:
+        try:
+            parsed = json.loads(existing_flags_json)
+            if isinstance(parsed, list):
+                for entry in parsed:
+                    _add(entry)
+        except (TypeError, ValueError):
+            pass
+    if not any(f.get("code") == "blocked" for f in merged):
+        merged.append(dict(_BLOCKED_FLAG))
+    return json.dumps(merged, ensure_ascii=False)
+
+
 def submit(project: Project, task_id: str | None = None, partial: bool = False, agent: str | None = None,
-           count_untranslated: bool = True) -> dict:
+           count_untranslated: bool = True, blocked: set[int] | None = None) -> dict:
     """Validate and save a batch. With ``partial`` the valid lines are saved and the rest goes back to
     the queue; each returned string counts a failed attempt (strings left untranslated only when
-    ``count_untranslated``, i.e. not when the batch was merely interrupted)."""
+    ``count_untranslated``, i.e. not when the batch was merely interrupted). Line numbers in ``blocked``
+    are excluded from saving, marked with a ``blocked`` warning, and capped at ``STUCK_AFTER`` attempts."""
     task = _task_row(project, task_id)
     if task["status"] != "open":
         raise TaskError(f"task {task['id']} is already {task['status']}")
     report = check(project, task["id"])
-    blocking = report["remaining"] or report["errors"] or report["problems"]
+    blocked_set = set(blocked) if blocked else set()
+    blocking = report["remaining"] or report["errors"] or report["problems"] or blocked_set
     if blocking and not partial:
         report["ok"] = False
         return report
@@ -1035,18 +1382,35 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
             saved = released = 0
             saved_ids: list[int] = []
             release_updates: list[tuple] = []
+            blocked_updates: list[tuple] = []
             save_updates: list[tuple] = []
             history_inserts: list[tuple] = []
-            prop_candidates: list[tuple[int, str, str | None, str | None]] = []
+            prop_candidates: list[tuple[int, str, str | None, str | None, bool]] = []
+            existing_flags: dict[int, str | None] = {}
+            if blocked_set:
+                blocked_uids = [uid for n, uid in items.items() if n in blocked_set]
+                for i in range(0, len(blocked_uids), 500):
+                    chunk = blocked_uids[i:i + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    for r in conn.execute(f"SELECT id, flags FROM units WHERE id IN ({placeholders})", chunk):
+                        existing_flags[r["id"]] = r["flags"]
             for n, uid in items.items():
+                is_blocked = n in blocked_set
                 line = report["lines"].get(n)
-                ok = line is not None and n not in report["errors"]
+                ok = (not is_blocked) and line is not None and n not in report["errors"]
                 if not ok:
                     back = "translated" if task["kind"] == "review" else "new"
                     errs = report["errors"].get(n, [])
-                    errs_json = json.dumps(errs, ensure_ascii=False) if errs else None
-                    failed = 1 if (errs or count_untranslated) and task["kind"] == "translate" else 0
-                    release_updates.append((back, failed, errs_json, errs_json, uid, task["id"]))
+                    if is_blocked:
+                        flags_json = _merge_blocked_flags(existing_flags.get(uid), errs)
+                        blocked_updates.append((back, STUCK_AFTER, flags_json, uid, task["id"]))
+                    else:
+                        errs_json = json.dumps(errs, ensure_ascii=False) if errs else None
+                        if task["kind"] == "review":
+                            failed = 1 if count_untranslated else 0
+                        else:
+                            failed = 1 if (errs or count_untranslated) else 0
+                        release_updates.append((back, failed, errs_json, errs_json, uid, task["id"]))
                     released += 1
                     continue
                 warns = report["warnings"].get(n, [])
@@ -1055,7 +1419,7 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                 save_updates.append((line["text"], line.get("f"), new_status, review_origin, flags, stamp, uid))
                 if task["kind"] == "translate" or line["changed"]:
                     history_inserts.append((uid, line["text"], review_origin or origin, stamp))
-                    prop_candidates.append((uid, line["text"], line.get("f"), flags))
+                prop_candidates.append((uid, line["text"], line.get("f"), flags, bool(line["changed"])))
                 saved += 1
                 saved_ids.append(uid)
             if release_updates:
@@ -1063,6 +1427,12 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     "UPDATE units SET task_id=NULL, status=?, attempts=attempts+?, "
                     "flags=CASE WHEN ? IS NULL THEN flags ELSE ? END WHERE id=? AND task_id=?",
                     release_updates,
+                )
+            if blocked_updates:
+                conn.executemany(
+                    "UPDATE units SET task_id=NULL, status=?, attempts=max(attempts+1, ?), "
+                    "flags=? WHERE id=? AND task_id=?",
+                    blocked_updates,
                 )
             if save_updates:
                 conn.executemany(
@@ -1083,23 +1453,44 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     placeholders = ",".join("?" * len(chunk))
                     for r in conn.execute(f"SELECT id, source_hash FROM units WHERE id IN ({placeholders})", chunk):
                         hashes[r["id"]] = r["source_hash"]
-                twin_by_hash: dict[str, tuple] = {}
-                for uid, text, target_f, flags in prop_candidates:
+                twin_by_hash: dict[str, tuple[tuple, bool]] = {}
+                for uid, text, target_f, flags, changed in prop_candidates:
                     sh = hashes.get(uid)
                     if sh is None:
                         continue
+                    params = (text, target_f, new_status, flags, stamp, sh, uid)
                     # translate only updates 'new' twins (first saved unit wins);
-                    # review also updates already-propagated twins (last changed unit wins)
-                    if task["kind"] == "review" or sh not in twin_by_hash:
-                        twin_by_hash[sh] = (text, target_f, flags, stamp, sh, uid)
+                    # review also updates propagated twins (last changed unit wins; unchanged never overrides changed)
+                    if task["kind"] == "review":
+                        if changed or sh not in twin_by_hash:
+                            twin_by_hash[sh] = (params, changed)
+                    elif sh not in twin_by_hash:
+                        twin_by_hash[sh] = (params, False)
                 if twin_by_hash:
-                    conn.executemany(
-                        "UPDATE units SET target=?, target_f=?, status='translated', origin='propagated', flags=?, "
-                        "updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
-                        "AND status IN ('new'" + (",'translated'" if task["kind"] == "review" else "") + ") "
-                        "AND (status='new' OR origin='propagated')",
-                        list(twin_by_hash.values()),
-                    )
+                    if task["kind"] == "review":
+                        unchanged_rows = [params for params, ch in twin_by_hash.values() if not ch]
+                        changed_rows = [params for params, ch in twin_by_hash.values() if ch]
+                        if unchanged_rows:
+                            conn.executemany(
+                                "UPDATE units SET target=?, target_f=?, status=?, origin='propagated', flags=?, "
+                                "updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
+                                "AND status IN ('new','translated') AND (status='new' OR origin='propagated')",
+                                unchanged_rows,
+                            )
+                        if changed_rows:
+                            conn.executemany(
+                                "UPDATE units SET target=?, target_f=?, status=?, origin='propagated', flags=?, "
+                                "updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
+                                "AND status IN ('new','translated','checked') AND (status='new' OR origin='propagated')",
+                                changed_rows,
+                            )
+                    else:
+                        conn.executemany(
+                            "UPDATE units SET target=?, target_f=?, status=?, origin='propagated', flags=?, "
+                            "updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
+                            "AND status='new'",
+                            [params for params, _ in twin_by_hash.values()],
+                        )
             risk.rescore_with_copies(conn, saved_ids)
         terms_file = folder / TERMS
         if terms_file.is_file():
@@ -1115,6 +1506,13 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                      (stamp, json.dumps({"saved": saved, "released": released, "terms": terms_result}), task["id"]))
     if affected_terms:
         glossary.propagate(conn, project.lang, ordinary=project.vocab(), terms=affected_terms)
+    if task["kind"] == "review" and saved_ids and project.settings.get("share_tm", True):
+        from . import tm
+
+        try:
+            tm.sync_unit_ids(project, saved_ids)
+        except Exception:
+            pass
     retention.trim_task(project.path("work", task["id"]))   # the brief and the context are not read again
     report.update(ok=True, saved=saved, released=released, terms=terms_result)
     return report
@@ -1257,6 +1655,8 @@ def progress(task) -> dict:
 
 def task_info(project: Project, task_id: str) -> dict:
     row = project.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if row is None:
+        raise TaskNotFoundError(f"task '{task_id}' not found")
     info = dict(row)
     info["report"] = json.loads(row["report"]) if row["report"] else None
     if row["status"] == "open":

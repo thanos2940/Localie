@@ -528,3 +528,40 @@ def test_encrypted_iostore(tmp_path: Path, monkeypatch):
         assert io.names == {0: "PkgA.uasset", 1: "PkgB.uasset"}
         assert io.read(0) == first
         assert io.read(1) == second
+
+
+def test_missing_cryptography_raises_missing_codec_error(tmp_path: Path, monkeypatch):
+    from localie.archives import iostore
+    from localie.archives.base import ArchiveMissingCodecError
+
+    pak_path = tmp_path / "Encrypted-Windows.pak"
+    _build_encrypted_pak(pak_path, {"text/hello.txt": b"hello"}, KEY_BYTES)
+
+    mount = "../../../Game/Content/"
+    raw = struct.pack("<i", len(mount) + 1) + mount.encode("ascii") + b"\0"
+    enc_block = ueaes.encrypt(raw[:16].ljust(16, b"\0"), KEY_BYTES)
+
+    monkeypatch.setattr(ueaes, "Cipher", None)
+
+    with pytest.raises(ArchiveMissingCodecError, match="pip install cryptography"):
+        ueaes.decrypt(enc_block, KEY_BYTES)
+
+    with pytest.raises(ArchiveMissingCodecError, match="pip install cryptography"):
+        ueaes.encrypt(b"\0" * 16, KEY_BYTES)
+
+    with pytest.raises(ArchiveMissingCodecError, match="pip install cryptography"):
+        ueaes.key_fits(KEY_BYTES, enc_block)
+
+    # UnrealPak with a valid key propagates ArchiveMissingCodecError instead of wrong-key ArchiveError
+    with pytest.raises(ArchiveMissingCodecError, match="pip install cryptography"):
+        UnrealPak(pak_path, key=KEY_BYTES)
+
+    # IoStore with encrypted directory index and a valid key propagates ArchiveMissingCodecError
+    utoc_path = tmp_path / "Game-Windows.utoc"
+    head = bytearray(b"-==--==--==--==-" + struct.pack("<B3xIIIIIIIII", 5, 144, 0, 0, 12, 0, 32, 4096, 16, 1))
+    head += b"\0" * (144 - len(head))
+    head[80] = iostore._ENCRYPTED | iostore._INDEXED
+    utoc_path.write_bytes(bytes(head) + enc_block)
+    with pytest.raises(ArchiveMissingCodecError, match="pip install cryptography"):
+        iostore.IoStore(utoc_path, key=KEY_BYTES)
+

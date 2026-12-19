@@ -18,9 +18,9 @@ _ATTR = re.compile(r"([^\s=/>]+)\s*=\s*(\"([^\"]*)\"|'([^']*)')")
 
 
 class Node:
-    __slots__ = ("tag", "attrs", "attr_spans", "start", "end", "cstart", "cend", "children", "parent")
+    __slots__ = ("tag", "attrs", "attr_spans", "start", "end", "cstart", "cend", "children", "parent", "self_closing")
 
-    def __init__(self, tag, attrs, attr_spans, start, cstart, parent):
+    def __init__(self, tag, attrs, attr_spans, start, cstart, parent, self_closing: bool = False):
         self.tag = tag
         self.attrs = attrs              # name -> decoded value
         self.attr_spans = attr_spans    # name -> (start, end) of the raw value (inside the quotes)
@@ -30,6 +30,7 @@ class Node:
         self.end = cstart               # after the end tag
         self.children: list[Node] = []
         self.parent = parent
+        self.self_closing = self_closing
 
     @property
     def local(self) -> str:
@@ -92,7 +93,7 @@ def parse(text: str) -> Node:
             g = 3 if a.group(3) is not None else 4
             attrs[a.group(1)] = html.unescape(a.group(g))
             spans[a.group(1)] = (base + a.start(g), base + a.end(g))
-        node = Node(name, attrs, spans, m.start(), m.end(), stack[-1])
+        node = Node(name, attrs, spans, m.start(), m.end(), stack[-1], self_closing=bool(empty))
         stack[-1].children.append(node)
         if empty:
             node.cend = node.end = m.end()

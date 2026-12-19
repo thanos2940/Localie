@@ -1,7 +1,7 @@
 import {
   api, bar, fail, field, fill, fmt, h, head, isBrokenProject, langName, main, openDeleteProjectModal, pathInput, runJob, select, state, toast,
 } from './core.js';
-import { createAgentSetupDrawer, createReadinessChecklist, ensureDoctor } from './doctor.js';
+import { createAgentSetupDrawer, createReadinessChecklist, ensureDoctor, refreshEnvironment } from './doctor.js';
 
 const ERROR_LABELS = {
   schema_version: 'Update required',
@@ -148,13 +148,24 @@ export async function home(params = {}) {
 
   renderCards(projects);
 
-  const readiness = createReadinessChecklist({ projectsCount: projects.length });
+  const readiness = createReadinessChecklist({ projectsCount: projects.length, providersHref: '#/providers' });
   main.append(readiness.el);
+  const loadDoctor = async () => {
+    const { doctor } = await refreshEnvironment();
+    readiness.update(doctor, { initial: true });
+  };
   if (state.doctor) {
     readiness.update(state.doctor, { initial: true });
   } else {
     readiness.update(null);
-    ensureDoctor().then((doc) => readiness.update(doc, { initial: true })).catch(() => {});
+    ensureDoctor()
+      .then((doc) => {
+        if (state.onSidebarDoctorRefresh) state.onSidebarDoctorRefresh(doc);
+        readiness.update(doc, { initial: true });
+      })
+      .catch((err) => {
+        readiness.setError(err, loadDoctor);
+      });
   }
 
   const activeDrawers = new Set();
@@ -164,7 +175,7 @@ export async function home(params = {}) {
   };
 
   const prefillFolder = params.rescan || '';
-  const prefillLang = params.lang || 'el';
+  const prefillLang = params.lang || getLastTargetLang();
   main.append(newProjectCard(projects.length === 0 || Boolean(prefillFolder), { folder: prefillFolder, lang: prefillLang, activeDrawers }));
 
   state.onStateChange = (ev) => {
@@ -195,23 +206,52 @@ export async function home(params = {}) {
   };
 }
 
-function langPicker(value = 'el') {
+const LAST_LANG_KEY = 'localie-last-target-lang';
+
+function getLastTargetLang() {
+  try {
+    return (localStorage.getItem(LAST_LANG_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function saveLastTargetLang(code) {
+  const c = (code || '').trim().toLowerCase();
+  if (!c || c === 'other') return;
+  try {
+    localStorage.setItem(LAST_LANG_KEY, c);
+  } catch { /* ignore storage errors */ }
+}
+
+function langPicker(value = '') {
   const m = state.meta;
-  const known = m.languages.some((l) => l.code === value);
-  const sel = select([...m.languages.map((l) => [l.code, `${l.name} (${l.code})`]), ['other', 'Other…']], known ? value : 'other');
+  const clean = (value || '').trim();
+  const known = Boolean(clean) && m.languages.some((l) => l.code === clean);
+  const initial = !clean ? '' : (known ? clean : 'other');
+  const opts = [
+    ['', 'Select target language…'],
+    ...m.languages.map((l) => [l.code, `${l.name} (${l.code})`]),
+    ['other', 'Other…'],
+  ];
+  const sel = select(opts, initial);
   const code = h('input', {
     placeholder: 'code, e.g. pt',
-    value: known ? '' : value,
-    style: { display: known ? 'none' : '', width: '110px' },
+    value: !clean || known ? '' : clean,
+    style: { display: initial === 'other' ? '' : 'none', width: '110px' },
   });
   const name = h('input', {
     placeholder: 'name, e.g. Portuguese',
-    value: known ? '' : langName(value),
-    style: { display: known ? 'none' : '' },
+    value: !clean || known ? '' : langName(clean),
+    style: { display: initial === 'other' ? '' : 'none' },
   });
   sel.addEventListener('change', () => {
     const o = sel.value === 'other';
     code.style.display = name.style.display = o ? '' : 'none';
+    if (sel.value && !o) saveLastTargetLang(sel.value);
+  });
+  code.addEventListener('change', () => {
+    if (code.value.trim()) saveLastTargetLang(code.value.trim());
   });
   return {
     el: h('div', { class: 'row' }, field('Target language', sel), code, name),
@@ -240,17 +280,23 @@ function newProjectCard(open, prefill = {}) {
 
 function folderProjectForm(prefill = {}) {
   const dir = pathInput(prefill.folder || '', 'the game\'s install folder, e.g. S:\\Games\\Kingdom Come Deliverance II', { folder: true });
-  const lang = langPicker(prefill.lang || 'el');
+  const lang = langPicker(prefill.lang || getLastTargetLang());
   const status = h('span', { class: 'progress-msgs' });
   const result = h('div', { class: 'stack', style: { marginTop: '14px' } });
   const btn = h('button', {
     class: 'primary',
     onclick: async () => {
+      const targetCode = lang.code();
+      if (!targetCode) {
+        toast('Please choose a target language.', 'error');
+        return;
+      }
+      saveLastTargetLang(targetCode);
       btn.disabled = true;
       fill(result);
       try {
         status.textContent = 'Scanning…';
-        const r = await api('/scan', { method: 'POST', body: { folder: dir.input.value, target_code: lang.code() } });
+        const r = await api('/scan', { method: 'POST', body: { folder: dir.input.value, target_code: targetCode } });
         const rep = await runJob(r.job, status);
         status.textContent = '';
         fill(result, scanResult(rep, lang, prefill.activeDrawers));
@@ -271,7 +317,7 @@ function folderProjectForm(prefill = {}) {
     result);
 }
 
-function scanResult(rep, lang, activeDrawers = null) {
+function scanResult(rep, lang, activeDrawers = null, opts = {}) {
   const e = rep.engine || {};
   const head1 = h('div', {},
     h('h2', { style: { marginBottom: '2px' } }, rep.title),
@@ -315,15 +361,17 @@ function scanResult(rep, lang, activeDrawers = null) {
         h('tbody', {}, rows))
     : h('div', { class: 'empty' }, 'No text Localie can read was found.');
   const otherLangs = [...new Set(others.map((r) => r.language))].filter(Boolean);
+  const refAsEditable = h('input', { type: 'checkbox', checked: Boolean(opts.asEditable) });
   const refBlock = refs.length
     ? h('div', { class: 'stack' },
         h('h3', {}, `Already in ${langName(target)}`),
-        h('p', { class: 'small muted' }, 'These files are in the target language already (an official or fan translation). Use them as the reference: agents can be shown them as a hint and builds can fall back to them.'),
+        h('p', { class: 'small muted' }, 'These files are in the target language already (an official or fan translation). Use them as a reference hint, or import them directly as editable project translations.'),
         refs.map((r) => {
           const b = h('input', { type: 'checkbox', checked: true });
           refChecks.set(r.id, b);
           return h('label', { class: 'check small' }, b, label(r), ` (${fmt(r.strings)})`);
-        }))
+        }),
+        h('label', { class: 'check small' }, refAsEditable, 'Import as editable translations (populates project progress directly)'))
     : null;
   const groups = {};
   for (const r of detected) {
@@ -365,6 +413,8 @@ function scanResult(rep, lang, activeDrawers = null) {
           engine: rep.engine,
           source_lang: rep.source_lang,
           reference: refs.filter((x) => refChecks.get(x.id)?.checked),
+          reference_path: opts.referencePath || '',
+          import_reference_as_editable: Boolean(refAsEditable.checked || opts.asEditable),
           start,
         },
       });
@@ -451,42 +501,54 @@ function bg3FromScan(rep, lang) {
 
 function fileProjectForm(prefill = {}) {
   const m = state.meta;
-  const name = h('input', { placeholder: "e.g. Baldur's Gate 3 — Greek" });
+  const name = h('input', { placeholder: "e.g. Baldur's Gate 3 — Spanish" });
   const game = select(m.games.map((g) => [g.id, g.id === 'generic' ? 'Another game (CSV, JSON, XML, PO, YML, INI, locres, STRINGS…)' : g.name]), 'bg3');
   const src = pathInput('', m.games[0].source_hint, { title: 'Original-language localization file' });
   const ref = pathInput('', 'optional — e.g. an existing machine translation', { title: 'Existing translation (reference)' });
-  const lang = select([...m.languages.map((l) => [l.code, `${l.name} (${l.code})`]), ['other', 'Other…']], 'el');
-  const otherCode = h('input', { placeholder: 'code, e.g. pt', style: { display: 'none', width: '110px' } });
-  const otherName = h('input', { placeholder: 'name, e.g. Portuguese', style: { display: 'none' } });
-  lang.addEventListener('change', () => {
-    const o = lang.value === 'other';
-    otherCode.style.display = otherName.style.display = o ? '' : 'none';
-  });
+  const lang = langPicker(getLastTargetLang());
+  const asEditable = h('input', { type: 'checkbox' });
   const status = h('div', { class: 'progress-msgs' });
   const result = h('div', { class: 'stack' });
   const btn = h('button', {
     class: 'primary',
     onclick: async () => {
+      const code = lang.code();
+      const lname = lang.name();
+      if (!code) {
+        toast('Please choose a target language.', 'error');
+        return;
+      }
+      saveLastTargetLang(code);
       btn.disabled = true;
       try {
-        const code = lang.value === 'other' ? otherCode.value.trim() : lang.value;
-        const lname = lang.value === 'other' ? otherName.value.trim() : m.languages.find((l) => l.code === code)?.name;
         if (game.value === 'generic') {
           status.textContent = 'Reading the file…';
           const r = await api('/scan', { method: 'POST', body: { file: src.input.value, target_code: code } });
           const rep = await runJob(r.job, status);
           status.textContent = '';
           if (name.value) rep.suggested = { ...(rep.suggested || {}), name: name.value };
-          fill(result, scanResult(rep, { code: () => code, name: () => lname }, prefill.activeDrawers));
+          fill(result, scanResult(rep, { code: () => code, name: () => lname }, prefill.activeDrawers, {
+            referencePath: ref.input.value.trim(),
+            asEditable: asEditable.checked,
+          }));
           return;
         }
         status.textContent = 'Checking the source file…';
         const r = await api('/projects', {
           method: 'POST',
-          body: { name: name.value, game: game.value, source_path: src.input.value, reference_path: ref.input.value, target_code: code, target_lang: lname },
+          body: {
+            name: name.value,
+            game: game.value,
+            source_path: src.input.value,
+            reference_path: ref.input.value,
+            import_reference_as_editable: asEditable.checked,
+            target_code: code,
+            target_lang: lname,
+          },
         });
         const res = await runJob(r.job, status);
-        toast(`Imported ${fmt(res.total)} strings.`, 'ok');
+        const ed = res.reference?.editable_imported;
+        toast(`Imported ${fmt(res.total)} strings${ed ? ` (${fmt(ed)} editable translations loaded)` : ''}.`, 'ok');
         location.hash = `#/p/${r.slug}/overview`;
       } catch (e) {
         fail(e);
@@ -496,18 +558,19 @@ function fileProjectForm(prefill = {}) {
       }
     },
   }, 'Create project & import');
-  const refField = field('Reference translation (optional)', ref.el, 'An older translation of the same file. Agents can be shown it as a hint, and builds can fall back to it for untranslated lines.');
+  const refField = h('div', { class: 'stack', style: { gap: '6px' } },
+    field('Existing translation / reference file (optional)', ref.el, 'An existing translation of the same file. By default it is stored as a read-only reference hint; check below to import it as editable project translations.'),
+    h('label', { class: 'check small' }, asEditable, 'Import as editable translations'));
   game.addEventListener('change', () => {
     const generic = game.value === 'generic';
     btn.textContent = generic ? 'Read the file' : 'Create project & import';
-    refField.style.display = generic ? 'none' : '';
     src.input.placeholder = generic ? 'e.g. ...\\Localization\\en.json, strings.csv, english.po, Game.locres' : m.games[0].source_hint;
   });
   return h('div', { class: 'stack' },
     h('div', { class: 'grid g2' }, field('Project name', name), field('Game', game)),
     field('Source file (original language)', src.el, 'For Baldur\'s Gate 3: Data\\Localization\\English.pak from an unmodified install (.pak, .loca or LSLib .xml). For other games pick any supported text file — or use "From a game folder" to let Localie find them.'),
     refField,
-    h('div', { class: 'row' }, field('Target language', lang), otherCode, otherName),
+    lang.el,
     h('div', { class: 'row' }, btn, status),
     result);
 }

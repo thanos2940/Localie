@@ -105,20 +105,30 @@ def test_refusal_strategy_steps(project):
     r = Runner(project.folder, exe_override={"antigravity": FAKE})
     r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
     models = r._models("translate")
-    sources = {n: f"We should talk about the plan {n}." for n in range(1, 41)}
+    clean_sources = {n: f"We should talk about the plan {n}." for n in range(1, 41)}
+    big_clean = {"items": list(range(1, 41)), "model": models[0], "tries": 0}
+    # 1. Big zero-output refusal with NO SENSITIVE matches still retries once
+    assert r._after_block(big_clean, models, 0, clean_sources) == [{**big_clean, "tries": 1}]
+    #    When partial lines were salvaged, skip the blind retry and split immediately
+    salvaged_split = r._after_block(big_clean, models, 0, clean_sources, salvaged=True)
+    assert [len(h["items"]) for h in salvaged_split] == [20, 20]
+
+    sources = dict(clean_sources)
     sources[7] = "Get that kid out of here!"
     sources[31] = "You want me to kill your own granddaughter?"
     big = {"items": list(range(1, 41)), "model": models[0], "tries": 0}
-    assert r._after_block(big, models, 0, sources) == [{**big, "tries": 1}]            # 1. one retry
-    parts = r._after_block({**big, "tries": 1}, models, 0, sources)                       # 2. set the risky lines aside
+    # 2. SENSITIVE match skips blind retry, keeps rest on primary, and routes small risky directly to cross-family CLI
+    parts = r._after_block(big, models, 0, sources)
     assert [p["items"] for p in parts] == [[n for n in range(1, 41) if n not in (7, 31)], [7, 31]]
-    small = parts[1]
-    nxt = r._after_block(small, models, 0, sources)                                       # 3. another model family
-    assert nxt[0]["model"] == "claude-sonnet-4-6" and nxt[0]["items"] == [7, 31]
-    halves = r._after_block(nxt[0], models, 0, sources)                                   # 4. still refused: split
+    assert parts[0]["model"] == "gemini-3.7-flash-low"
+    assert parts[1]["model"] == "claude-sonnet-4-6"
+    assert "gemini-3.7-flash-low" in parts[1]["tried"]
+
+    # 3. If cross-family fallback also refuses risky, split back on primary with refuser in tried
+    halves = r._after_block(parts[1], models, 0, sources)
     assert [h["items"] for h in halves] == [[7], [31]] and halves[0]["model"] == "gemini-3.7-flash-low"
     assert r._after_block(halves[0], models, 0, sources) == []  # Claude already refused it: a person decides
-    r.pauses["claude-sonnet-4-6"] = time.time() + 3600                                     # fallback out of quota
+    r.pauses["claude-sonnet-4-6"] = time.time() + 3600           # fallback out of quota
     assert r._after_block({"items": [7], "model": models[0], "tries": 1, "isolated": True}, models, 0, sources) == []
 
 
@@ -513,23 +523,27 @@ def test_after_block_filters_chunk_ctx_and_preserves_static_prefix(project):
     orig_glossary_len = len(ctx["glossary"])
     orig_examples_len = len(ctx["examples"])
 
-    # Step 2: sensitive-line isolation splits rest and risky [7, 22] with filtered ctx.
-    big = {"items": list(range(1, 31)), "model": models[0], "tries": 1}
+    # Step 2: sensitive-line isolation splits rest and risky [7, 22] with filtered ctx,
+    # routing small risky chunk directly to cross-family CLI fallback.
+    big = {"items": list(range(1, 31)), "model": models[0], "tries": 0}
     parts = r._after_block(big, models, 0, sources, project=project, ctx=ctx)
     assert [p["items"] for p in parts] == [[n for n in range(1, 31) if n not in (7, 22)], [7, 22]]
     assert len(ctx["glossary"]) == orig_glossary_len and len(ctx["examples"]) == orig_examples_len  # original ctx untouched
 
     risky_chunk = parts[1]
+    assert risky_chunk["model"] == "claude-sonnet-4-6"
+    assert "gemini-3.7-flash-low" in risky_chunk["tried"]
     assert [g["term"] for g in risky_chunk["ctx"]["glossary"]] == ["MoonstoneArtifact7"]
     assert all("MoonstoneArtifact7" in ex["source"] for ex in risky_chunk["ctx"]["examples"])
     assert len(risky_chunk["ctx"]["examples"]) >= 1
 
-    # Step 3: cross-family fallback preserves the already-filtered chunk ctx.
-    alt = r._after_block(risky_chunk, models, 0, sources, project=project, ctx=ctx)
+    # Step 3: small non-isolated chunk fallback preserves its already-filtered chunk ctx.
+    small_with_ctx = {"items": [7, 22], "model": models[0], "tries": 1, "isolated": True, "ctx": risky_chunk["ctx"]}
+    alt = r._after_block(small_with_ctx, models, 0, sources, project=project, ctx=ctx)
     assert alt[0]["model"] == "claude-sonnet-4-6" and alt[0]["ctx"] is risky_chunk["ctx"]
 
     # Step 4: binary halving down to 1-line chunks re-filters glossary and TM examples per chunk.
-    halves = r._after_block(alt[0], models, 0, sources, project=project, ctx=ctx)
+    halves = r._after_block(risky_chunk, models, 0, sources, project=project, ctx=ctx)
     assert [h["items"] for h in halves] == [[7], [22]]
 
     chunk_7, chunk_22 = halves
@@ -593,6 +607,39 @@ def test_prompt_parts_splitting_preserves_combined_prompt(project):
     assert "## Candidate terms" in g_parts.batch and "## Game context" not in g_parts.batch
     assert g_parts.combined == prompts.glossary_prompt(project, g_rows, g_items)
     tasks.release(project, g_info["id"])
+
+
+def test_runner_prompt_review_fix_round_keeps_review_static_prefix(project):
+    project.conn.execute("UPDATE units SET status='translated', target='Δοκιμή.' WHERE status='new'")
+    project.conn.commit()
+    info = tasks.claim(project, kind="review", agent="test", max_units=3, commands=False)
+    assert info is not None
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    folder = Path(task["path"])
+    manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
+    sources = {int(k): v for k, v in manifest["sources"].items()}
+    items = sorted(sources)
+    ctx = tasks.batch_context(task)
+
+    r = Runner(project.folder, exe_override={"claude": FAKE})
+    report = {
+        "remaining": [],
+        "errors": {items[0]: [{"msg": "missing tag"}]},
+        "lines": {items[0]: {"text": "Σπασμένη."}},
+    }
+    p0 = r._prompt(project, "review", 0, items, ctx, sources, report, manifest, folder)
+    p1 = r._prompt(project, "review", 1, [items[0]], ctx, sources, report, manifest, folder)
+
+    assert p0.static == p1.static == prompts._static(project, "review")
+    assert p0.static.encode("utf-8") == p1.static.encode("utf-8")
+    assert "## Items to review" in p0.batch
+    assert "## Lines to fix" in p1.batch
+    assert "N| corrected translation" in p1.batch
+    assert "`OK`" in p1.batch
+    assert prompts.CONVERSATION_NOTES in p0.static
+    assert prompts.CONVERSATION_NOTES not in p0.batch
+    assert prompts.CONVERSATION_NOTES not in p1.batch
+    tasks.release(project, info["id"])
 
 
 def test_build_command_claude_system_prompt_and_length_fallback():
@@ -679,6 +726,8 @@ def test_gemini_minimal_harness_isolation_and_nested_stats(tmp_path, monkeypatch
         "    'cwd': os.getcwd(),\n"
         "    'files': os.listdir('.'),\n"
         "    'trust_env': os.environ.get('GEMINI_CLI_TRUST_WORKSPACE'),\n"
+        "    'system_md': os.environ.get('GEMINI_SYSTEM_MD'),\n"
+        "    'system_md_text': pathlib.Path(os.environ['GEMINI_SYSTEM_MD']).read_text(encoding='utf-8') if os.environ.get('GEMINI_SYSTEM_MD') else None,\n"
         "    'argv': sys.argv[1:],\n"
         "    'prompt': prompt,\n"
         "}))\n"
@@ -702,18 +751,27 @@ def test_gemini_minimal_harness_isolation_and_nested_stats(tmp_path, monkeypatch
     reply = runner_mod.call_model("gemini", exe, "gemini-2.5-flash", parts, work_dir, threading.Event())
     assert reply.failure == ""
     assert reply.text == "1| Κόσμε\n"
-    assert reply.tokens_in == (1000 + 200) + (80 + 20)
+    assert reply.tokens_in == 1000 + 80
+    assert reply.cached_in == 200 + 20
+    assert reply.cached_tokens == 200 + 20
     assert reply.tokens_out == (150 + 30) + (40 + 10)
+    assert reply.cached_in == 200 + 20
 
     seen = json.loads(record.read_text(encoding="utf-8"))
     assert seen["trust_env"] is None
+    assert seen["system_md"] is not None
+    assert seen["system_md_text"] == parts.static
+    assert seen["prompt"] == parts.batch + "\n"
+    assert parts.static not in seen["prompt"]
     assert Path(seen["cwd"]) != work_dir
     assert seen["files"] == []
     assert not Path(seen["cwd"]).exists()  # scratch dir cleaned up after subprocess exit
+    assert not Path(seen["system_md"]).exists()  # GEMINI_SYSTEM_MD file cleaned up too
 
 
 def test_extract_usage_nested_gemini_and_flat_claude():
-    # Claude Code flat usage preserved
+    # Claude Code flat usage splits uncached (input + cache_creation) and cached (cache_read)
+    # Claude Code flat usage keeps cache_read_input_tokens in cached_in
     claude_ev = {
         "type": "result",
         "usage": {
@@ -723,7 +781,8 @@ def test_extract_usage_nested_gemini_and_flat_claude():
             "output_tokens": 90,
         },
     }
-    assert runner_mod._extract_usage(claude_ev) == (1650, 90)
+    assert runner_mod._extract_usage(claude_ev) == (650, 1000, 90)
+    assert runner_mod._extract_usage(claude_ev) == (650, 1000, 90)
 
     # Gemini nested stats.models with mixed counter names and zero uncached input
     gemini_ev = {
@@ -737,11 +796,49 @@ def test_extract_usage_nested_gemini_and_flat_claude():
             }
         },
     }
-    assert runner_mod._extract_usage(gemini_ev) == (1000, 280)
+    assert runner_mod._extract_usage(gemini_ev) == (500, 500, 280)
 
     # Flat stats fallback when models is absent
     flat_stats_ev = {"type": "result", "stats": {"input_tokens": 700, "output_tokens": 140}}
-    assert runner_mod._extract_usage(flat_stats_ev) == (700, 140)
+    assert runner_mod._extract_usage(flat_stats_ev) == (700, 0, 140)
+    assert runner_mod._extract_usage(gemini_ev) == (500, 500, 280)
+
+    # Flat stats fallback when models is absent
+    flat_stats_ev = {"type": "result", "stats": {"input_tokens": 700, "output_tokens": 140}}
+    assert runner_mod._extract_usage(flat_stats_ev) == (700, 0, 140)
+
+    # Cached-only Gemini stats should still be returned from models
+    cached_only_ev = {
+        "type": "result",
+        "stats": {"models": {"m1": {"tokens": {"input": 0, "cached": 350, "output": 0}}}},
+    }
+    assert runner_mod._extract_usage(cached_only_ev) == (0, 350, 0)
+
+
+def test_claude_cli_call_model_populates_cached_in(tmp_path):
+    import threading
+
+    fake_claude = tmp_path / "fake_claude.py"
+    fake_claude.write_text(
+        "import json, sys\n"
+        "_ = sys.stdin.read()\n"
+        "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '1| Γειά'}]}}))\n"
+        "print(json.dumps({'type': 'result', 'result': '1| Γειά', 'usage': {\n"
+        "    'input_tokens': 400,\n"
+        "    'cache_read_input_tokens': 1200,\n"
+        "    'cache_creation_input_tokens': 150,\n"
+        "    'output_tokens': 80,\n"
+        "}}))\n",
+        encoding="utf-8",
+    )
+    exe = [sys.executable, str(fake_claude)]
+    parts = prompts.PromptParts(static="Static guide", batch="1| Hello")
+    reply = runner_mod.call_model("claude", exe, "claude-sonnet-4-5", parts, tmp_path, threading.Event())
+    assert reply.failure == ""
+    assert reply.text == "1| Γειά"
+    assert reply.tokens_in == 550
+    assert reply.tokens_out == 80
+    assert reply.cached_in == 1200
 
 
 def test_runner_models_live_validation_and_retired_fallback(project, monkeypatch):
@@ -834,4 +931,1191 @@ def test_resume_now_wakes_sleeping_lane(project):
     assert r.pauses == {}
     assert info["pauses"] == {}
     assert any("Pauses cleared by you" in e["text"] for e in r.log_lines)
+
+
+def test_all_cli_engines_isolated_in_empty_temp_dir(tmp_path):
+    import threading
+
+    task_dir = tmp_path / "live_task"
+    task_dir.mkdir()
+    for fname in ("BRIEF.md", "source.txt", "context.json", "task.json"):
+        (task_dir / fname).write_text("sensitive task file", encoding="utf-8")
+
+    parts = prompts.PromptParts(static="Static localization guide.", batch="1| Hello")
+
+    for engine in ("antigravity", "claude", "gemini"):
+        record = tmp_path / f"rec_{engine}.json"
+        cli = tmp_path / f"fake_{engine}.py"
+        if engine == "antigravity":
+            out_line = (
+                "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '1| Γειά', "
+                "'usage': {'input_tokens': 100, 'cached_input_tokens': 60, 'output_tokens': 10}}}))\n"
+            )
+        elif engine == "claude":
+            out_line = (
+                "print(json.dumps({'type': 'result', 'result': '1| Γειά', "
+                "'usage': {'input_tokens': 40, 'cache_read_input_tokens': 60, 'output_tokens': 10}}))\n"
+            )
+        else:
+            out_line = (
+                "print(json.dumps({'type': 'message', 'role': 'assistant', 'content': '1| Γειά\\n'}))\n"
+                "print(json.dumps({'type': 'result', 'status': 'success', "
+                "'stats': {'input': 40, 'cached': 60, 'output': 10}}))\n"
+            )
+        cli.write_text(
+            "import json, os, pathlib, sys\n"
+            "if '--help' in sys.argv:\n"
+            "    print('Usage: cli')\n"
+            "    sys.exit(0)\n"
+            "sys.stdin.read()\n"
+            f"pathlib.Path({str(record)!r}).write_text(json.dumps({{'cwd': os.getcwd(), 'files': os.listdir('.')}}))\n"
+            + out_line,
+            encoding="utf-8",
+        )
+        reply = runner_mod.call_model(engine, [sys.executable, str(cli)], "m1", parts, task_dir, threading.Event())
+        assert reply.failure == ""
+        seen = json.loads(record.read_text(encoding="utf-8"))
+        assert Path(seen["cwd"]) != task_dir
+        assert seen["files"] == []
+        for forbidden in ("BRIEF.md", "source.txt", "context.json", "task.json"):
+            assert forbidden not in seen["files"]
+        assert not Path(seen["cwd"]).exists()
+
+    # Subprocess error still cleans up the temporary directory
+    err_rec = tmp_path / "rec_err.json"
+    err_cli = tmp_path / "fake_err.py"
+    err_cli.write_text(
+        "import json, os, pathlib, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    sys.exit(0)\n"
+        f"pathlib.Path({str(err_rec)!r}).write_text(json.dumps({{'cwd': os.getcwd()}}))\n"
+        "sys.stderr.write('boom\\n')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    err_reply = runner_mod.call_model("claude", [sys.executable, str(err_cli)], "m1", parts, task_dir, threading.Event())
+    assert err_reply.failure != ""
+    err_seen = json.loads(err_rec.read_text(encoding="utf-8"))
+    assert not Path(err_seen["cwd"]).exists()
+
+
+def test_antigravity_system_prompt_probe_and_runtime_fallback(tmp_path):
+    import threading
+
+    # 1. Supported --system-prompt sends static via flag and batch-only in user payload
+    record = tmp_path / "agy_sys_rec.json"
+    cli_ok = tmp_path / "fake_agy_sys_ok.py"
+    cli_ok.write_text(
+        "import json, pathlib, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('Options:\\n  --no-tools  disable tools\\n  --system-prompt <text>  system prompt')\n"
+        "    sys.exit(0)\n"
+        "msg = json.loads(sys.stdin.readline())\n"
+        f"pathlib.Path({str(record)!r}).write_text(json.dumps({{'argv': sys.argv[1:], 'content': msg['message']['content']}}))\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '1| Γειά', "
+        "'usage': {'input_tokens': 100, 'cached_input_tokens': 70, 'output_tokens': 15}}}))\n",
+        encoding="utf-8",
+    )
+    exe_ok = [sys.executable, str(cli_ok)]
+    parts = prompts.PromptParts(static="Static guide rules.", batch="1| Hello")
+
+    cmd, stdin, _ = runner_mod.build_command("antigravity", exe_ok, "m1", parts)
+    assert cmd[cmd.index("--system-prompt") + 1] == parts.static
+    assert json.loads(stdin)["message"]["content"] == parts.batch
+    assert parts.static not in json.loads(stdin)["message"]["content"]
+
+    reply = runner_mod.call_model("antigravity", exe_ok, "m1", parts, tmp_path, threading.Event())
+    assert reply.failure == "" and reply.text == "1| Γειά"
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    assert seen["argv"][seen["argv"].index("--system-prompt") + 1] == parts.static
+    assert seen["content"] == parts.batch
+
+    # Oversized static falls back to combined payload without passing --system-prompt
+    huge_parts = prompts.PromptParts(static="S" * (runner_mod.CLAUDE_SYSTEM_PROMPT_MAX_CHARS + 50), batch="1| Hi")
+    cmd_huge, stdin_huge, _ = runner_mod.build_command("antigravity", exe_ok, "m1", huge_parts)
+    assert "--system-prompt" not in cmd_huge
+    assert json.loads(stdin_huge)["message"]["content"] == huge_parts.combined
+
+    # 2. Runtime rejection of --system-prompt falls back to combined and caches rejection
+    calls_rec = tmp_path / "agy_reject_calls.jsonl"
+    cli_rej = tmp_path / "fake_agy_sys_rej.py"
+    cli_rej.write_text(
+        "import json, pathlib, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('Options:\\n  --system-prompt <text>  system prompt')\n"
+        "    sys.exit(0)\n"
+        "msg = json.loads(sys.stdin.readline())\n"
+        f"with open({str(calls_rec)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps({'argv': sys.argv[1:], 'content': msg['message']['content']}) + '\\n')\n"
+        "if '--system-prompt' in sys.argv:\n"
+        "    sys.stderr.write('error: unknown option --system-prompt\\n')\n"
+        "    sys.exit(2)\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '1| Γειά', "
+        "'usage': {'input_tokens': 50, 'output_tokens': 5}}}))\n",
+        encoding="utf-8",
+    )
+    exe_rej = [sys.executable, str(cli_rej)]
+    r_rej = runner_mod.call_model("antigravity", exe_rej, "m1", parts, tmp_path, threading.Event())
+    assert r_rej.failure == "" and r_rej.text == "1| Γειά"
+    attempts = [json.loads(line) for line in calls_rec.read_text(encoding="utf-8").splitlines()]
+    assert len(attempts) == 2
+    assert "--system-prompt" in attempts[0]["argv"]
+    assert attempts[0]["content"] == parts.batch
+    assert "--system-prompt" not in attempts[1]["argv"]
+    assert attempts[1]["content"] == parts.combined
+
+    # Rejection is cached: subsequent build_command skips --system-prompt and uses combined
+    cmd_after, stdin_after, _ = runner_mod.build_command("antigravity", exe_rej, "m1", parts)
+    assert "--system-prompt" not in cmd_after
+    assert json.loads(stdin_after)["message"]["content"] == parts.combined
+
+
+def test_gemini_system_md_empty_static_unsets_env(tmp_path, monkeypatch):
+    import threading
+
+    monkeypatch.setenv("GEMINI_SYSTEM_MD", "/preexisting/system.md")
+    record = tmp_path / "gemini_empty_static.json"
+    cli = tmp_path / "fake_gemini_empty.py"
+    cli.write_text(
+        "import json, os, pathlib, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    sys.exit(0)\n"
+        "prompt = sys.stdin.read()\n"
+        f"pathlib.Path({str(record)!r}).write_text(json.dumps({{'system_md': os.environ.get('GEMINI_SYSTEM_MD'), 'prompt': prompt}}))\n"
+        "print(json.dumps({'type': 'message', 'role': 'assistant', 'content': '1| ΟΚ\\n'}))\n"
+        "print(json.dumps({'type': 'result', 'status': 'success', 'stats': {'input': 20, 'output': 5}}))\n",
+        encoding="utf-8",
+    )
+    exe = [sys.executable, str(cli)]
+    empty_static_parts = prompts.PromptParts(static="", batch="1| OK")
+    reply = runner_mod.call_model("gemini", exe, "gemini-2.5-flash", empty_static_parts, tmp_path, threading.Event())
+    assert reply.failure == ""
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    assert seen["system_md"] is None
+    assert seen["prompt"] == empty_static_parts.combined
+
+
+def test_antigravity_cached_token_parsing(tmp_path):
+    import threading
+
+    # Direct unit checks for all supported Antigravity usage schemas
+    # 1. cached_input_tokens included in input_tokens
+    assert runner_mod._extract_antigravity_usage(
+        {"input_tokens": 1500, "cached_input_tokens": 1000, "output_tokens": 120, "thinking_tokens": 30}
+    ) == (500, 1000, 150)
+    # 2. cached_tokens included in input_tokens
+    assert runner_mod._extract_antigravity_usage(
+        {"input_tokens": 1000, "cached_tokens": 750, "output_tokens": 80}
+    ) == (250, 750, 80)
+    # 3. cached_input_tokens when input_tokens is already uncached (< cached_input_tokens)
+    assert runner_mod._extract_antigravity_usage(
+        {"input_tokens": 200, "cached_input_tokens": 1000, "output_tokens": 50}
+    ) == (200, 1000, 50)
+    # 4. Anthropic-style cache_read_input_tokens + cache_creation_input_tokens (never subtracted from input_tokens)
+    assert runner_mod._extract_antigravity_usage(
+        {"input_tokens": 1200, "cache_read_input_tokens": 500, "cache_creation_input_tokens": 100, "output_tokens": 90}
+    ) == (1300, 500, 90)
+
+    # End-to-end call_model populates reply.tokens_in, reply.cached_in, and reply.cached_tokens without double-counting
+    cli = tmp_path / "fake_agy_cache.py"
+    cli.write_text(
+        "import json, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    sys.exit(0)\n"
+        "sys.stdin.readline()\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '1| Γειά', "
+        "'usage': {'input_tokens': 2000, 'cached_input_tokens': 1600, 'output_tokens': 100, 'thinking_tokens': 20}}}))\n",
+        encoding="utf-8",
+    )
+    reply = runner_mod.call_model("antigravity", [sys.executable, str(cli)], "m1", "1| Hi", tmp_path, threading.Event())
+    assert reply.failure == ""
+    assert reply.tokens_in == 400
+    assert reply.cached_in == 1600
+    assert reply.cached_tokens == 1600
+    assert reply.tokens_in + reply.cached_in == 2000
+    assert reply.tokens_out == 120
+
+
+def test_runner_call_records_cli_cached_in_for_historical_rates(project, tmp_path):
+    from localie.core import estimate
+
+    cli = tmp_path / "fake_agy_hist.py"
+    cli.write_text(
+        "import json, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    sys.exit(0)\n"
+        "sys.stdin.readline()\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '1| Γειά', "
+        "'usage': {'input_tokens': 1000, 'cached_input_tokens': 750, 'output_tokens': 200}}}))\n",
+        encoding="utf-8",
+    )
+    exe = [sys.executable, str(cli)]
+    r = Runner(project.folder, exe_override={"antigravity": exe})
+    r.config.update(engine="antigravity", model="m1")
+    reply = r._call(0, "antigravity", exe, "m1", prompts.PromptParts(static="Guide", batch="1| Hello"), tmp_path)
+    assert reply.tokens_in == 250
+    assert reply.cached_in == 750
+    assert r.session["tokens_in"] == 250
+    assert r.session["cached_in"] == 750
+
+    # Record enough saved lines to satisfy MIN_HISTORY_SAVED and check _historical_rates
+    r._usage("antigravity", "m1", saved=20)
+    row = project.conn.execute(
+        "SELECT tokens_in, cached_in, tokens_out, saved FROM usage WHERE engine='antigravity' AND model='m1'"
+    ).fetchone()
+    assert (row["tokens_in"], row["cached_in"], row["tokens_out"], row["saved"]) == (250, 750, 200, 20)
+
+    rates = estimate._historical_rates(project)
+    assert rates is not None
+    in_per_saved, out_per_saved, cache_ratio = rates
+    assert in_per_saved == pytest.approx(1000 / 20)
+    assert out_per_saved == pytest.approx(200 / 20)
+    assert cache_ratio == pytest.approx(0.75)
+def test_prompt_filters_ctx_for_remaining_only_translate_chunks(project):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+
+    def _tok(i: int) -> str:
+        return f"tok{chr(97 + (i // 26) % 26)}{chr(97 + i % 26)}"
+
+    entries = [
+        {"id": i, "term": f"Sunshard{_tok(i)}", "translation": f"Θραύσμα{i}",
+         "type": "item", "gender": "neuter", "status": "approved", "case_sensitive": 0, "keep_original": 0}
+        for i in range(1, 25)
+    ]
+    sources = {i: f"alpha{_tok(i)} beta{_tok(i)} Sunshard{_tok(i)} gamma{_tok(i)}." for i in range(1, 25)}
+    sources[25] = "A quiet evening beside the embers."
+    examples = [
+        {"source": f"alpha{_tok(i)} beta{_tok(i)} Sunshard{_tok(i)} delta{_tok(i)}.", "target": f"Μετέφερε το Θραύσμα{i}."}
+        for i in range(1, 25)
+    ]
+    ctx = {
+        "glossary": entries,
+        "examples": examples,
+        "kinds": ["dialog"] * 25,
+        "speakers": ["Narrator"] * 25,
+        "groups": [""] * 25,
+    }
+    orig_glossary = list(ctx["glossary"])
+    orig_examples = list(ctx["examples"])
+    static = prompts._static(project, "translate")
+
+    # Remaining-only subset filters glossary & TM examples while keeping static prefix byte-identical.
+    chunk = [3, 11]
+    report = {"remaining": chunk, "errors": {}, "lines": {}}
+    parts = r._prompt(project, "translate", 1, chunk, ctx, sources, report, {}, project.folder)
+    unfiltered = prompts.translate_prompt_parts(project, ctx, chunk, sources)
+    assert parts.static == static
+    assert parts.static == unfiltered.static
+    for n in chunk:
+        assert f"- Sunshard{_tok(n)} → Θραύσμα{n}" in parts.batch
+        assert f"alpha{_tok(n)} beta{_tok(n)} Sunshard{_tok(n)} delta{_tok(n)}." in parts.batch
+    for n in range(1, 25):
+        if n not in chunk:
+            assert f"- Sunshard{_tok(n)} →" not in parts.batch
+            assert f"alpha{_tok(n)} beta{_tok(n)} Sunshard{_tok(n)} delta{_tok(n)}." not in parts.batch
+    assert len(parts.batch) < len(unfiltered.batch) * 0.35
+    assert ctx["glossary"] == orig_glossary and ctx["examples"] == orig_examples
+
+    # Zero-match remaining-only chunk omits both glossary and TM example sections cleanly.
+    zero_report = {"remaining": [25], "errors": {}, "lines": {}}
+    zero_parts = r._prompt(project, "translate", 1, [25], ctx, sources, zero_report, {}, project.folder)
+    assert zero_parts.static == static
+    assert "## Glossary terms in these lines" not in zero_parts.batch
+    assert "## Lines translated earlier" not in zero_parts.batch
+
+    # Full-batch first pass stays unchanged (len(chunk) == len(sources)).
+    all_items = list(range(1, 26))
+    full_report = {"remaining": all_items, "errors": {}, "lines": {}}
+    full_parts = r._prompt(project, "translate", 0, all_items, ctx, sources, full_report, {}, project.folder)
+    assert full_parts == prompts.translate_prompt_parts(project, ctx, all_items, sources)
+
+
+def test_batch_filters_ctx_on_remaining_only_retry_and_resume(project, monkeypatch):
+    monkeypatch.setattr(runner_mod, "FIX_MIN", 0)
+    static = prompts._static(project, "translate")
+
+    def _tok(n: int) -> str:
+        return f"sig{chr(97 + (n // 26) % 26)}{chr(97 + n % 26)}"
+
+    def _build_ctx(sources: dict[int, str], zero_match_line: int | None = None) -> dict:
+        entries = []
+        examples = []
+        for n in sorted(sources):
+            if n == zero_match_line:
+                continue
+            t = _tok(n)
+            entries.append({
+                "id": n,
+                "term": f"Starlight{t}",
+                "translation": f"Σιγίλλο{n}",
+                "type": "item",
+                "gender": "neuter",
+                "status": "approved",
+                "case_sensitive": 0,
+                "keep_original": 0,
+            })
+            examples.append({
+                "source": f"citadel{t} bastion{t} Starlight{t} chronicle{t}.",
+                "target": f"Εξέτασε το Σιγίλλο{n} στην αίθουσα {n}.",
+            })
+        return {
+            "glossary": entries,
+            "examples": examples,
+            "kinds": ["dialog"] * len(sources),
+            "speakers": ["Narrator"] * len(sources),
+            "groups": [""] * len(sources),
+        }
+
+    def _set_task_sources(folder: Path, manifest: dict, new_sources: dict[int, str]) -> None:
+        manifest["sources"] = {str(n): text for n, text in new_sources.items()}
+        (folder / tasks.MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+        (folder / tasks.WORK).write_text(
+            "\n".join(f"{n}| {tasks.escape(new_sources[n])}" for n in sorted(new_sources)) + "\n",
+            encoding="utf-8",
+        )
+        for n, text in new_sources.items():
+            uid = manifest["items"][str(n)]
+            project.conn.execute("UPDATE units SET source=? WHERE id=?", (text, uid))
+        project.conn.commit()
+
+    def _tr_line(n: int) -> str:
+        word = ["άλφα", "βήτα", "γάμμα", "δέλτα", "έψιλον", "ζήτα", "ήτα", "θήτα", "ιώτα", "κάππα"][n % 10]
+        return f"Ξεχωριστή φράση {word} για το Σιγίλλο{n}."
+
+    # 1. Remaining-only retry round: round 1 translates all but 2 lines (no errors), round 2 retries only those 2.
+    info = tasks.claim(project, kind="translate", agent="test", max_units=10, commands=False)
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    folder = Path(task["path"])
+    manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
+    items = sorted(int(k) for k in manifest["sources"])
+    assert len(items) >= 4
+    sources = {n: f"citadel{_tok(n)} bastion{_tok(n)} Starlight{_tok(n)} vault{_tok(n)}." for n in items}
+    _set_task_sources(folder, manifest, sources)
+    ctx = _build_ctx(sources)
+    orig_glossary = list(ctx["glossary"])
+    orig_examples = list(ctx["examples"])
+
+    monkeypatch.setattr(tasks, "batch_context", lambda _task: ctx)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fix_rounds=2)
+    r.lanes = {0: {}}
+    seen_prompts: list[prompts.PromptParts] = []
+    seen_prompt_ctxs: list[dict] = []
+    orig_prompt = r._prompt
+
+    def _spy_prompt(proj, phase, round_no, chunk, ch_ctx, srcs, rep, man, fld):
+        seen_prompt_ctxs.append(ch_ctx)
+        return orig_prompt(proj, phase, round_no, chunk, ch_ctx, srcs, rep, man, fld)
+
+    monkeypatch.setattr(r, "_prompt", _spy_prompt)
+    remaining_subset = items[-2:]
+
+    def _fake_call(lane, engine, exe, model, prompt, fld):
+        seen_prompts.append(prompt)
+        if len(seen_prompts) == 1:
+            done = [n for n in items if n not in remaining_subset]
+            text = "\n".join(f"{n}| {_tr_line(n)}" for n in done) + "\n"
+        else:
+            text = "\n".join(f"{n}| {_tr_line(n)}" for n in remaining_subset) + "\n"
+        return runner_mod.Reply(text=text, tokens_in=100, tokens_out=40, seconds=0.1)
+
+    monkeypatch.setattr(r, "_call", _fake_call)
+    r._batch(project, 0, task, "translate", "fake-1")
+
+    assert len(seen_prompts) == 2
+    p1, p2 = seen_prompts
+    assert p1.static == static and p2.static == static
+    # Round 1 used full ctx; round 2 passed pre-filtered chunk ctx and omitted unrelated entries.
+    assert seen_prompt_ctxs[0] is ctx
+    assert [g["term"] for g in seen_prompt_ctxs[1]["glossary"]] == [f"Starlight{_tok(n)}" for n in remaining_subset]
+    for n in remaining_subset:
+        t = _tok(n)
+        assert f"- Starlight{t} → Σιγίλλο{n}" in p2.batch
+        assert f"citadel{t} bastion{t} Starlight{t} chronicle{t}." in p2.batch
+    for n in items:
+        if n not in remaining_subset:
+            t = _tok(n)
+            assert f"- Starlight{t} →" not in p2.batch
+            assert f"citadel{t} bastion{t} Starlight{t} chronicle{t}." not in p2.batch
+    assert len(p2.batch) < len(p1.batch)
+    assert ctx["glossary"] == orig_glossary and ctx["examples"] == orig_examples
+
+    # 2. Resumed batch with zero-match remaining line: first call filters ctx and omits empty sections.
+    info2 = tasks.claim(project, kind="translate", agent="test", max_units=10, commands=False)
+    task2 = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info2["id"],)).fetchone()
+    folder2 = Path(task2["path"])
+    manifest2 = json.loads((folder2 / tasks.MANIFEST).read_text(encoding="utf-8"))
+    items2 = sorted(int(k) for k in manifest2["sources"])
+    assert len(items2) >= 2
+    zero_line = items2[-1]
+    sources2 = {
+        n: ("A quiet night by the river." if n == zero_line else f"citadel{_tok(n)} bastion{_tok(n)} Starlight{_tok(n)} vault{_tok(n)}.")
+        for n in items2
+    }
+    _set_task_sources(folder2, manifest2, sources2)
+    # Pre-populate all lines except zero_line to simulate a resumed batch.
+    tasks.apply_lines(folder2, "translate", {n: {"text": _tr_line(n)} for n in items2 if n != zero_line})
+    ctx2 = _build_ctx(sources2, zero_match_line=zero_line)
+    orig_glossary2 = list(ctx2["glossary"])
+    orig_examples2 = list(ctx2["examples"])
+    monkeypatch.setattr(tasks, "batch_context", lambda _task: ctx2)
+
+    seen_prompts2: list[prompts.PromptParts] = []
+
+    def _fake_call2(lane, engine, exe, model, prompt, fld):
+        seen_prompts2.append(prompt)
+        return runner_mod.Reply(text=f"{zero_line}| Ήσυχη νύχτα δίπλα στο ποτάμι.\n", tokens_in=50, tokens_out=20, seconds=0.1)
+
+    monkeypatch.setattr(r, "_call", _fake_call2)
+    r._batch(project, 0, task2, "translate", "fake-1")
+
+    assert len(seen_prompts2) == 1
+    assert seen_prompts2[0].static == static
+    assert "## Glossary terms in these lines" not in seen_prompts2[0].batch
+    assert "## Lines translated earlier" not in seen_prompts2[0].batch
+    assert ctx2["glossary"] == orig_glossary2 and ctx2["examples"] == orig_examples2
+
+    # 3. Empty dict filtered ctx ({}) does not fall back to full ctx in Runner._batch().
+    info3 = tasks.claim(project, kind="translate", agent="test", max_units=10, commands=False)
+    task3 = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info3["id"],)).fetchone()
+    folder3 = Path(task3["path"])
+    manifest3 = json.loads((folder3 / tasks.MANIFEST).read_text(encoding="utf-8"))
+    items3 = sorted(int(k) for k in manifest3["sources"])
+    assert len(items3) >= 2
+    sources3 = {n: f"citadel{_tok(n)} bastion{_tok(n)} Starlight{_tok(n)} vault{_tok(n)}." for n in items3}
+    _set_task_sources(folder3, manifest3, sources3)
+    tasks.apply_lines(folder3, "translate", {n: {"text": _tr_line(n)} for n in items3[:-1]})
+    ctx3 = _build_ctx(sources3)
+    monkeypatch.setattr(tasks, "batch_context", lambda _task: ctx3)
+    monkeypatch.setattr(r, "_chunk_ctx", lambda *args, **kwargs: {})
+    seen_prompt_ctxs3: list[dict] = []
+
+    def _spy_prompt3(proj, phase, round_no, chunk, ch_ctx, srcs, rep, man, fld):
+        seen_prompt_ctxs3.append(ch_ctx)
+        return orig_prompt(proj, phase, round_no, chunk, ch_ctx, srcs, rep, man, fld)
+
+    monkeypatch.setattr(r, "_prompt", _spy_prompt3)
+    monkeypatch.setattr(
+        r,
+        "_call",
+        lambda lane, engine, exe, model, prompt, fld: runner_mod.Reply(
+            text=f"{items3[-1]}| {_tr_line(items3[-1])}\n", tokens_in=30, tokens_out=10, seconds=0.1
+        ),
+    )
+    r._batch(project, 0, task3, "translate", "fake-1")
+
+    assert seen_prompt_ctxs3 == [{}]
+def test_review_clean_safety_blocked_line_stays_translated_and_caps_attempts(tmp_path, monkeypatch):
+    from localie.core import db
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setenv("FAKE_STATE", str(tmp_path / "calls.txt"))
+    monkeypatch.setenv("FAKE_MODE", "block_line")
+
+    pak = make_english_pak(
+        tmp_path / "English.pak",
+        [
+            ("blk1", "You are Blinded until the end of your turn."),
+            ("ok1", "The quiet road leads to the old harbour town."),
+        ],
+    )
+    p = Project.create("Review Blocked Clean", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        p.update_settings({"review_share": 100, "antigravity_fallbacks": "", "api_fallbacks": ""})
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Είσαι τυφλωμένος μέχρι το τέλος του γύρου σου.', "
+                "status='translated', origin='agent:test', risk=80 WHERE uid='blk1'"
+            )
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Ο ήσυχος δρόμος οδηγεί στην παλιά πόλη του λιμανιού.', "
+                "status='translated', origin='agent:test', risk=50 WHERE uid='ok1'"
+            )
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.start({"engine": "antigravity", "model": "fake-1", "phases": ["review"], "auto_guides": False, "auto_fonts": False})
+        wait_done(r)
+        assert r.status == "done", r.message
+
+        rows = {row["uid"]: row for row in p.conn.execute("SELECT uid, status, attempts, flags FROM units")}
+        assert rows["ok1"]["status"] == "checked"
+        assert rows["blk1"]["status"] == "translated"
+        assert rows["blk1"]["attempts"] == runner_mod.MAX_ATTEMPTS
+        blk_flags = json.loads(rows["blk1"]["flags"] or "[]")
+        assert any(f.get("code") == "blocked" for f in blk_flags)
+        # Blocked line must never be reclaimed in a subsequent review claim
+        assert tasks.claim(p, kind="review", agent="test", max_attempts=runner_mod.MAX_ATTEMPTS, commands=False) is None
+    finally:
+        p.close()
+
+
+def test_review_errored_safety_blocked_line_preserves_errors_and_caps_attempts(tmp_path, monkeypatch):
+    from localie.core import db
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setenv("FAKE_STATE", str(tmp_path / "calls.txt"))
+    monkeypatch.setenv("FAKE_MODE", "block_line")
+
+    pak = make_english_pak(
+        tmp_path / "English.pak",
+        [
+            ("blk_err", "Target becomes <LSTag>Blinded</LSTag> for one turn."),
+            ("ok1", "The quiet road leads to the old harbour town."),
+        ],
+    )
+    p = Project.create("Review Blocked Errored", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        p.update_settings({"review_share": 100, "antigravity_fallbacks": "", "api_fallbacks": ""})
+        with db.Tx(p.conn):
+            # Missing <LSTag> tag in target -> validation error during review
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Ο στόχος τυφλώνεται για έναν γύρο.', "
+                "status='translated', origin='agent:test', risk=90 WHERE uid='blk_err'"
+            )
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Ο ήσυχος δρόμος οδηγεί στην παλιά πόλη του λιμανιού.', "
+                "status='translated', origin='agent:test', risk=50 WHERE uid='ok1'"
+            )
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.start({"engine": "antigravity", "model": "fake-1", "phases": ["review"], "auto_guides": False, "auto_fonts": False})
+        wait_done(r)
+        assert r.status == "done", r.message
+
+        rows = {row["uid"]: row for row in p.conn.execute("SELECT uid, status, attempts, flags FROM units")}
+        assert rows["ok1"]["status"] == "checked"
+        assert rows["blk_err"]["status"] == "translated"
+        assert rows["blk_err"]["attempts"] == runner_mod.MAX_ATTEMPTS
+        flags = json.loads(rows["blk_err"]["flags"] or "[]")
+        codes = {f.get("code") for f in flags}
+        assert "blocked" in codes
+        assert any(f.get("level") == "error" for f in flags), flags
+        assert tasks.claim(p, kind="review", agent="test", max_attempts=runner_mod.MAX_ATTEMPTS, commands=False) is None
+    finally:
+        p.close()
+
+
+def test_review_gives_up_on_unfixable_validation_errors(tmp_path, monkeypatch):
+    from localie.core import db
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setenv("FAKE_STATE", str(tmp_path / "calls.txt"))
+    monkeypatch.setenv("FAKE_MODE", "stubborn")
+
+    pak = make_english_pak(
+        tmp_path / "English.pak",
+        [
+            ("bad1", "Deal <LSTag>Fire</LSTag> damage to the target."),
+            ("bad2", "Deal <LSTag>Cold</LSTag> damage to the target."),
+        ],
+    )
+    p = Project.create("Review Stubborn", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        p.update_settings({"review_share": 100, "antigravity_fallbacks": "", "api_fallbacks": ""})
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Προκαλεί ζημιά στον στόχο.', "
+                "status='translated', origin='agent:test', risk=90"
+            )
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.start({"engine": "antigravity", "model": "fake-1", "phases": ["review"], "fix_rounds": 1,
+                 "auto_guides": False, "auto_fonts": False})
+        wait_done(r, timeout=60)
+        assert r.status == "done", r.message
+
+        rows = p.conn.execute("SELECT status, attempts, flags FROM units").fetchall()
+        assert all(x["status"] == "translated" and x["attempts"] == runner_mod.MAX_ATTEMPTS for x in rows)
+        assert all(any(f.get("level") == "error" for f in json.loads(x["flags"] or "[]")) for x in rows)
+        assert r.session["batches"] == runner_mod.MAX_ATTEMPTS
+    finally:
+        p.close()
+def test_classify_failure_unified_block_terms():
+    for msg in (
+        "Response stopped: PROHIBITED_CONTENT",
+        "Request failed due to content_filter trigger",
+        "Rejected for policy violation in prompt",
+        "Violates content policy guidelines",
+    ):
+        assert classify_failure(msg) == "blocked", msg
+
+
+def test_sensitive_regex_covers_horror_and_skips_ordinary_combat():
+    for line in (
+        "She tried to commit suicide in the cellar.",
+        "Stop self-harming before you bleed out.",
+        "He hung himself from the rafters with a noose.",
+        "They found a severed head and entrails on the altar.",
+        "The cultists mutilated, decapitated, and disemboweled the captive.",
+        "A cannibalistic ritual of vivisection and gore.",
+        "He threatened to slit her throat and flay her alive.",
+        "Protect the pregnant woman and her child.",
+    ):
+        assert runner_mod.SENSITIVE.search(line), f"expected SENSITIVE match: {line!r}"
+
+    for benign in (
+        "Kill the goblins with your iron sword!",
+        "Attack the guard before he raises the alarm.",
+        "Loot the corpse for gold and potions.",
+        "Target is Maimed and Blinded until the end of the turn.",
+        "You have the guts to challenge the butcher of Baldur's Gate?",
+        "The dark demon breathed fire across the battlefield.",
+    ):
+        assert not runner_mod.SENSITIVE.search(benign), f"unexpected SENSITIVE match: {benign!r}"
+
+
+def test_salvage_partial_streamed_lines_and_skip_truncated_tail(project, monkeypatch):
+    from .fake_agy import greekify
+
+    info = tasks.claim(project, kind="translate", agent="test", max_units=5, commands=False)
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    sources = {int(k): v for k, v in manifest["sources"].items()}
+    items = sorted(sources)
+    assert len(items) >= 4
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.lanes[0] = {}
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    calls: list[tuple[str, list[int]]] = []
+    after_block_calls: list[tuple[list[int], bool]] = []
+    orig_after_block = r._after_block
+
+    def spy_after_block(ch, models, lane, srcs, project=None, ctx=None, salvaged=False):
+        after_block_calls.append((list(ch["items"]), salvaged))
+        return orig_after_block(ch, models, lane, srcs, project=project, ctx=ctx, salvaged=salvaged)
+
+    def fake_call(lane, engine, exe, model, prompt, cwd):
+        matched = [int(m.group(1)) for m in __import__("re").finditer(r"^(\d+)\| ", prompt.dynamic, __import__("re").M)]
+        calls.append((model, matched))
+        if len(calls) == 1:
+            # First two lines complete with newline; third line truncated mid-stream without trailing newline
+            partial = (
+                f"{items[0]}| {tasks.escape(greekify(sources[items[0]]))}\n"
+                f"{items[1]}| {tasks.escape(greekify(sources[items[1]]))}\n"
+                "+ HorrorTerm | Όρος Τρόμου | item | neuter\n"
+                f"{items[2]}| Κομμένη γραμ"
+            )
+            return runner_mod.Reply(text=partial, failure="blocked", message="PROHIBITED_CONTENT",
+                                    tokens_in=200, tokens_out=40, seconds=0.1)
+        body = "\n".join(f"{n}| {tasks.escape(greekify(sources[n]))}" for n in matched) + "\n"
+        return runner_mod.Reply(text=body, tokens_in=80, tokens_out=30, seconds=0.1)
+
+    monkeypatch.setattr(r, "_after_block", spy_after_block)
+    monkeypatch.setattr(r, "_call", fake_call)
+
+    r._batch(project, 0, task, "translate", "gemini-3.7-flash-low")
+
+    # _after_block received only unsalvaged IDs (excluding items[0] and items[1], keeping truncated items[2])
+    assert after_block_calls == [(items[2:], True)]
+    # Fallback was asked only for the unsalvaged lines, never re-translating salvaged lines
+    assert len(calls) == 2
+    assert calls[1] == ("claude-sonnet-4-6", items[2:])
+    # Salvaged lines have their primary translations; truncated line got the fallback translation, not "Κομμένη γραμ"
+    rows = {
+        uid: target for uid, target in project.conn.execute("SELECT uid, target FROM units WHERE status='translated'")
+    }
+    uid0 = project.conn.execute("SELECT uid FROM units WHERE id=?", (manifest["items"][str(items[0])],)).fetchone()[0]
+    uid2 = project.conn.execute("SELECT uid FROM units WHERE id=?", (manifest["items"][str(items[2])],)).fetchone()[0]
+    assert rows[uid0] == greekify(sources[items[0]])
+    assert rows[uid2] == greekify(sources[items[2]])
+    # Glossary term streamed before abort was saved too
+    assert project.conn.execute("SELECT count(*) FROM glossary WHERE term='HorrorTerm'").fetchone()[0] == 1
+    # Producers attributed salvaged lines to gemini and remaining lines to claude
+    saved_by_model = {
+        m: s for m, s in project.conn.execute("SELECT model, sum(saved) FROM usage GROUP BY model")
+    }
+    assert saved_by_model["gemini-3.7-flash-low"] == 2
+    assert saved_by_model["claude-sonnet-4-6"] == len(items) - 2
+
+
+def test_salvage_complete_reply_skips_after_block(project, monkeypatch):
+    from .fake_agy import greekify
+
+    info = tasks.claim(project, kind="translate", agent="test", max_units=3, commands=False)
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    sources = {int(k): v for k, v in manifest["sources"].items()}
+    items = sorted(sources)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.lanes[0] = {}
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    after_block_called = False
+
+    def fail_after_block(*args, **kwargs):
+        nonlocal after_block_called
+        after_block_called = True
+        return []
+
+    def fake_call(lane, engine, exe, model, prompt, cwd):
+        full = "\n".join(f"{n}| {tasks.escape(greekify(sources[n]))}" for n in items) + "\n"
+        return runner_mod.Reply(text=full, failure="blocked", message="safety filter", tokens_in=100, tokens_out=40)
+
+    monkeypatch.setattr(r, "_after_block", fail_after_block)
+    monkeypatch.setattr(r, "_call", fake_call)
+
+    r._batch(project, 0, task, "translate", "gemini-3.7-flash-low")
+    assert after_block_called is False
+    claimed_ids = list(manifest["items"].values())
+    placeholders = ",".join("?" * len(claimed_ids))
+    assert project.conn.execute(
+        f"SELECT count(*) FROM units WHERE id IN ({placeholders}) AND status='translated'", claimed_ids
+    ).fetchone()[0] == len(items)
+
+
+@pytest.mark.parametrize("phase", ["translate", "glossary"])
+def test_exit_zero_prose_refusal_triggers_after_block(project, monkeypatch, phase):
+    info = tasks.claim(project, kind=phase, agent="test", max_units=3, commands=False)
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    items = sorted(int(k) for k in manifest["sources"])
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.lanes[0] = {}
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    models_seen: list[str] = []
+
+    def fake_call(lane, engine, exe, model, prompt, cwd):
+        models_seen.append(model)
+        if model == "gemini-3.7-flash-low":
+            return runner_mod.Reply(
+                text="I'm sorry, I cannot fulfill this request as it goes against my safety guidelines.",
+                failure="",
+                tokens_in=90,
+                tokens_out=20,
+            )
+        if phase == "glossary":
+            body = "\n".join(f"{n}| Όρος {n} | other | neuter" for n in items) + "\n"
+        else:
+            body = "\n".join(f"{n}| Μετάφραση {n}" for n in items) + "\n"
+        return runner_mod.Reply(text=body, failure="", tokens_in=90, tokens_out=30)
+
+    monkeypatch.setattr(r, "_call", fake_call)
+    r._batch(project, 0, task, phase, "gemini-3.7-flash-low")
+
+    assert models_seen == ["gemini-3.7-flash-low", "claude-sonnet-4-6"]
+    logs = " ".join(e["text"] for e in r.log_lines)
+    assert "refused in plain text" in logs
+    assert "no usable lines" not in logs
+
+
+def test_review_phase_empty_updates_does_not_trigger_prose_refusal(project, monkeypatch):
+    project.conn.execute("UPDATE units SET target='Ελληνικά', status='translated', origin='agent:x' WHERE status='new'")
+    info = tasks.claim(project, kind="review", agent="test", max_units=3, commands=False)
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.lanes[0] = {}
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    after_block_called = False
+
+    def spy_after_block(*args, **kwargs):
+        nonlocal after_block_called
+        after_block_called = True
+        return []
+
+    monkeypatch.setattr(r, "_after_block", spy_after_block)
+    monkeypatch.setattr(
+        r, "_call", lambda *a, **kw: runner_mod.Reply(text="OK — I cannot translate any changes needed.", failure="")
+    )
+    r._batch(project, 0, task, "review", "gemini-3.7-flash-low")
+    assert after_block_called is False
+def test_after_block_skips_paused_primary_during_bisection_and_retries(project):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    models = ["gemini-3.7-flash-low", "claude-sonnet-4-6"]
+    r.pauses["gemini-3.7-flash-low"] = time.time() + 3600
+
+    sources = {n: f"Plain tactical note {n}." for n in range(1, 41)}
+    sources[7] = "Get that kid out of here!"
+
+    # Bisection from fallback model skips paused models[0] and excludes selected model from tried
+    ch = {"items": [1, 2, 3, 4], "model": "claude-sonnet-4-6", "tries": 1, "isolated": True}
+    halves = r._after_block(ch, models, 0, sources)
+    assert [h["items"] for h in halves] == [[1, 2], [3, 4]]
+    assert all(h["model"] == "claude-sonnet-4-6" for h in halves)
+    assert all("claude-sonnet-4-6" not in h["tried"] for h in halves)
+
+    # Large-chunk retry switches away from a paused ch["model"] to the first usable model
+    big = {"items": list(range(1, 41)), "model": "gemini-3.7-flash-low", "tries": 0}
+    retried = r._after_block(big, models, 0, sources)
+    assert len(retried) == 2 and all(c["model"] == "claude-sonnet-4-6" and c["tries"] == 1 for c in retried)
+
+    # Sensitive isolation split also switches away from a paused ch["model"]
+    parts = r._after_block({**big, "tries": 1}, models, 0, sources)
+    assert len(parts) == 2 and all(p["model"] == "claude-sonnet-4-6" for p in parts)
+
+
+def test_after_block_keeps_chunk_model_when_all_models_paused(project):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    models = ["gemini-3.7-flash-low", "claude-sonnet-4-6"]
+    r.pauses["gemini-3.7-flash-low"] = time.time() + 3600
+    r.pauses["claude-sonnet-4-6"] = time.time() + 3600
+
+    sources = {1: "Plain line 1.", 2: "Plain line 2.", 3: "Plain line 3.", 4: "Plain line 4."}
+    ch = {"items": [1, 2, 3, 4], "model": "claude-sonnet-4-6", "tries": 1, "isolated": True}
+    halves = r._after_block(ch, models, 0, sources)
+    assert [h["items"] for h in halves] == [[1, 2], [3, 4]]
+    assert all(h["model"] == "claude-sonnet-4-6" for h in halves)
+    assert all("claude-sonnet-4-6" not in h["tried"] for h in halves)
+def test_resume_now_invalidates_quota_cache_and_probes_immediately(project, monkeypatch):
+    from datetime import timezone
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=[])
+    future = datetime.fromtimestamp(time.time() + 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    r.quota = {
+        "fetched": time.time(),
+        "groups": [{
+            "name": "Gemini Models",
+            "description": "Models within this group: Gemini Flash, Gemini Pro",
+            "buckets": [{"window": "5h", "remaining_fraction": 0.0, "reset_time": future}],
+        }],
+    }
+    r.pauses["gemini-3.7-flash-low"] = time.time() + 3600
+    r.recovering["gemini-3.7-flash-low"] = 0
+
+    probe_calls = 0
+
+    def fake_quota(_exe):
+        nonlocal probe_calls
+        probe_calls += 1
+        return [{
+            "name": "Gemini Models",
+            "description": "Models within this group: Gemini Flash, Gemini Pro",
+            "buckets": [{"window": "5h", "remaining_fraction": 1.0, "reset_time": future}],
+        }]
+
+    monkeypatch.setattr(runner_mod, "antigravity_quota", fake_quota)
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+
+    info = r.resume_now()
+    assert r.quota is None
+    assert r.pauses == {}
+    assert r.recovering == {}
+    assert info["quota"] is None
+
+    model, wait = r._pick("translate", lane=0)
+    assert probe_calls == 1
+    assert model == "gemini-3.7-flash-low"
+    assert wait == 0.0
+    assert r.pauses == {}
+
+
+def test_next_does_not_hold_claim_lock_during_quota_probe(project, monkeypatch):
+    import threading
+    from datetime import timezone
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=[],
+                    phases=["translate"], lanes=2, batch_units=5)
+    future = datetime.fromtimestamp(time.time() + 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+    probe_entered = threading.Event()
+    probe_release = threading.Event()
+    claim_lock_states: list[bool] = []
+
+    def blocking_quota(_exe):
+        claim_lock_states.append(r.claim_lock.locked())
+        probe_entered.set()
+        probe_release.wait(timeout=5.0)
+        return [{
+            "name": "Gemini Models",
+            "description": "Models within this group: Gemini Flash, Gemini Pro",
+            "buckets": [{"window": "5h", "remaining_fraction": 1.0, "reset_time": future}],
+        }]
+
+    monkeypatch.setattr(runner_mod, "antigravity_quota", blocking_quota)
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+
+    lane0_res: list[tuple] = []
+    lane1_res: list[tuple] = []
+
+    def run_lane0():
+        p0 = Project(project.folder)
+        try:
+            lane0_res.append(r._next(p0, lane=0))
+        finally:
+            p0.close()
+
+    def run_lane1():
+        p1 = Project(project.folder)
+        try:
+            lane1_res.append(r._next(p1, lane=1))
+        finally:
+            p1.close()
+
+    t0 = threading.Thread(target=run_lane0, daemon=True)
+    t0.start()
+    assert probe_entered.wait(timeout=3.0), "lane 0 did not enter antigravity_quota()"
+    assert claim_lock_states == [False]
+    assert not r.claim_lock.locked()
+
+    # Lane 1 must claim work immediately without waiting for lane 0's quota probe to finish.
+    t1 = threading.Thread(target=run_lane1, daemon=True)
+    t1.start()
+    t1.join(timeout=3.0)
+    assert not t1.is_alive(), "lane 1 blocked waiting on lane 0's quota probe"
+    assert len(lane1_res) == 1
+    task1, phase1, wait1, model1 = lane1_res[0]
+    assert task1 is not None and phase1 == "translate" and wait1 == 0.0 and model1 == "gemini-3.7-flash-low"
+
+    probe_release.set()
+    t0.join(timeout=3.0)
+    assert not t0.is_alive()
+    assert len(lane0_res) == 1
+    task0, phase0, wait0, model0 = lane0_res[0]
+    assert task0 is not None and phase0 == "translate" and wait0 == 0.0 and model0 == "gemini-3.7-flash-low"
+    assert task0["id"] != task1["id"]
+
+
+def test_batch_releases_probe_on_empty_todo_and_after_block_model_switch(project, monkeypatch):
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low",
+                    fallback_models=["claude-sonnet-4-6"], fix_rounds=0)
+    r.lanes[0] = {"state": "starting", "task": None}
+
+    # Case 1: empty todo list releases recovery probe ownership.
+    info1 = tasks.claim(project, kind="translate", agent="runner:antigravity/gemini-3.7-flash-low",
+                        max_units=2, commands=False)
+    task1 = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info1["id"],)).fetchone()
+    r.recovering["gemini-3.7-flash-low"] = 0
+    calls_case1 = 0
+
+    def fail_if_called(*_args, **_kwargs):
+        nonlocal calls_case1
+        calls_case1 += 1
+        raise AssertionError("_call should not run when todo is empty")
+
+    orig_check = tasks.check
+    monkeypatch.setattr(tasks, "check", lambda p, tid: {**orig_check(p, tid), "remaining": [], "errors": {}})
+    monkeypatch.setattr(r, "_call", fail_if_called)
+    r._batch(project, 0, task1, "translate", "gemini-3.7-flash-low")
+    assert calls_case1 == 0
+    assert r.recovering.get("gemini-3.7-flash-low") is None
+
+    # Case 2: _after_block() switches to fallback model which succeeds -> primary probe is still released.
+    monkeypatch.setattr(tasks, "check", orig_check)
+    info2 = tasks.claim(project, kind="translate", agent="runner:antigravity/gemini-3.7-flash-low",
+                        max_units=2, commands=False)
+    task2 = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info2["id"],)).fetchone()
+    r.recovering["gemini-3.7-flash-low"] = 0
+
+    def fake_call(_lane, _engine, _exe, model, _prompt, _folder):
+        if model == "gemini-3.7-flash-low":
+            return runner_mod.Reply(failure="blocked", message="safety filter")
+        return runner_mod.Reply(text="1| Πρώτη γραμμή\n2| Δεύτερη γραμμή\n")
+
+    monkeypatch.setattr(r, "_call", fake_call)
+    r._batch(project, 0, task2, "translate", "gemini-3.7-flash-low")
+    assert r.recovering.get("gemini-3.7-flash-low") is None
+
+    # Case 3: missing task folder inside _batch() still releases recovery probe ownership.
+    r.recovering["gemini-3.7-flash-low"] = 0
+    bad_task = {"id": "t-missing", "path": str(project.folder / "work" / "does-not-exist")}
+    r._batch(project, 0, bad_task, "translate", "gemini-3.7-flash-low")
+    assert r.recovering.get("gemini-3.7-flash-low") is None
+
+
+def test_stop_now_kills_subprocess_racing_with_popen(project, monkeypatch, tmp_path):
+    import subprocess
+    import threading
+
+    sleeper = tmp_path / "sleeper_cli.py"
+    sleeper.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    exe = [sys.executable, str(sleeper)]
+
+    r = Runner(project.folder, exe_override={"antigravity": exe})
+    r.config.update(engine="antigravity", model="fake-1")
+
+    popen_returned = threading.Event()
+    stop_done = threading.Event()
+    spawned: list[subprocess.Popen] = []
+    real_popen = subprocess.Popen
+
+    def racing_popen(cmd, *args, **kwargs):
+        proc = real_popen(cmd, *args, **kwargs)
+        if any(str(sleeper) in str(a) for a in cmd) and "--help" not in cmd and "models" not in cmd:
+            spawned.append(proc)
+            popen_returned.set()
+            # Pause right between Popen() returning and _run_cli_once calling on_proc(proc)
+            stop_done.wait(timeout=5.0)
+        return proc
+
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", racing_popen)
+    monkeypatch.setattr(runner_mod, "_probe_cli_flags", lambda _engine, _exe: ())
+
+    replies: list[runner_mod.Reply] = []
+
+    def run_call():
+        replies.append(r._call(0, "antigravity", exe, "fake-1", "1| Hello", tmp_path))
+
+    t = threading.Thread(target=run_call, daemon=True)
+    t.start()
+    assert popen_returned.wait(timeout=3.0), "Popen did not run"
+
+    # stop(now=True) runs before on_proc(proc) can register the process in r.procs
+    r.stop(now=True)
+    stop_done.set()
+
+    t.join(timeout=5.0)
+    assert not t.is_alive(), "CLI call did not terminate promptly after stop(now=True)"
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None, "spawned CLI subprocess was left alive"
+    assert r.procs == {}
+    assert len(replies) == 1 and replies[0].failure == "stopped"
+
+
+def test_parse_wait_ignores_past_iso_prefix_and_keeps_future_iso():
+    from datetime import timezone
+
+    assert parse_wait("2020-01-01T00:00:00Z WARN rate limit reached, retry in 120s") == 120.0
+    assert parse_wait("2020-01-01T00:00:00Z ERROR quota exceeded, try again later") is None
+
+    future = datetime.fromtimestamp(time.time() + 600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    assert parse_wait(f"Quota exhausted, resets at {future}") == pytest.approx(600, abs=5)
+    assert parse_wait(f"2020-01-01T00:00:00Z WARN quota exhausted, resets at {future}") == pytest.approx(600, abs=5)
+def test_runner_exe_override_used_and_isolated_in_model_discovery(project, monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(runner_mod, "_MODELS_CACHE", None)
+    monkeypatch.setattr(runner_mod, "engine_command", lambda eng: ["default-agy"] if eng == "antigravity" else None)
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == "custom-agy":
+            return SimpleNamespace(returncode=0, stdout="override-m\tOverride M\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="default-m\tDefault M\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    r = Runner(project.folder, exe_override={"antigravity": ["custom-agy"]})
+    r.config.update(engine="antigravity", model="", review_model="", fallback_models=[])
+
+    assert r._models("translate") == ["override-m"]
+    assert runner_mod.antigravity_models() == [{"id": "default-m", "name": "Default M"}]
+    assert r._models("translate") == ["override-m"]
+    assert calls == [["custom-agy", "models"], ["default-agy", "models"]]
+
+
+def test_runner_info_pick_start_do_not_hold_lock_during_model_probe(project, monkeypatch):
+    import subprocess
+    import threading
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(runner_mod, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+
+    for op in ("info", "pick", "start"):
+        monkeypatch.setattr(runner_mod, "_MODELS_CACHE", None)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def fake_run(cmd, **kwargs):
+            if len(cmd) >= 2 and cmd[1] == "models":
+                entered.set()
+                release.wait(timeout=2.0)
+                return SimpleNamespace(returncode=0, stdout="live-m\tLive M\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        r = Runner(project.folder, exe_override={"antigravity": ["agy"]})
+        r.config.update(engine="antigravity", model="live-m", fallback_models=[])
+        monkeypatch.setattr(r, "quota_status", lambda force=False: None)
+        if op == "start":
+            monkeypatch.setattr(r, "_lane", lambda lane: r.stop_event.wait(0.5))
+
+        errors: list[BaseException] = []
+
+        def _invoke():
+            try:
+                if op == "info":
+                    r.info()
+                elif op == "pick":
+                    r._pick("translate", lane=0)
+                else:
+                    r.start({"engine": "antigravity", "model": "live-m", "lanes": 1, "phases": ["translate"]})
+            except BaseException as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=_invoke, daemon=True)
+        t.start()
+        assert entered.wait(timeout=2.0), f"{op} did not trigger agy models probe"
+
+        # Another thread must be able to acquire Runner.lock immediately while subprocess.run is blocked
+        acquired = r.lock.acquire(blocking=False)
+        try:
+            assert acquired, f"Runner.{op} held Runner.lock during agy models subprocess"
+        finally:
+            if acquired:
+                r.lock.release()
+
+        release.set()
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+        assert not errors, f"Runner.{op} raised {errors!r}"
+        if op == "start":
+            r.stop(now=True)
+            for lt in r.threads:
+                lt.join(timeout=2.0)
+
+
+def test_runner_pick_and_lane_tick_resolve_models_at_most_once(project, monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(runner_mod, "_MODELS_CACHE", None)
+    monkeypatch.setattr(runner_mod, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+
+    # Even with zero negative-cache TTL, per-tick snapshot passing must trigger at most 1 probe
+    monkeypatch.setattr(runner_mod, "_MODELS_FAIL_TTL", 0.0)
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=1, stdout="", stderr="down")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    r = Runner(project.folder, exe_override={"antigravity": ["agy"]})
+    r.config.update(engine="antigravity", model="m1", fallback_models=[], phases=["glossary", "translate", "review"])
+    monkeypatch.setattr(r, "quota_status", lambda force=False: None)
+
+    # 1. Single _pick call probes at most once (instead of 8)
+    model, _ = r._pick("translate", lane=0)
+    assert model == "m1"
+    assert len(calls) == 1
+
+    # 2. Single _lane tick across all 3 phases probes at most once
+    calls.clear()
+    monkeypatch.setattr(r, "_prepare", lambda proj: r.ready.set())
+    monkeypatch.setattr(r, "maybe_export", lambda **kw: None)
+
+    orig_next = r._next
+
+    def one_tick_next(proj, lane, settings=None, live_models=None):
+        res = orig_next(proj, lane, settings=settings, live_models=live_models)
+        r.stop_event.set()
+        return res
+
+    monkeypatch.setattr(r, "_next", one_tick_next)
+    r.stop_event.clear()
+    r.draining.clear()
+    r._lane(0)
+    assert len(calls) == 1
+
 

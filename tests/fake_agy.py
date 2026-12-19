@@ -67,7 +67,7 @@ def main():
                                             "error": "You have exhausted your quota on this model. Your quota will reset after 0h0m2s.",
                                             "usage": {"input_tokens": 0, "output_tokens": 0}}})
         sys.exit(1)
-    if mode == "block_line" and "Blinded" in prompt.split("## Lines to", 1)[-1]:
+    if mode == "block_line" and "Blinded" in re.split(r"## (?:Lines to|Items to review)", prompt, maxsplit=1)[-1]:
         emit({"event": "result", "result": {"status": "ERROR", "response": "",
                                             "error": "Your previous response was blocked by content safety filters: This output "
                                                      "contains sensitive words that violate Google's Generative AI Prohibited Use policy.",

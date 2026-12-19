@@ -9,6 +9,8 @@ import math
 import re
 import shutil
 import sqlite3
+import struct
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -21,7 +23,55 @@ from . import db, langs
 
 STUCK_AFTER = 3  # failed batches after which the runner leaves a string to a person
 _VOCAB: dict[tuple, set[str]] = {}
-_STATS: dict[str, tuple[float, dict]] = {}   # project folder -> (when counted, the counts)
+_VOCAB_LOCK = threading.Lock()
+_VOCAB_LOCKS: dict[str, threading.Lock] = {}
+_VOCAB_META_KEY = "source_vocab"
+_STATS: dict[str, tuple[float, object, dict]] = {}   # project folder -> (when counted, db version, the counts)
+_STATS_LOCK = threading.Lock()
+_STATS_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _db_version(db_path: Path) -> tuple | None:
+    """Lightweight SQLite write-version fingerprint (no queries or persistent handles).
+
+    Combines main DB inode/size + file change counter (bytes 24..28) with the WAL-index
+    header when active WAL frames exist (mxFrame > 0), falling back to WAL file metadata.
+    Returns ``None`` if the database is missing or cannot be read so callers recompute safely.
+    """
+    try:
+        st = db_path.stat()
+    except OSError:
+        return None
+    db_hdr = b""
+    if st.st_size >= 28:
+        try:
+            with open(db_path, "rb") as f:
+                f.seek(24)
+                db_hdr = f.read(4)
+        except OSError:
+            return None
+    wal_sig: bytes | tuple[int, int] = b""
+    shm_path = Path(f"{db_path}-shm")
+    wal_path = Path(f"{db_path}-wal")
+    try:
+        with open(shm_path, "rb") as f:
+            hdr = f.read(48)
+        if len(hdr) >= 20:
+            mx_frame = struct.unpack_from("<I", hdr, 16)[0]
+            if mx_frame > 0:
+                wal_sig = hdr
+    except FileNotFoundError:
+        try:
+            wst = wal_path.stat()
+            if wst.st_size > 0:
+                wal_sig = (wst.st_size, wst.st_mtime_ns)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns, db_hdr, wal_sig)
 
 DEFAULT_SETTINGS = {
     "batch_units": 300,          # max strings per translation batch (bigger = less fixed overhead per string)
@@ -37,6 +87,8 @@ DEFAULT_SETTINGS = {
     "stage_notes": True,         # include the game's stage directions for dialogue lines (more tokens, better tone)
     "tm_examples": 18,           # similar already-translated lines shown in each brief
     "tm_example_chars": 4000,    # max total source+target characters across those examples
+    "share_tm": True,            # sync approved/reviewed strings into the workspace shared TM
+    "auto_pretranslate_tm": True,  # fill 100% exact TM matches automatically during source import
     "build_fallback": "reference",  # untranslated strings in a build: reference | source
     "game_dir": "",              # the game's install folder; its files are read and written in place
     "game_source_file": "",      # override: the game's localization file (default: from the game folder)
@@ -63,31 +115,42 @@ SKIP_KINDS = ("dev", "empty")
 LEGACY_ANTIGRAVITY_MODELS = ("gemini-3.8-flash-low", "gemini-hydrogen-low")
 
 
-def clear_caches(folder: Path) -> None:
-    """Drop in-memory stats and vocab caches for a project folder."""
+def clear_caches(folder: Path, *, include_vocab: bool = False) -> None:
+    """Drop in-memory stats cache (and optionally vocab cache) for a project folder."""
     key = str(Path(folder))
-    _STATS.pop(key, None)
-    for k in [k for k in _VOCAB if k[0] == key]:
-        _VOCAB.pop(k, None)
+    with _STATS_LOCK:
+        _STATS.pop(key, None)
+    if include_vocab:
+        with _VOCAB_LOCK:
+            for k in [k for k in _VOCAB if k[0] == key]:
+                _VOCAB.pop(k, None)
 
 
 def delete_project(folder: Path) -> None:
     """Clear caches and remove a project folder from disk.
 
-    Removes ``project.json`` first so concurrent readers (SSE/project list) stop opening
-    ``localie.db``, then retries ``shutil.rmtree`` briefly on Windows sharing violations
-    while any in-flight SQLite handle finishes closing.
+    Closes pooled SQLite handles and retries ``shutil.rmtree`` briefly on Windows sharing
+    violations while any in-flight SQLite handle finishes closing. Leaves ``project.json``
+    intact if removal ultimately fails so the project is never stranded on disk.
     """
     folder = Path(folder)
-    clear_caches(folder)
+    clear_caches(folder, include_vocab=True)
+    key = str(folder)
+    with _STATS_LOCK:
+        _STATS_LOCKS.pop(key, None)
+    with _VOCAB_LOCK:
+        _VOCAB_LOCKS.pop(key, None)
     db_path = folder / "localie.db"
     if not folder.exists():
         db.close_pool(db_path)
         return
-    try:
-        (folder / "project.json").unlink(missing_ok=True)
-    except OSError:
-        pass
+    cfg_path = folder / "project.json"
+    cfg_bytes: bytes | None = None
+    if cfg_path.is_file():
+        try:
+            cfg_bytes = cfg_path.read_bytes()
+        except OSError:
+            cfg_bytes = None
     db.close_pool(db_path)
     for attempt in range(25):
         gc.collect()
@@ -97,6 +160,11 @@ def delete_project(folder: Path) -> None:
         except PermissionError:
             db.close_pool(db_path)
             if attempt == 24:
+                if cfg_bytes is not None and folder.is_dir() and not cfg_path.exists():
+                    try:
+                        cfg_path.write_bytes(cfg_bytes)
+                    except OSError:
+                        pass
                 raise
             time.sleep(0.1)
 
@@ -253,12 +321,17 @@ class Project:
     def conn(self) -> sqlite3.Connection:
         if self._conn is None:
             self._conn = db.acquire(self.folder / "localie.db")
+            self._conn_changes = self._conn.total_changes
         return self._conn
 
     def close(self) -> None:
         if self._conn is not None:
             conn, self._conn = self._conn, None
+            dirty = conn.total_changes != getattr(self, "_conn_changes", 0)
             db.release(conn)
+            if dirty:
+                with _STATS_LOCK:
+                    _STATS.pop(str(self.folder), None)
 
     @staticmethod
     def delete(folder: Path) -> None:
@@ -294,6 +367,15 @@ class Project:
 
     def path(self, *parts: str) -> Path:
         return self.folder.joinpath(*parts)
+
+    def resolve_source_path(self, path: str | Path | None = None) -> Path | None:
+        raw = path if path is not None else self.config.get("source_path")
+        if not raw:
+            return None
+        p = Path(raw)
+        if not p.is_absolute():
+            return self.folder / p
+        return p
 
     def read_text(self, name: str) -> str:
         p = self.path(name)
@@ -396,29 +478,49 @@ class Project:
                 f"This file looks like a translation, not the {self.config.get('source_lang', 'English')} source. "
                 f"Use it as the reference file instead.")
 
-    def import_source(self, path: str | None = None, progress: Callable[[str], None] = lambda m: None) -> dict:
+    def import_source(
+        self,
+        path: str | None = None,
+        progress: Callable[[str], None] = lambda m: None,
+        *,
+        dry_run: bool = False,
+        keep_uids: list[str] | set[str] | tuple[str, ...] | None = None,
+        keep_all: bool = False,
+        exclude_uids: list[str] | set[str] | tuple[str, ...] | None = None,
+        keep_approvals: bool = False,
+        entries_override: list | None = None,
+        diff_offset: int = 0,
+        diff_limit: int = 200,
+    ) -> dict:
         path = path or self.config.get("source_path")
-        if not path:
+        if not path and entries_override is None:
             raise ValueError("no source file set for this project")
-        progress(f"Reading {Path(path).name}…")
-        entries = self.adapter.extract(path)
+        if entries_override is not None:
+            entries = list(entries_override)
+        else:
+            progress(f"Reading {Path(path).name}…")
+            entries = self.adapter.extract(path)
         self.check_source_language(entries)
         latest: dict = {}
         for e in entries:  # a handle can appear twice; keep the highest version
             if e.uid not in latest or e.version >= latest[e.uid].version:
                 latest[e.uid] = e
         entries = list(latest.values())
-        progress(f"Syncing {len(entries):,} strings…")
+        progress(f"{'Previewing' if dry_run else 'Syncing'} {len(entries):,} strings…")
         conn = self.conn
         existing = {
             r["uid"]: r
             for r in conn.execute(
-                "SELECT id, uid, version, source_hash, status, kind, context, grp, ord, speaker FROM units"
+                "SELECT id, uid, version, source, source_hash, target, target_f, status, kind, context, grp, ord, speaker FROM units"
             )
         }
         seen = set()
         stamp = db.now()
+        keep_set = set(keep_uids or ())
+        exclude_set = set(exclude_uids or ())
         inserts, changes, versions, reclass, extras = [], [], [], [], []
+        changed_diffs: list[dict] = []
+        kept = 0
         for e in entries:
             seen.add(e.uid)
             h = text_hash(e.text)
@@ -437,7 +539,32 @@ class Project:
                 if has_extra and (row["context"], row["grp"], row["ord"], row["speaker"]) != (ctx, grp, ord_val, speaker):
                     extras.append((ctx, grp, ord_val, speaker, row["id"]))
                 if row["source_hash"] != h:
-                    changes.append((e.version, e.text, h, kind, status, stamp[:10], stamp, row["id"]))
+                    changed_diffs.append({
+                        "id": row["id"],
+                        "uid": e.uid,
+                        "old_source": row["source"],
+                        "new_source": e.text,
+                        "target": row["target"] or "",
+                        "status": row["status"],
+                        "kind": kind,
+                    })
+                    should_keep = (kind not in SKIP_KINDS) and (
+                        (keep_all and e.uid not in exclude_set) or (e.uid in keep_set)
+                    )
+                    if should_keep:
+                        if row["status"] == "reviewed" and keep_approvals and row["target"]:
+                            new_status = "reviewed"
+                        elif row["target"]:
+                            new_status = "translated"
+                        else:
+                            new_status = "new"
+                        kept += 1
+                    else:
+                        new_status = status
+                    changes.append((
+                        e.version, e.text, h, kind, new_status,
+                        row["source"], stamp, stamp[:10], stamp, row["id"],
+                    ))
                 else:
                     if row["version"] != e.version:
                         versions.append((e.version, row["id"]))
@@ -447,6 +574,25 @@ class Project:
                     if row["kind"] != kind and row["status"] in ("new", "skip") and (not row["grp"] or kind in SKIP_KINDS):
                         reclass.append((kind, status, row["id"]))
         gone = [r["id"] for uid, r in existing.items() if uid not in seen and r["status"] != "obsolete"]
+        if dry_run:
+            offset = max(0, int(diff_offset or 0))
+            limit = max(1, min(int(diff_limit or 200), 500))
+            total_diffs = len(changed_diffs)
+            changed_files = [Path(path).name] if (path and (inserts or changed_diffs or gone)) else []
+            return {
+                "dry_run": True,
+                "total": len(entries),
+                "added": len(inserts),
+                "changed": total_diffs,
+                "obsolete": len(gone),
+                "reclassified": len(reclass),
+                "changed_files": changed_files,
+                "diffs": changed_diffs[offset:offset + limit],
+                "diff_offset": offset,
+                "diff_limit": limit,
+                "diff_total": total_diffs,
+                "has_more_diffs": (offset + limit) < total_diffs,
+            }
         bulk = len(inserts) > 5000
         with db.Tx(conn):
             if bulk:  # indexing row by row is slow; rebuild the search index once instead
@@ -460,6 +606,7 @@ class Project:
                 db.rebuild_units_fts(conn)
             conn.executemany(
                 "UPDATE units SET version=?, source=?, source_hash=?, kind=?, status=?, task_id=NULL, "
+                "previous_source=?, source_changed_at=?, "
                 "note=trim(coalesce(note,'') || ' [source changed ' || ? || ']'), updated_at=? WHERE id=?", changes)
             conn.executemany("UPDATE units SET version=? WHERE id=?", versions)
             conn.executemany("UPDATE units SET kind=?, status=? WHERE id=? AND task_id IS NULL", reclass)
@@ -469,79 +616,207 @@ class Project:
         if bulk:
             db.create_units_fts_triggers(conn)  # restores the insert trigger
         added, changed = len(inserts), len(changes)
-        self.config["source_path"] = str(path)
+        if path:
+            self.config["source_path"] = str(path)
         self.config["imported_at"] = db.now()
         self.save_config()
-        return {"total": len(entries), "added": added, "changed": changed, "obsolete": len(gone),
-                "reclassified": len(reclass)}
+        pretranslated = 0
+        tm_invalid = 0
+        if self.settings.get("auto_pretranslate_tm", True):
+            from . import tm
 
-    def import_reference(self, path: str | None = None, progress: Callable[[str], None] = lambda m: None) -> dict:
+            if tm.tm_db_path(self).is_file():
+                progress("Checking shared TM for 100% matches…")
+                pre = tm.pretranslate_project(self, conflict_mode="fill_empty", dry_run=False)
+                pretranslated = pre["updated"]
+                tm_invalid = pre["invalid"]
+        return {"total": len(entries), "added": added, "changed": changed, "kept": kept, "obsolete": len(gone),
+                "reclassified": len(reclass), "pretranslated": pretranslated, "tm_invalid": tm_invalid}
+
+    def _extract_reference_texts(self, path: str) -> dict[str, str]:
+        """Extract uid -> text from a reference translation file for both BG3 and generic projects."""
+        p = Path(path)
+        if self.config.get("game") != "generic" or p.name == "manifest.json":
+            return {e.uid: e.text for e in self.adapter.extract(path)}
+        from .. import formats
+        data = p.read_bytes()
+        man = getattr(self.adapter, "manifest", None) or {}
+        resources = man.get("resources") or []
+        fmt = formats.best(p.name, data)
+        if fmt is None and resources:
+            fmt = formats.get(resources[0]["format"])
+        if fmt is None:
+            raise ValueError(f"cannot read reference file format: {p.name}")
+        opts = dict(fmt.detect(data, p.name, source_lang=self.config.get("target_code") or "el") or {})
+        opts["view"] = "written"
+        entries = list(fmt.read(data, opts))
+        if not entries:
+            opts.pop("view", None)
+            entries = list(fmt.read(data, opts))
+        out: dict[str, str] = {}
+        for e in entries:
+            out[e.key] = e.text
+            for r in resources:
+                out.setdefault(f"{r['id']}:{e.key}", e.text)
+        return out
+
+    def import_reference(self, path: str | None = None, progress: Callable[[str], None] = lambda m: None,
+                         as_editable: bool = False) -> dict:
         path = path or self.config.get("reference_path")
         if not path:
-            return {"matched": 0}
+            return {"matched": 0, "editable_imported": 0}
         if not Path(path).is_file():  # already imported earlier; the file itself is not needed any more
-            return {"matched": 0, "missing": str(path)}
+            return {"matched": 0, "editable_imported": 0, "missing": str(path)}
         progress(f"Reading reference {Path(path).name}…")
-        ref = {e.uid: e.text for e in self.adapter.extract(path)}
-        conn = self.conn
-        ids = {r["uid"]: r["id"] for r in conn.execute("SELECT id, uid FROM units")}
-        with db.Tx(conn):
-            conn.executemany("UPDATE units SET ref=? WHERE id=?",
-                             [(text, ids[uid]) for uid, text in ref.items() if uid in ids])
+        ref = self._extract_reference_texts(path)
+        from . import interchange
+        rows = {
+            r["uid"]: r
+            for r in self.conn.execute("SELECT id, uid, source, status, kind, target FROM units WHERE status != 'obsolete'")
+        }
+        matched, editable_imported = interchange.apply_editable_reference(
+            self, ref, rows, as_editable=as_editable
+        )
         self.config["reference_path"] = str(path)
         self.save_config()
-        return {"matched": sum(1 for uid in ref if uid in ids), "reference_total": len(ref)}
+        return {
+            "matched": matched,
+            "reference_total": len(ref),
+            "editable_imported": editable_imported,
+        }
+
+    def _compute_vocab(self) -> set[str]:
+        from collections import Counter
+
+        counts: Counter = Counter()
+        total = 0
+        for (src,) in self.conn.execute("SELECT source FROM units WHERE kind NOT IN ('dev','empty')"):
+            ws = re.findall(r"\b[a-z][a-z']+\b", src)
+            counts.update(ws)
+            total += len(ws)
+        floor = max(5, total // 200_000)
+        return {w for w, n in counts.items() if n >= floor}
 
     def vocab(self) -> set[str]:
-        """Frequent lowercase words of the source text (cached per project and process)."""
-        key = (str(self.folder), self.config.get("imported_at"))
-        if key not in _VOCAB:
-            from collections import Counter
-            counts: Counter = Counter()
-            total = 0
-            for (src,) in self.conn.execute("SELECT source FROM units WHERE kind NOT IN ('dev','empty')"):
-                ws = re.findall(r"\b[a-z][a-z']+\b", src)
-                counts.update(ws)
-                total += len(ws)
-            floor = max(5, total // 200_000)
-            _VOCAB[key] = {w for w, n in counts.items() if n >= floor}
-        return _VOCAB[key]
+        """Frequent lowercase words of the source text (cached per project in memory and SQLite meta)."""
+        folder_key = str(self.folder)
+        imported_at = self.config.get("imported_at")
+        key = (folder_key, imported_at)
+
+        with _VOCAB_LOCK:
+            hit = _VOCAB.get(key)
+            if hit is not None:
+                return hit
+            proj_lock = _VOCAB_LOCKS.setdefault(folder_key, threading.Lock())
+
+        with proj_lock:
+            with _VOCAB_LOCK:
+                hit = _VOCAB.get(key)
+                if hit is not None:
+                    return hit
+
+            conn = self.conn
+            words: set[str] | None = None
+            try:
+                cached = db.get_meta(conn, _VOCAB_META_KEY)
+            except (ValueError, TypeError, sqlite3.Error):
+                cached = None
+            if (
+                isinstance(cached, dict)
+                and "imported_at" in cached
+                and cached.get("imported_at") == imported_at
+                and isinstance(cached.get("words"), list)
+                and all(isinstance(w, str) for w in cached["words"])
+            ):
+                words = set(cached["words"])
+
+            if words is None:
+                words = self._compute_vocab()
+                if not conn.in_transaction:
+                    try:
+                        db.set_meta(conn, _VOCAB_META_KEY, {"imported_at": imported_at, "words": sorted(words)})
+                    except sqlite3.OperationalError:
+                        pass
+
+            with _VOCAB_LOCK:
+                for stale in [k for k in _VOCAB if k[0] == folder_key]:
+                    _VOCAB.pop(stale, None)
+                _VOCAB[key] = words
+            return words
 
     # ---- stats --------------------------------------------------------------
     def stats(self, max_age: float = 0) -> dict:
-        """Counts for the overview. They take about ten passes over every string, so pages that only show
-        progress (the project list, the runner's status poll) pass ``max_age`` seconds and get a recent copy."""
+        """Counts for the overview, cached per project with thread-safe single-flight recomputation.
+
+        Cache entries stay valid while the SQLite database write version is unchanged. Callers that
+        only show progress (project list, runner status poll, SSE) may also pass ``max_age`` seconds
+        to throttle recomputation while the database is actively being written.
+        """
+        if self._conn is not None and self._conn.in_transaction:
+            return self._count()
+
         key = str(self.folder)
-        if max_age > 0:
+        db_path = self.folder / "localie.db"
+        version = _db_version(db_path)
+        now = time.time()
+
+        with _STATS_LOCK:
             hit = _STATS.get(key)
-            if hit and time.time() - hit[0] <= max_age:
-                return hit[1]
-        out = self._count()
-        _STATS[key] = (time.time(), out)
-        return out
+            if hit is not None:
+                ts, cached_ver, cached_stats = hit
+                if (version is not None and cached_ver == version) or (max_age > 0 and now - ts <= max_age):
+                    return cached_stats
+            proj_lock = _STATS_LOCKS.setdefault(key, threading.Lock())
+
+        with proj_lock:
+            version = _db_version(db_path)
+            now = time.time()
+            with _STATS_LOCK:
+                hit = _STATS.get(key)
+                if hit is not None:
+                    ts, cached_ver, cached_stats = hit
+                    if (version is not None and cached_ver == version) or (max_age > 0 and now - ts <= max_age):
+                        return cached_stats
+
+            if version is None:
+                _ = self.conn
+                version = _db_version(db_path)
+            out = self._count()
+            with _STATS_LOCK:
+                _STATS[key] = (time.time(), version, out)
+            return out
 
     def _count(self) -> dict:
         conn = self.conn
-        by_status = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM units GROUP BY status")}
+        by_status: dict[str, int] = {}
         by_kind: dict[str, dict] = {}
-        for kind, status, n, chars in conn.execute(
-                "SELECT kind, status, count(*), sum(length(source)) FROM units GROUP BY kind, status"):
+        words = 0
+        flagged = 0
+        stuck = 0
+        for kind, status, n, chars, w, fl, st in conn.execute(
+            "SELECT kind, status, count(*), sum(length(source)), "
+            "sum(CASE WHEN status NOT IN ('skip','obsolete') "
+            "THEN length(source) - length(replace(source, ' ', '')) + 1 ELSE 0 END), "
+            "sum(CASE WHEN flags IS NOT NULL AND flags != '[]' THEN 1 ELSE 0 END), "
+            "sum(CASE WHEN status = 'new' AND attempts >= ? THEN 1 ELSE 0 END) "
+            "FROM units GROUP BY kind, status",
+            (STUCK_AFTER,),
+        ):
+            by_status[status] = by_status.get(status, 0) + n
             k = by_kind.setdefault(kind, {"total": 0, "chars": 0})
             k[status] = n
             k["total"] += n
             k["chars"] += chars or 0
+            words += w or 0
+            flagged += fl or 0
+            stuck += st or 0
         total = sum(v for k, v in by_status.items() if k != "obsolete")
         active = total - by_status.get("skip", 0)
         done = sum(by_status.get(s, 0) for s in TRANSLATED)
-        words = conn.execute(
-            "SELECT sum(length(source) - length(replace(source, ' ', '')) + 1) FROM units "
-            "WHERE status NOT IN ('skip','obsolete')").fetchone()[0] or 0
         unique_left = conn.execute(
             "SELECT count(DISTINCT source_hash) FROM units WHERE status IN ('new','claimed')").fetchone()[0]
         gloss = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
         tasks = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
-        flagged = conn.execute("SELECT count(DISTINCT unit_id) FROM unit_flags").fetchone()[0]
-        stuck = conn.execute(f"SELECT count(*) FROM units WHERE status='new' AND attempts >= {STUCK_AFTER}").fetchone()[0]
         return {"total": total, "active": active, "done": done, "by_status": by_status, "by_kind": by_kind,
                 "words": words, "unique_left": unique_left, "glossary": gloss, "tasks": tasks, "flagged": flagged,
                 "stuck": stuck, "percent": round(100 * done / active, 2) if active else 0.0}

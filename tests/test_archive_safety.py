@@ -314,6 +314,66 @@ def test_iostore_missing_ucas_and_codec_readability(tmp_path: Path, monkeypatch)
             ar.read("msg.uasset")
 
 
+def test_iostore_mismatched_zlib_block_length_raises_corrupt_error(tmp_path: Path):
+    dir_blob = _build_iostore_dir("../../../", [("msg.uasset", 0)])
+
+    # Block 0 declares 16 uncompressed bytes but zlib stream inflates to only 5 bytes.
+    # Block 1 is valid (16 bytes). Without length validation, reading 20 bytes would silently
+    # concatenate block 1 into block 0's missing bytes.
+    short_z = zlib.compress(b"SHORT")
+    ok_z = zlib.compress(b"B" * 16)
+    ucas_data = short_z + ok_z
+    utoc = tmp_path / "ShortZlib.utoc"
+    utoc.with_suffix(".ucas").write_bytes(ucas_data)
+    utoc.write_bytes(
+        _build_utoc(
+            chunks=[(b"\x01" * 11 + b"\x01", 0, 20)],
+            blocks=[
+                (0, len(short_z), 16, 1),
+                (len(short_z), len(ok_z), 16, 1),
+            ],
+            methods=["Zlib"],
+            dir_bytes=dir_blob,
+            block_size=16,
+        )
+    )
+    with IoStoreArchive(utoc) as ar:
+        with pytest.raises(ArchiveCorruptError, match=r"ShortZlib\.utoc.*block 0.*5.*expected 16"):
+            ar.read("msg.uasset")
+
+    # Oversized zlib block (20 bytes instead of declared 16) must also be rejected
+    long_z = zlib.compress(b"X" * 20)
+    utoc_long = tmp_path / "LongZlib.utoc"
+    utoc_long.with_suffix(".ucas").write_bytes(long_z)
+    utoc_long.write_bytes(
+        _build_utoc(
+            chunks=[(b"\x01" * 11 + b"\x01", 0, 16)],
+            blocks=[(0, len(long_z), 16, 1)],
+            methods=["Zlib"],
+            dir_bytes=dir_blob,
+            block_size=16,
+        )
+    )
+    with IoStoreArchive(utoc_long) as ar:
+        with pytest.raises(ArchiveCorruptError, match=r"LongZlib\.utoc.*block 0.*20.*expected 16"):
+            ar.read("msg.uasset")
+
+    # Exact-length zlib block succeeds
+    utoc_ok = tmp_path / "GoodZlib.utoc"
+    utoc_ok.with_suffix(".ucas").write_bytes(ok_z)
+    utoc_ok.write_bytes(
+        _build_utoc(
+            chunks=[(b"\x01" * 11 + b"\x01", 0, 16)],
+            blocks=[(0, len(ok_z), 16, 1)],
+            methods=["Zlib"],
+            dir_bytes=dir_blob,
+            block_size=16,
+        )
+    )
+    with IoStoreArchive(utoc_ok) as ar:
+        assert ar.read("msg.uasset") == b"B" * 16
+
+
 # ================================================================================================
 # 4. UnrealPak
 # ================================================================================================
@@ -499,6 +559,64 @@ def test_ba2_v3_starfield_lz4_and_nameless_and_v2(tmp_path: Path, monkeypatch):
     nameless.write_bytes(_build_ba2(1, [("strings/en.txt", payload, len(payload))], omit_names=True))
     with pytest.raises(ArchiveCorruptError, match="names_off=0"):
         Ba2Archive(nameless)
+
+
+def test_bsa_and_ba2_short_decompressed_payloads_raise_corrupt_error(tmp_path: Path):
+    # BSA v104 (zlib): header declares 100 bytes, stream inflates to 5 bytes
+    bsa104_short = tmp_path / "short104.bsa"
+    bsa104_body = struct.pack("<I", 100) + zlib.compress(b"short")
+    bsa104_short.write_bytes(_build_bsa(104, 0x1 | 0x2 | 0x4, [("strings", "en.txt", bsa104_body)]))
+    with BsaArchive(bsa104_short) as ar:
+        with pytest.raises(ArchiveCorruptError, match=r"short104\.bsa.*strings/en\.txt.*5.*expected 100"):
+            ar.read("strings/en.txt")
+
+    # BSA v105 (LZ4): header declares 100 bytes, stream decompresses to 5 bytes
+    bsa105_short = tmp_path / "short105.bsa"
+    bsa105_body = struct.pack("<I", 100) + lz4.frame.compress(b"short")
+    bsa105_short.write_bytes(_build_bsa(105, 0x1 | 0x2 | 0x4, [("strings", "en.txt", bsa105_body)]))
+    with BsaArchive(bsa105_short) as ar:
+        with pytest.raises(ArchiveCorruptError, match=r"short105\.bsa.*strings/en\.txt.*5.*expected 100"):
+            ar.read("strings/en.txt")
+
+    # BSA streams with trailing bytes still slice to declared usize
+    bsa104_pad = tmp_path / "pad104.bsa"
+    bsa104_pad.write_bytes(
+        _build_bsa(104, 0x1 | 0x2 | 0x4, [("strings", "en.txt", struct.pack("<I", 5) + zlib.compress(b"helloEXTRA"))])
+    )
+    with BsaArchive(bsa104_pad) as ar:
+        assert ar.read("strings/en.txt") == b"hello"
+
+    bsa105_pad = tmp_path / "pad105.bsa"
+    bsa105_pad.write_bytes(
+        _build_bsa(105, 0x1 | 0x2 | 0x4, [("strings", "en.txt", struct.pack("<I", 5) + lz4.frame.compress(b"helloEXTRA"))])
+    )
+    with BsaArchive(bsa105_pad) as ar:
+        assert ar.read("strings/en.txt") == b"hello"
+
+    # BA2 zlib: record declares 100 bytes, stream inflates to 5 bytes
+    ba2_zlib_short = tmp_path / "short_zlib.ba2"
+    ba2_zlib_short.write_bytes(_build_ba2(1, [("strings/en.txt", zlib.compress(b"short"), 100)]))
+    with Ba2Archive(ba2_zlib_short) as ar:
+        with pytest.raises(ArchiveCorruptError, match=r"short_zlib\.ba2.*strings/en\.txt.*5.*expected 100"):
+            ar.read("strings/en.txt")
+
+    # BA2 v3 LZ4: record declares 100 bytes, stream decompresses to 5 bytes
+    ba2_lz4_short = tmp_path / "short_lz4.ba2"
+    ba2_lz4_short.write_bytes(_build_ba2(3, [("strings/en.txt", lz4.frame.compress(b"short"), 100)], comp_method=3))
+    with Ba2Archive(ba2_lz4_short) as ar:
+        with pytest.raises(ArchiveCorruptError, match=r"short_lz4\.ba2.*strings/en\.txt.*5.*expected 100"):
+            ar.read("strings/en.txt")
+
+    # BA2 streams with trailing bytes still slice to declared size
+    ba2_zlib_pad = tmp_path / "pad_zlib.ba2"
+    ba2_zlib_pad.write_bytes(_build_ba2(1, [("strings/en.txt", zlib.compress(b"helloEXTRA"), 5)]))
+    with Ba2Archive(ba2_zlib_pad) as ar:
+        assert ar.read("strings/en.txt") == b"hello"
+
+    ba2_lz4_pad = tmp_path / "pad_lz4.ba2"
+    ba2_lz4_pad.write_bytes(_build_ba2(3, [("strings/en.txt", lz4.frame.compress(b"helloEXTRA"), 5)], comp_method=3))
+    with Ba2Archive(ba2_lz4_pad) as ar:
+        assert ar.read("strings/en.txt") == b"hello"
 
 
 # ================================================================================================

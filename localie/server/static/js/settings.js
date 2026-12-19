@@ -1,8 +1,9 @@
 import {
-  antigravityModelSelect, api, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, runJob, state, toast,
+  antigravityModelSelect, api, confirmDialog, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, runJob, state, toast,
 } from './core.js';
+import { createProvidersSummaryCard } from './providers.js';
 
-export async function settings() {
+export async function settings(params = {}) {
   const i = state.info;
   const s = i.settings;
   const slug = state.slug;
@@ -192,33 +193,86 @@ export async function settings() {
   renderBanner();
 
   // Storage card
+  let lastStorage = null;
   const storageEl = h('div', { class: 'small' }, 'Measuring…');
   const cleanStatus = h('span', { class: 'progress-msgs' });
-  const showStorage = (z) => fill(storageEl,
-    h('div', { class: 'grid g4' },
-      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Whole project'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.total))),
-      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Database'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.database)), h('div', { class: 'sub' }, `${fmt(z.history)} history rows`)),
-      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Batch folders'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.work.bytes)), h('div', { class: 'sub' }, `${fmt(z.work.folders)} folders, ${z.work.archives} zips`)),
-      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Builds & Backups'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.builds.bytes + z.backups)), h('div', { class: 'sub' }, `${z.builds.count} builds · src ${mb(z.source)}`))));
+  const showStorage = (z) => {
+    lastStorage = z;
+    fill(storageEl,
+      h('div', { class: 'grid g4' },
+        h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Whole project'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.total))),
+        h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Database'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.database)), h('div', { class: 'sub' }, `${fmt(z.history)} history rows`)),
+        h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Batch folders'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.work.bytes)), h('div', { class: 'sub' }, `${fmt(z.work.folders)} folders, ${z.work.archives} zips`)),
+        h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Builds & Backups'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.builds.bytes + z.backups)), h('div', { class: 'sub' }, `${z.builds.count} builds · src ${mb(z.source)}`))));
+  };
   api(`/p/${slug}/storage`).then(showStorage).catch(() => fill(storageEl, 'Could not measure the folder.'));
 
+  const readRetention = (el, fallback) => {
+    const raw = String(el.value ?? '').trim();
+    if (raw === '') return fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+  };
+
   const cleanBtn = h('button', {
+    type: 'button',
     title: 'Packs finished batch folders into monthly zip files, removes old history rows and old builds as set above, and compacts the database. Translations, your own edits and backups of game files are never removed.',
     onclick: async (e) => {
-      e.target.disabled = true;
+      const btn = e.currentTarget;
+      const keepWorkDays = readRetention(inputs.keep_work_days, s.keep_work_days ?? 30);
+      const keepHistory = readRetention(inputs.keep_history, s.keep_history ?? 3);
+      const keepBuilds = readRetention(inputs.keep_builds, s.keep_builds ?? 3);
+      const curFolders = lastStorage?.work?.folders ?? 0;
+      const curArchives = lastStorage?.work?.archives ?? 0;
+      const curHistory = lastStorage?.history ?? 0;
+      const curBuilds = lastStorage?.builds?.count ?? 0;
+      const buildsToRemove = keepBuilds > 0 ? Math.max(0, curBuilds - keepBuilds) : 0;
+
+      const archiveSummary = keepWorkDays > 0
+        ? `Pack finished batch folders older than ${fmt(keepWorkDays)} day${keepWorkDays === 1 ? '' : 's'} into monthly zip archives (currently ${fmt(curFolders)} folders, ${fmt(curArchives)} zips).`
+        : `Keep batch folders unarchived (0 days; rebuildable files in finished batches will still be trimmed).`;
+      const historySummary = keepHistory > 0
+        ? `Prune older model translation history beyond the newest ${fmt(keepHistory)} per string (currently ${fmt(curHistory)} history rows; your own edits are always kept).`
+        : `Keep all ${fmt(curHistory)} history rows (0 = keep everything).`;
+      const buildsSummary = keepBuilds > 0
+        ? `Remove old standalone builds beyond the newest ${fmt(keepBuilds)} (${fmt(curBuilds)} currently on disk; ${fmt(buildsToRemove)} will be removed).`
+        : `Keep all ${fmt(curBuilds)} standalone builds (0 = keep every build).`;
+
+      const ok = await confirmDialog({
+        title: 'Clean up project storage?',
+        message: h('div', { class: 'stack', style: { gap: '6px' } },
+          h('p', { style: { margin: 0 } }, 'This cleanup runs with the storage retention values shown on this tab without saving edits from other settings tabs:'),
+          h('ul', { class: 'small', style: { margin: '2px 0 0 18px', padding: 0 } },
+            h('li', {}, archiveSummary),
+            h('li', {}, historySummary),
+            h('li', {}, buildsSummary),
+            h('li', {}, 'Compact the SQLite database if translation is not running.')),
+          h('p', { class: 'small muted', style: { margin: 0 } }, 'Translations, your own edits, and game file backups are never removed.')),
+        confirmLabel: 'Clean up now',
+      });
+      if (!ok) return;
+
+      btn.disabled = true;
       try {
-        await save();
-        const { job } = await api(`/p/${slug}/storage/clean`, { method: 'POST', body: {} });
+        const { job } = await api(`/p/${slug}/storage/clean`, {
+          method: 'POST',
+          body: {
+            keep_work_days: keepWorkDays,
+            keep_history: keepHistory,
+            keep_builds: keepBuilds,
+          },
+        });
         const r = await runJob(job, cleanStatus);
         showStorage(r.after);
         cleanStatus.textContent = '';
         toast(`Freed ${mb(Math.max(0, r.freed))}.`, 'ok');
       } catch (err) { fail(err); }
-      e.target.disabled = false;
+      btn.disabled = false;
     },
   }, 'Clean up now');
 
   const t = state.meta.tools;
+  const providersSummary = createProvidersSummaryCard();
 
   // Tab panels (all stay mounted so Save preserves edits across tabs)
   const panels = {
@@ -237,30 +291,33 @@ export async function settings() {
       h('label', { class: 'check' }, inputs.include_reference, 'Show the reference (old) translation to agents as a hint'),
       h('label', { class: 'check' }, inputs.stage_notes, 'Include the game’s stage notes for dialogue lines (better tone, ~25% more tokens)')),
 
-    models: h('div', { class: 'card stack' },
-      h('h2', {}, 'Models & Agents'),
-      field('Antigravity model', agyPicker.el, 'Default model used by the Antigravity CLI runner.'),
-      field('Antigravity fallback models', h('div', { class: 'stack', style: { gap: '4px' } }, inputs.antigravity_fallbacks, fallbackChips),
-        'Used while the main model’s quota is used up, whenever the Agents panel leaves fallbacks empty. Comma-separated.'),
-      h('div', { class: 'grid g2' },
-        field('Claude Code model', inputs.claude_model),
-        field('Gemini CLI model', inputs.gemini_model)),
-      h('h3', {}, 'API models as a fallback'),
-      field('API fallback models', inputs.api_fallbacks, 'Used only when the agents above cannot work: every model is out of quota, or the agent’s safety filter refused lines. Written api:<gemini|anthropic|openai>:<model>, comma-separated. Keys come from GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY (or "keys" in localie.json); OPENAI_BASE_URL points at any OpenAI-compatible server.'),
-      h('label', { class: 'check' }, inputs.cli_only, 'CLI only: never call an API model, even if one is listed'),
-      h('h3', {}, 'API spend budgets'),
-      h('div', { class: 'grid g3' },
-        field('Daily API token cap (0 = no limit)', inputs.budget_tokens_day, 'Pauses API models until local midnight once reached. Free CLI models keep running.'),
-        field('Project API token cap (0 = no limit)', inputs.budget_tokens_project, 'Pauses API models until you raise this limit.'),
-        field('Project API USD budget (0 = no limit)', inputs.budget_cost_project, 'Estimated from the bundled price table; pauses API models once reached.')),
-      h('h3', {}, 'Pre-run cost estimate'),
-      estimateEl,
-      h('h3', {}, 'Detected tools'),
-      h('div', { class: 'small stack', style: { gap: '3px' } },
-        [['lslib', 'LSLib'], ['aesdumpster', 'AESDumpster (Unreal AES)'], ['retoc', 'retoc (UE5 IoStore)'], ['claude', 'Claude Code'], ['antigravity', 'Antigravity CLI'], ['gemini', 'Gemini CLI']].map(([k, l]) =>
-          h('div', {}, h('span', { class: `dot ${t[k] ? 'on' : 'off'}` }), `${l}: `, t[k] || 'not found'))),
-      h('h3', {}, 'Project folder'),
-      h('div', { class: 'small mono' }, `${state.meta.projects_dir}\\${slug}`)),
+    models: h('div', { class: 'card stack', style: { gap: '16px' } },
+      providersSummary,
+      h('div', { class: 'provider-section' },
+        h('h3', { style: { margin: 0 } }, 'API models & fallback options'),
+        field('API fallback models', inputs.api_fallbacks, 'Used only when CLI agents cannot work (quota exhausted or safety filter refusal). Format: api:<gemini|anthropic|openai>:<model>, comma-separated. Configure provider keys in Providers & Keys or via environment variables.'),
+        h('label', { class: 'check' }, inputs.cli_only, 'CLI only: never call an API model, even if one is listed'),
+        h('h3', {}, 'API spend budgets'),
+        h('div', { class: 'grid g3' },
+          field('Daily API token cap (0 = no limit)', inputs.budget_tokens_day, 'Pauses API models until local midnight once reached. Free CLI models keep running.'),
+          field('Project API token cap (0 = no limit)', inputs.budget_tokens_project, 'Pauses API models until you raise this limit.'),
+          field('Project API USD budget (0 = no limit)', inputs.budget_cost_project, 'Estimated from the bundled price table; pauses API models once reached.')),
+        h('h3', {}, 'Pre-run cost estimate'),
+        estimateEl),
+      h('div', { class: 'provider-section' },
+        h('h3', { style: { margin: 0 } }, 'CLI Agent Models'),
+        field('Antigravity model', agyPicker.el, 'Default model used by the Antigravity CLI runner.'),
+        field('Antigravity fallback models', h('div', { class: 'stack', style: { gap: '4px' } }, inputs.antigravity_fallbacks, fallbackChips),
+          'Used while the main model’s quota is used up, whenever the Agents panel leaves fallbacks empty. Comma-separated.'),
+        h('div', { class: 'grid g2' },
+          field('Claude Code model', inputs.claude_model),
+          field('Gemini CLI model', inputs.gemini_model))),
+      h('div', { class: 'provider-section' },
+        h('h3', { style: { margin: 0 } }, 'Game Archive Tools & Project Folder'),
+        h('div', { class: 'small stack', style: { gap: '3px' } },
+          [['lslib', 'LSLib'], ['aesdumpster', 'AESDumpster (Unreal AES)'], ['retoc', 'retoc (UE5 IoStore)']].map(([k, l]) =>
+            h('div', {}, h('span', { class: `dot ${t[k] ? 'on' : 'off'}` }), `${l}: `, t[k] || 'not found'))),
+        h('div', { class: 'small mono muted' }, `${state.meta.projects_dir}\\${slug}`))),
 
     storage: h('div', { class: 'card stack' },
       h('h2', {}, 'Storage & Cleanup'),
@@ -294,7 +351,7 @@ export async function settings() {
     ['storage', 'Storage'],
     ['danger', 'Danger Zone'],
   ];
-  let activeTab = 'batches';
+  let activeTab = panels[params.tab] ? params.tab : 'batches';
   const tabsBar = h('div', { class: 'tabs' });
   const showTab = (id) => {
     activeTab = id;

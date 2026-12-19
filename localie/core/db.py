@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import re
 import sqlite3
 import threading
@@ -127,26 +128,124 @@ CREATE TABLE IF NOT EXISTS usage (
 """
 
 
+def get_export_file_state(conn: sqlite3.Connection) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ``(written_files, pending_files)`` from the normalized ``export_file_state`` table."""
+    files: dict[str, str] = {}
+    pending: dict[str, str] = {}
+    try:
+        for row in conn.execute("SELECT path, written_sha1, pending_sha1 FROM export_file_state"):
+            if row["written_sha1"]:
+                files[row["path"]] = row["written_sha1"]
+            if row["pending_sha1"]:
+                pending[row["path"]] = row["pending_sha1"]
+    except sqlite3.OperationalError:
+        pass
+    return files, pending
+
+
+def seed_export_file_state(conn: sqlite3.Connection, files: dict[str, str], pending: dict[str, str]) -> None:
+    """Replace ``export_file_state`` contents with the given written and pending maps."""
+    stamp = now()
+    rows = [
+        (path, files.get(path), pending.get(path), stamp)
+        for path in dict.fromkeys((*files, *pending))
+    ]
+    def _apply() -> None:
+        conn.execute("DELETE FROM export_file_state")
+        if rows:
+            conn.executemany(
+                "INSERT INTO export_file_state(path, written_sha1, pending_sha1, updated_at) VALUES (?,?,?,?)",
+                rows,
+            )
+    if conn.in_transaction:
+        _apply()
+    else:
+        with Tx(conn):
+            _apply()
+
+
+def set_export_file_pending(conn: sqlite3.Connection, path: str, sha1: str) -> None:
+    """Record a write-ahead pending SHA-1 for ``path`` in O(1), preserving any prior ``written_sha1``."""
+    conn.execute(
+        "INSERT INTO export_file_state(path, written_sha1, pending_sha1, updated_at) "
+        "VALUES (?, NULL, ?, ?) "
+        "ON CONFLICT(path) DO UPDATE SET pending_sha1=excluded.pending_sha1, updated_at=excluded.updated_at",
+        (path, sha1, now()),
+    )
+
+
+def clear_export_file_pending(conn: sqlite3.Connection, path: str) -> None:
+    """Clear only the pending SHA-1 for ``path`` in O(1), deleting the row if it has no written SHA-1."""
+    stamp = now()
+    def _apply() -> None:
+        conn.execute(
+            "UPDATE export_file_state SET pending_sha1=NULL, updated_at=? WHERE path=?",
+            (stamp, path),
+        )
+        conn.execute(
+            "DELETE FROM export_file_state WHERE path=? AND written_sha1 IS NULL AND pending_sha1 IS NULL",
+            (path,),
+        )
+    if conn.in_transaction:
+        _apply()
+    else:
+        with Tx(conn):
+            _apply()
+
+
+def commit_export_file(conn: sqlite3.Connection, path: str, sha1: str) -> None:
+    """Commit ``written_sha1`` and clear ``pending_sha1`` for ``path`` in O(1)."""
+    conn.execute(
+        "INSERT INTO export_file_state(path, written_sha1, pending_sha1, updated_at) "
+        "VALUES (?, ?, NULL, ?) "
+        "ON CONFLICT(path) DO UPDATE SET written_sha1=excluded.written_sha1, pending_sha1=NULL, updated_at=excluded.updated_at",
+        (path, sha1, now()),
+    )
+
+
+def delete_export_file(conn: sqlite3.Connection, path: str) -> None:
+    """Delete one file's checkpoint row from ``export_file_state``."""
+    try:
+        conn.execute("DELETE FROM export_file_state WHERE path=?", (path,))
+    except sqlite3.OperationalError:
+        pass
+
+
+def clear_export_file_state(conn: sqlite3.Connection) -> None:
+    """Remove all rows from ``export_file_state``."""
+    try:
+        conn.execute("DELETE FROM export_file_state")
+    except sqlite3.OperationalError:
+        pass
+
+
 def get_meta(conn: sqlite3.Connection, key: str, default=None):
     import json
 
     row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-    return json.loads(row[0]) if row else default
+    val = json.loads(row[0]) if row else default
+    if key == "game_export" and isinstance(val, dict) and val.get("in_progress"):
+        files, pending = get_export_file_state(conn)
+        if files or pending or (not val.get("files") and not val.get("pending")):
+            val = dict(val)
+            val["files"] = files
+            val["pending"] = pending
+    return val
 
 
 def set_meta(conn: sqlite3.Connection, key: str, value) -> None:
     import json
 
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, json.dumps(value, ensure_ascii=False)))
-    if key == "schema_version" and value != SCHEMA_VERSION:
-        path_key = _conn_path_key(conn)
-        if path_key:
+    if key == "schema_version":
+        pk = _conn_path_key(conn)
+        if pk:
             with _POOL_LOCK:
-                _INITIALIZED.discard(path_key)
+                _INITIALIZED.discard(pk)
 
 
 def add_usage(conn: sqlite3.Connection, engine: str, model: str, **counts) -> None:
-    cols = ("calls", "tokens_in", "tokens_out", "cached_in", "cost_usd", "saved", "failures", "quota_hits", "seconds")
+    cols = ("calls", "tokens_in", "tokens_out", "cached_in", "cost_usd", "unpriced_tokens", "saved", "failures", "quota_hits", "seconds")
     vals = [counts.get(c, 0) for c in cols]
     conn.execute(
         f"INSERT INTO usage(day, engine, model, {', '.join(cols)}) VALUES (date('now','localtime'), ?, ?, {', '.join('?' * len(cols))}) "
@@ -214,12 +313,20 @@ def _evict_expired_locked(key: str, now_mono: float) -> list[sqlite3.Connection]
     return expired
 
 
+def target_hash(text: str | None) -> str:
+    """Stable SHA-256 hash of trimmed translation text, used to bind warning dismissals to a specific translation."""
+    if not text:
+        return ""
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
 def connect(path: str | Path) -> sqlite3.Connection:
     from .langs import fold
 
     conn = sqlite3.connect(str(path), timeout=30, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.create_function("fold", 1, lambda s: fold(s) if s else "", deterministic=True)
+    conn.create_function("target_hash", 1, target_hash, deterministic=True)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=30000")
@@ -477,6 +584,72 @@ def _usage_cost(conn: sqlite3.Connection) -> None:
     _add_column(conn, "usage", "cost_usd", "REAL NOT NULL DEFAULT 0")
 
 
+def _usage_unpriced(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "usage", "unpriced_tokens", "INTEGER NOT NULL DEFAULT 0")
+
+
+def _dismissed_flags(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS dismissed_flags ("
+        "unit_id INTEGER NOT NULL, "
+        "code TEXT NOT NULL, "
+        "target_hash TEXT NOT NULL, "
+        "created_at TEXT NOT NULL, "
+        "PRIMARY KEY (unit_id, code, target_hash))"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_dismissed_flags_code ON dismissed_flags(code, unit_id)")
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS dismissed_flags_ad AFTER DELETE ON units "
+        "BEGIN "
+        "DELETE FROM dismissed_flags WHERE unit_id = old.id; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS dismissed_flags_au_clear AFTER UPDATE OF status, target ON units "
+        "WHEN new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL "
+        "BEGIN "
+        "DELETE FROM dismissed_flags WHERE unit_id = new.id; "
+        "END"
+    )
+
+
+def _history_metadata(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "history", "target_f", "TEXT")
+    _add_column(conn, "history", "status", "TEXT")
+    _add_column(conn, "history", "batch_id", "TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_history_batch ON history(batch_id)")
+
+
+def _facets_and_saved_filters(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS saved_filters ("
+        "id INTEGER PRIMARY KEY, "
+        "name TEXT NOT NULL UNIQUE, "
+        "filters TEXT NOT NULL, "
+        "created_at TEXT NOT NULL)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_speaker ON units(speaker)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_origin ON units(origin)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_updated ON units(updated_at DESC, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_units_has_note ON units(id) WHERE note IS NOT NULL AND note != ''")
+
+
+def _export_file_state(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS export_file_state ("
+        "path         TEXT PRIMARY KEY, "
+        "written_sha1 TEXT, "
+        "pending_sha1 TEXT, "
+        "updated_at   TEXT NOT NULL)"
+    )
+
+
+def _source_diff_columns(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "units", "previous_source", "TEXT")
+    _add_column(conn, "units", "source_changed_at", "TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_source_changed ON units(id) WHERE previous_source IS NOT NULL"
+    )
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -491,6 +664,12 @@ MIGRATIONS = [
     _claim_indexes,
     _folded_fts,
     _usage_cost,
+    _usage_unpriced,
+    _dismissed_flags,
+    _history_metadata,
+    _facets_and_saved_filters,
+    _export_file_state,
+    _source_diff_columns,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
