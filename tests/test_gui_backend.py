@@ -1033,7 +1033,7 @@ def test_api_hardening_missing_fields_not_found_and_internal_keyerror(tmp_path, 
         raise KeyError("secret_internal_key")
 
     monkeypatch.setattr(server.retention, "sizes", boom)
-    client = TestClient(server.app, raise_server_exceptions=False)
+    client = TestClient(server.app, base_url="http://127.0.0.1:8765", raise_server_exceptions=False)
     resp = client.get(f"/api/p/{slug}/storage", headers=AUTH)
     assert resp.status_code == 500
     assert "secret_internal_key" not in resp.text

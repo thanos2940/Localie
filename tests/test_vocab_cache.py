@@ -158,7 +158,7 @@ def test_non_source_imports_preserve_vocab_cache(tmp_path: Path, monkeypatch):
         p.stats()
         assert str(folder) in proj_mod._STATS
         gloss_csv = "term,translation,type\nSword,Σπαθί,item\n".encode("utf-8")
-        res_gloss = interchange.import_glossary(p, gloss_csv, "glossary.csv")
+        res_gloss = interchange.import_glossary(p, gloss_csv, "glossary.csv", dry_run=False)
         assert res_gloss["created"] == 1
         assert str(folder) not in proj_mod._STATS
         assert vocab_key in proj_mod._VOCAB

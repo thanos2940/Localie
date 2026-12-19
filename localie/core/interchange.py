@@ -195,8 +195,8 @@ def _export_strings_xliff(project: Project, rows: list[dict]) -> bytes:
 
 
 def _export_strings_po(project: Project, rows: list[dict]) -> bytes:
-    proj_name = re.sub(r"[\r\n]+", "", project.name or "")
-    tgt_lang = re.sub(r"[\r\n]+", "", project.config.get("target_code") or "el")
+    proj_name = (project.name or "").replace("\r\n", "\n").replace("\r", "\n")
+    tgt_lang = (project.config.get("target_code") or "el").replace("\r\n", "\n").replace("\r", "\n")
     header_lines = [
         f"Project-Id-Version: {proj_name}\n",
         f"Language: {tgt_lang}\n",
@@ -1118,13 +1118,15 @@ def import_glossary(
         old_note = row["note"] or ""
         old_sense = row["sense"] or ""
         old_keep = int(row["keep_original"] or 0)
+        old_cs = int(row["case_sensitive"] or 0)
 
         new_tr = tr if tr else old_tr
         new_type = ctype if ctype else old_type
         new_gender = gender if gender else old_gender
         new_note = note if note else old_note
         new_sense = sense if sense else old_sense
-        new_keep = keep_original if it.get("keep_original") else old_keep
+        new_keep = keep_original if it.get("keep_original") is not None else old_keep
+        new_cs = int(it["case_sensitive"]) if it.get("case_sensitive") is not None else old_cs
 
         if mode == "add_only":
             skipped += 1
@@ -1153,7 +1155,7 @@ def import_glossary(
         else:
             reason = "Updated"
 
-        to_update.append((new_tr, new_type, new_gender, new_note, new_sense, new_status, new_keep, row["id"]))
+        to_update.append((new_tr, new_type, new_gender, new_note, new_sense, new_status, new_cs, new_keep, row["id"]))
         updated += 1
 
         changed_for_prop = (
@@ -1188,11 +1190,11 @@ def import_glossary(
                     "case_sensitive, keep_original, origin, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (term, tr, ctype, gender, note, sense, st, cs, keep_original, origin, stamp),
                 )
-            for new_tr, new_type, new_gender, new_note, new_sense, new_status, new_keep, gid in to_update:
+            for new_tr, new_type, new_gender, new_note, new_sense, new_status, new_cs, new_keep, gid in to_update:
                 conn.execute(
                     "UPDATE glossary SET translation=?, type=?, gender=?, note=?, sense=?, status=?, "
-                    "keep_original=?, origin=?, updated_at=? WHERE id=?",
-                    (new_tr, new_type, new_gender, new_note, new_sense, new_status, new_keep, origin, stamp, gid),
+                    "case_sensitive=?, keep_original=?, origin=?, updated_at=? WHERE id=?",
+                    (new_tr, new_type, new_gender, new_note, new_sense, new_status, new_cs, new_keep, origin, stamp, gid),
                 )
         clear_caches(project.folder)
 

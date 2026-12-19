@@ -905,7 +905,7 @@ def test_glossary_tristate_keep_original_and_case_sensitive_upsert(tmp_path, iso
             "term,translation,type,keep_original,case_sensitive\n"
             "Baldur's Gate,Πύλη του Μπάλντουρ,location,1,0\n"
         ).encode("utf-8")
-        res1 = interchange.import_glossary(p, initial_csv, "g1.csv", target_status="approved")
+        res1 = interchange.import_glossary(p, initial_csv, "g1.csv", target_status="approved", dry_run=False)
         assert res1["created"] == 1
         row = p.conn.execute("SELECT keep_original, case_sensitive FROM glossary WHERE term=?", ("Baldur's Gate",)).fetchone()
         assert row["keep_original"] == 1
@@ -916,7 +916,7 @@ def test_glossary_tristate_keep_original_and_case_sensitive_upsert(tmp_path, iso
             "term,translation,note\n"
             "Baldur's Gate,Πύλη του Μπάλντουρ,Updated note\n"
         ).encode("utf-8")
-        res2 = interchange.import_glossary(p, minimal_csv, "g2.csv", target_status="approved")
+        res2 = interchange.import_glossary(p, minimal_csv, "g2.csv", target_status="approved", dry_run=False)
         assert res2["updated"] == 1
         row = p.conn.execute("SELECT keep_original, case_sensitive, note FROM glossary WHERE term=?", ("Baldur's Gate",)).fetchone()
         assert row["keep_original"] == 1
@@ -928,7 +928,7 @@ def test_glossary_tristate_keep_original_and_case_sensitive_upsert(tmp_path, iso
             "term,translation,keep_original,case_sensitive\n"
             "Baldur's Gate,Πύλη του Μπάλντουρ,0,1\n"
         ).encode("utf-8")
-        res3 = interchange.import_glossary(p, update_csv, "g3.csv", target_status="approved")
+        res3 = interchange.import_glossary(p, update_csv, "g3.csv", target_status="approved", dry_run=False)
         assert res3["updated"] == 1
         row = p.conn.execute("SELECT keep_original, case_sensitive FROM glossary WHERE term=?", ("Baldur's Gate",)).fetchone()
         assert row["keep_original"] == 0
@@ -996,7 +996,7 @@ def test_import_glossary_propagates_sync_and_async_via_api(tmp_path, isolated_pr
     try:
         # 1) Direct library call propagates synchronously
         csv_data = "term,translation,type\nShadowheart,Σκιόκαρδη,character\n".encode("utf-8")
-        res = interchange.import_glossary(p, csv_data, "terms.csv", target_status="approved")
+        res = interchange.import_glossary(p, csv_data, "terms.csv", target_status="approved", dry_run=False)
         assert res["created"] == 1
         assert res["affected_terms"] == ["Shadowheart"]
         assert res["propagation"]["flagged"] == 1
@@ -1009,7 +1009,7 @@ def test_import_glossary_propagates_sync_and_async_via_api(tmp_path, isolated_pr
         assert glossary.get_stale_counts(p.conn).get(str(gid1)) == 1
 
         # Re-importing identical term does not trigger propagation
-        res_same = interchange.import_glossary(p, csv_data, "terms.csv", target_status="approved")
+        res_same = interchange.import_glossary(p, csv_data, "terms.csv", target_status="approved", dry_run=False)
         assert res_same["affected_terms"] == []
         assert "propagation" not in res_same
     finally:
@@ -1021,7 +1021,7 @@ def test_import_glossary_propagates_sync_and_async_via_api(tmp_path, isolated_pr
         f"/api/p/{slug}/glossary/import",
         headers=_headers(),
         files={"file": ("g2.csv", csv_api, "text/csv")},
-        data={"target_status": "proposed"},
+        data={"target_status": "proposed", "dry_run": "false"},
     )
     assert r_gi.status_code == 200
     body = r_gi.json()
@@ -1035,7 +1035,7 @@ def test_import_glossary_propagates_sync_and_async_via_api(tmp_path, isolated_pr
         f"/api/p/{slug}/glossary/import",
         headers=_headers(),
         files={"file": ("g2.csv", csv_api, "text/csv")},
-        data={"target_status": "proposed"},
+        data={"target_status": "proposed", "dry_run": "false"},
     )
     assert r_same.status_code == 200
     assert "propagation_job" not in r_same.json()

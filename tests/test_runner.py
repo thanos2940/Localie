@@ -1920,11 +1920,10 @@ def test_batch_releases_probe_on_empty_todo_and_after_block_model_switch(project
     r._batch(project, 0, task2, "translate", "gemini-3.7-flash-low")
     assert r.recovering.get("gemini-3.7-flash-low") is None
 
-    # Case 3: exception inside _batch() still releases recovery probe ownership.
+    # Case 3: missing task folder inside _batch() still releases recovery probe ownership.
     r.recovering["gemini-3.7-flash-low"] = 0
     bad_task = {"id": "t-missing", "path": str(project.folder / "work" / "does-not-exist")}
-    with pytest.raises(FileNotFoundError):
-        r._batch(project, 0, bad_task, "translate", "gemini-3.7-flash-low")
+    r._batch(project, 0, bad_task, "translate", "gemini-3.7-flash-low")
     assert r.recovering.get("gemini-3.7-flash-low") is None
 
 

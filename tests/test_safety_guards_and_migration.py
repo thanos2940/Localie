@@ -103,7 +103,7 @@ def test_delete_project_aborts_with_409_when_restore_fails(tmp_path: Path, monke
     proj_dir = projects_dir / slug
     assert (proj_dir / "project.json").is_file()
 
-    def _boom(_p):
+    def _boom(_p, **_kw):
         raise exc_factory()
 
     monkeypatch.setattr(gamefiles, "restore_original", _boom)
@@ -129,7 +129,7 @@ def test_delete_project_force_delete_without_restore_override(tmp_path: Path, mo
     monkeypatch.setattr(
         gamefiles,
         "restore_original",
-        lambda _p: (_ for _ in ()).throw(gamefiles.GameLocked("locked by game")),
+        lambda _p, **_kw: (_ for _ in ()).throw(gamefiles.GameLocked("locked by game")),
     )
 
     # First attempt without override -> 409, intact

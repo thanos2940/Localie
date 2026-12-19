@@ -904,8 +904,9 @@ def delete_one_project(
     folder = resolve_project_dir(slug)
     if not folder.is_dir():
         raise HTTPException(404, f"no project '{slug}'")
-    do_restore = bool(restore or (body or {}).get("restore"))
-    force_delete = bool(force_delete_without_restore or (body or {}).get("force_delete_without_restore"))
+    payload = body if isinstance(body, dict) else {}
+    do_restore = bool(restore or payload.get("restore"))
+    force_delete = bool(force_delete_without_restore or payload.get("force_delete_without_restore"))
     runner.drop(slug)
     restored = None
     if do_restore and (folder / "project.json").is_file():
@@ -1625,7 +1626,7 @@ def units_bulk(slug: str, body: dict = Body(...)):
         # Snapshot rows and validation metadata, then release the pooled SQLite connection
         # before running user-supplied regex replacements and validation checks.
         with opened(slug) as p:
-            rows = _select_bulk_units(p, body)
+            rows = [r for page in _select_bulk_units(p, body) for r in page]
             locked_count = sum(1 for r in rows if r["task_id"] is not None)
             unlocked = [dict(r) for r in rows if r["task_id"] is None]
             if len(unlocked) > BULK_REPLACE_MAX_ROWS:

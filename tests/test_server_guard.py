@@ -235,7 +235,17 @@ def test_serve_allows_non_loopback_with_opt_in_and_records_port(monkeypatch):
     original_hosts = set(server.LOCAL_HOSTS)
     original_port = server.BOUND_PORT
     calls: list[tuple] = []
-    fake_uvicorn = SimpleNamespace(run=lambda app, host, port, log_level: calls.append((host, port, log_level)))
+    class FakeServer:
+        def __init__(self, cfg):
+            self.cfg = cfg
+
+        def run(self, sockets=None):
+            calls.append((self.cfg.host, self.cfg.port, self.cfg.log_level))
+
+    fake_uvicorn = SimpleNamespace(
+        Config=lambda app, host, port, log_level: SimpleNamespace(app=app, host=host, port=port, log_level=log_level),
+        Server=FakeServer,
+    )
     monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
     try:
         server.serve(host="0.0.0.0", port=9123, open_browser=False, allow_non_loopback=True)
@@ -252,7 +262,17 @@ def test_serve_allows_loopback_hosts(monkeypatch):
     original_hosts = set(server.LOCAL_HOSTS)
     original_port = server.BOUND_PORT
     calls: list[tuple] = []
-    fake_uvicorn = SimpleNamespace(run=lambda app, host, port, log_level: calls.append((host, port)))
+    class FakeServer:
+        def __init__(self, cfg):
+            self.cfg = cfg
+
+        def run(self, sockets=None):
+            calls.append((self.cfg.host, self.cfg.port))
+
+    fake_uvicorn = SimpleNamespace(
+        Config=lambda app, host, port, log_level: SimpleNamespace(app=app, host=host, port=port, log_level=log_level),
+        Server=FakeServer,
+    )
     monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
     try:
         for host in ("127.0.0.1", "localhost", "::1"):
