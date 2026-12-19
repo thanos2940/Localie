@@ -1037,7 +1037,7 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
             release_updates: list[tuple] = []
             save_updates: list[tuple] = []
             history_inserts: list[tuple] = []
-            prop_candidates: list[tuple[int, str, str | None, str | None]] = []
+            prop_candidates: list[tuple[int, str, str | None, str | None, bool]] = []
             for n, uid in items.items():
                 line = report["lines"].get(n)
                 ok = line is not None and n not in report["errors"]
@@ -1055,7 +1055,7 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                 save_updates.append((line["text"], line.get("f"), new_status, review_origin, flags, stamp, uid))
                 if task["kind"] == "translate" or line["changed"]:
                     history_inserts.append((uid, line["text"], review_origin or origin, stamp))
-                    prop_candidates.append((uid, line["text"], line.get("f"), flags))
+                prop_candidates.append((uid, line["text"], line.get("f"), flags, bool(line["changed"])))
                 saved += 1
                 saved_ids.append(uid)
             if release_updates:
@@ -1083,23 +1083,44 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     placeholders = ",".join("?" * len(chunk))
                     for r in conn.execute(f"SELECT id, source_hash FROM units WHERE id IN ({placeholders})", chunk):
                         hashes[r["id"]] = r["source_hash"]
-                twin_by_hash: dict[str, tuple] = {}
-                for uid, text, target_f, flags in prop_candidates:
+                twin_by_hash: dict[str, tuple[tuple, bool]] = {}
+                for uid, text, target_f, flags, changed in prop_candidates:
                     sh = hashes.get(uid)
                     if sh is None:
                         continue
+                    params = (text, target_f, new_status, flags, stamp, sh, uid)
                     # translate only updates 'new' twins (first saved unit wins);
-                    # review also updates already-propagated twins (last changed unit wins)
-                    if task["kind"] == "review" or sh not in twin_by_hash:
-                        twin_by_hash[sh] = (text, target_f, flags, stamp, sh, uid)
+                    # review also updates propagated twins (last changed unit wins; unchanged never overrides changed)
+                    if task["kind"] == "review":
+                        if changed or sh not in twin_by_hash:
+                            twin_by_hash[sh] = (params, changed)
+                    elif sh not in twin_by_hash:
+                        twin_by_hash[sh] = (params, False)
                 if twin_by_hash:
-                    conn.executemany(
-                        "UPDATE units SET target=?, target_f=?, status='translated', origin='propagated', flags=?, "
-                        "updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
-                        "AND status IN ('new'" + (",'translated'" if task["kind"] == "review" else "") + ") "
-                        "AND (status='new' OR origin='propagated')",
-                        list(twin_by_hash.values()),
-                    )
+                    if task["kind"] == "review":
+                        unchanged_rows = [params for params, ch in twin_by_hash.values() if not ch]
+                        changed_rows = [params for params, ch in twin_by_hash.values() if ch]
+                        if unchanged_rows:
+                            conn.executemany(
+                                "UPDATE units SET target=?, target_f=?, status=?, origin='propagated', flags=?, "
+                                "updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
+                                "AND status IN ('new','translated') AND (status='new' OR origin='propagated')",
+                                unchanged_rows,
+                            )
+                        if changed_rows:
+                            conn.executemany(
+                                "UPDATE units SET target=?, target_f=?, status=?, origin='propagated', flags=?, "
+                                "updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
+                                "AND status IN ('new','translated','checked') AND (status='new' OR origin='propagated')",
+                                changed_rows,
+                            )
+                    else:
+                        conn.executemany(
+                            "UPDATE units SET target=?, target_f=?, status=?, origin='propagated', flags=?, "
+                            "updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
+                            "AND status='new'",
+                            [params for params, _ in twin_by_hash.values()],
+                        )
             risk.rescore_with_copies(conn, saved_ids)
         terms_file = folder / TERMS
         if terms_file.is_file():

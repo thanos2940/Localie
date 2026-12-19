@@ -94,3 +94,337 @@ def test_translating_again_clears_the_score(project):
     with db.Tx(project.conn):
         assert qa.requeue(project.conn, [uid]) == 1
     assert project.conn.execute("SELECT risk, status FROM units WHERE id=?", (uid,)).fetchone()[:] == (0, "new")
+
+
+def _make_project(tmp_path, monkeypatch, name: str, sources: list[tuple[str, str]]) -> Project:
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    pak = make_english_pak(tmp_path / f"{name}.pak", sources)
+    p = Project.create(name, "bg3", "Greek", "el", source_path=str(pak))
+    p.import_source()
+    return p
+
+
+def test_review_unchanged_propagates_checked_and_halves_risk(tmp_path, monkeypatch):
+    risky_src = "The quiet road leads to the old harbour town by the sea."
+    other_src = "Another quiet road leads to the distant mountain pass."
+    sources = [
+        ("r0", risky_src),
+        ("r1", risky_src),
+        ("r2", risky_src),
+        ("r_new", risky_src),
+        ("r_chk", risky_src),
+        ("o0", other_src),
+        ("o1", "Yet another calm path across the green valley floor."),
+        ("o2", "One more winding trail along the rocky northern coast."),
+    ]
+    p = _make_project(tmp_path, monkeypatch, "Twin Unchanged", sources)
+    try:
+        short_tgt = "Δρόμος."  # triggers OFF_LENGTH (25) and length warning without blocking errors
+        ok_tgt = "Ένα ήσυχο μονοπάτι που οδηγεί μακριά από το παλιό λιμάνι."
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='agent:test', updated_at='2026-01-01' WHERE uid='r0'",
+                (short_tgt,),
+            )
+            p.conn.executemany(
+                "UPDATE units SET target=?, status='translated', origin='propagated', updated_at='2026-01-01' WHERE uid=?",
+                [(short_tgt, "r1"), (short_tgt, "r2")],
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='checked', origin='propagated', updated_at='2026-01-01' WHERE uid='r_chk'",
+                ("Παλιά εκδοχή.",),
+            )
+            p.conn.executemany(
+                "UPDATE units SET target=?, status='translated', origin='agent:test' WHERE uid=?",
+                [(ok_tgt, "o0"), (ok_tgt, "o1"), (ok_tgt, "o2")],
+            )
+            risk.rescore(p.conn)
+
+        before = {
+            r["uid"]: dict(r)
+            for r in p.conn.execute("SELECT uid, status, origin, target, flags, risk, updated_at FROM units")
+        }
+        assert before["r0"]["risk"] > 0
+        assert before["r1"]["risk"] == before["r0"]["risk"]
+        assert before["r2"]["risk"] == before["r0"]["risk"]
+        # 7 translated/checked units total, 1 already checked (r_chk), so 50% share (4 units) still needs review
+        assert risk.review_floor(p.conn, 50) > 0 and risk.review_floor(p.conn, 50) <= before["r0"]["risk"]
+
+        hist_before = p.conn.execute("SELECT count(*) FROM history").fetchone()[0]
+        info = tasks.claim(p, kind="review", agent="test", min_risk=1, commands=False)
+        assert info is not None
+        assert claimed_uids(p, info) == ["r0"]
+
+        # Submit unchanged (OK)
+        report = tasks.submit(p, info["id"], agent="test")
+        assert report["ok"] and report["saved"] == 1
+        assert p.conn.execute("SELECT count(*) FROM history").fetchone()[0] == hist_before
+
+        after = {
+            r["uid"]: dict(r)
+            for r in p.conn.execute("SELECT uid, status, origin, target, flags, risk, updated_at FROM units")
+        }
+        expected_risk = risk.score(
+            json.loads(after["r0"]["flags"]) if after["r0"]["flags"] else None,
+            risky_src,
+            short_tgt,
+            origin="propagated",
+            status="checked",
+        )
+        expected_translated_risk = risk.score(
+            json.loads(after["r0"]["flags"]) if after["r0"]["flags"] else None,
+            risky_src,
+            short_tgt,
+            origin="propagated",
+            status="translated",
+        )
+        assert expected_translated_risk > 0
+        assert expected_risk == round(expected_translated_risk / 2)
+
+        for uid in ("r0", "r1", "r2", "r_new"):
+            assert after[uid]["status"] == "checked"
+            assert after[uid]["target"] == short_tgt
+            assert after[uid]["flags"] == after["r0"]["flags"]
+            assert after[uid]["updated_at"] == after["r0"]["updated_at"]
+            assert after[uid]["risk"] == expected_risk
+        for uid in ("r1", "r2", "r_new"):
+            assert after[uid]["origin"] == "propagated"
+        # Unchanged review must not overwrite already-checked propagated twins
+        assert after["r_chk"]["target"] == "Παλιά εκδοχή."
+        assert after["r_chk"]["updated_at"] == "2026-01-01"
+
+        # Review queue no longer reclaims propagated twins
+        assert tasks.claim(p, kind="review", agent="test", min_risk=1, commands=False) is None
+        # review_floor counts all 5 checked units (r0, r1, r2, r_new, r_chk) out of 8 (> 50%) as reviewed
+        assert risk.review_floor(p.conn, 50) == 101
+    finally:
+        p.close()
+
+
+def test_review_changed_propagates_edit_checked_and_halves_risk(tmp_path, monkeypatch):
+    risky_src = "The quiet road leads to the old harbour town by the sea."
+    sources = [
+        ("r0", risky_src),
+        ("r1", risky_src),
+        ("r_new", risky_src),
+        ("r_chk", risky_src),
+    ]
+    p = _make_project(tmp_path, monkeypatch, "Twin Changed", sources)
+    try:
+        old_tgt = "Δρόμος."
+        new_tgt = "Μικρός δρόμος."  # still short enough to keep positive risk so we verify halving
+        new_tgt_f = "Μικρή οδός."
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='agent:test' WHERE uid='r0'",
+                (old_tgt,),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='propagated' WHERE uid='r1'",
+                (old_tgt,),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='checked', origin='propagated' WHERE uid='r_chk'",
+                ("Παλιά εκδοχή.",),
+            )
+            risk.rescore(p.conn)
+
+        info = tasks.claim(p, kind="review", agent="test", min_risk=1, commands=False)
+        assert info is not None and claimed_uids(p, info) == ["r0"]
+        folder = p.path("work", info["id"])
+        (folder / tasks.WORK).write_text(f"1| {new_tgt}\n1.f| {new_tgt_f}\n", encoding="utf-8")
+
+        report = tasks.submit(p, info["id"], agent="test")
+        assert report["ok"] and report["saved"] == 1
+        assert p.conn.execute("SELECT count(*) FROM history").fetchone()[0] == 1
+
+        after = {
+            r["uid"]: dict(r)
+            for r in p.conn.execute("SELECT uid, status, origin, target, target_f, flags, risk, updated_at FROM units")
+        }
+        expected_translated_risk = risk.score(
+            json.loads(after["r0"]["flags"]) if after["r0"]["flags"] else None,
+            risky_src,
+            new_tgt,
+            origin="propagated",
+            status="translated",
+        )
+        assert expected_translated_risk > 0
+        expected_checked_risk = round(expected_translated_risk / 2)
+
+        for uid in ("r0", "r1", "r_new", "r_chk"):
+            assert after[uid]["status"] == "checked"
+            assert after[uid]["target"] == new_tgt
+            assert after[uid]["target_f"] == new_tgt_f
+            assert after[uid]["flags"] == after["r0"]["flags"]
+            assert after[uid]["updated_at"] == after["r0"]["updated_at"]
+            assert after[uid]["risk"] == expected_checked_risk
+        for uid in ("r1", "r_new", "r_chk"):
+            assert after[uid]["origin"] == "propagated"
+
+        assert tasks.claim(p, kind="review", agent="test", min_risk=1, commands=False) is None
+    finally:
+        p.close()
+
+
+def test_review_twin_propagation_protects_human_reviewed_and_locked(tmp_path, monkeypatch):
+    src_a = "The quiet road leads to the old harbour town by the sea."
+    src_b = "The narrow bridge crosses the deep canyon before the gate."
+    sources = [
+        ("a0", src_a), ("a_prop", src_a), ("a_human", src_a), ("a_rev", src_a), ("a_agent", src_a), ("a_lock", src_a),
+        ("b0", src_b), ("b_prop", src_b), ("b_human", src_b), ("b_rev", src_b), ("b_agent", src_b), ("b_lock", src_b),
+    ]
+    p = _make_project(tmp_path, monkeypatch, "Twin Protection", sources)
+    try:
+        short_tgt = "Δρόμος."
+        with db.Tx(p.conn):
+            for prefix in ("a", "b"):
+                p.conn.execute(
+                    "UPDATE units SET target=?, status='translated', origin='agent:test', updated_at='2026-01-01' WHERE uid=?",
+                    (short_tgt, f"{prefix}0"),
+                )
+                p.conn.execute(
+                    "UPDATE units SET target=?, status='translated', origin='propagated', updated_at='2026-01-01' WHERE uid=?",
+                    (short_tgt, f"{prefix}_prop"),
+                )
+                p.conn.execute(
+                    "UPDATE units SET target=?, status='translated', origin='human', updated_at='2026-01-01' WHERE uid=?",
+                    ("Ανθρώπινη μετάφραση.", f"{prefix}_human"),
+                )
+                p.conn.execute(
+                    "UPDATE units SET target=?, status='reviewed', origin='propagated', updated_at='2026-01-01' WHERE uid=?",
+                    ("Εγκεκριμένη μετάφραση.", f"{prefix}_rev"),
+                )
+                p.conn.execute(
+                    "UPDATE units SET target=?, status='translated', origin='agent:other', updated_at='2026-01-01' WHERE uid=?",
+                    ("Άλλη μετάφραση.", f"{prefix}_agent"),
+                )
+                p.conn.execute(
+                    "UPDATE units SET target=?, status='translated', origin='propagated', task_id='other-open', "
+                    "updated_at='2026-01-01' WHERE uid=?",
+                    ("Κλειδωμένη μετάφραση.", f"{prefix}_lock"),
+                )
+            risk.rescore(p.conn)
+
+        # Claim only a0 and b0 manually in one review task (a_lock/b_lock keep task_id='other-open')
+        ids = {r["uid"]: r["id"] for r in p.conn.execute("SELECT id, uid FROM units WHERE uid IN ('a0','b0')")}
+        task_id = "manual-protect-review"
+        folder = p.path("work", task_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO tasks(id, kind, status, agent, unit_count, path, created_at) VALUES (?,?,?,?,?,?,?)",
+                (task_id, "review", "open", "test", 2, str(folder), "2026-01-02T00:00:00+00:00"),
+            )
+            p.conn.executemany(
+                "UPDATE units SET task_id=? WHERE id=?",
+                [(task_id, ids["a0"]), (task_id, ids["b0"])],
+            )
+        (folder / tasks.MANIFEST).write_text(json.dumps({
+            "task_id": task_id,
+            "kind": "review",
+            "items": {"1": ids["a0"], "2": ids["b0"]},
+            "sources": {"1": src_a, "2": src_b},
+            "before": {"1": short_tgt, "2": short_tgt},
+        }), encoding="utf-8")
+        # Line 1 unchanged, line 2 changed
+        (folder / tasks.WORK).write_text(f"1| {short_tgt}\n2| Νέα γέφυρα.\n", encoding="utf-8")
+
+        report = tasks.submit(p, task_id, agent="test")
+        assert report["ok"] and report["saved"] == 2
+
+        rows = {
+            r["uid"]: dict(r)
+            for r in p.conn.execute("SELECT uid, status, origin, target, task_id, updated_at FROM units")
+        }
+        # Unlocked propagated twins updated for both unchanged (a) and changed (b)
+        assert rows["a_prop"]["status"] == "checked" and rows["a_prop"]["target"] == short_tgt
+        assert rows["b_prop"]["status"] == "checked" and rows["b_prop"]["target"] == "Νέα γέφυρα."
+
+        # Protected rows remain untouched for both unchanged (a) and changed (b)
+        for prefix in ("a", "b"):
+            assert rows[f"{prefix}_human"]["status"] == "translated"
+            assert rows[f"{prefix}_human"]["origin"] == "human"
+            assert rows[f"{prefix}_human"]["target"] == "Ανθρώπινη μετάφραση."
+            assert rows[f"{prefix}_human"]["updated_at"] == "2026-01-01"
+
+            assert rows[f"{prefix}_rev"]["status"] == "reviewed"
+            assert rows[f"{prefix}_rev"]["target"] == "Εγκεκριμένη μετάφραση."
+            assert rows[f"{prefix}_rev"]["updated_at"] == "2026-01-01"
+
+            assert rows[f"{prefix}_agent"]["status"] == "translated"
+            assert rows[f"{prefix}_agent"]["origin"] == "agent:other"
+            assert rows[f"{prefix}_agent"]["target"] == "Άλλη μετάφραση."
+            assert rows[f"{prefix}_agent"]["updated_at"] == "2026-01-01"
+
+            assert rows[f"{prefix}_lock"]["status"] == "translated"
+            assert rows[f"{prefix}_lock"]["task_id"] == "other-open"
+            assert rows[f"{prefix}_lock"]["target"] == "Κλειδωμένη μετάφραση."
+            assert rows[f"{prefix}_lock"]["updated_at"] == "2026-01-01"
+    finally:
+        p.close()
+
+
+def test_review_duplicate_twins_complete_in_single_batch(tmp_path, monkeypatch):
+    # Part 1: 5 risky strings with copy counts [1, 2, 4, 8, 15] approved unchanged -> 1 batch
+    counts = [1, 2, 4, 8, 15]
+    sources_unchanged: list[tuple[str, str]] = []
+    for i, cnt in enumerate(counts):
+        src = f"The quiet road number {i} leads to the old harbour town by the sea."
+        for c in range(cnt):
+            sources_unchanged.append((f"u{i}_{c}", src))
+
+    p1 = _make_project(tmp_path, monkeypatch, "Sim Unchanged", sources_unchanged)
+    try:
+        with db.Tx(p1.conn):
+            for i, cnt in enumerate(counts):
+                for c in range(cnt):
+                    origin = "agent:test" if c == 0 else "propagated"
+                    p1.conn.execute(
+                        "UPDATE units SET target=?, status='translated', origin=? WHERE uid=?",
+                        (f"Δρόμος {i}.", origin, f"u{i}_{c}"),
+                    )
+            risk.rescore(p1.conn)
+
+        batches = 0
+        while True:
+            info = tasks.claim(p1, kind="review", agent="test", min_risk=1, commands=False)
+            if info is None:
+                break
+            batches += 1
+            rep = tasks.submit(p1, info["id"], agent="test")
+            assert rep["ok"]
+        assert batches == 1
+        statuses = {r[0] for r in p1.conn.execute("SELECT DISTINCT status FROM units")}
+        assert statuses == {"checked"}
+    finally:
+        p1.close()
+
+    # Part 2: 1 risky string repeated 10 times edited on review -> 1 batch
+    sources_changed = [(f"c{i}", "The ancient gate opens onto the misty harbour square.") for i in range(10)]
+    p2 = _make_project(tmp_path, monkeypatch, "Sim Changed", sources_changed)
+    try:
+        with db.Tx(p2.conn):
+            for i in range(10):
+                origin = "agent:test" if i == 0 else "propagated"
+                p2.conn.execute(
+                    "UPDATE units SET target=?, status='translated', origin=? WHERE uid=?",
+                    ("Πύλη.", origin, f"c{i}"),
+                )
+            risk.rescore(p2.conn)
+
+        batches = 0
+        while True:
+            info = tasks.claim(p2, kind="review", agent="test", min_risk=1, commands=False)
+            if info is None:
+                break
+            batches += 1
+            folder = p2.path("work", info["id"])
+            (folder / tasks.WORK).write_text("1| Η αρχαία πύλη.\n", encoding="utf-8")
+            rep = tasks.submit(p2, info["id"], agent="test")
+            assert rep["ok"]
+        assert batches == 1
+        rows = p2.conn.execute("SELECT status, target FROM units").fetchall()
+        assert all(r["status"] == "checked" and r["target"] == "Η αρχαία πύλη." for r in rows)
+    finally:
+        p2.close()
