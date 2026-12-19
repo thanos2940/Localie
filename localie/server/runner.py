@@ -956,7 +956,6 @@ def _run_cli_once(engine: str, exe: list[str], model: str, prompt: str | prompts
                     reply.cached_in += cached_in
                     reply.cached_tokens += cached_in
                     reply.tokens_out += tok_out
-                    reply.cached_in += cached_in
                     if ev.get("is_error") or ev.get("status") == "error":
                         status_error = str(ev.get("result") or ev.get("error") or "error")
                 elif ev.get("type") == "message" and ev.get("role") == "assistant":   # Gemini CLI
@@ -1537,7 +1536,7 @@ class Runner:
         s = self._settings() if settings is None else settings
         with self._conn() as conn:
             status = budget_status(conn, s)
-        self._apply_budget_status(status, s)
+        self._apply_budget_status(status, s, live_models=live_models)
         return status
 
     def _reserve_api_budget(
@@ -2472,7 +2471,12 @@ class Runner:
             if not self._available(m):
                 return False
             if api_engine.is_api(m):
-                return not cli_only and not budget["blocked"] and api_engine.available(m)
+                return (
+                    not cli_only
+                    and not budget["blocked"]
+                    and not self._is_reservation_saturated(budget, model=m)
+                    and api_engine.available(m)
+                )
             return True
 
         first = next((m for m in models if usable(m)), ch["model"])

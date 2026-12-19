@@ -694,7 +694,7 @@ def test_after_block_skips_budget_blocked_api_primary_during_bisection_and_retri
     # Retry and sensitive-split also replace budget-blocked API ch["model"] with usable CLI model
     big = {"items": list(range(1, 41)), "model": API, "tries": 0}
     retried = r._after_block(big, models, 0, sources)
-    assert len(retried) == 1 and retried[0]["model"] == "fake-1" and retried[0]["tries"] == 1
+    assert len(retried) == 2 and all(c["model"] == "fake-1" and c["tries"] == 1 for c in retried)
     parts = r._after_block({**big, "tries": 1}, models, 0, sources)
     assert len(parts) == 2 and all(p["model"] == "fake-1" for p in parts)
 
@@ -723,7 +723,7 @@ def test_after_block_respects_live_cli_only_with_stale_models_list(project, api)
     api_first = [API, "fake-1"]
     big = {"items": list(range(1, 41)), "model": API, "tries": 0}
     retried = r._after_block(big, api_first, 0, sources)
-    assert len(retried) == 1 and retried[0]["model"] == "fake-1"
+    assert len(retried) == 2 and all(c["model"] == "fake-1" for c in retried)
     parts = r._after_block({**big, "tries": 1}, api_first, 0, sources)
     assert len(parts) == 2 and all(p["model"] == "fake-1" for p in parts)
     halves = r._after_block({"items": [1, 2, 3, 4], "model": "fake-1", "tries": 1, "isolated": True}, api_first, 0, sources)
@@ -1038,10 +1038,10 @@ def test_unlisted_api_model_serializes_when_project_cost_cap_active(tmp_path, mo
         })
         wait_done(r, timeout=10.0)
         assert r.status == "stopped"
-        assert "Project API cost budget reached" in r.message
-        assert max_active == 1
-        assert calls == 1
-        assert usage_summary(p)["api"]["project_cost"] == pytest.approx(0.05, abs=1e-6)
+        assert "Blocked unpriced API model" in r.message
+        assert max_active == 0
+        assert calls == 0
+        assert usage_summary(p)["api"]["project_cost"] == pytest.approx(0.0, abs=1e-6)
     finally:
         p.close()
 

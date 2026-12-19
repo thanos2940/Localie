@@ -782,7 +782,7 @@ def test_extract_usage_nested_gemini_and_flat_claude():
         },
     }
     assert runner_mod._extract_usage(claude_ev) == (650, 1000, 90)
-    assert runner_mod._extract_usage(claude_ev) == (650, 90, 1000)
+    assert runner_mod._extract_usage(claude_ev) == (650, 1000, 90)
 
     # Gemini nested stats.models with mixed counter names and zero uncached input
     gemini_ev = {
@@ -801,18 +801,18 @@ def test_extract_usage_nested_gemini_and_flat_claude():
     # Flat stats fallback when models is absent
     flat_stats_ev = {"type": "result", "stats": {"input_tokens": 700, "output_tokens": 140}}
     assert runner_mod._extract_usage(flat_stats_ev) == (700, 0, 140)
-    assert runner_mod._extract_usage(gemini_ev) == (500, 280, 500)
+    assert runner_mod._extract_usage(gemini_ev) == (500, 500, 280)
 
     # Flat stats fallback when models is absent
     flat_stats_ev = {"type": "result", "stats": {"input_tokens": 700, "output_tokens": 140}}
-    assert runner_mod._extract_usage(flat_stats_ev) == (700, 140, 0)
+    assert runner_mod._extract_usage(flat_stats_ev) == (700, 0, 140)
 
     # Cached-only Gemini stats should still be returned from models
     cached_only_ev = {
         "type": "result",
         "stats": {"models": {"m1": {"tokens": {"input": 0, "cached": 350, "output": 0}}}},
     }
-    assert runner_mod._extract_usage(cached_only_ev) == (0, 0, 350)
+    assert runner_mod._extract_usage(cached_only_ev) == (0, 350, 0)
 
 
 def test_claude_cli_call_model_populates_cached_in(tmp_path):
@@ -1747,7 +1747,7 @@ def test_after_block_skips_paused_primary_during_bisection_and_retries(project):
     # Large-chunk retry switches away from a paused ch["model"] to the first usable model
     big = {"items": list(range(1, 41)), "model": "gemini-3.7-flash-low", "tries": 0}
     retried = r._after_block(big, models, 0, sources)
-    assert len(retried) == 1 and retried[0]["model"] == "claude-sonnet-4-6" and retried[0]["tries"] == 1
+    assert len(retried) == 2 and all(c["model"] == "claude-sonnet-4-6" and c["tries"] == 1 for c in retried)
 
     # Sensitive isolation split also switches away from a paused ch["model"]
     parts = r._after_block({**big, "tries": 1}, models, 0, sources)
@@ -1946,7 +1946,7 @@ def test_stop_now_kills_subprocess_racing_with_popen(project, monkeypatch, tmp_p
 
     def racing_popen(cmd, *args, **kwargs):
         proc = real_popen(cmd, *args, **kwargs)
-        if any(str(sleeper) in str(a) for a in cmd):
+        if any(str(sleeper) in str(a) for a in cmd) and "--help" not in cmd and "models" not in cmd:
             spawned.append(proc)
             popen_returned.set()
             # Pause right between Popen() returning and _run_cli_once calling on_proc(proc)
