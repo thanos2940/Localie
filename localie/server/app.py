@@ -446,9 +446,10 @@ def save_provider(provider: str, body: dict = Body(...)):
     if "base_url" in body and body["base_url"] is not None:
         raw_url = str(body["base_url"]).strip()
         if raw_url:
-            if not (raw_url.startswith("http://") or raw_url.startswith("https://")):
-                raise HTTPException(400, "Base URL must start with http:// or https://")
-            keys[f"{p}_base_url"] = raw_url.rstrip("/")
+            try:
+                keys[f"{p}_base_url"] = api_engine.validate_base_url(raw_url)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc))
         else:
             keys.pop(f"{p}_base_url", None)
         changed = True

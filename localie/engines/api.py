@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import email.utils
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -28,6 +29,19 @@ _PRICES_CACHE: dict | None = None
 PREFIX = "api:"
 PROVIDERS = ("gemini", "anthropic", "openai")
 MAX_OUTPUT_TOKENS = int(os.environ.get("LOCALIE_API_MAX_TOKENS") or "16000")
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
+
+
+def _max_response_bytes() -> int:
+    raw = (os.environ.get("LOCALIE_API_MAX_RESPONSE_BYTES") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return MAX_RESPONSE_BYTES
 
 _DEFAULT_URLS = {
     "gemini": "https://generativelanguage.googleapis.com",
@@ -93,17 +107,99 @@ def parse(model: str) -> tuple[str, str]:
     return provider, name
 
 
+def _read_config_setting(name: str, keys_cfg: dict | None = None) -> tuple[str, str | None]:
+    """Read a setting from ``localie.json`` ``keys``, decrypting Windows DPAPI secrets safely."""
+    keys = keys_cfg if keys_cfg is not None else paths.load_config().get("keys")
+    if isinstance(keys, dict):
+        key_name = name.lower()
+        val = keys.get(key_name)
+        if val is not None:
+            cleaned = str(val).strip()
+            if not cleaned:
+                return "", None
+            if key_name in paths.SECRET_KEY_FIELDS:
+                try:
+                    return paths.unprotect_secret(cleaned), None
+                except paths.SecretDecryptError:
+                    return "", "Stored API key could not be decrypted; please re-save it."
+            return cleaned, None
+    return "", None
+
+
 def setting(name: str) -> str:
     """Read a setting from the environment first, then ``localie.json`` under ``keys``."""
     env_val = (os.environ.get(name) or "").strip()
     if env_val:
         return env_val
-    keys = paths.load_config().get("keys")
-    if isinstance(keys, dict):
-        val = keys.get(name.lower())
-        if val is not None:
-            return str(val).strip()
-    return ""
+    val, _ = _read_config_setting(name)
+    return val
+
+
+def _provider_key_error(provider: str, keys_cfg: dict | None = None) -> str | None:
+    """Return a safe decrypt error when ``provider`` has no env/readable key but has an undecryptable stored key."""
+    p = provider.lower()
+    if p not in _KEY_VARS:
+        return None
+    err_msg: str | None = None
+    for var in _KEY_VARS[p]:
+        if (os.environ.get(var) or "").strip():
+            return None
+        val, err = _read_config_setting(var, keys_cfg)
+        if val:
+            return None
+        if err and not err_msg:
+            err_msg = err
+    return err_msg
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped.is_loopback
+    return False
+
+
+def validate_base_url(url: str) -> str:
+    """Validate an API base/request URL.
+
+    Allows ``https://`` for any valid host and ``http://`` only for loopback hosts
+    (``localhost``, ``127.0.0.1``, ``::1``, and loopback IP literals). Rejects
+    non-HTTP(S) schemes, missing hostnames, invalid ports, and embedded userinfo.
+    """
+    raw = (url or "").strip()
+    if not raw:
+        raise ValueError("Base URL must not be empty")
+    if any(ord(ch) < 0x20 or ch.isspace() for ch in raw):
+        raise ValueError("Base URL must not contain whitespace or control characters")
+    parsed = urllib.parse.urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("Base URL must use https:// (or http:// for localhost/loopback)")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Base URL must not include embedded credentials (user:pass@host)")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("Base URL must include a hostname")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("Base URL contains an invalid port") from exc
+    if scheme == "http" and not _is_loopback_host(host):
+        raise ValueError(
+            "Cleartext http:// base URLs are only allowed for loopback hosts "
+            "(localhost, 127.0.0.1, ::1); use https:// for remote hosts"
+        )
+    return raw.rstrip("/")
 
 
 def key_for(provider: str) -> str:
@@ -152,13 +248,9 @@ def _setting_with_source(name: str, keys_cfg: dict | None = None) -> tuple[str, 
     env_val = (os.environ.get(name) or "").strip()
     if env_val:
         return env_val, "env", name
-    keys = keys_cfg if keys_cfg is not None else paths.load_config().get("keys")
-    if isinstance(keys, dict):
-        val = keys.get(name.lower())
-        if val is not None:
-            cleaned = str(val).strip()
-            if cleaned:
-                return cleaned, "localie.json", None
+    cleaned, _ = _read_config_setting(name, keys_cfg)
+    if cleaned:
+        return cleaned, "localie.json", None
     return "", None, None
 
 
@@ -187,7 +279,8 @@ def provider_info(provider: str) -> dict:
     has_stored_url = bool(str(keys_cfg.get(url_var.lower()) or "").strip())
 
     configured = bool(active_key) or (p == "openai" and bool(custom_url))
-    return {
+    key_error = _provider_key_error(p, keys_cfg)
+    info = {
         "id": p,
         "name": _PROVIDER_LABELS[p],
         "configured": configured,
@@ -201,6 +294,9 @@ def provider_info(provider: str) -> dict:
         "base_url_env_var": url_env_var,
         "has_stored_url": has_stored_url,
     }
+    if key_error:
+        info["key_error"] = key_error
+    return info
 
 
 def all_provider_info() -> list[dict]:
@@ -240,12 +336,21 @@ def test_connection(provider: str, timeout: float = 8.0) -> dict:
     key = key_for(p)
     custom_url = setting(_URL_VARS[p])
     if not key and not (p == "openai" and custom_url):
+        key_err = _provider_key_error(p)
+        if key_err:
+            return {
+                "provider": p,
+                "kind": "api",
+                "status": "auth_error",
+                "ok": False,
+                "message": key_err,
+            }
         return {
             "provider": p,
             "kind": "api",
             "status": "not_configured",
             "ok": False,
-            "message": f"Not configured",
+            "message": "Not configured",
         }
 
     base = base_url(p)
@@ -262,30 +367,43 @@ def test_connection(provider: str, timeout: float = 8.0) -> dict:
         if key:
             headers["Authorization"] = f"Bearer {key}"
 
-    req = urllib.request.Request(url, headers=headers, method="GET")
     started = time.monotonic()
+    conn: http.client.HTTPConnection | None = None
     try:
-        with urllib.request.urlopen(req, timeout=limit) as resp:
+        validate_base_url(base)
+        conn, target, extra_headers = _open_connection(url, limit)
+        req_headers = dict(headers)
+        req_headers.update(extra_headers)
+        conn.request("GET", target, headers=req_headers)
+        resp = conn.getresponse()
+        latency_ms = int((time.monotonic() - started) * 1000)
+        if 200 <= resp.status < 300:
             resp.read(4096)
-        latency_ms = int((time.monotonic() - started) * 1000)
-        return {
-            "provider": p,
-            "kind": "api",
-            "status": "ok",
-            "ok": True,
-            "message": "Connected",
-            "latency_ms": latency_ms,
-        }
-    except urllib.error.HTTPError as exc:
-        latency_ms = int((time.monotonic() - started) * 1000)
+            return {
+                "provider": p,
+                "kind": "api",
+                "status": "ok",
+                "ok": True,
+                "message": "Connected",
+                "latency_ms": latency_ms,
+            }
         try:
-            body = exc.read(16384).decode("utf-8", errors="replace")[:4000]
+            body = resp.read(4096).decode("utf-8", errors="replace")
         except OSError:
             body = ""
+        if 300 <= resp.status < 400:
+            return {
+                "provider": p,
+                "kind": "api",
+                "status": "unreachable",
+                "ok": False,
+                "message": f"HTTP {resp.status}: Redirects are not allowed",
+                "latency_ms": latency_ms,
+            }
         detail = _scrub(_extract_error_detail(body), key)[:220]
-        is_auth = _is_auth_error(exc.code, body)
+        is_auth = _is_auth_error(resp.status, body)
         status = "auth_error" if is_auth else "unreachable"
-        prefix = f"Authentication failed (HTTP {exc.code})" if is_auth else f"HTTP {exc.code}"
+        prefix = f"Authentication failed (HTTP {resp.status})" if is_auth else f"HTTP {resp.status}"
         msg = _scrub(f"{prefix}: {detail}" if detail else prefix, key)[:260]
         return {
             "provider": p,
@@ -295,7 +413,7 @@ def test_connection(provider: str, timeout: float = 8.0) -> dict:
             "message": msg,
             "latency_ms": latency_ms,
         }
-    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+    except (ValueError, urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         latency_ms = int((time.monotonic() - started) * 1000)
         return {
             "provider": p,
@@ -305,6 +423,12 @@ def test_connection(provider: str, timeout: float = 8.0) -> dict:
             "message": _scrub(str(exc), key)[:260] or "Connection failed",
             "latency_ms": latency_ms,
         }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
 @dataclass
@@ -554,7 +678,8 @@ def _build_request(provider: str, model_name: str, prompt: str | PromptParts, ke
         static = ""
         dynamic = prompt
     if provider == "gemini":
-        url = f"{base}/v1beta/models/{model_name}:generateContent"
+        encoded_model = urllib.parse.quote(model_name, safe="")
+        url = f"{base}/v1beta/models/{encoded_model}:generateContent"
         headers["x-goog-api-key"] = key
         payload: dict = {}
         if static:
@@ -663,11 +788,11 @@ def _parse_response(provider: str, data: object) -> ApiReply:
 
 
 def _open_connection(url: str, timeout: float) -> tuple[http.client.HTTPConnection, str, dict[str, str]]:
+    validate_base_url(url)
     parsed = urllib.parse.urlsplit(url)
     scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError(f"unsupported API URL: {url!r}")
     host = parsed.hostname
+    assert host is not None
     port = parsed.port
     target = parsed.path or "/"
     if parsed.query:
@@ -736,6 +861,9 @@ def call(model: str, prompt: str | PromptParts, stop: threading.Event | None = N
         return ApiReply(failure="error", message=str(exc))
 
     if not available(model):
+        key_err = _provider_key_error(provider)
+        if key_err:
+            return ApiReply(failure="auth", message=key_err)
         return ApiReply(
             failure="auth",
             message=f'no API key for {provider}: set {provider.upper()}_API_KEY or add it to localie.json under "keys"',
@@ -745,11 +873,11 @@ def call(model: str, prompt: str | PromptParts, stop: threading.Event | None = N
         return ApiReply(failure="stopped")
 
     key = key_for(provider)
-    req = _build_request(provider, model_name, prompt, key)
     started = time.monotonic()
     conn: http.client.HTTPConnection | None = None
     done = threading.Event()
     try:
+        req = _build_request(provider, model_name, prompt, key)
         conn, target, extra_headers = _open_connection(req.full_url, timeout)
         if stop is not None:
             active_conn = conn
@@ -782,7 +910,15 @@ def call(model: str, prompt: str | PromptParts, stop: threading.Event | None = N
                 message=f"HTTP {resp.status}: {safe_body[:300]}",
                 wait=_retry_after(resp.headers, body),
             )
-        raw = resp.read().decode("utf-8", errors="replace")
+        max_bytes = _max_response_bytes()
+        raw_bytes = resp.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            return ApiReply(
+                seconds=time.monotonic() - started,
+                failure="error",
+                message=f"API response exceeded maximum size limit ({max_bytes} bytes)",
+            )
+        raw = raw_bytes.decode("utf-8", errors="replace")
         if stop is not None and stop.is_set() and not raw:
             return ApiReply(seconds=time.monotonic() - started, failure="stopped")
         reply = _parse_response(provider, json.loads(raw))
