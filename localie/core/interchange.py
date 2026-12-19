@@ -40,11 +40,19 @@ def _xml_attr(text: str | None) -> str:
     return xml_quoteattr(_xml_clean(text))
 
 
+_BCP47_RE = re.compile(r"[a-z]{2,3}(?:-[a-z0-9]{1,8})*")
+_XML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+
+
+def _normalize_lang_tag(tag: str | None) -> str:
+    norm = (tag or "").strip().replace("_", "-").lower()
+    if norm and _BCP47_RE.fullmatch(norm):
+        return norm
+    return ""
+
+
 def _source_lang_code(project: Project) -> str:
-    src = (project.config.get("source_lang") or "en").strip().lower()
-    if len(src) <= 5 and re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]+)?", src):
-        return src
-    return "en"
+    return _normalize_lang_tag(project.config.get("source_lang")) or "en"
 
 
 def _local_tag(tag: str) -> str:
@@ -132,15 +140,17 @@ def _export_strings_xliff(project: Project, rows: list[dict]) -> bytes:
 
 
 def _export_strings_po(project: Project, rows: list[dict]) -> bytes:
-    tgt_lang = project.config.get("target_code") or "el"
-    header = (
-        f"Project-Id-Version: {project.name}\\n"
-        f"Language: {tgt_lang}\\n"
-        "MIME-Version: 1.0\\n"
-        "Content-Type: text/plain; charset=UTF-8\\n"
-        "Content-Transfer-Encoding: 8bit\\n"
-    )
-    chunks = [f'msgid ""\nmsgstr "{header}"\n']
+    proj_name = (project.name or "").replace("\r\n", "\n").replace("\r", "\n")
+    tgt_lang = (project.config.get("target_code") or "el").replace("\r\n", "\n").replace("\r", "\n")
+    header_lines = [
+        f"Project-Id-Version: {proj_name}\n",
+        f"Language: {tgt_lang}\n",
+        "MIME-Version: 1.0\n",
+        "Content-Type: text/plain; charset=UTF-8\n",
+        "Content-Transfer-Encoding: 8bit\n",
+    ]
+    header_block = 'msgid ""\nmsgstr ""\n' + "\n".join(po_fmt._q(line) for line in header_lines) + "\n"
+    chunks = [header_block]
     for r in rows:
         uid = r["uid"]
         source = r["source"] or ""
@@ -245,6 +255,29 @@ def _parse_csv_import(data: bytes, filename: str, target_code: str, target_lang:
     return records
 
 
+def _xliff_unescape_segment(raw: str) -> str:
+    parts = re.split(r"(<!\[CDATA\[.*?\]\]>)", raw, flags=re.S)
+    return "".join(
+        p[9:-3] if p.startswith("<![CDATA[") else xmlspan.unescape(_XML_COMMENT_RE.sub("", p))
+        for p in parts
+    )
+
+
+def _xliff_node_text(text: str, node: xmlspan.Node) -> str:
+    if not node.children:
+        return _xliff_unescape_segment(xmlspan.inner(text, node))
+    parts: list[str] = []
+    pos = node.cstart
+    for child in node.children:
+        if child.start > pos:
+            parts.append(_xliff_unescape_segment(text[pos:child.start]))
+        parts.append(_xliff_node_text(text, child))
+        pos = child.end
+    if node.cend > pos:
+        parts.append(_xliff_unescape_segment(text[pos:node.cend]))
+    return "".join(parts)
+
+
 def _parse_xliff_import(data: bytes) -> list[dict]:
     xml_format = formats.get("xml_table")
     try:
@@ -265,19 +298,14 @@ def _parse_xliff_import(data: bytes) -> list[dict]:
     for key, _, seg, _, _ in items:
         src_node = seg.child("source")
         tgt_node = seg.child("target")
-        source = ""
-        if src_node is not None:
-            raw_s = xmlspan.inner(doc.text, src_node)
-            source = (raw_s if src_node.children else xmlspan.unescape(raw_s)).replace("\r\n", "\n")
-        target = ""
-        if tgt_node is not None:
-            raw_t = xmlspan.inner(doc.text, tgt_node)
-            target = (raw_t if tgt_node.children else xmlspan.unescape(raw_t)).replace("\r\n", "\n")
+        source = _xliff_node_text(doc.text, src_node).replace("\r\n", "\n") if src_node is not None else ""
+        target = _xliff_node_text(doc.text, tgt_node).replace("\r\n", "\n") if tgt_node is not None else ""
+        note_scope = seg.parent if seg.local == "segment" and seg.parent is not None and seg.parent.local == "unit" else seg
         note_parts = []
-        for n in seg.find_all("note"):
+        for n in note_scope.find_all("note"):
             if n.attr("from") == "status":
                 continue
-            val = xmlspan.unescape(xmlspan.inner(doc.text, n)).strip()
+            val = _xliff_node_text(doc.text, n).strip()
             if val:
                 note_parts.append(val)
         records.append({"uid": key, "target": target, "source": source, "note": "; ".join(note_parts)})
@@ -297,7 +325,11 @@ def _parse_po_import(data: bytes) -> list[dict]:
         ctx = (e.fields.get("msgctxt", [""])[0] or "").strip()
         refs = [c[2:].strip() for c in e.comments if c.startswith("#:") and c[2:].strip()]
         uid = ctx or (refs[0].split()[0] if refs else "")
-        target = (e.fields.get("msgstr", [""])[0] or "").replace("\r\n", "\n")
+        if "msgid_plural" in e.fields or ("msgstr" not in e.fields and "msgstr[0]" in e.fields):
+            raw_target = e.fields.get("msgstr[0]", [""])[0] or ""
+        else:
+            raw_target = e.fields.get("msgstr", [""])[0] or ""
+        target = raw_target.replace("\r\n", "\n")
         note_lines = []
         for c in e.comments:
             if c.startswith("#."):
@@ -571,7 +603,8 @@ def _export_glossary_delimited(rows: list[dict], delim: str) -> bytes:
 
 def _export_glossary_tbx(project: Project, rows: list[dict]) -> bytes:
     src_lang = _source_lang_code(project)
-    tgt_lang = project.config.get("target_code") or "el"
+    raw_tgt = project.config.get("target_code") or "el"
+    tgt_lang = _normalize_lang_tag(raw_tgt) or raw_tgt.strip().replace("_", "-").lower()
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         f'<martif type="TBX" xml:lang={_xml_attr(src_lang)}>',
@@ -651,8 +684,15 @@ def _detect_glossary_format(filename: str, data: bytes, fmt_hint: str | None = N
     return "tsv" if "\t" in head.splitlines()[0] else "csv"
 
 
-def _parse_bool(val: str) -> bool:
-    return (val or "").strip().lower() in ("1", "true", "yes", "y", "on")
+def _parse_optional_bool(val: str) -> bool | None:
+    v = (val or "").strip().lower()
+    if not v:
+        return None
+    if v in ("1", "true", "yes", "y", "on"):
+        return True
+    if v in ("0", "false", "no", "n", "off"):
+        return False
+    raise ValueError(f"invalid boolean value in glossary: {val!r} (expected 0/1 or true/false)")
 
 
 def _parse_glossary_delimited(data: bytes, delim: str, target_code: str, target_lang: str) -> list[dict]:
@@ -699,8 +739,8 @@ def _parse_glossary_delimited(data: bytes, delim: str, target_code: str, target_
             "gender": _get(r, gender_col).lower(),
             "sense": _get(r, sense_col),
             "note": _get(r, note_col),
-            "keep_original": _parse_bool(_get(r, keep_col)) if keep_col is not None else False,
-            "case_sensitive": _parse_bool(_get(r, cs_col)) if cs_col is not None else None,
+            "keep_original": _parse_optional_bool(_get(r, keep_col)) if keep_col is not None else None,
+            "case_sensitive": _parse_optional_bool(_get(r, cs_col)) if cs_col is not None else None,
         })
     return items
 
@@ -708,7 +748,8 @@ def _parse_glossary_delimited(data: bytes, delim: str, target_code: str, target_
 def _xml_lang_of(el: ET.Element) -> str:
     for k, v in el.attrib.items():
         if k == "lang" or k.endswith("}lang"):
-            return v.strip().lower().split("-")[0]
+            raw = v.strip().replace("_", "-").lower()
+            return _normalize_lang_tag(raw) or raw
     return ""
 
 
@@ -722,8 +763,11 @@ def _parse_glossary_tbx(data: bytes, source_code: str, target_code: str) -> list
     if top not in ("martif", "tbx"):
         raise ValueError("not a valid TBX document (expected <martif> or <tbx> root)")
 
-    src_base = source_code.lower().split("-")[0]
-    tgt_base = target_code.lower().split("-")[0]
+    src_tag = _normalize_lang_tag(source_code) or (source_code or "en").strip().replace("_", "-").lower()
+    tgt_tag = _normalize_lang_tag(target_code) or (target_code or "el").strip().replace("_", "-").lower()
+    src_base = src_tag.split("-")[0]
+    tgt_base = tgt_tag.split("-")[0]
+    allow_base_fallback = src_base != tgt_base
     items = []
 
     for entry in root.iter():
@@ -749,9 +793,7 @@ def _parse_glossary_tbx(data: bytes, source_code: str, target_code: str) -> list
             elif cname in ("langSet", "langSec"):
                 lang_sets.append(child)
 
-        src_term = ""
-        tgt_term = ""
-        gender = ""
+        parsed_sets: list[tuple[str, str, str]] = []
         for ls in lang_sets:
             lang = _xml_lang_of(ls)
             term_val = ""
@@ -762,12 +804,41 @@ def _parse_glossary_tbx(data: bytes, source_code: str, target_code: str) -> list
                     term_val = "".join(el.itertext()).strip()
                 elif ename == "termNote" and (el.attrib.get("type") or "").lower() == "grammaticalgender":
                     ls_gender = "".join(el.itertext()).strip().lower()
-            if lang == src_base or (not src_term and lang != tgt_base):
-                src_term = term_val
-            elif lang == tgt_base or (src_term and not tgt_term):
-                tgt_term = term_val
-                if ls_gender:
-                    gender = ls_gender
+            parsed_sets.append((lang, term_val, ls_gender))
+
+        src_idx: int | None = None
+        tgt_idx: int | None = None
+
+        # Pass 1: exact normalized BCP-47 tag match
+        for idx, (lang, _, _) in enumerate(parsed_sets):
+            if src_idx is None and lang == src_tag:
+                src_idx = idx
+            elif tgt_idx is None and lang == tgt_tag and idx != src_idx:
+                tgt_idx = idx
+
+        # Pass 2: primary language subtag fallback only when source and target primary subtags differ
+        if allow_base_fallback:
+            for idx, (lang, _, _) in enumerate(parsed_sets):
+                if idx in (src_idx, tgt_idx) or not lang:
+                    continue
+                base = lang.split("-")[0]
+                if src_idx is None and base == src_base:
+                    src_idx = idx
+                elif tgt_idx is None and base == tgt_base:
+                    tgt_idx = idx
+
+        # Pass 3: untagged langSet fallback when xml:lang is absent
+        for idx, (lang, _, _) in enumerate(parsed_sets):
+            if idx in (src_idx, tgt_idx) or lang:
+                continue
+            if src_idx is None:
+                src_idx = idx
+            elif tgt_idx is None:
+                tgt_idx = idx
+
+        src_term = parsed_sets[src_idx][1] if src_idx is not None else ""
+        tgt_term = parsed_sets[tgt_idx][1] if tgt_idx is not None else ""
+        gender = parsed_sets[tgt_idx][2] if tgt_idx is not None else ""
 
         if not src_term:
             continue
@@ -778,7 +849,7 @@ def _parse_glossary_tbx(data: bytes, source_code: str, target_code: str) -> list
             "gender": gender,
             "sense": sense,
             "note": "; ".join(note_parts),
-            "keep_original": False,
+            "keep_original": None,
             "case_sensitive": None,
         })
     return items
@@ -827,8 +898,10 @@ def import_glossary(
                 gender = ""
             sense = (it.get("sense") or "").strip()
             note = (it.get("note") or "").strip()
-            keep_original = int(bool(it.get("keep_original")))
-            cs = int(it["case_sensitive"]) if it.get("case_sensitive") is not None else int(ctype in glossary.CASE_SENSITIVE_TYPES)
+            raw_keep = it.get("keep_original")
+            raw_cs = it.get("case_sensitive")
+            keep_original = int(raw_keep) if raw_keep is not None else 0
+            cs = int(raw_cs) if raw_cs is not None else int(ctype in glossary.CASE_SENSITIVE_TYPES)
 
             row = conn.execute("SELECT * FROM glossary WHERE lower(term)=lower(?)", (term,)).fetchone()
             if row is None:
@@ -844,11 +917,12 @@ def import_glossary(
                 new_gender = gender if gender else (row["gender"] or "")
                 new_note = note if note else (row["note"] or "")
                 new_sense = sense if sense else (row["sense"] or "")
-                new_keep = keep_original if it.get("keep_original") else row["keep_original"]
+                new_keep = int(raw_keep) if raw_keep is not None else row["keep_original"]
+                new_cs = int(raw_cs) if raw_cs is not None else row["case_sensitive"]
                 conn.execute(
                     "UPDATE glossary SET translation=?, type=?, gender=?, note=?, sense=?, status=?, "
-                    "keep_original=?, origin=?, updated_at=? WHERE id=?",
-                    (new_tr, new_type, new_gender, new_note, new_sense, status, new_keep,
+                    "case_sensitive=?, keep_original=?, origin=?, updated_at=? WHERE id=?",
+                    (new_tr, new_type, new_gender, new_note, new_sense, status, new_cs, new_keep,
                      f"import:{detected}", stamp, row["id"]),
                 )
                 updated += 1

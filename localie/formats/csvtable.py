@@ -31,21 +31,74 @@ class Cell:
     quoted: bool
 
 
+def _count_delimiters(text: str, delim: str, max_rows: int = 40) -> list[int]:
+    """Count occurrences of ``delim`` per logical RFC 4180 record, ignoring quoted delimiters and newlines."""
+    counts: list[int] = []
+    in_quote = False
+    at_field_start = True
+    count = 0
+    has_content = False
+    i = 0
+    n = len(text)
+    while i < n and len(counts) < max_rows:
+        ch = text[i]
+        if in_quote:
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                in_quote = False
+            i += 1
+            continue
+        if ch == '"' and at_field_start:
+            in_quote = True
+            at_field_start = False
+            has_content = True
+            i += 1
+            continue
+        if ch == delim:
+            count += 1
+            at_field_start = True
+            has_content = True
+            i += 1
+            continue
+        if ch == "\r" or ch == "\n":
+            if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
+                i += 2
+            else:
+                i += 1
+            if has_content:
+                counts.append(count)
+            count = 0
+            at_field_start = True
+            has_content = False
+            continue
+        if not ch.isspace():
+            has_content = True
+        at_field_start = False
+        i += 1
+    if len(counts) < max_rows and has_content and not in_quote:
+        counts.append(count)
+    if not counts and in_quote:
+        raw_lines = [l for l in text.splitlines()[:max_rows] if l.strip()]
+        return [l.count(delim) for l in raw_lines]
+    return counts
+
+
 def sniff_delimiter(text: str, ext: str = "") -> str:
     if ext == "tsv":
         return "\t"
-    lines = [l for l in text.splitlines()[:40] if l.strip()]
-    if not lines:
+    if not text or not text.strip():
         return ","
     best, best_score = ",", -1.0
     for d in (",", ";", "\t", "|"):
-        counts = [l.count(d) for l in lines]
+        counts = _count_delimiters(text, d)
         if not any(counts):
             continue
-        common = max(set(counts), key=counts.count)
+        common = max(set(counts), key=lambda c: (counts.count(c), c))
         if common == 0:
             continue
-        score = counts.count(common) / len(counts) + min(common, 12) / 100
+        score = counts.count(common) / len(counts) + min(common, 12) / 1000
         if score > best_score:
             best, best_score = d, score
     return best

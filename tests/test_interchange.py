@@ -456,3 +456,249 @@ def test_api_interchange_glossary_and_standalone_builds(tmp_path, isolated_proje
     # Path traversal rejected
     r_bad = client.get(f"/api/p/{slug}/builds/..%2Fproject.json/download", headers=_headers())
     assert r_bad.status_code in (400, 404)
+
+
+# ---- Round-trip Hardening Regressions ---------------------------------------------------------
+
+def test_csv_roundtrip_with_commas_semicolons_quotes_and_newlines(tmp_path, isolated_projects):
+    src = _make_bg3_xml(
+        tmp_path / "english.xml",
+        [
+            ("h001", 'Wait, hero; "listen" closely:\nA; B; C; D.'),
+            ("h002", "Alpha; beta; gamma; delta"),
+        ],
+    )
+    p = Project.create("CSV Punctuation", "bg3", "Greek", "el", source_path=str(src))
+    try:
+        p.import_source()
+        stamp = db.now()
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', note=?, updated_at=? WHERE uid='h001'",
+                ('Περίμενε, ήρωα; "άκου" καλά:\nΑ; Β; Γ; Δ.', 'Note; with, "quotes"\nand newline', stamp),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', note=?, updated_at=? WHERE uid='h002'",
+                ("Άλφα; βήτα; γάμμα; δέλτα", "Second; note; here", stamp),
+            )
+        csv_bytes, _, _, count = interchange.export_strings(p, "csv", "active")
+        assert count == 2
+
+        fmt, records = interchange.parse_string_import(p, csv_bytes, "export.csv")
+        assert fmt == "csv"
+        assert len(records) == 2
+        assert records[0] == {
+            "uid": "h001",
+            "source": 'Wait, hero; "listen" closely:\nA; B; C; D.',
+            "target": 'Περίμενε, ήρωα; "άκου" καλά:\nΑ; Β; Γ; Δ.',
+            "note": 'Note; with, "quotes"\nand newline',
+        }
+        assert records[1] == {
+            "uid": "h002",
+            "source": "Alpha; beta; gamma; delta",
+            "target": "Άλφα; βήτα; γάμμα; δέλτα",
+            "note": "Second; note; here",
+        }
+    finally:
+        p.close()
+
+
+@pytest.mark.parametrize(
+    "source_lang,target_code,target_lang,term,translation",
+    [
+        ("en", "en-GB", "British English", "Color", "Colour"),
+        ("zh-Hans", "zh-Hant", "Traditional Chinese", "软件", "軟體"),
+    ],
+)
+def test_tbx_glossary_roundtrip_regional_and_script_bcp47_pairs(
+    tmp_path, isolated_projects, source_lang, target_code, target_lang, term, translation
+):
+    src = _make_bg3_xml(tmp_path / "source.xml", [("h001", "Hello")])
+    p = Project.create(f"TBX {source_lang}->{target_code}", "bg3", target_lang, target_code, source_path=str(src))
+    try:
+        p.config["source_lang"] = source_lang
+        p.save_config()
+        p.import_source()
+        stamp = db.now()
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, gender, note, sense, status, "
+                "case_sensitive, keep_original, origin, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (term, translation, "item", "", "Regional term", "UI label", "approved", 1, 1, "manual", stamp),
+            )
+
+        tbx_bytes, _, _, count = interchange.export_glossary(p, "tbx")
+        assert count == 1
+        tbx_text = tbx_bytes.decode("utf-8")
+        assert f'xml:lang="{source_lang.lower()}"' in tbx_text
+        assert f'xml:lang="{target_code.lower()}"' in tbx_text
+
+        parsed = interchange._parse_glossary_tbx(tbx_bytes, source_lang, target_code)
+        assert len(parsed) == 1
+        assert parsed[0]["term"] == term
+        # Export writes term when keep_original=1; verify distinct translation on normal entry too
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE glossary SET keep_original=0 WHERE term=?", (term,))
+        tbx_bytes2, _, _, _ = interchange.export_glossary(p, "tbx")
+        parsed2 = interchange._parse_glossary_tbx(tbx_bytes2, source_lang, target_code)
+        assert len(parsed2) == 1
+        assert parsed2[0]["term"] == term
+        assert parsed2[0]["translation"] == translation
+
+        # Re-importing TBX updates cleanly without overwriting src_term or creating duplicates
+        res = interchange.import_glossary(p, tbx_bytes2, "export.tbx", target_status="approved")
+        assert res["created"] == 0
+        assert res["updated"] == 1
+        row = p.conn.execute("SELECT term, translation, case_sensitive FROM glossary").fetchone()
+        assert row["term"] == term
+        assert row["translation"] == translation
+        assert row["case_sensitive"] == 1  # preserved across TBX import
+    finally:
+        p.close()
+
+
+def test_tbx_primary_subtag_fallback_when_languages_differ():
+    tbx = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<martif type="TBX" xml:lang="en-US">\n'
+        '  <text><body>\n'
+        '    <termEntry id="g-1">\n'
+        '      <langSet xml:lang="en-US"><tig><term>Sword</term></tig></langSet>\n'
+        '      <langSet xml:lang="el-GR"><tig><term>Σπαθί</term></tig></langSet>\n'
+        '    </termEntry>\n'
+        '  </body></text>\n'
+        '</martif>\n'
+    ).encode("utf-8")
+    items = interchange._parse_glossary_tbx(tbx, "en", "el")
+    assert len(items) == 1
+    assert items[0]["term"] == "Sword"
+    assert items[0]["translation"] == "Σπαθί"
+
+
+def test_po_export_escapes_header_metadata_and_imports_plurals(tmp_path, isolated_projects):
+    from localie.formats import gettext as po_fmt
+
+    src = _make_bg3_xml(tmp_path / "english.xml", [("h001", "One apple"), ("h002", "Save")])
+    tricky_name = 'Game "Alpha" \\ Beta\nEdition 2'
+    p = Project.create(tricky_name, "bg3", "Greek", "el", source_path=str(src))
+    try:
+        p.import_source()
+        po_bytes, _, _, count = interchange.export_strings(p, "po", "active")
+        assert count == 2
+        po_text = po_bytes.decode("utf-8")
+
+        # Must parse cleanly with _parse_po and preserve header metadata without broken quotes/newlines
+        entries = po_fmt._parse_po(po_text)
+        assert entries and entries[0].fields["msgid"][0] == ""
+        header_val = entries[0].fields["msgstr"][0]
+        assert f"Project-Id-Version: {tricky_name}\n" in header_val
+        assert "Language: el\n" in header_val
+
+        # Plural PO import must read msgstr[0] instead of returning empty target
+        plural_po = (
+            'msgid ""\n'
+            'msgstr ""\n'
+            '"Content-Type: text/plain; charset=UTF-8\\n"\n\n'
+            'msgctxt "h001"\n'
+            'msgid "One apple"\n'
+            'msgid_plural "%d apples"\n'
+            'msgstr[0] "Ένα μήλο"\n'
+            'msgstr[1] "%d μήλα"\n'
+        ).encode("utf-8")
+        fmt, records = interchange.parse_string_import(p, plural_po, "plurals.po")
+        assert fmt == "po"
+        assert len(records) == 1
+        assert records[0]["uid"] == "h001"
+        assert records[0]["target"] == "Ένα μήλο"
+
+        res = interchange.import_strings(p, plural_po, "plurals.po", dry_run=False)
+        assert res["updated"] == 1
+        assert p.conn.execute("SELECT target FROM units WHERE uid='h001'").fetchone()["target"] == "Ένα μήλο"
+    finally:
+        p.close()
+
+
+def test_xliff20_inline_mrk_unescape_and_unit_notes(tmp_path, isolated_projects):
+    p = _seed_bg3_project(tmp_path, isolated_projects)
+    try:
+        xliff20 = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<xliff version="2.0" srcLang="en" trgLang="el" xmlns="urn:oasis:names:tc:xliff:document:2.0">\n'
+            '  <file id="f1">\n'
+            '    <unit id="h004">\n'
+            '      <notes>\n'
+            '        <note from="status">translated</note>\n'
+            '        <note>Weapon &amp; combat note</note>\n'
+            '      </notes>\n'
+            '      <segment>\n'
+            '        <source><mrk id="m1" type="comment">The sword &amp; shield</mrk></source>\n'
+            '        <target>Το <mrk id="m1" type="term">σπαθί &amp; η ασπίδα</mrk> λάμπουν.</target>\n'
+            '      </segment>\n'
+            '    </unit>\n'
+            '  </file>\n'
+            '</xliff>\n'
+        ).encode("utf-8")
+
+        fmt, records = interchange.parse_string_import(p, xliff20, "v2.xlf")
+        assert fmt == "xliff"
+        assert len(records) == 1
+        assert records[0]["uid"] == "h004"
+        assert records[0]["source"] == "The sword & shield"
+        assert records[0]["target"] == "Το σπαθί & η ασπίδα λάμπουν."
+        assert records[0]["note"] == "Weapon & combat note"
+        assert "<mrk" not in records[0]["target"]
+        assert "&amp;" not in records[0]["target"]
+
+        res = interchange.import_strings(p, xliff20, "v2.xlf", dry_run=False)
+        assert res["updated"] == 1
+        row = p.conn.execute("SELECT target, note FROM units WHERE uid='h004'").fetchone()
+        assert row["target"] == "Το σπαθί & η ασπίδα λάμπουν."
+        assert row["note"] == "Weapon & combat note"
+    finally:
+        p.close()
+
+
+def test_glossary_tristate_keep_original_and_case_sensitive_upsert(tmp_path, isolated_projects):
+    p = _seed_bg3_project(tmp_path, isolated_projects)
+    try:
+        # Initial import with keep_original=1 and case_sensitive=0
+        initial_csv = (
+            "term,translation,type,keep_original,case_sensitive\n"
+            "Baldur's Gate,Πύλη του Μπάλντουρ,location,1,0\n"
+        ).encode("utf-8")
+        res1 = interchange.import_glossary(p, initial_csv, "g1.csv", target_status="approved")
+        assert res1["created"] == 1
+        row = p.conn.execute("SELECT keep_original, case_sensitive FROM glossary WHERE term=?", ("Baldur's Gate",)).fetchone()
+        assert row["keep_original"] == 1
+        assert row["case_sensitive"] == 0
+
+        # Minimal CSV omitting flag columns must preserve stored flags
+        minimal_csv = (
+            "term,translation,note\n"
+            "Baldur's Gate,Πύλη του Μπάλντουρ,Updated note\n"
+        ).encode("utf-8")
+        res2 = interchange.import_glossary(p, minimal_csv, "g2.csv", target_status="approved")
+        assert res2["updated"] == 1
+        row = p.conn.execute("SELECT keep_original, case_sensitive, note FROM glossary WHERE term=?", ("Baldur's Gate",)).fetchone()
+        assert row["keep_original"] == 1
+        assert row["case_sensitive"] == 0
+        assert row["note"] == "Updated note"
+
+        # Explicit keep_original=0 and case_sensitive=1 must update both stored flags
+        update_csv = (
+            "term,translation,keep_original,case_sensitive\n"
+            "Baldur's Gate,Πύλη του Μπάλντουρ,0,1\n"
+        ).encode("utf-8")
+        res3 = interchange.import_glossary(p, update_csv, "g3.csv", target_status="approved")
+        assert res3["updated"] == 1
+        row = p.conn.execute("SELECT keep_original, case_sensitive FROM glossary WHERE term=?", ("Baldur's Gate",)).fetchone()
+        assert row["keep_original"] == 0
+        assert row["case_sensitive"] == 1
+
+        # Malformed boolean raises ValueError instead of silently coercing
+        bad_csv = b"term,translation,keep_original\nBaldur's Gate,X,maybe\n"
+        with pytest.raises(ValueError, match="invalid boolean"):
+            interchange.import_glossary(p, bad_csv, "bad.csv")
+    finally:
+        p.close()
+

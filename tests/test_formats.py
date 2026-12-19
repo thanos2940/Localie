@@ -913,5 +913,32 @@ def test_csv_unquoted_tsv_rejects_raw_delimiters_and_newlines():
     for bad in ("Col1\tCol2", "Line 1\nLine 2", "Line 1\rLine 2"):
         with pytest.raises(FormatError):
             fmt.write(tsv, {"l1": bad}, opts)
+def test_csv_sniff_delimiter_quote_aware_and_multiline():
+    from localie.formats import csvtable
+
+    # Comma-separated CSV whose quoted cells contain semicolons, commas, escaped quotes, and newlines
+    tricky_csv = (
+        'uid,source,target,status,note\n'
+        'h1,"Hello, world; a; b; c","Γεια, κόσμε; α; β; γ",translated,"Line 1; with ""quotes""\nLine 2; more; semicolons"\n'
+        'h2,"Second; row; with; semicolons","Δεύτερη; γραμμή; με; ελληνικά",translated,"Note; 1; 2; 3"\n'
+        'h3,"Third; row; a; b","Τρίτη; γραμμή; α; β",translated,"End; note"\n'
+    )
+    assert csvtable.sniff_delimiter(tricky_csv, "csv") == ","
+
+    # Semicolon-separated CSV whose quoted cells contain commas and newlines
+    semi_csv = (
+        'ID;English;French\n'
+        'k1;"Hello, world, friend\nSecond, line";"Bonjour, monde, ami\nDeuxième, ligne"\n'
+        'k2;"One, two, three";"Un, deux, trois"\n'
+    )
+    assert csvtable.sniff_delimiter(semi_csv, "csv") == ";"
+
+    # Truncated buffer ending inside an unclosed quoted field still detects delimiter from complete rows
+    truncated = tricky_csv + 'h4,"Unclosed; quoted; cell\nstill inside'
+    assert csvtable.sniff_delimiter(truncated, "csv") == ","
+
+    # Unquoted dialogue starting with a quote in a tab-delimited .txt file still detects tab
+    unquoted_tab = 'l1\t"Hello, world\nl2\tGoodbye\n'
+    assert csvtable.sniff_delimiter(unquoted_tab, "txt") == "\t"
 
 
