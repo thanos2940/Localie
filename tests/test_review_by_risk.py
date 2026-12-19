@@ -197,6 +197,67 @@ def test_review_unchanged_propagates_checked_and_halves_risk(tmp_path, monkeypat
         assert tasks.claim(p, kind="review", agent="test", min_risk=1, commands=False) is None
         # review_floor counts all 5 checked units (r0, r1, r2, r_new, r_chk) out of 8 (> 50%) as reviewed
         assert risk.review_floor(p.conn, 50) == 101
+def test_review_failed_submits_cap_attempts_and_stop_reclaiming(tmp_path, monkeypatch):
+    from localie.core.project import STUCK_AFTER
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    pak = make_english_pak(
+        tmp_path / "English.pak",
+        [
+            ("bad1", "Deal <LSTag>Fire</LSTag> damage to the target."),
+            ("ok1", "The quiet road leads to the old harbour town."),
+        ],
+    )
+    p = Project.create("Review Retry Cap", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        with db.Tx(p.conn):
+            # bad1 is missing the <LSTag> markup, so check() always reports a validation error
+            p.conn.execute(
+                "UPDATE units SET target='Προκαλεί ζημιά φωτιάς στον στόχο.', status='translated', "
+                "origin='agent:test', risk=80 WHERE uid='bad1'"
+            )
+            p.conn.execute(
+                "UPDATE units SET target='Ο ήσυχος δρόμος οδηγεί στην παλιά πόλη του λιμανιού.', "
+                "status='translated', origin='agent:test', risk=20 WHERE uid='ok1'"
+            )
+
+        for expected_attempt in range(1, STUCK_AFTER + 1):
+            info = tasks.claim(p, kind="review", agent="test", max_units=1, max_attempts=STUCK_AFTER, commands=False)
+            assert info is not None
+            assert claimed_uids(p, info) == ["bad1"]
+            res = tasks.submit(p, info["id"], partial=True, agent="test")
+            assert res["ok"] and res["saved"] == 0 and res["released"] == 1
+            row = p.conn.execute("SELECT status, attempts, flags FROM units WHERE uid='bad1'").fetchone()
+            assert row["status"] == "translated"
+            assert row["attempts"] == expected_attempt
+            assert row["flags"] is not None
+
+        # After STUCK_AFTER failed review batches, bad1 is skipped and ok1 is claimed instead
+        next_info = tasks.claim(p, kind="review", agent="test", max_attempts=STUCK_AFTER, commands=False)
+        assert next_info is not None
+        assert claimed_uids(p, next_info) == ["ok1"]
+    finally:
+        p.close()
+
+
+def test_review_interrupted_submit_does_not_increment_attempts(tmp_path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    pak = make_english_pak(tmp_path / "English.pak", [("bad1", "Deal <LSTag>Fire</LSTag> damage.")])
+    p = Project.create("Review Interrupt", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET target='Προκαλεί ζημιά φωτιάς.', status='translated', "
+                "origin='agent:test', risk=80 WHERE uid='bad1'"
+            )
+        info = tasks.claim(p, kind="review", agent="test", max_attempts=3, commands=False)
+        assert info is not None
+        res = tasks.submit(p, info["id"], partial=True, agent="test", count_untranslated=False)
+        assert res["ok"] and res["released"] == 1
+        row = p.conn.execute("SELECT status, attempts FROM units WHERE uid='bad1'").fetchone()
+        assert row["status"] == "translated" and row["attempts"] == 0
     finally:
         p.close()
 
@@ -263,6 +324,35 @@ def test_review_changed_propagates_edit_checked_and_halves_risk(tmp_path, monkey
             assert after[uid]["origin"] == "propagated"
 
         assert tasks.claim(p, kind="review", agent="test", min_risk=1, commands=False) is None
+def test_max_attempts_exclusion_is_scoped_to_phase_status(tmp_path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    pak = make_english_pak(
+        tmp_path / "English.pak",
+        [
+            ("t1", "Identical twin line."),
+            ("t2", "Identical twin line."),
+        ],
+    )
+    p = Project.create("Twin Phase Scope", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        with db.Tx(p.conn):
+            # t1 is stuck in review (translated, attempts=3), t2 is still new (attempts=0)
+            p.conn.execute(
+                "UPDATE units SET target='Ίδια γραμμή.', status='translated', origin='agent:test', "
+                "attempts=3, risk=80 WHERE uid='t1'"
+            )
+        # Translate claim must NOT be blocked by the stuck review twin
+        tr = tasks.claim(p, kind="translate", agent="test", max_attempts=3, commands=False)
+        assert tr is not None and claimed_uids(p, tr) == ["t2"]
+        tasks.release(p, tr["id"])
+
+        # Flip: t2 stuck in translate (new, attempts=3), t1 waiting in review (translated, attempts=0)
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET attempts=0 WHERE uid='t1'")
+            p.conn.execute("UPDATE units SET attempts=3 WHERE uid='t2'")
+        rv = tasks.claim(p, kind="review", agent="test", max_attempts=3, commands=False)
+        assert rv is not None and claimed_uids(p, rv) == ["t1"]
     finally:
         p.close()
 
@@ -428,3 +518,19 @@ def test_review_duplicate_twins_complete_in_single_batch(tmp_path, monkeypatch):
         assert all(r["status"] == "checked" and r["target"] == "Η αρχαία πύλη." for r in rows)
     finally:
         p2.close()
+def test_review_floor_ignores_stuck_review_strings(project):
+    from localie.core.project import STUCK_AFTER
+
+    translate_all(project, {"s07": ["shifted"], "s03": ["glossary"], "s05": ["punctuation"]})
+    conn = project.conn
+    # Initially 20% of 10 = 2 strings: s07 (90) and s03 (40) -> floor is 40
+    assert risk.review_floor(conn, 20) == 40
+    # Mark s07 as stuck (attempts = STUCK_AFTER): it no longer pins the floor or stalls completion
+    with db.Tx(conn):
+        conn.execute("UPDATE units SET attempts=? WHERE uid='s07'", (STUCK_AFTER,))
+    assert risk.review_floor(conn, 20) == 40
+    # Once s03 is also stuck (or checked), share is reached -> 101
+    with db.Tx(conn):
+        conn.execute("UPDATE units SET attempts=? WHERE uid='s03'", (STUCK_AFTER,))
+    assert risk.review_floor(conn, 20) == 101
+

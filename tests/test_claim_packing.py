@@ -300,3 +300,41 @@ def test_review_packs_across_risk_bands_and_lanes_in_priority_order(tmp_path, mo
     finally:
         p2.close()
 
+def test_review_fills_same_lane_across_risk_bands_skipping_other_lanes(tmp_path, monkeypatch):
+    # 2 high-risk dialog units in band 0 + 298 lower-risk dialog units in bands 1 & 2,
+    # plus name units in band 1 and rules units in band 0.
+    entries = [(f"d{i:04}", f"Dialog line {i:04}.") for i in range(300)]
+    entries += [(f"n{i:02}", f"Name {i:02}") for i in range(5)]
+    entries += [(f"r{i:02}", f"Rule {i:02}.") for i in range(3)]
+    p = _make_project(tmp_path, monkeypatch, entries, name="CrossBandReview")
+    try:
+        with db.Tx(p.conn):
+            for i in range(300):
+                band_risk = 85 if i < 2 else (50 if i < 150 else 15)
+                p.conn.execute(
+                    "UPDATE units SET kind='dialogue', grp=?, ord=?, target=?, status='translated', "
+                    "origin='agent:test', risk=? WHERE uid=?",
+                    (f"conv_{i // 20:02d}", i % 20, f"Διάλογος {i:04}.", band_risk, f"d{i:04}"),
+                )
+            for i in range(5):
+                p.conn.execute(
+                    "UPDATE units SET kind='name', grp=NULL, ord=NULL, target=?, status='translated', "
+                    "origin='agent:test', risk=55 WHERE uid=?",
+                    (f"Όνομα {i:02}", f"n{i:02}"),
+                )
+            for i in range(3):
+                p.conn.execute(
+                    "UPDATE units SET kind='rules', grp=NULL, ord=NULL, target=?, status='translated', "
+                    "origin='agent:test', risk=80 WHERE uid=?",
+                    (f"Κανόνας {i:02}.", f"r{i:02}"),
+                )
+
+        info = tasks.claim(p, kind="review", agent="test", commands=False)
+        assert info is not None
+        assert info["unit_count"] == 300
+        rows = _claimed_rows(p, info)
+        assert all(r["grp"] is not None for r in rows)
+        assert {r["uid"] for r in rows[:2]} == {"d0000", "d0001"}
+    finally:
+        p.close()
+

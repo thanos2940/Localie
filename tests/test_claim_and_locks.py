@@ -221,6 +221,7 @@ def test_explain_query_plan_uses_indexes_no_temp_btree(tmp_path):
 
     checks = [
         ("attempts_hashes", "SELECT source_hash FROM units WHERE attempts > 0 AND attempts >= ?", (3,), "ix_units_attempts_hash"),
+        ("attempts_hashes_scoped", "SELECT source_hash FROM units WHERE +status = ? AND attempts > 0 AND attempts >= ?", ("translated", 3), "ix_units_attempts_hash"),
         ("translate_nogrp_null_ord",
          "SELECT * FROM units WHERE status = 'new' AND task_id IS NULL AND grp IS NULL AND kind = ? AND ord IS NULL ORDER BY id LIMIT ?",
          ("name", 300), "ix_units_new_nogrp"),
@@ -269,9 +270,9 @@ def _reference_select(conn, kind: str, unit_kind: str | None, max_units: int, ma
         if min_risk > 0:
             where += " AND risk >= ?"
             params.append(min_risk)
-    if max_attempts is not None and kind == "translate":
-        where += " AND source_hash NOT IN (SELECT source_hash FROM units WHERE attempts >= ?)"
-        params.append(max_attempts)
+    if max_attempts is not None:
+        where += " AND source_hash NOT IN (SELECT source_hash FROM units WHERE status=? AND attempts >= ?)"
+        params.extend([want_status, max_attempts])
     if unit_kind:
         where += " AND kind=?"
         params.append(unit_kind)

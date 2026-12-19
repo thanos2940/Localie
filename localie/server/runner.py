@@ -1863,8 +1863,8 @@ class Runner:
                 break
         stopped = interrupted or self.stop_event.is_set()
         res = tasks.submit(project, task_id, partial=True, agent=f"{engine}/{model or 'default'}",
-                           count_untranslated=not stopped)
-        saved_lines = [n for n in items_all if n in res["lines"] and (phase == "glossary" or n not in res["errors"])]
+                           count_untranslated=not stopped, blocked=blocked or None)
+        saved_lines = [n for n in items_all if n in res["lines"] and n not in blocked and (phase == "glossary" or n not in res["errors"])]
         default_producer = ("api" if api_engine.is_api(model) else engine, model)
         saved_by: dict[tuple[str, str], int] = {}
         for n in saved_lines:
@@ -1874,12 +1874,6 @@ class Runner:
             self._usage(eng, mod, saved=count)
         with self.lock:
             self.unexported += res["saved"] if phase != "glossary" else 0
-        if blocked:
-            ids = [manifest["items"][str(n)] for n in blocked]
-            note = json.dumps([{"level": "warning", "code": "blocked",
-                                "msg": "the model refused this line (safety filter); try another model or translate it yourself"}])
-            project.conn.executemany("UPDATE units SET flags=?, attempts=? WHERE id=? AND status='new'",
-                                     [(note, MAX_ATTEMPTS, i) for i in ids])
         if stopped:
             self.log(f"Lane {lane + 1}: kept {res['saved']} finished lines of {task_id}.", "ok")
             return
