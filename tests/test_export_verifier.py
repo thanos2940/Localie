@@ -121,6 +121,79 @@ def test_stored_as_detects_dropped_sibling_duplicate_keys_and_parser_exception(p
         p.close()
 
 
+def test_stored_as_preserves_baseline_duplicate_keys_and_rejects_partial_or_new_dups(projects, monkeypatch):
+    po_data = (
+        b'msgid ""\n'
+        b'msgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\n'
+        b'msgid "Hello"\n'
+        b'msgstr ""\n\n'
+        b'msgid "World"\n'
+        b'msgstr ""\n\n'
+        b'msgid "Hello"\n'
+        b'msgstr ""\n'
+    )
+    p, _ = _make_single_file_project(projects, "po_dups", "loc/en.po", po_data, "po")
+    try:
+        # Valid translation of a baseline duplicate key is preserved across stored_as, write_resource, filter_texts
+        texts = {"r01:Hello": "Γεια", "r01:World": "Κόσμος"}
+        assert p.adapter.stored_as(texts) == {}
+
+        kept, not_stored = p.adapter.filter_texts(texts)
+        assert kept == texts
+        assert not_stored == {}
+
+        res = p.adapter.manifest["resources"][0]
+        written_bytes, lost = p.adapter.write_resource(res, p.adapter.manifest_path.parent, texts)
+        assert lost == {}
+        written_entries = formats.get("po").read(written_bytes, {**res["options"], "view": "written"})
+        assert [(e.key, e.text) for e in written_entries] == [
+            ("Hello", "Γεια"),
+            ("World", "Κόσμος"),
+            ("Hello", "Γεια"),
+        ]
+
+        real_po = formats.get("po")
+
+        # Partial update of a baseline duplicate key (only one occurrence updated) is rejected
+        class PartialDupPoFmt(Format):
+            id = "po"
+            def read(self, raw, opts=None):
+                entries = real_po.read(raw, opts)
+                if (opts or {}).get("view") == "written":
+                    seen = 0
+                    out = []
+                    for e in entries:
+                        if e.key == "Hello":
+                            seen += 1
+                            if seen == 2 and e.text == "Γεια":
+                                out.append(Entry(key=e.key, text="Hello", note=e.note))
+                                continue
+                        out.append(e)
+                    return out
+                return entries
+            def write(self, raw, texts_map, opts=None):
+                return real_po.write(raw, texts_map, opts)
+
+        monkeypatch.setattr(formats, "get", lambda fid: PartialDupPoFmt() if fid == "po" else real_po)
+        assert p.adapter.stored_as({"r01:Hello": "Γεια", "r01:World": "Κόσμος"}) == {"r01:Hello": "Hello"}
+
+        # Newly introduced duplicate on a previously unique key is rejected
+        class NewDupPoFmt(Format):
+            id = "po"
+            def read(self, raw, opts=None):
+                entries = real_po.read(raw, opts)
+                if (opts or {}).get("view") == "written" and any(e.key == "World" and e.text == "Κόσμος" for e in entries):
+                    return entries + [Entry(key="World", text="Κόσμος")]
+                return entries
+            def write(self, raw, texts_map, opts=None):
+                return real_po.write(raw, texts_map, opts)
+
+        monkeypatch.setattr(formats, "get", lambda fid: NewDupPoFmt() if fid == "po" else real_po)
+        assert p.adapter.stored_as({"r01:Hello": "Γεια", "r01:World": "Κόσμος"}) == {"r01:World": None}
+    finally:
+        p.close()
+
+
 # ---- 2. Format.validate & baseline-gated XML / YAML syntax checks ---------------------------------
 def test_xml_validate_and_baseline_gating(projects):
     valid_xml = (

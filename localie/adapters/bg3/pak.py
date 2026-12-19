@@ -153,6 +153,8 @@ def write_pak(
         with open(tmp, "wb") as f:
             f.write(b"\0" * HEADER.size)
             for name, data in files:
+                if "\0" in name:
+                    raise PakError(f"path contains NUL byte: {name!r}")
                 encoded = name.encode("utf-8")
                 if len(encoded) >= 256:
                     raise PakError(f"path too long for a pak entry: {name}")

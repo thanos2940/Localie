@@ -1,7 +1,6 @@
 """Write translations back into the game's file format."""
 from __future__ import annotations
 
-import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -172,12 +171,13 @@ def install(project: Project, built: str, game_dir: str) -> dict:
     dest = project.adapter.install_target(Path(game_dir), built_path.name)
     if not dest.parent.is_dir():
         raise FileNotFoundError(f"{dest.parent} does not exist — is the game folder right?")
+    from .gamefiles import atomic_copy
     backup = dest.with_name(dest.name + ".localie-original")
     made_backup = False
     if dest.is_file() and not backup.exists():
-        shutil.copy2(dest, backup)
+        atomic_copy(dest, backup)
         made_backup = True
-    shutil.copy2(built_path, dest)
+    atomic_copy(built_path, dest)
     return {"installed": str(dest), "backup": str(backup) if backup.exists() else None, "backup_created": made_backup}
 
 
@@ -189,5 +189,6 @@ def restore(project: Project, game_dir: str, name: str) -> dict:
     backup = dest.with_name(dest.name + ".localie-original")
     if not backup.is_file():
         raise FileNotFoundError(f"no backup at {backup}")
-    shutil.copy2(backup, dest)
+    from .gamefiles import atomic_copy
+    atomic_copy(backup, dest)
     return {"restored": str(dest)}

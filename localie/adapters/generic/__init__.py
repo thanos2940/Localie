@@ -282,22 +282,29 @@ class GenericAdapter:
         back_list = [(e.key, self._norm(e.text)) for e in back_entries]
         expected = [(k, self._norm(subset[k]) if k in subset else t) for k, t in baseline]
 
-        key_counts: dict[str, int] = {}
-        back_map: dict[str, str] = {}
-        for k, t in back_list:
-            key_counts[k] = key_counts.get(k, 0) + 1
-            back_map[k] = t
+        baseline_counts: dict[str, int] = {}
+        for k, _ in baseline:
+            baseline_counts[k] = baseline_counts.get(k, 0) + 1
 
-        has_duplicates = any(c > 1 for c in key_counts.values()) and not baseline_has_dups
-        baseline_keys = {k for k, _ in baseline}
+        back_values: dict[str, list[str]] = {}
+        for k, t in back_list:
+            back_values.setdefault(k, []).append(t)
+
+        has_duplicates = any(
+            len(vals) > 1 and len(vals) != baseline_counts.get(k, 0)
+            for k, vals in back_values.items()
+        )
         direct_bad: dict[str, str | None] = {}
         for key, text in subset.items():
-            if key_counts.get(key, 0) != 1:
+            expected_count = baseline_counts.get(key, 0)
+            vals = back_values.get(key, [])
+            if expected_count == 0 or len(vals) != expected_count:
                 direct_bad[key] = None
             else:
-                got = back_map[key]
-                if got != self._norm(text):
-                    direct_bad[key] = got
+                want = self._norm(text)
+                mismatch = next((v for v in vals if v != want), None)
+                if mismatch is not None:
+                    direct_bad[key] = mismatch
 
         valid_syntax = True
         if baseline_valid:
@@ -311,7 +318,7 @@ class GenericAdapter:
             and not direct_bad
             and not has_duplicates
             and back_list == expected
-            and all(k in baseline_keys for k in subset)
+            and all(k in baseline_counts for k in subset)
         )
         return ok, direct_bad
 

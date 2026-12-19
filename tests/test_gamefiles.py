@@ -195,3 +195,110 @@ def test_restore_original_atomic_and_preserves_live_on_gamelocked(setup, monkeyp
     assert live.read_bytes() == orig
     assert db.get_meta(p.conn, "last_export") is None
 
+
+def test_ensure_original_and_patch_refresh_use_atomic_copy_and_gamelocked(setup, monkeypatch):
+    p, game, live = setup
+    backup = live.with_name("English.pak.localie-original")
+    prev = live.with_name("English.pak.localie-original.prev")
+    real_replace = os.replace
+
+    # ensure_original raises GameLocked and cleans up .localie-tmp when backup replacement is locked
+    def lock_backup(src, dst, *a, **k):
+        if Path(dst) == backup:
+            assert Path(src).name == "English.pak.localie-original.localie-tmp"
+            raise PermissionError("locked")
+        return real_replace(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "replace", lock_backup)
+    with pytest.raises(gamefiles.GameLocked):
+        gamefiles.ensure_original(p)
+    assert not backup.exists()
+    assert not backup.with_name(backup.name + ".localie-tmp").exists()
+
+    # ensure_original succeeds atomically via .localie-tmp
+    seen: list[tuple[str, Path]] = []
+
+    def track_replace(src, dst, *a, **k):
+        seen.append((Path(src).name, Path(dst)))
+        return real_replace(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "replace", track_replace)
+    gamefiles.ensure_original(p)
+    assert ("English.pak.localie-original.localie-tmp", backup) in seen
+
+    # export_to_game patch refresh copies .prev and backup atomically and raises GameLocked on lock
+    translate_all(p)
+    gamefiles.export_to_game(p)
+    entries = [LocaEntry(uid, 2 if uid == "h0012" else 1, "Updated line!" if uid == "h0012" else text)
+               for uid, text in STRINGS]
+    time.sleep(0.05)
+    write_pak(live, [("Localization/English/english.loca", write_loca(entries))])
+
+    monkeypatch.setattr(os, "replace", lock_backup)
+    with pytest.raises(gamefiles.GameLocked):
+        gamefiles.export_to_game(p)
+    assert not backup.with_name(backup.name + ".localie-tmp").exists()
+
+    seen.clear()
+    monkeypatch.setattr(os, "replace", track_replace)
+    res = gamefiles.export_to_game(p)
+    assert res["game_updated"]["changed"] == 1
+    assert ("English.pak.localie-original.prev.localie-tmp", prev) in seen
+    assert ("English.pak.localie-original.localie-tmp", backup) in seen
+
+
+def test_build_install_and_restore_use_atomic_copy_and_gamelocked(setup, monkeypatch, tmp_path):
+    from localie.core import build
+
+    p, game, live = setup
+    orig = live.read_bytes()
+    built = tmp_path / "English.pak"
+    bg3.build(live, built, {"h0001": "Μετάφραση"})
+    built_bytes = built.read_bytes()
+    backup = live.with_name("English.pak.localie-original")
+    real_replace = os.replace
+
+    # build.install raises GameLocked on locked target, cleans .localie-tmp, and leaves live untouched
+    def lock_live(src, dst, *a, **k):
+        if Path(dst) == live:
+            assert Path(src).name == "English.pak.localie-tmp"
+            raise PermissionError("locked")
+        return real_replace(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "replace", lock_live)
+    with pytest.raises(gamefiles.GameLocked):
+        build.install(p, str(built), str(game))
+    assert live.read_bytes() == orig
+    assert backup.read_bytes() == orig
+    assert not live.with_name("English.pak.localie-tmp").exists()
+
+    # build.install succeeds atomically
+    seen: list[tuple[str, Path]] = []
+
+    def track_replace(src, dst, *a, **k):
+        seen.append((Path(src).name, Path(dst)))
+        return real_replace(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "replace", track_replace)
+    backup.unlink()
+    inst = build.install(p, str(built), str(game))
+    assert inst["backup_created"] is True
+    assert ("English.pak.localie-original.localie-tmp", backup) in seen
+    assert ("English.pak.localie-tmp", live) in seen
+    assert live.read_bytes() == built_bytes
+
+    # build.restore raises GameLocked on locked target, cleans .localie-tmp, and leaves live untouched
+    monkeypatch.setattr(os, "replace", lock_live)
+    with pytest.raises(gamefiles.GameLocked):
+        build.restore(p, str(game), "English.pak")
+    assert live.read_bytes() == built_bytes
+    assert not live.with_name("English.pak.localie-tmp").exists()
+
+    # build.restore succeeds atomically
+    seen.clear()
+    monkeypatch.setattr(os, "replace", track_replace)
+    rest = build.restore(p, str(game), "English.pak")
+    assert rest["restored"] == str(live)
+    assert ("English.pak.localie-tmp", live) in seen
+    assert live.read_bytes() == orig
+

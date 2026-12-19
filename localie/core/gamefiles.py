@@ -148,7 +148,7 @@ def ensure_original(project: Project, candidate: str | None = None) -> dict:
     if not (backup.is_file() and file_language(project, backup) == "source"):
         for c in [p["source"], candidate, project.config.get("source_path")]:
             if c and Path(c).is_file() and Path(c).resolve() != backup.resolve() and file_language(project, Path(c)) == "source":
-                shutil.copy2(c, backup)
+                atomic_copy(Path(c), backup)
                 made = str(c)
                 break
         else:
@@ -183,8 +183,8 @@ def export_to_game(project: Project, fallback: str | None = None, reason: str = 
             if not ours and file_language(project, live) == "source" and _hash(live) != _hash(backup):
                 # the game put a new original in place (a patch, or "verify game files")
                 progress("The game's file was replaced by a new original — refreshing the backup and re-importing…")
-                shutil.copy2(backup, backup.with_name(backup.name + ".prev"))
-                shutil.copy2(live, backup)
+                atomic_copy(backup, backup.with_name(backup.name + ".prev"))
+                atomic_copy(live, backup)
                 result["game_updated"] = project.import_source(str(backup), progress=progress)
         progress("Collecting translations…")
         texts, counts = collect_texts(project, fallback)
