@@ -437,6 +437,77 @@ def test_unity_verify_font_inventory_checks_all_patch_actions():
     assert len(errs) >= 4
 
 
+def test_unity_verify_font_inventory_multifile_collisions_m_file_id_and_unknown_action():
+    good_bytes = b"\x00\x01\x00\x00GOOD_TTF"
+    stale_bytes = b"\x00\x01\x00\x00STALE_TTF"
+
+    # Colliding path_id=10 across file_idx=0 (stale) and file_idx=1 (matching): must fail for file_idx=0
+    colliding_inv = {
+        "fonts": [
+            {"file_idx": 0, "path_id": 10, "file_name": "cab-0", "data": stale_bytes},
+            {"file_idx": 1, "path_id": 10, "file_name": "cab-1", "data": good_bytes},
+        ],
+        "tmp_fonts": [],
+        "tmp_settings": None,
+    }
+    errs = unity.verify_font_inventory(colliding_inv, [{"action": "replace_font", "file_idx": 0, "path_id": 10, "data": good_bytes}])
+    assert len(errs) == 1
+    assert "file_idx=0" in errs[0] and "mismatch" in errs[0]
+    assert unity.verify_font_inventory(colliding_inv, [{"action": "replace_font", "file_idx": 1, "path_id": 10, "data": good_bytes}]) == []
+
+    # Cross-file tmp_global_fallback checks settings_file_idx and expected 1-based m_FileID
+    cross_patch = {
+        "action": "tmp_global_fallback",
+        "settings_file_idx": 0,
+        "settings_path_id": 300,
+        "fallback_file_idx": 1,
+        "fallback_path_id": 200,
+        "font_file_idx": 1,
+        "font_path_id": 20,
+        "data": good_bytes,
+    }
+    cross_inv_ok = {
+        "fonts": [{"file_idx": 1, "path_id": 20, "file_name": "cab-fb", "data": good_bytes}],
+        "tmp_fonts": [{"file_idx": 1, "path_id": 200, "file_name": "cab-fb", "multi_atlas": True, "pop_mode": 1}],
+        "tmp_settings": {
+            "file_idx": 0,
+            "path_id": 300,
+            "externals": ["cab-other", "cab-fb"],
+            "fallbacks": [{"m_FileID": 2, "m_PathID": 200}],
+        },
+        "file_names": {0: "cab-main", 1: "cab-fb"},
+    }
+    assert unity.verify_font_inventory(cross_inv_ok, [cross_patch]) == []
+
+    # Wrong m_FileID (0 instead of 2) fails
+    cross_inv_bad_fid = {
+        **cross_inv_ok,
+        "tmp_settings": {**cross_inv_ok["tmp_settings"], "fallbacks": [{"m_FileID": 0, "m_PathID": 200}]},
+    }
+    fid_errs = unity.verify_font_inventory(cross_inv_bad_fid, [cross_patch])
+    assert any("m_FileID=2" in e for e in fid_errs)
+
+    # Wrong settings_file_idx fails
+    cross_inv_bad_st_fidx = {
+        **cross_inv_ok,
+        "tmp_settings": {**cross_inv_ok["tmp_settings"], "file_idx": 1},
+    }
+    st_errs = unity.verify_font_inventory(cross_inv_bad_st_fidx, [cross_patch])
+    assert any("TMP_Settings 300" in e for e in st_errs)
+
+    # Unknown action returns error string
+    unk_errs = unity.verify_font_inventory(cross_inv_ok, [{"action": "invalid_op"}])
+    assert len(unk_errs) == 1 and "unknown Unity font patch action" in unk_errs[0]
+
+    # gamefolder._verify_unity_fonts delegates font_inventory() fallback through verify_font_inventory
+    class InventoryOnlyArchive:
+        def font_inventory(self):
+            return cross_inv_bad_fid
+
+    with pytest.raises(RuntimeError, match="m_FileID=2"):
+        gamefolder._verify_unity_fonts(InventoryOnlyArchive(), [cross_patch], rel="Game_Data/multi.bundle")
+
+
 def test_unity_export_verifies_patched_fonts_and_enforces_original_ok(projects, monkeypatch):
     game_dir = projects / "unity_verify_game"
     data_dir = game_dir / "Game_Data"
