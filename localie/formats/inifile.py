@@ -166,7 +166,7 @@ class IniFormat(Format):
                 continue
             quoted = len(value) >= 2 and value[0] == '"' and value[-1] == '"'
             if quoted:
-                vstart, vend, value = vstart + 1, vend - 1, value[1:-1]
+                vstart, vend, value = vstart + 1, vend - 1, _ini_unescape(value[1:-1])
             if not value.strip() or _SETTINGS.match(value.strip()):
                 continue
             if all_values or texty(value):
@@ -195,9 +195,9 @@ class IniFormat(Format):
                 new = _prop_escape(new, bool(opts.get("ascii")))
             else:
                 new = new.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
-                if how == "struct":
+                if how in ("struct", "quoted"):
                     new = _ini_escape_quoted(new)
-                elif how == "quoted":
-                    new = new.replace('"', "'")
+                elif how == "plain" and len(new) >= 2 and new[0] == '"' and new[-1] == '"':
+                    new = '"' + _ini_escape_quoted(new) + '"'
             edits.append((start, end, new))
         return encode(doc, splice(doc.text, edits))[0]

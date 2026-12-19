@@ -93,6 +93,115 @@ def test_json_yes_no_is_not_norwegian():
     assert opts.get("mode") != "langfield"
 
 
+def test_jsonspan_duplicate_keys_first_wins():
+    from localie.formats import jsonspan
+
+    src = '{"dup": "first", "other": "keep", "dup": "second"}'
+    root = jsonspan.parse(src)
+    # First occurrence wins in Value.get (matching prior linear scan) across repeated lookups
+    first = root.get("dup")
+    assert first is not None and first.value == "first"
+    assert root.get("dup") is first
+    assert root.get("other").value == "keep"
+    assert root.get("missing", "fallback") == "fallback"
+    assert first.get("anything", "fallback") == "fallback"
+    # items preserves exact order, duplicates, and spans; py() stays unchanged
+    assert [k for k, _, _ in root.items] == ["dup", "other", "dup"]
+    assert [v.value for _, _, v in root.items] == ["first", "keep", "second"]
+    assert src[root.items[0][2].start:root.items[0][2].end] == '"first"'
+    assert src[root.items[2][2].start:root.items[2][2].end] == '"second"'
+    assert root.py() == {"dup": "second", "other": "keep"}
+
+
+def test_json_note_fields_precedence_modes_and_byte_preservation():
+    fmt = formats.get("json")
+
+    # Whitespace-only description falls back to comment (precedence over note), and note keys are excluded
+    src = (
+        '{\n'
+        '  // keep this comment and formatting\n'
+        '  "card": {\n'
+        '    "description": "   \\t  ",\n'
+        '    "comment": "  Card tooltip  ",\n'
+        '    "note": "Lower priority note",\n'
+        '    "title": "Fireball",\n'
+        '    "body": "Deals 10 damage",\n'
+        '  },\n'
+        '  "typed": {\n'
+        '    "description": 42,\n'
+        '    "context": "From context",\n'
+        '    "label": "Confirm",\n'
+        '  },\n'
+        '}\n'
+    ).encode("utf-8")
+    opts = fmt.detect(src, "cards.jsonc")
+    entries = fmt.read(src, opts)
+    assert [(e.key, e.text, e.note) for e in entries] == [
+        ("card.title", "Fireball", "Card tooltip"),
+        ("card.body", "Deals 10 damage", "Card tooltip"),
+        ("typed.label", "Confirm", "From context"),
+    ]
+    assert fmt.write(src, {}, opts) == src
+    out = fmt.write(src, {"card.title": "Πύρινη σφαίρα"}, opts)
+    expected = src.replace(b'"Fireball"', '"Πύρινη σφαίρα"'.encode("utf-8"))
+    assert out == expected
+
+    # records mode with blank-note fallback and multiple fields sharing one cached note
+    records = (
+        '[\n'
+        '  {"id": "q1", "description": "  ", "note": "Quest header", "title": "Lost Ring", "body": "Find the ring."},\n'
+        '  {"id": "q2", "title": "Open Gate"}\n'
+        ']\n'
+    ).encode("utf-8")
+    entries, out, opts = roundtrip("json", "quests.json", records)
+    assert opts["mode"] == "records"
+    by = {e.key: e for e in entries}
+    assert by["[q1].title"].note == "Quest header"
+    assert by["[q1].body"].note == "Quest header"
+    assert "[q1].note" not in by and "[q1].description" not in by
+
+    # langfield mode preserves sibling languages and note fields untouched
+    multi = (
+        '{\n'
+        '  "greet": {"en": "Hello", "de": "Hallo", "description": "   ", "comment": "Greeting"}\n'
+        '}\n'
+    ).encode("utf-8")
+    entries, out, opts = roundtrip("json", "multi.json", multi)
+    assert opts["mode"] == "langfield"
+    assert [(e.key, e.text, e.note) for e in entries] == [("greet", "Hello", "Greeting")]
+    parsed = json.loads(out)
+    assert parsed["greet"]["de"] == "Hallo"
+    assert parsed["greet"]["comment"] == "Greeting"
+
+
+def test_json_flat_catalog_linear_scaling():
+    import time
+
+    fmt = formats.get("json")
+    n = 4000
+    data = json.dumps({f"k{i}": f"Hello world {i}" for i in range(n)}, indent=2).encode("utf-8")
+
+    t0 = time.perf_counter()
+    entries = fmt.read(data)
+    read_s = time.perf_counter() - t0
+    assert len(entries) == n
+    assert entries[0].key == "k0" and entries[-1].key == f"k{n - 1}"
+    assert read_s < 1.0, f"JsonFormat.read took {read_s:.3f}s on {n} flat keys (expected linear < 1.0s)"
+
+    assert fmt.write(data, {}) == data
+
+    updates = {"k0": "Γεια 0", f"k{n // 2}": "Γεια mid", f"k{n - 1}": "Γεια last"}
+    t0 = time.perf_counter()
+    out = fmt.write(data, updates)
+    write_s = time.perf_counter() - t0
+    assert write_s < 1.0, f"JsonFormat.write took {write_s:.3f}s on {n} flat keys (expected linear < 1.0s)"
+
+    back = {e.key: e.text for e in fmt.read(out)}
+    for k, v in updates.items():
+        assert back[k] == v
+    assert back["k1"] == "Hello world 1"
+
+
 # ---- Paradox -------------------------------------------------------------------------------------
 def test_paradox_yml():
     src = ('﻿l_english:\n # comment\n GAME_TITLE:0 "Hearts of Iron IV"\n tooltip_key: "§YYellow§! and $VAR$ [Root.GetName]"\n'
@@ -596,4 +705,240 @@ def test_base_decode_strict_and_utf16_detection():
     # with_newlines normalizes bare CR
     assert with_newlines("a\rb\r\nc", "\r\n") == "a\r\nb\r\nc"
     assert with_newlines("a\rb\r\nc", "\n") == "a\nb\nc"
+
+
+def test_xml_self_closing_cells_and_xliff_targets_and_bare_lt():
+    fmt = formats.get("xml_table")
+
+    # 1. Self-closing <Cell/> and <Data ss:Type="String"/> expansion in XML rows
+    kcd_empty = (
+        '<Table xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">\r\n'
+        '<Row><Cell>k1</Cell><Cell>Hello</Cell><Cell/></Row>\r\n'
+        '<Row><Cell>k2</Cell><Cell>World</Cell><Cell ss:StyleID="s1" /></Row>\r\n'
+        '<Row><Cell>k3</Cell><Cell>Keep</Cell><Cell>Untouched</Cell></Row>\r\n'
+        '</Table>\r\n'
+    ).encode("utf-8")
+    opts = {**fmt.detect(kcd_empty, "text_ui.xml"), "text_cell": 1, "write_cell": 2}
+    out = fmt.write(kcd_empty, {"k1": "Bonjour", "k2": "Monde"}, opts)
+    fmt.validate(out, opts)
+    out_str = out.decode("utf-8")
+    assert "<Cell>Bonjour</Cell>" in out_str
+    assert '<Cell ss:StyleID="s1">Monde</Cell>' in out_str
+    assert "<Cell>Untouched</Cell>" in out_str
+    assert out_str.count("\r\n") == out_str.count("\n")
+    back = {e.key: e.text for e in fmt.read(out, {**opts, "view": "written"})}
+    assert back == {"k1": "Bonjour", "k2": "Monde", "k3": "Untouched"}
+
+    # Excel-2003 XML <Cell><Data ss:Type="String"/></Cell>
+    excel_empty = (
+        '<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet><Table>'
+        '<Row><Cell><Data ss:Type="String">k1</Data></Cell>'
+        '<Cell><Data ss:Type="String">Hello</Data></Cell>'
+        '<Cell><Data ss:Type="String"/></Cell></Row>'
+        '</Table></Worksheet></Workbook>'
+    ).encode("utf-8")
+    opts_ex = {**fmt.detect(excel_empty, "sheet.xml"), "text_cell": 1, "write_cell": 2}
+    out_ex = fmt.write(excel_empty, {"k1": "Bonjour"}, opts_ex)
+    fmt.validate(out_ex, opts_ex)
+    assert b'<Data ss:Type="String">Bonjour</Data>' in out_ex
+    back_ex = {e.key: e.text for e in fmt.read(out_ex, {**opts_ex, "view": "written"})}
+    assert back_ex == {"k1": "Bonjour"}
+
+    # 2. Self-closing XLIFF targets keep attributes and namespace prefixes
+    xliff_self = (
+        '<x:xliff xmlns:x="urn:oasis:names:tc:xliff:document:1.2" version="1.2">'
+        '<x:file source-language="en"><x:body>'
+        '<x:trans-unit id="u1"><x:source>Hello</x:source>'
+        '<target state="needs-translation"/></x:trans-unit>'
+        '<x:trans-unit id="u2"><x:source>World</x:source>'
+        '<x:target xml:lang="fr" state="new" /></x:trans-unit>'
+        '</x:body></x:file></x:xliff>'
+    ).encode("utf-8")
+    opts_xl = fmt.detect(xliff_self, "game.xlf")
+    out_xl = fmt.write(xliff_self, {"u1": "Bonjour", "u2": "Monde"}, opts_xl)
+    fmt.validate(out_xl, opts_xl)
+    out_xl_str = out_xl.decode("utf-8")
+    assert '<target state="needs-translation">Bonjour</target>' in out_xl_str
+    assert '<x:target xml:lang="fr" state="new">Monde</x:target>' in out_xl_str
+    back_xl = {e.key: e.text for e in fmt.read(out_xl, {**opts_xl, "view": "written"})}
+    assert back_xl == {"u1": "Bonjour", "u2": "Monde"}
+
+    # 3. Bare '<' in raw inline-tag XML (Android and XLIFF)
+    android_raw = (
+        b'<resources>\n'
+        b'  <string name="score"><b>Score</b>: 10</string>\n'
+        b'  <string name="keep">Untouched</string>\n'
+        b'</resources>\n'
+    )
+    opts_a = fmt.detect(android_raw, "strings.xml")
+    out_a = fmt.write(android_raw, {"score": "<b>Score</b> < 10 & <![CDATA[x < y]]>"}, opts_a)
+    fmt.validate(out_a, opts_a)
+    out_a_str = out_a.decode("utf-8")
+    assert "<b>Score</b> &lt; 10 &amp; <![CDATA[x < y]]>" in out_a_str
+    assert '<string name="keep">Untouched</string>' in out_a_str
+    root_a = ET.fromstring(out_a)
+    assert "".join(root_a.find("string").itertext()) == "Score < 10 & x < y"
+
+    xliff_raw = (
+        b'<xliff version="1.2"><file source-language="en"><body>'
+        b'<trans-unit id="r1"><source><b>HP</b></source><target state="needs-translation"/></trans-unit>'
+        b'</body></file></xliff>'
+    )
+    opts_xr = fmt.detect(xliff_raw, "raw.xlf")
+    out_xr = fmt.write(xliff_raw, {"r1": "<b>HP</b> < 50"}, opts_xr)
+    fmt.validate(out_xr, opts_xr)
+    assert b'<target state="needs-translation"><b>HP</b> &lt; 50</target>' in out_xr
+def test_base_decode_utf16_preserves_bom_and_endianness():
+    from localie.formats.base import decode, encode
+
+    for bom, expected_enc in ((codecs.BOM_UTF16_BE, "utf-16-be"), (codecs.BOM_UTF16_LE, "utf-16-le")):
+        sample = "Hello Γεια!"
+        raw = bom + sample.encode(expected_enc)
+        doc = decode(raw, encoding="utf-16")
+        assert doc.bom == bom
+        assert doc.encoding == expected_enc
+        assert doc.text == sample
+        out, used = encode(doc, "World Κόσμε!")
+        assert used == expected_enc
+        assert out == bom + "World Κόσμε!".encode(expected_enc)
+
+
+def test_paradox_inner_quotes_before_hash_formatting_tags():
+    src = (
+        "\ufeffl_english:\n"
+        ' TAG_ONLY:0 "He said "hello" #bold world#!"\n'
+        ' TAG_AND_COMMENT:0 "He said "hello" #bold world#!" # trailing comment\n'
+        ' TAG_AND_QUOTED_COMMENT:0 "He said "hello" #bold "quoted"#!" # note "ok"\n'
+        ' NEIGHBOR:0 "Untouched"\n'
+    ).encode("utf-8")
+    entries, out, opts = roundtrip("paradox_yml", "tags_l_english.yml", src)
+    assert opts["language"] == "en"
+    assert out.startswith(codecs.BOM_UTF8)
+    by = {e.key: e.text for e in entries}
+    assert by["TAG_ONLY"] == 'He said "hello" #bold world#!'
+    assert by["TAG_AND_COMMENT"] == 'He said "hello" #bold world#!'
+    assert by["TAG_AND_QUOTED_COMMENT"] == 'He said "hello" #bold "quoted"#!'
+    assert by["NEIGHBOR"] == "Untouched"
+    decoded = out.decode("utf-8-sig")
+    assert ' TAG_AND_COMMENT:0 "Ελ He said "hello" #bold world#!" # trailing comment\n' in decoded
+    assert ' TAG_AND_QUOTED_COMMENT:0 "Ελ He said "hello" #bold "quoted"#!" # note "ok"\n' in decoded
+
+
+def test_bethesda_utf8_past_offset_200():
+    def _utf8_strings(entries, lengthed):
+        body, directory = b"", []
+        for sid, text in entries:
+            raw = text.encode("utf-8")
+            directory.append((sid, len(body)))
+            body += (struct.pack("<I", len(raw) + 1) if lengthed else b"") + raw + b"\x00"
+        return struct.pack("<2I", len(entries), len(body)) + b"".join(struct.pack("<2I", *d) for d in directory) + body
+
+    long_utf8 = ("A" * 250) + " — Café — Ελληνικά"
+    for ext, lengthed in (("Skyrim_English.STRINGS", False), ("Skyrim_English.DLSTRINGS", True)):
+        data = _utf8_strings([(1, "Short ASCII"), (2, long_utf8)], lengthed=lengthed)
+        entries, _, opts = roundtrip("bethesda_strings", ext, data)
+        assert opts["encoding"] == "utf-8"
+        assert {e.key: e.text for e in entries}["00000002"] == long_utf8
+
+
+def test_po_write_updates_charset_header_on_utf8_fallback():
+    po_src = (
+        'msgid ""\n'
+        'msgstr ""\n'
+        '"Language: fr\\n"\n'
+        '"Content-Type: text/plain; charset=ISO-8859-1\\n"\n\n'
+        'msgid "Café"\n'
+        'msgstr ""\n\n'
+        'msgid "Start"\n'
+        'msgstr ""\n'
+    ).encode("cp1252")
+    fmt = formats.get("po")
+
+    # No-op returns exact bytes
+    assert fmt.write(po_src, {}) == po_src
+
+    # Legacy-compatible translation stays cp1252 and keeps ISO-8859-1 header
+    out_legacy = fmt.write(po_src, {"Start": "Début"})
+    assert b"charset=ISO-8859-1" in out_legacy
+    assert "Début".encode("cp1252") in out_legacy
+
+    # Translation requiring UTF-8 fallback updates header charset to UTF-8
+    out_utf8 = fmt.write(po_src, {"Start": "Έναρξη"})
+    decoded = out_utf8.decode("utf-8")
+    assert "charset=UTF-8" in decoded
+    assert "charset=ISO-8859-1" not in decoded
+    back = {e.key: e.text for e in fmt.read(out_utf8, {"view": "written"})}
+    assert back["Start"] == "Έναρξη"
+    assert back["Café"] == "Café"
+
+
+def test_ini_roundtrips_quoted_inner_quotes_and_plain_outer_quotes():
+    src = (
+        "[Menu]\n"
+        'Title="Main \\"Menu\\" \\\\ Home"\n'
+        "Plain=Start game\n"
+        "Neighbor=Keep untouched\n"
+    ).encode("utf-8")
+    fmt = formats.get("ini")
+    opts = fmt.detect(src, "Core.int")
+    assert fmt.write(src, {}, opts) == src
+
+    entries = {e.key: e.text for e in fmt.read(src, opts)}
+    assert entries["Menu/Title"] == 'Main "Menu" \\ Home'
+    assert entries["Menu/Plain"] == "Start game"
+
+    wanted_title = 'Κάτι "πήγε" \\ καλά\\'
+    wanted_plain = '"Ελ Start game"'
+    out = fmt.write(src, {"Menu/Title": wanted_title, "Menu/Plain": wanted_plain}, opts)
+    back = {e.key: e.text for e in fmt.read(out, opts)}
+    assert back["Menu/Title"] == wanted_title
+    assert back["Menu/Plain"] == wanted_plain
+    assert back["Menu/Neighbor"] == "Keep untouched"
+
+
+def test_csv_unquoted_tsv_rejects_raw_delimiters_and_newlines():
+    from localie.formats.base import FormatError
+
+    tsv = 'id\ttext\nl1\t"Hello," he said.\nl2\tFine\n'.encode("utf-8")
+    fmt = formats.get("csv")
+    opts = fmt.detect(tsv, "dialog.tsv")
+    assert opts["quoting"] is False
+    assert fmt.write(tsv, {}, opts) == tsv
+
+    # Unquoted dialogue with quotes still round-trips cleanly
+    out = fmt.write(tsv, {"l1": '"Γεια," είπε.'}, opts)
+    assert {e.key: e.text for e in fmt.read(out, opts)}["l1"] == '"Γεια," είπε.'
+
+    # Raw tab, LF, or CR in unquoted TSV must raise FormatError instead of substituting spaces
+    for bad in ("Col1\tCol2", "Line 1\nLine 2", "Line 1\rLine 2"):
+        with pytest.raises(FormatError):
+            fmt.write(tsv, {"l1": bad}, opts)
+def test_csv_sniff_delimiter_quote_aware_and_multiline():
+    from localie.formats import csvtable
+
+    # Comma-separated CSV whose quoted cells contain semicolons, commas, escaped quotes, and newlines
+    tricky_csv = (
+        'uid,source,target,status,note\n'
+        'h1,"Hello, world; a; b; c","Γεια, κόσμε; α; β; γ",translated,"Line 1; with ""quotes""\nLine 2; more; semicolons"\n'
+        'h2,"Second; row; with; semicolons","Δεύτερη; γραμμή; με; ελληνικά",translated,"Note; 1; 2; 3"\n'
+        'h3,"Third; row; a; b","Τρίτη; γραμμή; α; β",translated,"End; note"\n'
+    )
+    assert csvtable.sniff_delimiter(tricky_csv, "csv") == ","
+
+    # Semicolon-separated CSV whose quoted cells contain commas and newlines
+    semi_csv = (
+        'ID;English;French\n'
+        'k1;"Hello, world, friend\nSecond, line";"Bonjour, monde, ami\nDeuxième, ligne"\n'
+        'k2;"One, two, three";"Un, deux, trois"\n'
+    )
+    assert csvtable.sniff_delimiter(semi_csv, "csv") == ";"
+
+    # Truncated buffer ending inside an unclosed quoted field still detects delimiter from complete rows
+    truncated = tricky_csv + 'h4,"Unclosed; quoted; cell\nstill inside'
+    assert csvtable.sniff_delimiter(truncated, "csv") == ","
+
+    # Unquoted dialogue starting with a quote in a tab-delimited .txt file still detects tab
+    unquoted_tab = 'l1\t"Hello, world\nl2\tGoodbye\n'
+    assert csvtable.sniff_delimiter(unquoted_tab, "txt") == "\t"
+
 

@@ -1,11 +1,79 @@
 import {
-  api, fail, field, fmt, h, head, main, modal, pill, rich, runJob, select, sleep, state, toast,
+  api, apiDownload, apiUpload, confirmDialog, fail, field, fill, fmt, h, head, main, modal, pill, rich, runJob, select, sleep, state, toast,
 } from './core.js';
+
+const DEFAULT_GLOSSARY_TYPES = [
+  'character', 'location', 'organization', 'deity', 'creature', 'item', 'spell', 'mechanic', 'title', 'other',
+];
+const DEFAULT_GLOSSARY_GENDERS = ['masculine', 'feminine', 'neuter', 'plural'];
+
+export function openAddTermModal({ term: initialTerm = '', types, genders, onAdded } = {}) {
+  const typeList = types?.length ? types : DEFAULT_GLOSSARY_TYPES;
+  const genderList = genders?.length ? genders : DEFAULT_GLOSSARY_GENDERS;
+  const term = h('input', { value: initialTerm, placeholder: 'Source term…' });
+  const tr = h('input', { placeholder: `Translation in ${state.info?.target_lang || 'target language'}…` });
+  const ty = select([['', '—'], ...typeList.map((x) => [x, x])], '');
+  const ge = select([['', '—'], ...genderList.map((x) => [x, x])], '');
+  const note = h('input');
+  const sense = h('input', { placeholder: 'only if the word also means something else, e.g. “the menu command”' });
+  const keep = h('input', { type: 'checkbox' });
+  let close = () => {};
+
+  const submitBtn = h('button', {
+    type: 'button',
+    class: 'primary',
+    onclick: async () => {
+      if (!term.value.trim()) {
+        toast('Enter a source term.', 'warn');
+        term.focus();
+        return;
+      }
+      submitBtn.disabled = true;
+      try {
+        const r = await api(`/p/${state.slug}/glossary`, {
+          method: 'POST',
+          body: {
+            term: term.value,
+            translation: tr.value,
+            type: ty.value,
+            gender: ge.value,
+            note: note.value,
+            sense: sense.value,
+            keep_original: keep.checked,
+          },
+        });
+        close();
+        toast('Term added.', 'ok');
+        await onAdded?.(r);
+      } catch (e) {
+        fail(e);
+        submitBtn.disabled = false;
+      }
+    },
+  }, 'Add (approved)');
+
+  [term, tr, sense, note].forEach((el) => el.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitBtn.click();
+    }
+  }));
+
+  close = modal('Add a glossary term', h('div', { class: 'stack' },
+    h('div', { class: 'grid g2' }, field('Term (source language)', term), field(`Translation (${state.info?.target_lang || 'target'})`, tr)),
+    h('div', { class: 'grid g2' }, field('Type', ty), field('Gender', ge)),
+    field('Used as', sense),
+    field('Note', note),
+    h('label', { class: 'check' }, keep, 'Keep the original spelling (no translation)'),
+    h('div', {}, submitBtn)));
+  (initialTerm ? tr : term).focus();
+  return close;
+}
 
 export async function glossaryPage(params = {}) {
   const g = { status: params.status ?? 'proposed', q: '', type: '', sort: 'freq', limit: 100 };
   const tabs = h('div', { class: 'tabs' });
-  const q = h('input', { placeholder: 'Search terms or translations…', style: { flex: 1, minWidth: '200px' } });
+  const q = h('input', { placeholder: 'Search terms or translations…', style: { flex: '1 1 240px', minWidth: '0' } });
   const typeSel = h('select');
   const sortSel = select([['freq', 'Most used first'], ['term', 'A → Z'], ['updated', 'Recently changed']], 'freq');
   const tbody = h('tbody');
@@ -57,6 +125,36 @@ export async function glossaryPage(params = {}) {
       if (btn) btn.disabled = false;
     }
   }
+  const selectedLabel = h('span', { class: 'small muted' }, 'Selected:');
+  const bulkApproveBtn = h('button', { type: 'button', class: 'small', disabled: true, onclick: () => bulk('approved') }, 'Approve');
+  const bulkRejectBtn = h('button', { type: 'button', class: 'small', disabled: true, onclick: () => bulk('rejected') }, 'Reject');
+  const bulkCandidateBtn = h('button', { type: 'button', class: 'small', disabled: true, onclick: () => bulk('candidate') }, 'Back to candidates');
+  const bulkDeleteBtn = h('button', {
+    type: 'button',
+    class: 'small danger',
+    disabled: true,
+    onclick: async () => {
+      if (!selected.size) return;
+      const n = selected.size;
+      if (await confirmDialog({
+        title: `Delete ${fmt(n)} selected term${n === 1 ? '' : 's'}?`,
+        message: `Permanently delete the ${fmt(n)} selected glossary term${n === 1 ? '' : 's'}?`,
+        confirmLabel: `Delete ${fmt(n)} term${n === 1 ? '' : 's'}`,
+        danger: true,
+      })) bulk('delete');
+    },
+  }, 'Delete');
+
+  function updateBulkButtons() {
+    const n = selected.size;
+    const none = n === 0;
+    selectedLabel.textContent = none ? 'Selected:' : `Selected (${fmt(n)}):`;
+    bulkApproveBtn.disabled = none;
+    bulkRejectBtn.disabled = none;
+    bulkCandidateBtn.disabled = none;
+    bulkDeleteBtn.disabled = none;
+  }
+
   let total = null, nav = { cursor: '', direction: 'next', page: 1 };
   let nextCursor = null, prevCursor = null;
 
@@ -90,10 +188,11 @@ export async function glossaryPage(params = {}) {
     const tabDefs = [['candidate', 'Candidates'], ['proposed', 'Proposed'], ['approved', 'Approved'], ['rejected', 'Rejected'], ['', 'All']];
     tabs.replaceChildren(...tabDefs.map(([s, l]) => h('button', {
       class: g.status === s ? 'active' : '',
-      onclick: () => { g.status = s; resetNav(); selected.clear(); load(true).catch(fail); },
+      onclick: () => { g.status = s; resetNav(); selected.clear(); updateBulkButtons(); load(true).catch(fail); },
     }, `${l}${s ? ` (${fmt(r.counts[s] || 0)})` : ''}`)));
     info.textContent = `${fmt(total ?? r.rows.length)} terms`;
     tbody.replaceChildren(...r.rows.map(row));
+    updateBulkButtons();
     const pages = Math.max(1, Math.ceil((total ?? r.rows.length) / g.limit));
     pager.replaceChildren(
       h('span', { class: 'muted small' }, `Page ${nav.page} of ${fmt(pages)}`),
@@ -122,7 +221,15 @@ export async function glossaryPage(params = {}) {
   }
 
   function row(t) {
-    const cb = h('input', { type: 'checkbox', checked: selected.has(t.id), onchange: (e) => (e.target.checked ? selected.add(t.id) : selected.delete(t.id)) });
+    const cb = h('input', {
+      type: 'checkbox',
+      checked: selected.has(t.id),
+      onchange: (e) => {
+        if (e.target.checked) selected.add(t.id);
+        else selected.delete(t.id);
+        updateBulkButtons();
+      },
+    });
     const tr = h('input', { value: t.keep_original ? t.term : (t.translation || ''), placeholder: '—', onchange: (e) => patch(t.id, { translation: e.target.value, keep_original: false }) });
     const ty = select([['', '—'], ...meta.types.map((x) => [x, x])], t.type || '', { onchange: (e) => patch(t.id, { type: e.target.value }) });
     const ge = select([['', '—'], ...meta.genders.map((x) => [x, x])], t.gender || '', { onchange: (e) => patch(t.id, { gender: e.target.value }) });
@@ -171,27 +278,34 @@ export async function glossaryPage(params = {}) {
     const ok = r.counts.used;
     const missCount = r.counts.missing;
     const ctx = r.counts.context;
+    let closeUsage = () => {};
     const requeue = missCount
       ? h('button', {
           class: 'small',
           title: 'Clears those translations and puts the strings back in the translation queue (the old text stays in their history). Your own edits and approved strings are not touched.',
           onclick: async (e) => {
-            if (!confirm(`Translate again the ${missCount} strings whose translation does not use “${t.translation}”?`)) return;
-            e.target.disabled = true;
+            const btn = e.currentTarget;
+            if (!(await confirmDialog({
+              title: 'Translate strings again?',
+              message: `Translate again the ${missCount} strings whose translation does not use “${t.translation}”?`,
+              confirmLabel: `Translate ${missCount} again`,
+              danger: true,
+            }))) return;
+            btn.disabled = true;
             try {
               const res = await api(`/p/${state.slug}/glossary/${t.id}/requeue`, { method: 'POST' });
               toast(`${fmt(res.count)} strings are back in the translation queue.`, 'ok');
-              document.querySelector('.modal-back')?.remove();
+              closeUsage();
               load().catch(fail);
             } catch (err) {
               fail(err);
-              e.target.disabled = false;
+              btn.disabled = false;
             }
           },
         }, `Translate those ${missCount} again`)
       : null;
 
-    modal(`“${t.term}” → ${t.translation || '—'}`, h('div', {},
+    closeUsage = modal(`“${t.term}” → ${t.translation || '—'}`, h('div', {},
       h('p', { class: 'muted' },
         `${fmt(r.total)} strings contain this term · ${ok} translations use it · ${missCount} don't`
         + (ctx ? ` · ${ctx} by context (the word may mean something else there)` : '')
@@ -209,7 +323,7 @@ export async function glossaryPage(params = {}) {
         h('td', {}, h('div', {}, rich(x.source)), x.target ? h('div', { class: 'muted' }, rich(x.target)) : null),
         h('td', {}, h('a', {
           href: `#/p/${state.slug}/strings?field=uid&q=${x.uid}&id=${x.id}`,
-          onclick: () => document.querySelector('.modal-back')?.remove(),
+          onclick: () => closeUsage(),
         }, 'Edit'))))))));
   }
 
@@ -218,6 +332,7 @@ export async function glossaryPage(params = {}) {
     const r = await api(`/p/${state.slug}/glossary/bulk`, { method: 'POST', body: { ids: [...selected], action } });
     if (r?.propagation_job) watchPropagation(r.propagation_job);
     selected.clear();
+    updateBulkButtons();
     load().catch(fail);
   }
 
@@ -237,33 +352,234 @@ export async function glossaryPage(params = {}) {
   }
 
   function addTerm() {
-    const term = h('input'), tr = h('input');
-    const ty = select([['', '—'], ...meta.types.map((x) => [x, x])], '');
-    const ge = select([['', '—'], ...meta.genders.map((x) => [x, x])], '');
-    const note = h('input');
-    const sense = h('input', { placeholder: 'only if the word also means something else, e.g. “the menu command”' });
-    const keep = h('input', { type: 'checkbox' });
-    const close = modal('Add a glossary term', h('div', { class: 'stack' },
-      h('div', { class: 'grid g2' }, field('Term (source language)', term), field(`Translation (${state.info.target_lang})`, tr)),
-      h('div', { class: 'grid g2' }, field('Type', ty), field('Gender', ge)),
-      field('Used as', sense),
-      field('Note', note),
-      h('label', { class: 'check' }, keep, 'Keep the original spelling (no translation)'),
-      h('div', {}, h('button', {
+    openAddTermModal({
+      types: meta.types,
+      genders: meta.genders,
+      onAdded: (r) => {
+        if (r?.propagation_job) watchPropagation(r.propagation_job);
+        load();
+      },
+    });
+  }
+
+  function exportGlossaryModal() {
+    const fmtSel = select([['csv', 'CSV (.csv)'], ['tsv', 'TSV (.tsv)'], ['tbx', 'TBX (.tbx)']], 'csv');
+    const stSel = select([
+      ['', 'All terms'],
+      ['approved', 'Approved only'],
+      ['proposed', 'Proposed only'],
+      ['candidate', 'Candidates only'],
+      ['rejected', 'Rejected only'],
+    ], g.status || '');
+    const close = modal('Export glossary', h('div', { class: 'stack' },
+      h('div', { class: 'grid g2' }, field('Format', fmtSel), field('Terms to include', stSel)),
+      h('div', { class: 'row' }, h('button', {
         class: 'primary',
-        onclick: async () => {
+        onclick: async (e) => {
+          const btn = e.target;
+          btn.disabled = true;
           try {
-            const r = await api(`/p/${state.slug}/glossary`, {
-              method: 'POST',
-              body: { term: term.value, translation: tr.value, type: ty.value, gender: ge.value, note: note.value, sense: sense.value, keep_original: keep.checked },
-            });
+            const qs = new URLSearchParams({ format: fmtSel.value, status: stSel.value });
+            const name = await apiDownload(`/p/${state.slug}/glossary/export?${qs}`, `${state.slug}-glossary.${fmtSel.value}`);
             close();
-            if (r?.propagation_job) watchPropagation(r.propagation_job);
-            load();
-            toast('Term added.', 'ok');
-          } catch (e) { fail(e); }
+            toast(`Downloaded ${name}.`, 'ok');
+          } catch (err) {
+            fail(err);
+            btn.disabled = false;
+          }
         },
-      }, 'Add (approved)'))));
+      }, 'Download'))), [], { narrow: true });
+  }
+
+  function openGlossaryPreviewModal(file, initialRes) {
+    let curRes = initialRes;
+    const statusSel = select([
+      ['proposed', 'Proposed (review before approving)'],
+      ['approved', 'Approved'],
+    ], curRes.target_status || 'proposed');
+    const conflictSel = select([
+      ['preserve_approved', 'Preserve approved status (default)'],
+      ['add_only', 'Add new terms only (skip existing)'],
+      ['overwrite_all', 'Overwrite all (including approved status)'],
+    ], curRes.conflict_mode || 'preserve_approved');
+
+    const bodyWrap = h('div', { class: 'stack' });
+    let close = () => {};
+    const cancelBtn = h('button', { type: 'button', onclick: () => close() }, 'Cancel');
+    const applyBtn = h('button', { type: 'button', class: 'primary' }, 'Apply');
+
+    async function refreshPreview() {
+      statusSel.disabled = true;
+      conflictSel.disabled = true;
+      applyBtn.disabled = true;
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        fd.append('target_status', statusSel.value);
+        fd.append('conflict_mode', conflictSel.value);
+        fd.append('dry_run', 'true');
+        curRes = await apiUpload(`/p/${state.slug}/glossary/import`, fd);
+        renderPreview();
+      } catch (err) {
+        fail(err);
+      } finally {
+        statusSel.disabled = false;
+        conflictSel.disabled = false;
+        const changes = (curRes.created || 0) + (curRes.updated || 0);
+        applyBtn.disabled = !changes;
+      }
+    }
+
+    statusSel.addEventListener('change', refreshPreview);
+    conflictSel.addEventListener('change', refreshPreview);
+
+    function renderPreview() {
+      const res = curRes;
+      const changes = (res.created || 0) + (res.updated || 0);
+      applyBtn.textContent = `Apply ${fmt(changes)} change${changes === 1 ? '' : 's'}`;
+      applyBtn.disabled = !changes;
+
+      const stats = h('div', { class: 'preview-stats' },
+        h('span', { class: 'pill' }, `Format: ${(res.format || '').toUpperCase()}`),
+        h('span', { class: 'pill' }, `Total: ${fmt(res.total)}`),
+        h('span', { class: 'pill approved' }, `Will create: ${fmt(res.created)}`),
+        h('span', { class: 'pill checked' }, `Will update: ${fmt(res.updated)}`),
+        h('span', { class: 'pill' }, `Skipped: ${fmt(res.skipped)}`));
+
+      const preview = res.preview || [];
+      const downgrades = preview.filter((r) => r.old_status === 'approved' && r.new_status && r.new_status !== 'approved').length;
+      const notices = [];
+      if (res.preview_truncated) {
+        notices.push(`Showing first ${fmt(preview.length)} of ${fmt(res.preview_total ?? preview.length)} previewable terms.`);
+      }
+      if (downgrades > 0) {
+        notices.push(`Overwrite all will downgrade ${fmt(downgrades)} shown approved term(s) to ${res.target_status}.`);
+      }
+
+      const rows = preview.map((r) => {
+        const statusChanged = r.old_status && r.new_status && r.old_status !== r.new_status;
+        const downgraded = r.old_status === 'approved' && r.new_status && r.new_status !== 'approved';
+        const trChanged = r.old_translation && r.new_translation && r.old_translation !== r.new_translation;
+        return h('tr', {},
+          h('td', { class: 'small' }, h('b', {}, r.term)),
+          h('td', { class: 'small' },
+            trChanged
+              ? [
+                  h('div', { class: `muted cell-text${r.action === 'skipped' ? '' : ' preview-old'}` }, r.old_translation),
+                  h('div', { class: 'cell-text preview-new' }, r.new_translation),
+                ]
+              : h('div', { class: 'cell-text' }, r.new_translation || r.old_translation || '—')),
+          h('td', {},
+            statusChanged
+              ? h('div', { class: 'row', style: { gap: '4px' } },
+                  pill(r.old_status),
+                  h('span', { class: 'small muted' }, '→'),
+                  pill(r.new_status))
+              : pill(r.new_status || r.old_status || 'proposed')),
+          h('td', {},
+            h('span', { class: `pill ${r.action === 'create' ? 'approved' : r.action === 'update' ? (downgraded ? 'proposed' : 'checked') : ''}` }, r.action),
+            r.reason ? h('div', { class: `small ${downgraded ? 'preview-err' : 'muted'}`, style: { marginTop: '2px' } }, r.reason) : null));
+      });
+
+      const table = rows.length
+        ? h('table', { class: 'fixed' },
+            h('colgroup', {},
+              h('col', { style: { width: '24%' } }), h('col', { style: { width: '32%' } }),
+              h('col', { style: { width: '22%' } }), h('col', { style: { width: '22%' } })),
+            h('thead', {}, h('tr', {}, h('th', {}, 'Term'), h('th', {}, 'Translation'), h('th', {}, 'Status'), h('th', {}, 'Action'))),
+            h('tbody', {}, rows))
+        : h('div', { class: 'empty' }, 'No glossary terms to preview.');
+
+      fill(bodyWrap,
+        h('div', { class: 'grid g2' },
+          field('Conflict policy', conflictSel),
+          field('Imported term status', statusSel)),
+        stats,
+        notices.length ? h('div', { class: 'issue warning preview-banner' }, notices.join(' ')) : null,
+        h('div', { style: { overflowX: 'auto' } }, table));
+    }
+
+    applyBtn.onclick = async () => {
+      applyBtn.disabled = true;
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        fd.append('target_status', statusSel.value);
+        fd.append('conflict_mode', conflictSel.value);
+        fd.append('dry_run', 'false');
+        const applied = await apiUpload(`/p/${state.slug}/glossary/import`, fd);
+        close();
+        toast(
+          `Glossary imported (${applied.format.toUpperCase()}): ${fmt(applied.created)} created, ${fmt(applied.updated)} updated, ${fmt(applied.skipped)} skipped.`,
+          'ok',
+        );
+        if (applied?.propagation_job) watchPropagation(applied.propagation_job);
+        g.status = statusSel.value;
+        resetNav();
+        load(true);
+      } catch (err) {
+        fail(err);
+        applyBtn.disabled = false;
+      }
+    };
+
+    renderPreview();
+    close = modal(`Glossary import preview — ${file.name}`, bodyWrap, [], {
+      footer: [
+        h('span', { class: 'small muted' }, 'Dry-run preview. No changes have been saved yet.'),
+        h('div', { class: 'row' }, cancelBtn, applyBtn),
+      ],
+    });
+  }
+
+  function importGlossaryModal() {
+    const fileInput = h('input', { type: 'file', accept: '.csv,.tsv,.tbx,.xml' });
+    const statusSel = select([
+      ['proposed', 'Proposed (review before approving)'],
+      ['approved', 'Approved'],
+    ], 'proposed');
+    const conflictSel = select([
+      ['preserve_approved', 'Preserve approved status (default)'],
+      ['add_only', 'Add new terms only (skip existing)'],
+      ['overwrite_all', 'Overwrite all (including approved status)'],
+    ], 'preserve_approved');
+
+    let close = () => {};
+    const cancelBtn = h('button', { type: 'button', onclick: () => close() }, 'Cancel');
+    const previewBtn = h('button', {
+      type: 'button',
+      class: 'primary',
+      onclick: async () => {
+        const file = fileInput.files?.[0];
+        if (!file) return toast('Choose a CSV, TSV, or TBX file first.');
+        previewBtn.disabled = true;
+        try {
+          const fd = new FormData();
+          fd.append('file', file);
+          fd.append('target_status', statusSel.value);
+          fd.append('conflict_mode', conflictSel.value);
+          fd.append('dry_run', 'true');
+          const res = await apiUpload(`/p/${state.slug}/glossary/import`, fd);
+          close();
+          openGlossaryPreviewModal(file, res);
+        } catch (err) {
+          fail(err);
+          previewBtn.disabled = false;
+        }
+      },
+    }, 'Preview import');
+
+    close = modal('Import glossary', h('div', { class: 'stack' },
+      field('Glossary file (CSV, TSV, or TBX)', fileInput, 'Existing source terms are matched case-insensitively without creating duplicates.'),
+      field('Conflict policy', conflictSel, 'By default, already approved terms keep their approved status.'),
+      field('Imported term status', statusSel)),
+    [], {
+      narrow: true,
+      footer: [
+        h('span', { class: 'small muted' }, 'Runs a dry-run preview first.'),
+        h('div', { class: 'row' }, cancelBtn, previewBtn),
+      ],
+    });
   }
 
   q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { resetNav(); load(true).catch(fail); } });
@@ -273,9 +589,15 @@ export async function glossaryPage(params = {}) {
     head('Glossary', 'Every agent batch is told how to render the terms it contains. Approve what is right; edit what is not.',
       h('button', { onclick: bootstrap }, 'Find candidates in the source'),
       h('button', { onclick: addTerm }, 'Add term'),
+      h('button', { onclick: importGlossaryModal }, 'Import glossary…'),
+      h('button', { onclick: exportGlossaryModal }, 'Export glossary'),
       h('button', {
         onclick: async () => {
-          if (!confirm('Approve every proposed term?')) return;
+          if (!(await confirmDialog({
+            title: 'Approve all proposed terms?',
+            message: 'Approve every proposed glossary term so it is used in future agent batches?',
+            confirmLabel: 'Approve all',
+          }))) return;
           const r = await api(`/p/${state.slug}/glossary/bulk`, { method: 'POST', body: { action: 'approve_all_proposed' } });
           if (r?.propagation_job) watchPropagation(r.propagation_job);
           toast(`${r.count} approved.`, 'ok');
@@ -291,14 +613,14 @@ export async function glossaryPage(params = {}) {
     status,
     h('div', { class: 'card' },
       tabs,
-      h('div', { class: 'row', style: { marginBottom: '10px' } },
-        q, typeSel, sortSel,
-        h('span', { class: 'spacer' }),
-        h('span', { class: 'small muted' }, 'Selected:'),
-        h('button', { class: 'small', onclick: () => bulk('approved') }, 'Approve'),
-        h('button', { class: 'small', onclick: () => bulk('rejected') }, 'Reject'),
-        h('button', { class: 'small', onclick: () => bulk('candidate') }, 'Back to candidates'),
-        h('button', { class: 'small danger', onclick: () => confirm('Delete the selected terms?') && bulk('delete') }, 'Delete')),
+      h('div', { class: 'row between', style: { marginBottom: '10px', gap: '8px 12px' } },
+        h('div', { class: 'row', style: { flex: '1 1 420px', minWidth: '0' } }, q, typeSel, sortSel),
+        h('div', { class: 'row' },
+          selectedLabel,
+          bulkApproveBtn,
+          bulkRejectBtn,
+          bulkCandidateBtn,
+          bulkDeleteBtn)),
       info,
       h('div', { style: { overflowX: 'auto' } },
         h('table', {},
@@ -307,6 +629,7 @@ export async function glossaryPage(params = {}) {
               type: 'checkbox',
               onchange: (e) => {
                 rowsCache.forEach((r) => (e.target.checked ? selected.add(r.id) : selected.delete(r.id)));
+                updateBulkButtons();
                 load(false);
               },
             })),

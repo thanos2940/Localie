@@ -1,6 +1,7 @@
 import {
-  api, bar, fail, fill, fmt, h, head, main, openDeleteProjectModal, openRescanModal, pct, runJob, state, toast,
+  api, bar, fail, fill, fmt, h, head, main, pct, state, toast,
 } from './core.js';
+import { runPatchFlow } from './patch.js';
 
 function svgEl(tag, attrs = {}) {
   const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -186,11 +187,8 @@ export async function overview() {
     i.name,
     `${i.game_name} · ${i.source_lang} → ${i.target_lang}`,
     runnerBadge,
-    h('button', { onclick: () => openRescanModal(i) }, 'Re-scan & start anew'),
-    h('button', {
-      class: 'danger',
-      onclick: () => openDeleteProjectModal(i, () => { location.hash = '#/'; }),
-    }, 'Delete project'),
+    h('a', { class: 'btn primary', href: `#/p/${state.slug}/strings?status=todo` }, 'Continue translating'),
+    h('a', { class: 'btn', href: `#/p/${state.slug}/agents` }, 'Run agents'),
   ));
 
   main.append(completionVisual(i));
@@ -229,9 +227,12 @@ export async function overview() {
       const row = (x) => {
         const isOff = x.skipped > 0 && x.todo === 0;
         const box = h('input', { type: 'checkbox', checked: !isOff, disabled: !x.todo && !x.skipped, onchange: () => flip([x.id], !box.checked) });
+        const href = x.id.startsWith('file:')
+          ? `#/p/${state.slug}/strings?q=${encodeURIComponent(x.id.slice(5) + ':')}&field=uid`
+          : `#/p/${state.slug}/strings?grp=${encodeURIComponent(x.id)}`;
         return h('tr', { style: isOff ? { opacity: 0.55 } : {} },
           h('td', {}, box),
-          h('td', { class: 'small mono' }, x.title),
+          h('td', { class: 'small mono' }, h('a', { href }, x.title)),
           h('td', { class: 'num' }, fmt(x.total)),
           h('td', { class: 'num small muted' }, x.sentences ? `${fmt(x.sentences)} sentences` : 'labels only'),
           h('td', { class: 'small muted' }, h('div', { class: 'cell-text' }, x.sample.join(' · '))));
@@ -264,19 +265,16 @@ export async function overview() {
         onclick: async (e) => {
           e.target.disabled = true;
           try {
-            if (i.game === 'generic') {
-              const r = await api(`/p/${state.slug}/game/rescan`, { method: 'POST' });
-              const res = await runJob(r.job, reimportStatus);
-              toast(res.changed.length
-                ? `${res.changed.length} file(s) changed: ${fmt(res.import.added)} new, ${fmt(res.import.changed)} changed, ${fmt(res.import.obsolete)} removed.`
-                : 'The game\'s text has not changed.', 'ok');
-              window.dispatchEvent(new HashChangeEvent('hashchange'));
-              return;
-            }
-            const r = await api(`/p/${state.slug}/import`, { method: 'POST', body: {} });
-            const res = await runJob(r.job, reimportStatus);
-            toast(`Re-imported: ${fmt(res.added)} new, ${fmt(res.changed)} changed, ${fmt(res.obsolete)} removed.`, 'ok');
-            window.dispatchEvent(new HashChangeEvent('hashchange'));
+            await runPatchFlow({
+              slug: state.slug,
+              isGeneric: i.game === 'generic',
+              sourceLang: i.source_lang,
+              targetLang: i.target_lang,
+              statusEl: reimportStatus,
+              onApplied: () => {
+                window.dispatchEvent(new HashChangeEvent('hashchange'));
+              },
+            });
           } catch (err) {
             fail(err);
           } finally {
