@@ -27,6 +27,32 @@ from .base import (
 
 _UNSAFE_PLAIN_START = set("!&*-?|>\\'\"%@`#{}[],")
 _YAML_KEYWORDS = {"true", "false", "yes", "no", "null", "~", "on", "off"}
+_YAML_11_BOOL_OR_TAG = {"y", "n", "=", "<<"}
+_YAML_11_DATE_RE = re.compile(
+    r"^\d{4}-\d{1,2}-\d{1,2}"
+    r"(?:(?:[Tt]|[ \t]+)\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:[ \t]*(?:[Zz]|[-+]\d{1,2}(?::\d{2})?))?)?$"
+)
+_YAML_11_NUM_RE = re.compile(
+    r"^[-+]?(?:"
+    r"0[bB][01_]+"
+    r"|0[oO][0-7_]+"
+    r"|0[xX][0-9a-fA-F_]+"
+    r"|0[0-7_]+"
+    r"|[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?"
+    r"|(?:[0-9][0-9_]*\.[0-9_]*|\.[0-9][0-9_]*)(?:[eE][-+]?[0-9]+)?"
+    r"|(?:0|[1-9][0-9_]*)(?:[eE][-+]?[0-9]+)?"
+    r")$"
+)
+
+
+def _is_yaml_11_implicit_non_string(s: str) -> bool:
+    if s.lower() in _YAML_11_BOOL_OR_TAG:
+        return True
+    if _YAML_11_DATE_RE.fullmatch(s):
+        return True
+    if _YAML_11_NUM_RE.fullmatch(s):
+        return True
+    return False
 
 
 def _is_number(s: str) -> bool:
@@ -57,7 +83,9 @@ def _is_safe_plain(text: str) -> bool:
         return False
     if "\n" in text or "\r" in text or "\t" in text:
         return False
-    if _is_yaml_keyword_or_number(text):
+    if _has_control_chars(text):
+        return False
+    if _is_yaml_keyword_or_number(text) or _is_yaml_11_implicit_non_string(text):
         return False
     return True
 
@@ -605,6 +633,8 @@ def _scan(text: str) -> tuple[list[_YamlItem], list[str]]:
                 if item:
                     item.key = key_path
                     items.append(item)
+                elif not val_part.strip() or val_part.strip().startswith("#"):
+                    stack.append(_StackFrame(indent=col_after_dash, kind="map", key=map_key))
                 line_idx = next_idx + 1
                 continue
             else:
@@ -736,7 +766,7 @@ class YamlFormat(Format):
                 else:
                     repl = _quote_double(clean_text)
             elif item.style == "single":
-                if "\n" not in clean_text:
+                if "\n" not in clean_text and not _has_control_chars(clean_text):
                     repl = "'" + clean_text.replace("'", "''") + "'"
                 else:
                     repl = _quote_double(clean_text)
