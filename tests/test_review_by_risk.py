@@ -197,6 +197,10 @@ def test_review_unchanged_propagates_checked_and_halves_risk(tmp_path, monkeypat
         assert tasks.claim(p, kind="review", agent="test", min_risk=1, commands=False) is None
         # review_floor counts all 5 checked units (r0, r1, r2, r_new, r_chk) out of 8 (> 50%) as reviewed
         assert risk.review_floor(p.conn, 50) == 101
+    finally:
+        p.close()
+
+
 def test_review_failed_submits_cap_attempts_and_stop_reclaiming(tmp_path, monkeypatch):
     from localie.core.project import STUCK_AFTER
 
@@ -324,6 +328,10 @@ def test_review_changed_propagates_edit_checked_and_halves_risk(tmp_path, monkey
             assert after[uid]["origin"] == "propagated"
 
         assert tasks.claim(p, kind="review", agent="test", min_risk=1, commands=False) is None
+    finally:
+        p.close()
+
+
 def test_max_attempts_exclusion_is_scoped_to_phase_status(tmp_path, monkeypatch):
     monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
     pak = make_english_pak(
