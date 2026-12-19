@@ -69,3 +69,42 @@ def test_history_estimate_stays_within_factor_of_recorded_cost(project):
     assert est_cost is not None
     ratio = est_cost / expected_cost
     assert 1 / 1.5 <= ratio <= 1.5
+
+
+def test_heuristic_estimate_models_static_prompt_caching_for_multi_batch(project):
+    # Force multiple requests by setting a small batch_units limit
+    project.update_settings({
+        "batch_units": 2,
+        "api_fallbacks": "api:anthropic:claude-sonnet-4-5",
+    })
+    est = estimate.estimate_project(project)
+    assert est["basis"] == "heuristic"
+    assert est["requests"] > 1
+    assert est["static_tokens"] > 0
+    assert est["cached_in"] == (est["requests"] - 1) * est["static_tokens"]
+    expected_uncached_in = (
+        est["static_tokens"]
+        + est["requests"] * estimate.DYNAMIC_BATCH_OVERHEAD_TOKENS
+        + round(est["chars_left"] / estimate.CHARS_PER_TOKEN_IN)
+        + est["unique_left"] * estimate.LINE_OVERHEAD_TOKENS
+    )
+    assert est["tokens_in"] == expected_uncached_in
+
+
+def test_estimate_ignores_legacy_zero_cache_cli_history(project):
+    project.update_settings({
+        "batch_units": 2,
+        "api_fallbacks": "api:anthropic:claude-sonnet-4-5",
+    })
+    # Record legacy CLI usage with cached_in=0 and saved >= MIN_HISTORY_SAVED
+    db.add_usage(
+        project.conn, "claude", "claude-sonnet-4-5",
+        calls=5, tokens_in=20000, cached_in=0, tokens_out=2000,
+        cost_usd=0.0, saved=50,
+    )
+    est = estimate.estimate_project(project)
+    # Zero-cache CLI rows must not override API cache ratios when no API history exists
+    assert est["basis"] == "heuristic"
+    assert est["requests"] > 1
+    assert est["cached_in"] == (est["requests"] - 1) * est["static_tokens"]
+

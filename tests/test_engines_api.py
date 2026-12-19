@@ -590,3 +590,55 @@ def test_price_table_cached_tokens_and_unlisted_models(fake_server):
     assert ru.tokens_out == 100
     assert ru.cost_usd is None
     assert ru.cost_unknown is True
+
+
+def test_anthropic_cache_write_pricing_at_1_25x(fake_server):
+    _, _, queue = fake_server
+    # Direct _parse_anthropic check
+    parsed = api._parse_anthropic({
+        "content": [{"type": "text", "text": "1| Γειά"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 1000,
+            "cache_creation_input_tokens": 4000,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 500,
+        },
+    })
+    assert parsed.tokens_in == 1000
+    assert parsed.cache_write_in == 4000
+    assert parsed.cached_in == 0
+    assert parsed.tokens_out == 500
+
+    # Direct calculate_cost check: $0.025500 (1000*3.0 + 4000*3.75 + 500*15.0) / 1M, not $0.022500
+    cost = api.calculate_cost(
+        "anthropic", "claude-sonnet-4-5",
+        parsed.tokens_in, parsed.tokens_out, parsed.cached_in, parsed.cache_write_in,
+    )
+    assert cost == pytest.approx(0.025500)
+    # Backward-compatible call without cache_write_in
+    assert api.calculate_cost("anthropic", "claude-sonnet-4-5", 1000, 500) == pytest.approx(0.010500)
+
+    # End-to-end api.call check
+    queue.append((
+        200,
+        {},
+        {
+            "content": [{"type": "text", "text": "1| Γειά"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 1000,
+                "cache_creation_input_tokens": 4000,
+                "output_tokens": 500,
+            },
+        },
+    ))
+    reply = call("api:anthropic:claude-sonnet-4-5", "Translate")
+    assert reply.failure == ""
+    assert reply.tokens_in == 1000
+    assert reply.cache_write_in == 4000
+    assert reply.cached_in == 0
+    assert reply.tokens_out == 500
+    assert reply.cost_unknown is False
+    assert reply.cost_usd == pytest.approx(0.025500)
+

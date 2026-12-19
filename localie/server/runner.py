@@ -639,7 +639,7 @@ def _extract_antigravity_usage(u: dict) -> tuple[int, int, int]:
 
 
 def _extract_usage(ev: dict) -> tuple[int, int, int]:
-    """Extract ``(uncached_in, cached_in, tokens_out)`` from Claude Code flat ``usage`` or Gemini CLI ``stats``."""
+    """Extract ``(uncached_in, cached_in, tokens_out)`` from Claude Code flat ``usage`` or Gemini CLI nested ``stats.models``."""
     u = ev.get("usage")
     if isinstance(u, dict) and u:
         cached_in = int(u.get("cache_read_input_tokens") or 0)
@@ -867,6 +867,7 @@ def _run_cli_once(engine: str, exe: list[str], model: str, prompt: str | prompts
                     reply.cached_in += cached_in
                     reply.cached_tokens += cached_in
                     reply.tokens_out += tok_out
+                    reply.cached_in += cached_in
                     if ev.get("is_error") or ev.get("status") == "error":
                         status_error = str(ev.get("result") or ev.get("error") or "error")
                 elif ev.get("type") == "message" and ev.get("role") == "assistant":   # Gemini CLI

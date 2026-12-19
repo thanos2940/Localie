@@ -316,6 +316,7 @@ class ApiReply:
     cached_tokens: int = 0
     tokens_out: int = 0
     cached_in: int = 0
+    cache_write_in: int = 0
     cost_usd: float | None = None
     cost_unknown: bool = False
     seconds: float = 0.0
@@ -386,6 +387,7 @@ def calculate_cost(
     tokens_in: int,
     tokens_out: int,
     cached_in: int = 0,
+    cache_write_in: int = 0,
 ) -> float | None:
     """Compute USD cost for one call from the bundled price table, or None when unlisted."""
     rates = price_for(provider, model_name)
@@ -393,8 +395,15 @@ def calculate_cost(
         return None
     billable_in = max(0, int(tokens_in))
     cached = max(0, int(cached_in))
+    cache_write = max(0, int(cache_write_in))
     out = max(0, int(tokens_out))
-    return (billable_in * rates["in"] + cached * rates["cached_in"] + out * rates["out"]) / 1_000_000.0
+    cache_write_rate = rates["in"] * (1.25 if (provider or "").lower() == "anthropic" else 1.0)
+    return (
+        billable_in * rates["in"]
+        + cached * rates["cached_in"]
+        + cache_write * cache_write_rate
+        + out * rates["out"]
+    ) / 1_000_000.0
 
 
 def _scrub(text: str, key: str) -> str:
@@ -589,15 +598,19 @@ def _parse_anthropic(data: dict) -> ApiReply:
     text = "".join(b.get("text") or "" for b in blocks if isinstance(b, dict) and b.get("type") == "text")
     usage = data.get("usage") or {}
     cached_in = int(usage.get("cache_read_input_tokens") or 0)
-    tokens_in = (
-        int(usage.get("input_tokens") or 0)
-        + int(usage.get("cache_creation_input_tokens") or 0)
-    )
+    cache_write_in = int(usage.get("cache_creation_input_tokens") or 0)
+    tokens_in = int(usage.get("input_tokens") or 0)
     tokens_out = int(usage.get("output_tokens") or 0)
     if str(data.get("stop_reason") or "") == "refusal":
-        return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
-                        failure="blocked", message="refusal")
-    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in)
+        return ApiReply(
+            text=text, tokens_in=tokens_in, tokens_out=tokens_out,
+            cached_in=cached_in, cache_write_in=cache_write_in,
+            failure="blocked", message="refusal",
+        )
+    return ApiReply(
+        text=text, tokens_in=tokens_in, tokens_out=tokens_out,
+        cached_in=cached_in, cache_write_in=cache_write_in,
+    )
 
 
 def _parse_openai(data: dict) -> ApiReply:
@@ -784,7 +797,9 @@ def call(model: str, prompt: str | PromptParts, stop: threading.Event | None = N
                 pass
 
     reply.seconds = time.monotonic() - started
-    cost = calculate_cost(provider, model_name, reply.tokens_in, reply.tokens_out, reply.cached_in)
+    cost = calculate_cost(
+        provider, model_name, reply.tokens_in, reply.tokens_out, reply.cached_in, reply.cache_write_in
+    )
     if cost is None:
         reply.cost_usd = None
         reply.cost_unknown = True
