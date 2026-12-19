@@ -18,6 +18,7 @@ TYPES = ["character", "location", "organization", "deity", "creature", "item", "
 CASE_SENSITIVE_TYPES = {"character", "location", "organization", "deity"}
 GENDERS = ["masculine", "feminine", "neuter", "plural"]
 USABLE = ("approved", "proposed")
+PROPAGATE_FIELDS = ("term", "translation", "status", "keep_original", "case_sensitive", "sense")
 
 _TOKEN = re.compile(r"[A-Za-z0-9À-ÖØ-öø-ÿ]+(?:['’][A-Za-zÀ-ÖØ-öø-ÿ]+)*")  # "Crèche", "Faerûn" stay whole words
 _LSTAG = re.compile(r"<LSTag\b([^>]*)>(.*?)</LSTag>")

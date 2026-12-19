@@ -1742,7 +1742,7 @@ def glossary_list(slug: str, status: str = "", q: str = "", type: str = "", offs
         }
 
 
-_PROPAGATE_FIELDS = ("term", "translation", "status", "keep_original", "case_sensitive", "sense")
+_PROPAGATE_FIELDS = glossary.PROPAGATE_FIELDS
 
 
 def _schedule_glossary_propagation(slug: str, terms) -> str | None:
@@ -1881,13 +1881,19 @@ async def glossary_import(
 ):
     data = await _read_upload_bounded(file)
     with opened(slug) as p:
-        return interchange.import_glossary(
+        res = interchange.import_glossary(
             p,
             data,
             filename=file.filename or "",
             fmt=format or None,
             target_status=target_status,
+            propagate=False,
         )
+    affected = res.pop("affected_terms", [])
+    job_id = _schedule_glossary_propagation(slug, affected) if affected else None
+    if job_id:
+        res["propagation_job"] = job_id
+    return res
 
 
 @app.post("/api/p/{slug}/glossary/{gid}/requeue")

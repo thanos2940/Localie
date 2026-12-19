@@ -582,49 +582,20 @@ class Project:
             return {"matched": 0, "editable_imported": 0, "missing": str(path)}
         progress(f"Reading reference {Path(path).name}…")
         ref = self._extract_reference_texts(path)
-        conn = self.conn
+        from . import interchange
         rows = {
             r["uid"]: r
-            for r in conn.execute("SELECT id, uid, source, status, kind, target FROM units WHERE status != 'obsolete'")
+            for r in self.conn.execute("SELECT id, uid, source, status, kind, target FROM units WHERE status != 'obsolete'")
         }
-        matched_pairs = [(text, rows[uid]["id"]) for uid, text in ref.items() if uid in rows]
-        editable_updates = []
-        stamp = db.now()
-        if as_editable:
-            from . import markup
-            for uid, text in ref.items():
-                row = rows.get(uid)
-                if row is None or row["status"] == "skip":
-                    continue
-                val = (text or "").replace("\r\n", "\n")
-                if not val.strip():
-                    continue
-                if row["status"] == "reviewed":
-                    continue
-                issues = markup.validate(row["source"], val, self.adapter, self.lang, row["kind"])
-                if markup.has_errors(issues):
-                    continue
-                editable_updates.append((val, stamp, row["id"]))
-        with db.Tx(conn):
-            conn.executemany("UPDATE units SET ref=? WHERE id=?", matched_pairs)
-            if editable_updates:
-                conn.executemany(
-                    "UPDATE units SET target=?, status='translated', origin='import:reference', "
-                    "updated_at=?, attempts=0, risk=0 WHERE id=?",
-                    editable_updates,
-                )
-                conn.executemany(
-                    "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,'import:reference',?)",
-                    [(uid_id, val, st) for val, st, uid_id in editable_updates],
-                )
-        if editable_updates:
-            clear_caches(self.folder)
+        matched, editable_imported = interchange.apply_editable_reference(
+            self, ref, rows, as_editable=as_editable
+        )
         self.config["reference_path"] = str(path)
         self.save_config()
         return {
-            "matched": len(matched_pairs),
+            "matched": matched,
             "reference_total": len(ref),
-            "editable_imported": len(editable_updates),
+            "editable_imported": editable_imported,
         }
 
     def _compute_vocab(self) -> set[str]:

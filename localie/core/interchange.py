@@ -13,7 +13,7 @@ from xml.sax.saxutils import quoteattr as xml_quoteattr
 from .. import formats
 from ..formats import csvtable, gettext as po_fmt, xmlspan
 from ..formats.base import FormatError, decode
-from . import db, glossary, langs, markup
+from . import db, glossary, langs, markup, risk
 from .project import TRANSLATED, Project, clear_caches
 
 STRING_EXPORT_FORMATS = ("csv", "xliff", "po")
@@ -410,23 +410,117 @@ def parse_string_import(project: Project, data: bytes, filename: str = "", fmt: 
     return detected, _parse_po_import(data)
 
 
-def _validate_candidate(project: Project, uid: str, source: str, target: str, kind: str,
-                        keep_original: set[str], vocab: set[str]) -> list[dict]:
-    free = getattr(project.adapter, "free_line_breaks", None)
-    issues = markup.validate(
-        source,
-        target,
-        project.adapter,
-        project.lang,
-        kind,
-        allow_latin=keep_original,
-        vocab=vocab,
-        strict_breaks=not (free and free(uid)),
+class BulkImportValidator:
+    """Reusable per-batch markup, format, and glossary validator for bulk string/reference imports."""
+
+    def __init__(self, project: Project):
+        self.project = project
+        usable = glossary.usable_rows(project.conn)
+        keep_original = {g["term"] for g in usable if g["keep_original"]}
+        vocab = project.vocab()
+        self.val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep_original, vocab=vocab)
+        self.matcher = glossary.Matcher(usable, vocab)
+        self.free = getattr(project.adapter, "free_line_breaks", None)
+        self.stored_as = getattr(project.adapter, "stored_as", None)
+
+    def validate(self, uid: str, source: str, target: str, kind: str) -> list[dict]:
+        issues = markup.validate(
+            source,
+            target,
+            self.project.adapter,
+            self.project.lang,
+            kind,
+            strict_breaks=not (self.free and self.free(uid)),
+            ctx=self.val_ctx,
+        )
+        tgt_stripped = target.strip()
+        if tgt_stripped and tgt_stripped != source.strip():
+            if self.stored_as:
+                issues += [markup.format_issue(stored) for stored in self.stored_as({uid: target}).values()]
+            issues += glossary.check_terms(target, self.matcher.find(source), self.project.lang)
+        return issues
+
+
+def apply_imported_units(
+    conn,
+    updates: list[tuple],
+    *,
+    origin: str,
+    stamp: str,
+    with_note: bool = False,
+) -> list[int]:
+    """Persist validated bulk-imported translations, history rows, and recomputed risk scores.
+
+    Caller must own the SQLite transaction (``with db.Tx(conn):``).
+    Each entry in ``updates`` is:
+    - ``(unit_id, target, flags_json, note)`` when ``with_note=True``
+    - ``(unit_id, target, flags_json)`` when ``with_note=False``
+    """
+    if not updates:
+        return []
+    if with_note:
+        conn.executemany(
+            "UPDATE units SET target=?, status='translated', origin=?, flags=?, note=?, "
+            "updated_at=?, attempts=0 WHERE id=?",
+            [(target, origin, flags_json, note, stamp, uid_id) for uid_id, target, flags_json, note in updates],
+        )
+        hist_rows = [(uid_id, target, origin, stamp) for uid_id, target, _, _ in updates]
+        updated_ids = [uid_id for uid_id, _, _, _ in updates]
+    else:
+        conn.executemany(
+            "UPDATE units SET target=?, status='translated', origin=?, flags=?, "
+            "updated_at=?, attempts=0 WHERE id=?",
+            [(target, origin, flags_json, stamp, uid_id) for uid_id, target, flags_json in updates],
+        )
+        hist_rows = [(uid_id, target, origin, stamp) for uid_id, target, _ in updates]
+        updated_ids = [uid_id for uid_id, _, _ in updates]
+    conn.executemany(
+        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+        hist_rows,
     )
-    stored_as = getattr(project.adapter, "stored_as", None)
-    if stored_as and target.strip() and target.strip() != source.strip():
-        issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
-    return issues
+    risk.rescore(conn, ids=updated_ids)
+    return updated_ids
+
+
+def apply_editable_reference(
+    project: Project,
+    ref_texts: dict[str, str],
+    rows: dict[str, object],
+    *,
+    as_editable: bool = False,
+) -> tuple[int, int]:
+    """Store reference texts in ``units.ref`` and optionally import valid ones as editable translations."""
+    conn = project.conn
+    matched_pairs = [(text, rows[uid]["id"]) for uid, text in ref_texts.items() if uid in rows]
+    editable_updates: list[tuple[int, str, str | None]] = []
+    stamp = db.now()
+    if as_editable:
+        validator = BulkImportValidator(project)
+        seen_ids: set[int] = set()
+        for uid, text in ref_texts.items():
+            row = rows.get(uid)
+            if row is None or row["status"] in ("skip", "reviewed"):
+                continue
+            uid_id = row["id"]
+            if uid_id in seen_ids:
+                continue
+            val = (text or "").replace("\r\n", "\n")
+            if not val.strip():
+                continue
+            issues = validator.validate(row["uid"], row["source"], val, row["kind"])
+            if markup.has_errors(issues):
+                continue
+            warns = [i for i in issues if i["level"] != markup.ERROR]
+            flags_json = json.dumps(warns, ensure_ascii=False) if warns else None
+            seen_ids.add(uid_id)
+            editable_updates.append((uid_id, val, flags_json))
+    with db.Tx(conn):
+        conn.executemany("UPDATE units SET ref=? WHERE id=?", matched_pairs)
+        if editable_updates:
+            apply_imported_units(conn, editable_updates, origin="import:reference", stamp=stamp, with_note=False)
+    if editable_updates:
+        clear_caches(project.folder)
+    return len(matched_pairs), len(editable_updates)
 
 
 def import_strings(
@@ -459,8 +553,7 @@ def import_strings(
     for r in rows:
         by_source.setdefault(r["source"], []).append(r)
 
-    keep_original = {g["term"] for g in glossary.usable_rows(conn) if g["keep_original"]}
-    vocab = project.vocab()
+    validator = BulkImportValidator(project)
 
     matched = 0
     updated = 0
@@ -552,7 +645,7 @@ def import_strings(
                     })
                 continue
 
-        issues = _validate_candidate(project, uid, unit["source"], new_target, unit["kind"], keep_original, vocab)
+        issues = validator.validate(uid, unit["source"], new_target, unit["kind"])
         err_msgs = [i["msg"] for i in issues if i["level"] == markup.ERROR]
         if err_msgs:
             invalid += 1
@@ -578,30 +671,32 @@ def import_strings(
         to_apply.append((unit, new_target, new_note, warns))
         updated += 1
         if len(preview) < preview_limit:
-            preview.append({
+            entry = {
                 "uid": uid,
                 "source": unit["source"],
                 "old_target": old_target,
                 "new_target": new_target,
                 "action": "update",
                 "reason": "Fill empty" if not old_target.strip() else "Overwrite",
-            })
+            }
+            if warns:
+                entry["warnings"] = [w["msg"] for w in warns]
+            preview.append(entry)
 
     if not dry_run and to_apply:
         stamp = db.now()
         origin = f"import:{detected_fmt}"
+        updates = [
+            (
+                unit["id"],
+                new_target,
+                json.dumps(warns, ensure_ascii=False) if warns else None,
+                new_note,
+            )
+            for unit, new_target, new_note, warns in to_apply
+        ]
         with db.Tx(conn):
-            for unit, new_target, new_note, warns in to_apply:
-                flags_json = json.dumps(warns, ensure_ascii=False) if warns else None
-                conn.execute(
-                    "UPDATE units SET target=?, status='translated', origin=?, flags=?, note=?, "
-                    "updated_at=?, attempts=0, risk=0 WHERE id=?",
-                    (new_target, origin, flags_json, new_note, stamp, unit["id"]),
-                )
-                conn.execute(
-                    "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                    (unit["id"], new_target, origin, stamp),
-                )
+            apply_imported_units(conn, updates, origin=origin, stamp=stamp, with_note=True)
         clear_caches(project.folder)
 
     return {
@@ -926,6 +1021,7 @@ def import_glossary(
     *,
     fmt: str | None = None,
     target_status: str = "proposed",
+    propagate: bool = True,
 ) -> dict:
     """Bulk import glossary terms from CSV, TSV, or TBX, upserting by source term."""
     if not data or not data.strip():
@@ -946,6 +1042,14 @@ def import_glossary(
     created = 0
     updated = 0
     skipped = 0
+    affected_terms: list[str] = []
+    seen_affected: set[str] = set()
+
+    def _record_affected(t: str) -> None:
+        clean = (t or "").strip()
+        if clean and clean.lower() not in seen_affected:
+            seen_affected.add(clean.lower())
+            affected_terms.append(clean)
 
     with db.Tx(conn):
         for it in items:
@@ -975,6 +1079,8 @@ def import_glossary(
                     (term, tr, ctype, gender, note, sense, status, cs, keep_original, f"import:{detected}", stamp),
                 )
                 created += 1
+                if status in glossary.USABLE and (tr or keep_original):
+                    _record_affected(term)
             else:
                 new_tr = tr if tr else (row["translation"] or "")
                 new_type = ctype if ctype else (row["type"] or "")
@@ -983,6 +1089,22 @@ def import_glossary(
                 new_sense = sense if sense else (row["sense"] or "")
                 new_keep = int(raw_keep) if raw_keep is not None else row["keep_original"]
                 new_cs = int(raw_cs) if raw_cs is not None else row["case_sensitive"]
+                before_vals = {
+                    "term": row["term"],
+                    "translation": row["translation"] or "",
+                    "status": row["status"],
+                    "keep_original": int(bool(row["keep_original"])),
+                    "case_sensitive": int(bool(row["case_sensitive"])),
+                    "sense": row["sense"] or "",
+                }
+                after_vals = {
+                    "term": row["term"],
+                    "translation": new_tr,
+                    "status": status,
+                    "keep_original": int(bool(new_keep)),
+                    "case_sensitive": int(bool(new_cs)),
+                    "sense": new_sense,
+                }
                 conn.execute(
                     "UPDATE glossary SET translation=?, type=?, gender=?, note=?, sense=?, status=?, "
                     "case_sensitive=?, keep_original=?, origin=?, updated_at=? WHERE id=?",
@@ -990,13 +1112,23 @@ def import_glossary(
                      f"import:{detected}", stamp, row["id"]),
                 )
                 updated += 1
+                if any(before_vals[k] != after_vals[k] for k in glossary.PROPAGATE_FIELDS):
+                    _record_affected(row["term"])
+
+    propagation = None
+    if propagate and affected_terms:
+        propagation = glossary.propagate(conn, project.lang, ordinary=project.vocab(), terms=affected_terms)
 
     clear_caches(project.folder)
-    return {
+    out = {
         "format": detected,
         "target_status": status,
         "total": len(items),
         "created": created,
         "updated": updated,
         "skipped": skipped,
+        "affected_terms": affected_terms,
     }
+    if propagation is not None:
+        out["propagation"] = propagation
+    return out

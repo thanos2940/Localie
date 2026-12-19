@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from localie.core import build as builder
-from localie.core import db, gamefolder, interchange
+from localie.core import db, gamefolder, glossary, interchange, risk
 from localie.core.project import Project
 from localie.server import app as server
 
@@ -654,6 +654,99 @@ def test_xliff20_inline_mrk_unescape_and_unit_notes(tmp_path, isolated_projects)
         row = p.conn.execute("SELECT target, note FROM units WHERE uid='h004'").fetchone()
         assert row["target"] == "Το σπαθί & η ασπίδα λάμπουν."
         assert row["note"] == "Weapon & combat note"
+# ---- Bulk Import Validation, Risk Scoring & Glossary Propagation ------------------------------
+
+def _unit_flag_codes(conn, unit_id: int) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT code FROM unit_flags WHERE unit_id=?", (unit_id,))}
+
+
+def test_import_strings_flags_glossary_and_scores_risk_across_formats(tmp_path, isolated_projects):
+    src = _make_bg3_xml(
+        tmp_path / "en.xml",
+        [
+            ("u01", "Shadowheart guards the camp."),
+            ("u02", "Will you help us?"),
+            ("u03", "Shadowheart speaks softly."),
+            ("u04", "Shadowheart waits outside."),
+        ],
+    )
+    p = Project.create("Import QA", "bg3", "Greek", "el", source_path=str(src))
+    p.import_source()
+    try:
+        # Seed an approved glossary term and a proposed glossary term
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, status, case_sensitive, keep_original, origin, updated_at) "
+                "VALUES ('Shadowheart', 'Σκιόκαρδη', 'character', 'approved', 1, 0, 'human', ?)",
+                (db.now(),),
+            )
+
+        # 1) CSV import: u01 violates glossary, u02 has punctuation warning ('?' instead of Greek ';')
+        csv_data = (
+            "uid,source,target\n"
+            "u01,Shadowheart guards the camp.,Η Σαντόουχαρτ φυλάει το στρατόπεδο.\n"
+            "u02,Will you help us?,Θα μας βοηθήσεις?\n"
+        ).encode("utf-8")
+
+        dry = interchange.import_strings(p, csv_data, "batch.csv", dry_run=True)
+        assert dry["updated"] == 2
+        preview_by_uid = {item["uid"]: item for item in dry["preview"]}
+        assert any("Shadowheart" in w for w in preview_by_uid["u01"].get("warnings", []))
+        assert preview_by_uid["u02"].get("warnings")
+        # Dry run must not write to DB
+        assert p.conn.execute("SELECT target FROM units WHERE uid='u01'").fetchone()["target"] is None
+
+        applied = interchange.import_strings(p, csv_data, "batch.csv", dry_run=False)
+        assert applied["updated"] == 2
+
+        u01 = p.conn.execute("SELECT id, flags, risk FROM units WHERE uid='u01'").fetchone()
+        u01_flags = json.loads(u01["flags"])
+        assert any(f["code"] == "glossary" and f["level"] == "warning" for f in u01_flags)
+        assert "glossary" in _unit_flag_codes(p.conn, u01["id"])
+        assert u01["risk"] >= 40
+
+        u02 = p.conn.execute("SELECT id, flags, risk FROM units WHERE uid='u02'").fetchone()
+        u02_flags = json.loads(u02["flags"])
+        assert any(f["code"] == "punctuation" and f["level"] == "warning" for f in u02_flags)
+        assert "punctuation" in _unit_flag_codes(p.conn, u02["id"])
+        assert u02["risk"] > 0
+
+        # 2) XLIFF 1.2 import violating glossary
+        xlf = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2">\n'
+            '  <file original="test" source-language="en" target-language="el" datatype="plaintext">\n'
+            '    <body>\n'
+            '      <trans-unit id="u03">\n'
+            '        <source>Shadowheart speaks softly.</source>\n'
+            '        <target>Η Σαντόουχαρτ μιλάει απαλά.</target>\n'
+            '      </trans-unit>\n'
+            '    </body>\n'
+            '  </file>\n'
+            '</xliff>\n'
+        ).encode("utf-8")
+        res_xlf = interchange.import_strings(p, xlf, "batch.xliff", dry_run=False)
+        assert res_xlf["updated"] == 1
+        u03 = p.conn.execute("SELECT id, flags, risk FROM units WHERE uid='u03'").fetchone()
+        assert "glossary" in _unit_flag_codes(p.conn, u03["id"])
+        assert u03["risk"] >= 40
+
+        # 3) PO import violating glossary
+        po = (
+            'msgctxt "u04"\n'
+            'msgid "Shadowheart waits outside."\n'
+            'msgstr "Η Σαντόουχαρτ περιμένει έξω."\n'
+        ).encode("utf-8")
+        res_po = interchange.import_strings(p, po, "batch.po", dry_run=False)
+        assert res_po["updated"] == 1
+        u04 = p.conn.execute("SELECT id, flags, risk FROM units WHERE uid='u04'").fetchone()
+        assert "glossary" in _unit_flag_codes(p.conn, u04["id"])
+        assert u04["risk"] >= 40
+
+        # With 4 translated units, review_floor(25%) includes flagged imported units instead of returning 101
+        floor = risk.review_floor(p.conn, 25)
+        assert floor < 101
+        assert floor <= u01["risk"]
     finally:
         p.close()
 
@@ -702,3 +795,213 @@ def test_glossary_tristate_keep_original_and_case_sensitive_upsert(tmp_path, iso
     finally:
         p.close()
 
+def test_import_strings_punctuation_warning_alone_visible_in_review_floor(tmp_path, isolated_projects):
+    src = _make_bg3_xml(
+        tmp_path / "en.xml",
+        [
+            ("u01", "Are you ready?"),
+            ("u02", "The gate is open."),
+            ("u03", "Follow me."),
+            ("u04", "Stay close."),
+        ],
+    )
+    p = Project.create("Punctuation Risk", "bg3", "Greek", "el", source_path=str(src))
+    p.import_source()
+    try:
+        csv_data = (
+            "uid,source,target\n"
+            "u01,Are you ready?,Είσαι έτοιμος?\n"
+            "u02,The gate is open.,Η πύλη είναι ανοιχτή.\n"
+            "u03,Follow me.,Ακολούθησέ με.\n"
+            "u04,Stay close.,Μείνε κοντά.\n"
+        ).encode("utf-8")
+        res = interchange.import_strings(p, csv_data, "punc.csv", dry_run=False)
+        assert res["updated"] == 4
+        u01 = p.conn.execute("SELECT id, flags, risk FROM units WHERE uid='u01'").fetchone()
+        assert "punctuation" in _unit_flag_codes(p.conn, u01["id"])
+        assert u01["risk"] > 0
+        assert risk.review_floor(p.conn, 25) == u01["risk"]
+        assert risk.review_floor(p.conn, 25) < 101
+    finally:
+        p.close()
+
+
+def test_import_glossary_propagates_sync_and_async_via_api(tmp_path, isolated_projects, client):
+    src = _make_bg3_xml(
+        tmp_path / "en.xml",
+        [
+            ("u01", "Shadowheart guards the camp."),
+            ("u02", "A Mind Flayer approaches."),
+        ],
+    )
+    p = Project.create("Glossary Prop", "bg3", "Greek", "el", source_path=str(src))
+    p.import_source()
+    slug = p.slug
+    stamp = db.now()
+    with db.Tx(p.conn):
+        p.conn.execute(
+            "UPDATE units SET target=?, status='translated', origin='agent:test', updated_at=? WHERE uid='u01'",
+            ("Η Σαντόουχαρτ φυλάει το στρατόπεδο.", stamp),
+        )
+        p.conn.execute(
+            "UPDATE units SET target=?, status='translated', origin='agent:test', updated_at=? WHERE uid='u02'",
+            ("Ένας Αρπαχτής Νου πλησιάζει.", stamp),
+        )
+    try:
+        # 1) Direct library call propagates synchronously
+        csv_data = "term,translation,type\nShadowheart,Σκιόκαρδη,character\n".encode("utf-8")
+        res = interchange.import_glossary(p, csv_data, "terms.csv", target_status="approved")
+        assert res["created"] == 1
+        assert res["affected_terms"] == ["Shadowheart"]
+        assert res["propagation"]["flagged"] == 1
+
+        u01 = p.conn.execute("SELECT id, flags, risk FROM units WHERE uid='u01'").fetchone()
+        assert any(f["code"] == "glossary" for f in json.loads(u01["flags"]))
+        assert "glossary" in _unit_flag_codes(p.conn, u01["id"])
+        assert u01["risk"] >= 40
+        gid1 = p.conn.execute("SELECT id FROM glossary WHERE term='Shadowheart'").fetchone()["id"]
+        assert glossary.get_stale_counts(p.conn).get(str(gid1)) == 1
+
+        # Re-importing identical term does not trigger propagation
+        res_same = interchange.import_glossary(p, csv_data, "terms.csv", target_status="approved")
+        assert res_same["affected_terms"] == []
+        assert "propagation" not in res_same
+    finally:
+        p.close()
+
+    # 2) HTTP POST /api/p/{slug}/glossary/import schedules coalesced background propagation
+    csv_api = "term,translation,type\nMind Flayer,Ξεριζωτής Νου,creature\n".encode("utf-8")
+    r_gi = client.post(
+        f"/api/p/{slug}/glossary/import",
+        headers=_headers(),
+        files={"file": ("g2.csv", csv_api, "text/csv")},
+        data={"target_status": "proposed"},
+    )
+    assert r_gi.status_code == 200
+    body = r_gi.json()
+    assert body["created"] == 1
+    assert "propagation_job" in body
+    prop_res = _wait_job(client, body["propagation_job"])
+    assert prop_res["flagged"] == 1
+
+    # Re-posting identical term returns no propagation_job
+    r_same = client.post(
+        f"/api/p/{slug}/glossary/import",
+        headers=_headers(),
+        files={"file": ("g2.csv", csv_api, "text/csv")},
+        data={"target_status": "proposed"},
+    )
+    assert r_same.status_code == 200
+    assert "propagation_job" not in r_same.json()
+
+    p2 = Project(isolated_projects / slug)
+    try:
+        u02 = p2.conn.execute("SELECT id, flags, risk FROM units WHERE uid='u02'").fetchone()
+        assert any(f["code"] == "glossary" for f in json.loads(u02["flags"]))
+        assert "glossary" in _unit_flag_codes(p2.conn, u02["id"])
+        assert u02["risk"] >= 40
+        gid2 = p2.conn.execute("SELECT id FROM glossary WHERE term='Mind Flayer'").fetchone()["id"]
+        assert glossary.get_stale_counts(p2.conn).get(str(gid2)) == 1
+    finally:
+        p2.close()
+
+
+def test_editable_reference_imports_persist_flags_and_risk(tmp_path, isolated_projects):
+    # 1) Project.import_reference(as_editable=True)
+    bg3_src = _make_bg3_xml(
+        tmp_path / "en_ref.xml",
+        [
+            ("r1", "Shadowheart is here."),
+            ("r2", "Will you stay?"),
+        ],
+    )
+    bg3_ref = _make_bg3_xml(
+        tmp_path / "el_ref.xml",
+        [
+            ("r1", "Η Σαντόουχαρτ είναι εδώ."),
+            ("r2", "Θα μείνεις?"),
+        ],
+    )
+    p = Project.create("Ref QA BG3", "bg3", "Greek", "el", source_path=str(bg3_src))
+    p.import_source()
+    try:
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, status, case_sensitive, keep_original, origin, updated_at) "
+                "VALUES ('Shadowheart', 'Σκιόκαρδη', 'character', 'approved', 1, 0, 'human', ?)",
+                (db.now(),),
+            )
+        res = p.import_reference(str(bg3_ref), as_editable=True)
+        assert res["editable_imported"] == 2
+
+        r1 = p.conn.execute("SELECT id, flags, risk FROM units WHERE uid='r1'").fetchone()
+        assert "glossary" in _unit_flag_codes(p.conn, r1["id"])
+        assert r1["risk"] >= 40
+
+        r2 = p.conn.execute("SELECT id, flags, risk FROM units WHERE uid='r2'").fetchone()
+        assert "punctuation" in _unit_flag_codes(p.conn, r2["id"])
+        assert r2["risk"] > 0
+        assert risk.review_floor(p.conn, 50) < 101
+    finally:
+        p.close()
+
+    # 2) gamefolder.import_reference_resources(as_editable=True)
+    game_dir = tmp_path / "demo_ref_resources"
+    game_dir.mkdir()
+    (game_dir / "en.csv").write_text(
+        "key,en\nK1,Shadowheart is here.\nK2,Will you stay?\n",
+        encoding="utf-8",
+    )
+    (game_dir / "el.csv").write_text(
+        "key,el\nK1,Η Σαντόουχαρτ είναι εδώ.\nK2,Θα μείνεις?\n",
+        encoding="utf-8",
+    )
+    res_gen = gamefolder.create_project(
+        name="Ref QA Generic",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=[{
+            "id": "r01",
+            "path": "en.csv",
+            "format": "csv",
+            "options": {"delimiter": ",", "quoting": True, "header": True, "key_col": 0, "text_col": 1},
+            "language": "en",
+            "install": "replace",
+            "strings": 2,
+        }],
+        title="Ref QA Generic",
+        engine={"name": "Custom"},
+        source_lang="en",
+    )
+    p_gen = Project(isolated_projects / res_gen["slug"])
+    try:
+        with db.Tx(p_gen.conn):
+            p_gen.conn.execute(
+                "INSERT INTO glossary(term, translation, type, status, case_sensitive, keep_original, origin, updated_at) "
+                "VALUES ('Shadowheart', 'Σκιόκαρδη', 'character', 'approved', 1, 0, 'human', ?)",
+                (db.now(),),
+            )
+        ref_res = gamefolder.import_reference_resources(
+            p_gen,
+            str(game_dir),
+            [{
+                "path": "el.csv",
+                "format": "csv",
+                "options": {"delimiter": ",", "quoting": True, "header": True, "key_col": 0, "text_col": 1},
+                "language": "el",
+            }],
+            as_editable=True,
+        )
+        assert ref_res["editable_imported"] == 2
+
+        k1 = p_gen.conn.execute("SELECT id, flags, risk FROM units WHERE uid='r01:K1'").fetchone()
+        assert "glossary" in _unit_flag_codes(p_gen.conn, k1["id"])
+        assert k1["risk"] >= 40
+
+        k2 = p_gen.conn.execute("SELECT id, flags, risk FROM units WHERE uid='r01:K2'").fetchone()
+        assert "punctuation" in _unit_flag_codes(p_gen.conn, k2["id"])
+        assert k2["risk"] > 0
+        assert risk.review_floor(p_gen.conn, 50) < 101
+    finally:
+        p_gen.close()

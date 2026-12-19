@@ -321,6 +321,7 @@ export async function glossaryPage(params = {}) {
             fd.append('target_status', statusSel.value);
             const res = await apiUpload(`/p/${state.slug}/glossary/import`, fd);
             close();
+            if (res?.propagation_job) watchPropagation(res.propagation_job);
             toast(`Glossary imported (${res.format.toUpperCase()}): ${fmt(res.created)} created, ${fmt(res.updated)} updated.`, 'ok');
             g.status = statusSel.value;
             resetNav();
