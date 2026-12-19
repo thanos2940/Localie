@@ -1,6 +1,6 @@
 // Localie GUI — zero-build ES module entry point (API & SSE requests authenticate via X-Localie-Token in ./js/core.js).
 import {
-  $, api, connectEvents, fill, fmt, h, initTheme, isBrokenProject, main, renderThemeSwitcher, select, state,
+  $, api, connectEvents, fill, fmt, h, initTheme, isBrokenProject, main, renderThemeSwitcher, select, showSessionExpiredBanner, state,
 } from './js/core.js';
 import { ensureDoctor, renderEnvironmentPill } from './js/doctor.js';
 import { home } from './js/home.js';
@@ -127,6 +127,10 @@ if (sidebarToggle) {
 
 async function route() {
   setSidebarOpen(false);
+  if (state.sessionExpired) {
+    showSessionExpiredBanner();
+    return;
+  }
   state.timers.forEach(clearInterval);
   state.timers = [];
   state.onStateChange = null;
@@ -182,6 +186,10 @@ async function route() {
       }).catch(() => {});
     });
   } catch (e) {
+    if (state.sessionExpired) {
+      showSessionExpiredBanner();
+      return;
+    }
     main.replaceChildren(h('div', { class: 'card' },
       h('h2', {}, 'Something went wrong'),
       h('p', {}, e.message),

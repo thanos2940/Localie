@@ -505,6 +505,7 @@ def _mb(n: int) -> str:
 def cmd_clean(args):
     """Trim and pack finished batch folders, drop old history rows and old builds."""
     from .core import retention
+    from .server import runner
 
     p = _p(args)
     if runner.get(p.folder).running():
@@ -605,7 +606,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         args.fn(args)
-    except (LookupError, tasks.TaskError, FileNotFoundError, ValueError) as exc:
+    except (LookupError, tasks.TaskError, FileNotFoundError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)
 
