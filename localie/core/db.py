@@ -515,6 +515,13 @@ def _dismissed_flags(conn: sqlite3.Connection) -> None:
     )
 
 
+def _history_metadata(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "history", "target_f", "TEXT")
+    _add_column(conn, "history", "status", "TEXT")
+    _add_column(conn, "history", "batch_id", "TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_history_batch ON history(batch_id)")
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -531,6 +538,7 @@ MIGRATIONS = [
     _usage_cost,
     _usage_unpriced,
     _dismissed_flags,
+    _history_metadata,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

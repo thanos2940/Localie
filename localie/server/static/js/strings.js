@@ -79,6 +79,30 @@ function renderDiff(oldText, newText) {
   return frag;
 }
 
+function formatHistoryTime(iso) {
+  if (!iso) return { label: '', title: '' };
+  const raw = String(iso).trim();
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw)
+    ? raw.replace(' ', 'T') + 'Z'
+    : raw;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return { label: raw, title: raw };
+  const title = d.toLocaleString();
+  const diffSec = Math.round((Date.now() - d.getTime()) / 1000);
+  let label;
+  if (diffSec < 45) label = 'Just now';
+  else if (diffSec < 3600) label = `${Math.max(1, Math.round(diffSec / 60))}m ago`;
+  else if (diffSec < 86400) label = `${Math.max(1, Math.round(diffSec / 3600))}h ago`;
+  else if (diffSec < 7 * 86400) label = `${Math.max(1, Math.round(diffSec / 86400))}d ago`;
+  else {
+    const sameYear = d.getFullYear() === new Date().getFullYear();
+    label = d.toLocaleDateString(undefined, sameYear
+      ? { month: 'short', day: 'numeric' }
+      : { month: 'short', day: 'numeric', year: 'numeric' });
+  }
+  return { label, title };
+}
+
 export async function strings(params = {}) {
   const i = state.info;
   const parsedOffset = Math.max(0, Number.parseInt(params.offset, 10) || 0);
@@ -1269,8 +1293,19 @@ export async function strings(params = {}) {
                 label: 'Undo',
                 onClick: async () => {
                   try {
-                    await api(`/p/${state.slug}/units/${savedId}/history/${r.history_id}/restore`, { method: 'POST' });
-                    toast('Restored previous version.', 'ok');
+                    const res = await api(`/p/${state.slug}/units/${savedId}/history/${r.history_id}/restore`, {
+                      method: 'POST',
+                      body: { revert_batch: true },
+                    });
+                    const parts = [];
+                    if (res.reverted_twins > 0) {
+                      parts.push(`and ${res.reverted_twins} identical ${res.reverted_twins === 1 ? 'string' : 'strings'}`);
+                    }
+                    if (res.skipped_locked_twins > 0) {
+                      parts.push(`${res.skipped_locked_twins} locked ${res.skipped_locked_twins === 1 ? 'copy' : 'copies'} skipped`);
+                    }
+                    const suffix = parts.length ? ` (${parts.join('; ')})` : '';
+                    toast(`Restored previous version${suffix}.`, res.skipped_locked_twins > 0 ? 'warn' : 'ok');
                     await load();
                     await open(savedId);
                   } catch (e) { fail(e); }
@@ -1335,28 +1370,99 @@ export async function strings(params = {}) {
 
       function renderHistoryRows() {
         fill(listEl, u.history.map((x) => {
-          const restoreBtn = h('button', {
-            type: 'button',
-            class: 'small history-restore',
-            onclick: async () => {
-              restoreBtn.disabled = true;
-              try {
-                await api(`/p/${state.slug}/units/${u.id}/history/${x.id}/restore`, { method: 'POST' });
-                toast('Restored.', 'ok');
-                await load();
-                await open(u.id);
-              } catch (e) {
-                fail(e);
-                restoreBtn.disabled = false;
-              }
-            },
-          }, 'Restore');
-          return h('div', { class: 'history-row' },
-            h('div', { class: 'history-row-head' },
-              h('span', { class: 'small muted' }, `${x.at} · ${x.origin || 'unknown'}`),
-              restoreBtn),
-            h('div', { class: 'history-text' },
-              showDiff ? renderDiff(x.target || '', u.target || '') : (x.target || '')));
+          const rowStatus = x.status || 'translated';
+          const isCurrent = (x.target || '') === (u.target || '')
+            && (x.target_f || '') === (u.target_f || '')
+            && rowStatus === u.status;
+          const tm = formatHistoryTime(x.at);
+          const meta = h('div', { class: 'history-row-meta' },
+            h('span', {
+              class: `small ${isCurrent ? 'history-time-current' : 'muted'}`,
+              title: tm.title,
+            }, `${tm.label} · ${x.origin || 'unknown'}`),
+            x.status ? pill(x.status) : null,
+            x.target_f
+              ? h('span', { class: 'history-badge history-badge-fem', title: `Feminine variant: ${x.target_f}` }, 'Fem')
+              : null,
+            x.batch_twins > 0
+              ? h('span', {
+                  class: 'history-badge history-badge-twins',
+                  title: `Saved together with ${x.batch_twins} identical ${x.batch_twins === 1 ? 'string' : 'strings'}`,
+                }, `+${x.batch_twins} ${x.batch_twins === 1 ? 'twin' : 'twins'}`)
+              : null);
+
+          let rightEl;
+          if (isCurrent) {
+            rightEl = h('span', { class: 'history-current-badge' }, 'Current');
+          } else {
+            const restoreBtn = h('button', {
+              type: 'button',
+              class: 'small history-restore',
+              onclick: async () => {
+                const isDirty = ta.value !== (u.target || '') || taF.value !== (u.target_f || '');
+                if (isDirty) {
+                  const ok = await confirmDialog({
+                    title: 'Discard unsaved edits?',
+                    message: 'You have unsaved changes in the editor. Restoring this version will replace your current draft.',
+                    confirmLabel: 'Restore version',
+                    danger: true,
+                  });
+                  if (!ok) return;
+                }
+                restoreBtn.disabled = true;
+                try {
+                  const res = await api(`/p/${state.slug}/units/${u.id}/history/${x.id}/restore`, {
+                    method: 'POST',
+                    body: { revert_batch: false },
+                  });
+                  const restoreUnitId = u.id;
+                  const restoreToastOpts = res.undo_history_id
+                    ? {
+                        action: {
+                          label: 'Undo',
+                          onClick: async () => {
+                            try {
+                              await api(`/p/${state.slug}/units/${restoreUnitId}/history/${res.undo_history_id}/restore`, {
+                                method: 'POST',
+                                body: { revert_batch: false },
+                              });
+                              toast('Restored previous version.', 'ok');
+                              await load();
+                              await open(restoreUnitId);
+                            } catch (e) { fail(e); }
+                          },
+                        },
+                      }
+                    : null;
+                  toast('Restored previous version.', 'ok', restoreToastOpts);
+                  await load();
+                  await open(u.id);
+                } catch (e) {
+                  fail(e);
+                  restoreBtn.disabled = false;
+                }
+              },
+            }, 'Restore');
+            rightEl = restoreBtn;
+          }
+
+          const hasFemDiff = showDiff && (x.target_f || '') !== (u.target_f || '');
+          const textBody = (!isCurrent || showDiff)
+            ? h('div', { class: 'history-text' },
+                x.target
+                  ? (showDiff ? renderDiff(x.target || '', u.target || '') : x.target)
+                  : h('span', { class: 'muted', style: { fontStyle: 'italic' } }, '(untranslated)'))
+            : null;
+          const femBody = hasFemDiff
+            ? h('div', { class: 'history-text history-text-fem' },
+                h('span', { class: 'small muted' }, 'Fem: '),
+                renderDiff(x.target_f || '', u.target_f || ''))
+            : null;
+
+          return h('div', { class: `history-row${isCurrent ? ' history-row-current' : ''}` },
+            h('div', { class: 'history-row-head' }, meta, rightEl),
+            textBody,
+            femBody);
         }));
       }
 

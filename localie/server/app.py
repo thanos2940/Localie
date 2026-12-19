@@ -1339,8 +1339,23 @@ def unit_detail(slug: str, uid: int):
         if r is None:
             raise HTTPException(404)
         m = glossary.matcher(p.conn, p.vocab()).find(r["source"])
-        hist = p.conn.execute("SELECT id, target, origin, at FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
-                              (uid,)).fetchall()
+        hist = p.conn.execute(
+            "SELECT id, target, target_f, status, origin, at, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
+            (uid,),
+        ).fetchall()
+        hist_list = [dict(h) for h in hist]
+        batch_ids = list({h["batch_id"] for h in hist_list if h["batch_id"]})
+        twin_counts: dict[str, int] = {}
+        if batch_ids:
+            placeholders = ",".join("?" * len(batch_ids))
+            for trow in p.conn.execute(
+                f"SELECT batch_id, COUNT(DISTINCT unit_id) AS cnt FROM history "
+                f"WHERE batch_id IN ({placeholders}) AND unit_id != ? GROUP BY batch_id",
+                (*batch_ids, uid),
+            ):
+                twin_counts[trow["batch_id"]] = trow["cnt"]
+        for h_item in hist_list:
+            h_item["batch_twins"] = twin_counts.get(h_item["batch_id"], 0) if h_item["batch_id"] else 0
         twins = p.conn.execute("SELECT count(*) FROM units WHERE source_hash=?", (r["source_hash"],)).fetchone()[0]
         similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid] if r["kind"] != "name" else []
         raw_issues = _unit_raw_issues(p, r, m) if r["target"] else []
@@ -1355,6 +1370,8 @@ def unit_detail(slug: str, uid: int):
                             "lines": sorted((dict(x) for x in around), key=lambda x: (x["ord"] or 0, x["id"]))}
         return {**_row(r), "glossary": m, "history": [dict(h) for h in hist], "twins": twins,
                 "similar": similar, "issues": issues, "dismissed_issues": dismissed_issues, "conversation": conversation}
+        return {**_row(r), "glossary": m, "history": hist_list, "twins": twins,
+                "similar": similar, "issues": issues, "conversation": conversation}
 
 
 def _trim_breaks(text: str, source: str) -> str:
@@ -1649,17 +1666,53 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
         with db.Tx(p.conn):
             if r["task_id"]:
                 raise ValueError(f"this string is part of open task {r['task_id']}; edit it there or release the task")
+            twin_rows = []
+            if body.get("propagate", True):
+                twin_rows = p.conn.execute(
+                    "SELECT id, target, target_f, status, origin, updated_at FROM units "
+                    "WHERE source_hash=? AND id != ? AND task_id IS NULL "
+                    "AND (status='new' OR origin='propagated')",
+                    (r["source_hash"], uid),
+                ).fetchall()
+            batch_id = secrets.token_hex(8)
             prev_history_id = None
-            if r["target"] and r["target"].strip() and r["target"] != target:
+            has_prev_target = bool(r["target"] and r["target"].strip())
+            changed = (
+                (r["target"] != target)
+                or ((r["target_f"] or None) != target_f)
+                or (r["status"] != status)
+                or bool(twin_rows)
+            )
+            if (has_prev_target and changed) or (not has_prev_target and twin_rows):
                 prev_row = p.conn.execute(
-                    "SELECT id, target FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1", (uid,)
+                    "SELECT id, target, target_f, status, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1",
+                    (uid,),
                 ).fetchone()
-                if prev_row and prev_row["target"] == r["target"]:
+                if (
+                    has_prev_target
+                    and prev_row
+                    and prev_row["target"] == r["target"]
+                    and (prev_row["target_f"] or None) == (r["target_f"] or None)
+                    and prev_row["batch_id"] is None
+                    and (prev_row["status"] is None or prev_row["status"] == r["status"])
+                ):
                     prev_history_id = prev_row["id"]
+                    p.conn.execute(
+                        "UPDATE history SET status=?, batch_id=? WHERE id=?",
+                        (r["status"], batch_id, prev_history_id),
+                    )
                 else:
                     cur = p.conn.execute(
-                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                        (uid, r["target"], r["origin"] or "human", r["updated_at"] or stamp),
+                        "INSERT INTO history(unit_id, target, target_f, status, origin, at, batch_id) VALUES (?,?,?,?,?,?,?)",
+                        (
+                            uid,
+                            r["target"],
+                            r["target_f"],
+                            r["status"],
+                            r["origin"] or ("human" if has_prev_target else None),
+                            r["updated_at"] or stamp,
+                            batch_id,
+                        ),
                     )
                     prev_history_id = cur.lastrowid
             p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (uid, th))
@@ -1667,8 +1720,34 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                            "attempts=0, risk=0 WHERE id=?", (target, target_f, status, json.dumps(warns, ensure_ascii=False) if warns else None,
                                          body.get("note", r["note"]), stamp, uid))
             p.conn.execute("INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)", (uid, target, "human", stamp))
+            p.conn.execute(
+                "UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
+                "attempts=0, risk=0 WHERE id=?",
+                (
+                    target,
+                    target_f,
+                    status,
+                    json.dumps(warns, ensure_ascii=False) if warns else None,
+                    body.get("note", r["note"]),
+                    stamp,
+                    uid,
+                ),
+            )
+            p.conn.execute(
+                "INSERT INTO history(unit_id, target, target_f, status, origin, at) VALUES (?,?,?,?,?,?)",
+                (uid, target, target_f, status, "human", stamp),
+            )
             propagated = 0
-            if body.get("propagate", True):
+            if twin_rows:
+                twin_ids = [t["id"] for t in twin_rows]
+                p.conn.executemany(
+                    "INSERT INTO history(unit_id, target, target_f, status, origin, at, batch_id) VALUES (?,?,?,?,?,?,?)",
+                    [
+                        (t["id"], t["target"], t["target_f"], t["status"], t["origin"], t["updated_at"] or stamp, batch_id)
+                        for t in twin_rows
+                    ],
+                )
+                placeholders = ",".join("?" * len(twin_ids))
                 propagated = p.conn.execute(
                     "UPDATE units SET target=?, target_f=?, status=CASE WHEN status='new' THEN 'translated' ELSE status END, "
                     "origin='propagated', updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
@@ -1688,16 +1767,22 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                 pass
         return {"ok": True, "status": status, "issues": issues, "dismissed_issues": dismissed_issues,
                 "propagated": propagated, "history_id": prev_history_id}
+                    f"UPDATE units SET target=?, target_f=?, status=CASE WHEN status='new' THEN 'translated' ELSE status END, "
+                    f"origin='propagated', updated_at=? WHERE id IN ({placeholders}) AND task_id IS NULL",
+                    (target, target_f, stamp, *twin_ids),
+                ).rowcount
+        return {"ok": True, "status": status, "issues": issues, "propagated": propagated, "history_id": prev_history_id}
 
 
 @app.post("/api/p/{slug}/units/{uid}/history/{hid}/restore")
-def restore_unit_history(slug: str, uid: int, hid: int):
+def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body(default=None)):
     with opened(slug) as p:
         r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
             raise HTTPException(404)
         hist = p.conn.execute(
-            "SELECT id, target, origin, at FROM history WHERE id=? AND unit_id=?", (hid, uid)
+            "SELECT id, target, target_f, status, origin, at, batch_id FROM history WHERE id=? AND unit_id=?",
+            (hid, uid),
         ).fetchone()
         if hist is None:
             raise HTTPException(404, "history entry not found")
@@ -1711,27 +1796,126 @@ def restore_unit_history(slug: str, uid: int, hid: int):
         status = "translated" if r["status"] not in TRANSLATED else r["status"]
         stamp = db.now()
         th = db.target_hash(restored)
+        restored_status = hist["status"] or "translated"
+        if hist["target"] is None and restored_status == "new":
+            restored_target = None
+            restored_str = ""
+        else:
+            restored_target = hist["target"] or ""
+            restored_str = restored_target
+        restored_f = hist["target_f"] or None
+        restored_origin = hist["origin"] if (restored_target is None and restored_status == "new") else "human"
+        issues = _validate(p, r["source"], restored_str, r["kind"], uid=r["uid"]) if restored_str else []
+        revert_batch = bool((body or {}).get("revert_batch", False))
+        stamp = db.now()
+        undo_history_id = None
+        reverted_twins = 0
+        skipped_locked_twins = 0
         with db.Tx(p.conn):
-            if r["target"] and r["target"].strip() and r["target"] != restored:
+            has_curr_target = bool(r["target"] and r["target"].strip())
+            state_changed = (
+                (r["target"] != restored_target)
+                or ((r["target_f"] or None) != restored_f)
+                or (r["status"] != restored_status)
+            )
+            if has_curr_target and state_changed:
                 latest = p.conn.execute(
-                    "SELECT target FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1", (uid,)
+                    "SELECT id, target, target_f, status, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1",
+                    (uid,),
                 ).fetchone()
-                if latest is None or latest["target"] != r["target"]:
-                    p.conn.execute(
-                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                        (uid, r["target"], r["origin"] or "human", r["updated_at"] or stamp),
+                if (
+                    latest
+                    and latest["target"] == r["target"]
+                    and (latest["target_f"] or None) == (r["target_f"] or None)
+                    and latest["batch_id"] is None
+                    and (latest["status"] is None or latest["status"] == r["status"])
+                ):
+                    undo_history_id = latest["id"]
+                    if latest["status"] is None:
+                        p.conn.execute("UPDATE history SET status=? WHERE id=?", (r["status"], undo_history_id))
+                else:
+                    snap_cur = p.conn.execute(
+                        "INSERT INTO history(unit_id, target, target_f, status, origin, at) VALUES (?,?,?,?,?,?)",
+                        (uid, r["target"], r["target_f"], r["status"], r["origin"] or "human", r["updated_at"] or stamp),
                     )
             p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (uid, th))
+                    undo_history_id = snap_cur.lastrowid
             p.conn.execute(
-                "UPDATE units SET target=?, status=?, origin='human', flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
-                (restored, status, json.dumps(issues, ensure_ascii=False) if issues else None, stamp, uid),
+                "UPDATE units SET target=?, target_f=?, status=?, origin=?, flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
+                (
+                    restored_target,
+                    restored_f,
+                    restored_status,
+                    restored_origin,
+                    json.dumps(issues, ensure_ascii=False) if issues else None,
+                    stamp,
+                    uid,
+                ),
             )
             cur = p.conn.execute(
-                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                (uid, restored, "human", stamp),
+                "INSERT INTO history(unit_id, target, target_f, status, origin, at) VALUES (?,?,?,?,?,?)",
+                (uid, restored_target, restored_f, restored_status, restored_origin, stamp),
             )
         return {"ok": True, "target": restored, "status": status, "issues": issues,
                 "dismissed_issues": dismissed_issues, "history_id": cur.lastrowid}
+            if revert_batch and hist["batch_id"]:
+                twin_hist_rows = p.conn.execute(
+                    "SELECT id, unit_id, target, target_f, status, origin FROM history "
+                    "WHERE batch_id=? AND unit_id != ? ORDER BY id ASC",
+                    (hist["batch_id"], uid),
+                ).fetchall()
+                undo_batch_id = secrets.token_hex(8) if undo_history_id is not None else None
+                seen_twins: set[int] = set()
+                for th in twin_hist_rows:
+                    tid = th["unit_id"]
+                    if tid in seen_twins:
+                        continue
+                    seen_twins.add(tid)
+                    twin = p.conn.execute("SELECT * FROM units WHERE id=?", (tid,)).fetchone()
+                    if twin is None:
+                        continue
+                    if twin["task_id"]:
+                        skipped_locked_twins += 1
+                        continue
+                    t_target = th["target"]
+                    t_target_f = th["target_f"] or None
+                    t_status = th["status"] or ("new" if not t_target else "translated")
+                    t_origin = th["origin"]
+                    t_issues = _validate(p, twin["source"], t_target, twin["kind"], uid=twin["uid"]) if t_target else []
+                    if undo_batch_id is not None:
+                        p.conn.execute(
+                            "INSERT INTO history(unit_id, target, target_f, status, origin, at, batch_id) VALUES (?,?,?,?,?,?,?)",
+                            (tid, twin["target"], twin["target_f"], twin["status"], twin["origin"], twin["updated_at"] or stamp, undo_batch_id),
+                        )
+                    p.conn.execute(
+                        "UPDATE units SET target=?, target_f=?, status=?, origin=?, flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
+                        (
+                            t_target,
+                            t_target_f,
+                            t_status,
+                            t_origin,
+                            json.dumps(t_issues, ensure_ascii=False) if t_issues else None,
+                            stamp,
+                            tid,
+                        ),
+                    )
+                    reverted_twins += 1
+                if reverted_twins > 0 and undo_history_id is not None and undo_batch_id is not None:
+                    p.conn.execute(
+                        "UPDATE history SET batch_id=? WHERE id=?",
+                        (undo_batch_id, undo_history_id),
+                    )
+        return {
+            "ok": True,
+            "target": restored_str,
+            "target_f": restored_f,
+            "status": restored_status,
+            "issues": issues,
+            "history_id": cur.lastrowid,
+            "undo_history_id": undo_history_id,
+            "reverted_twins": reverted_twins,
+            "skipped_locked_twins": skipped_locked_twins,
+        }
 
 
 BULK_REGEX_MAX_LEN = 500

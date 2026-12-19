@@ -494,10 +494,235 @@ def test_unit_detail_history_ids_save_undo_and_restore(tmp_path: Path, monkeypat
         assert status == 200
         after = json.loads(body)
         assert after["target"] == "Γεια σου κόσμε"
+        assert after["status"] == "translated"
         assert after["origin"] == "human"
         assert len(after["history"]) == 3
         assert after["history"][0]["target"] == "Γεια σου κόσμε"
+        assert after["history"][0]["status"] == "translated"
         assert after["history"][0]["origin"] == "human"
+    finally:
+        runner.drop(slug)
+
+
+def test_save_undo_reverts_status_feminine_and_twins_skipping_locked(tmp_path: Path, monkeypatch):
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(proj_mod, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(server, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(runner, "PROJECTS_DIR", projects_dir)
+
+    game_dir = tmp_path / "game"
+    game_dir.mkdir(parents=True, exist_ok=True)
+    # Three identical source strings (primary + 2 twins)
+    (game_dir / "strings.json").write_text(
+        json.dumps(
+            {
+                "k1": "Ready for battle, friend?",
+                "k2": "Ready for battle, friend?",
+                "k3": "Ready for battle, friend?",
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = gamefolder.create_project(
+        name="Batch Undo Game",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=[{
+            "path": "strings.json",
+            "format": "json",
+            "language": "en",
+            "install": "replace",
+            "strings": 3,
+        }],
+        title="Batch Undo Game",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    slug = res["slug"]
+
+    try:
+        with server.opened(slug) as p:
+            ids = [r["id"] for r in p.conn.execute("SELECT id FROM units ORDER BY id").fetchall()]
+            assert len(ids) == 3
+            primary_id, twin_unlocked_id, twin_locked_id = ids
+
+        # Initial save (unapproved) with feminine variant; propagates to both twins
+        status, body = _call(
+            "PUT",
+            f"/api/p/{slug}/units/{primary_id}",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({
+                "target": "Έτοιμος για μάχη, φίλε;",
+                "target_f": "Έτοιμη για μάχη, φίλη;",
+                "approve": False,
+            }).encode("utf-8"),
+        )
+        assert status == 200
+        save1 = json.loads(body)
+        assert save1["ok"] is True
+        assert save1["status"] == "translated"
+        assert save1["propagated"] == 2
+
+        # Second save approves and changes both target and target_f; propagates to both twins
+        status, body = _call(
+            "PUT",
+            f"/api/p/{slug}/units/{primary_id}",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({
+                "target": "Έτοιμος για τη μάχη, σύντροφε;",
+                "target_f": "Έτοιμη για τη μάχη, συντρόφισσα;",
+                "approve": True,
+            }).encode("utf-8"),
+        )
+        assert status == 200
+        save2 = json.loads(body)
+        assert save2["ok"] is True
+        assert save2["status"] == "reviewed"
+        assert save2["propagated"] == 2
+        prev_hid = save2["history_id"]
+        assert isinstance(prev_hid, int)
+
+        # unit_detail includes target_f, status, batch_id, and batch_twins
+        status, body = _call("GET", f"/api/p/{slug}/units/{primary_id}", headers=AUTH)
+        assert status == 200
+        detail = json.loads(body)
+        assert detail["status"] == "reviewed"
+        assert detail["target_f"] == "Έτοιμη για τη μάχη, συντρόφισσα;"
+        prev_entry = next(h for h in detail["history"] if h["id"] == prev_hid)
+        assert prev_entry["target"] == "Έτοιμος για μάχη, φίλε;"
+        assert prev_entry["target_f"] == "Έτοιμη για μάχη, φίλη;"
+        assert prev_entry["status"] == "translated"
+        assert prev_entry["batch_id"] is not None
+        assert prev_entry["batch_twins"] == 2
+
+        # Lock one twin under an open task before Undo
+        with server.opened(slug) as p:
+            p.conn.execute("UPDATE units SET task_id='task-lock-1' WHERE id=?", (twin_locked_id,))
+            p.conn.commit()
+
+        # Batch Undo reverts primary + unlocked twin, skips locked twin
+        status, body = _call(
+            "POST",
+            f"/api/p/{slug}/units/{primary_id}/history/{prev_hid}/restore",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"revert_batch": True}).encode("utf-8"),
+        )
+        assert status == 200
+        undo_res = json.loads(body)
+        assert undo_res["ok"] is True
+        assert undo_res["target"] == "Έτοιμος για μάχη, φίλε;"
+        assert undo_res["target_f"] == "Έτοιμη για μάχη, φίλη;"
+        assert undo_res["status"] == "translated"
+        assert undo_res["reverted_twins"] == 1
+        assert undo_res["skipped_locked_twins"] == 1
+        assert isinstance(undo_res["undo_history_id"], int)
+
+        with server.opened(slug) as p:
+            u_primary = p.conn.execute("SELECT target, target_f, status FROM units WHERE id=?", (primary_id,)).fetchone()
+            u_unlocked = p.conn.execute("SELECT target, target_f, status, origin FROM units WHERE id=?", (twin_unlocked_id,)).fetchone()
+            u_locked = p.conn.execute("SELECT target, target_f, status, task_id FROM units WHERE id=?", (twin_locked_id,)).fetchone()
+
+        assert dict(u_primary) == {
+            "target": "Έτοιμος για μάχη, φίλε;",
+            "target_f": "Έτοιμη για μάχη, φίλη;",
+            "status": "translated",
+        }
+        assert dict(u_unlocked) == {
+            "target": "Έτοιμος για μάχη, φίλε;",
+            "target_f": "Έτοιμη για μάχη, φίλη;",
+            "status": "translated",
+            "origin": "propagated",
+        }
+        # Locked twin must remain untouched
+        assert dict(u_locked) == {
+            "target": "Έτοιμος για τη μάχη, σύντροφε;",
+            "target_f": "Έτοιμη για τη μάχη, συντρόφισσα;",
+            "status": "translated",
+            "task_id": "task-lock-1",
+        }
+
+        # Undo the restore using undo_history_id -> returns primary to reviewed state & feminine variant
+        status, body = _call(
+            "POST",
+            f"/api/p/{slug}/units/{primary_id}/history/{undo_res['undo_history_id']}/restore",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"revert_batch": False}).encode("utf-8"),
+        )
+        assert status == 200
+        re_undo = json.loads(body)
+        assert re_undo["ok"] is True
+        assert re_undo["target"] == "Έτοιμος για τη μάχη, σύντροφε;"
+        assert re_undo["target_f"] == "Έτοιμη για τη μάχη, συντρόφισσα;"
+        assert re_undo["status"] == "reviewed"
+        assert re_undo["reverted_twins"] == 0
+    finally:
+        runner.drop(slug)
+
+
+def test_save_undo_reverts_previously_untranslated_twins_to_new(tmp_path: Path, monkeypatch):
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(proj_mod, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(server, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(runner, "PROJECTS_DIR", projects_dir)
+
+    game_dir = tmp_path / "game"
+    game_dir.mkdir(parents=True, exist_ok=True)
+    (game_dir / "strings.json").write_text(
+        json.dumps({"a": "Open the gate", "b": "Open the gate"}),
+        encoding="utf-8",
+    )
+    res_proj = gamefolder.create_project(
+        name="New Twin Undo Game",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=[{
+            "path": "strings.json",
+            "format": "json",
+            "language": "en",
+            "install": "replace",
+            "strings": 2,
+        }],
+        title="New Twin Undo Game",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    slug = res_proj["slug"]
+
+    try:
+        with server.opened(slug) as p:
+            primary_id, twin_id = [r["id"] for r in p.conn.execute("SELECT id FROM units ORDER BY id").fetchall()]
+
+        # First save on untranslated primary propagates to untranslated twin
+        status, body = _call(
+            "PUT",
+            f"/api/p/{slug}/units/{primary_id}",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"target": "Άνοιξε την πύλη", "approve": True}).encode("utf-8"),
+        )
+        assert status == 200
+        res = json.loads(body)
+        assert res["propagated"] == 1
+        assert isinstance(res["history_id"], int)
+
+        # Undo reverts both primary and twin back to untranslated 'new' state
+        status, body = _call(
+            "POST",
+            f"/api/p/{slug}/units/{primary_id}/history/{res['history_id']}/restore",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"revert_batch": True}).encode("utf-8"),
+        )
+        assert status == 200
+        undo_res = json.loads(body)
+        assert undo_res["reverted_twins"] == 1
+        assert undo_res["status"] == "new"
+
+        with server.opened(slug) as p:
+            u_primary = p.conn.execute("SELECT target, status FROM units WHERE id=?", (primary_id,)).fetchone()
+            u_twin = p.conn.execute("SELECT target, status, origin FROM units WHERE id=?", (twin_id,)).fetchone()
+        assert dict(u_primary) == {"target": None, "status": "new"}
+        assert dict(u_twin) == {"target": None, "status": "new", "origin": None}
     finally:
         runner.drop(slug)
 
