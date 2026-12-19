@@ -51,6 +51,10 @@ class TaskError(Exception):
     pass
 
 
+class TaskNotFoundError(TaskError):
+    pass
+
+
 # ---- text escaping for one-line-per-string files ---------------------------------------
 def escape(text: str) -> str:
     return (text or "").replace("\\", "\\\\").replace("\r\n", "\n").replace("\n", "\\n").replace("\t", "\\t")
@@ -1278,6 +1282,8 @@ def progress(task) -> dict:
 
 def task_info(project: Project, task_id: str) -> dict:
     row = project.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if row is None:
+        raise TaskNotFoundError(f"task '{task_id}' not found")
     info = dict(row)
     info["report"] = json.loads(row["report"]) if row["report"] else None
     if row["status"] == "open":

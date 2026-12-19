@@ -836,3 +836,56 @@ def test_static_css_and_html_layout_a11y_regressions():
     assert 'aria-expanded="false"' in html
     assert 'aria-controls="sidebar-body"' in html
 
+
+def test_api_hardening_missing_fields_not_found_and_internal_keyerror(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+
+    slug, _, game_dir, _ = _make_generic_project(tmp_path, monkeypatch, name="Hardening Game")
+    headers = {**AUTH, "Content-Type": "application/json"}
+
+    # install() without path returns HTTP 400 with readable message naming path
+    status, body = _call(
+        "POST",
+        f"/api/p/{slug}/install",
+        headers=headers,
+        body=json.dumps({"game_dir": str(game_dir)}).encode(),
+    )
+    assert status == 400
+    msg = json.loads(body).get("detail") or json.loads(body).get("error") or ""
+    assert "path" in msg.lower()
+
+    # validate_unit() with missing unit ID returns HTTP 404
+    status, body = _call(
+        "POST",
+        f"/api/p/{slug}/units/999999/validate",
+        headers=headers,
+        body=json.dumps({"target": "Γεια"}).encode(),
+    )
+    assert status == 404
+
+    # Unknown task ID returns HTTP 404 on GET and PUT file
+    status, body = _call("GET", f"/api/p/{slug}/tasks/no-such-task", headers=AUTH)
+    assert status == 404
+    assert "no-such-task" in (json.loads(body).get("error") or "")
+
+    status, body = _call(
+        "PUT",
+        f"/api/p/{slug}/tasks/no-such-task/file",
+        headers=headers,
+        body=json.dumps({"name": "translation.txt", "text": "x"}).encode(),
+    )
+    assert status == 404
+
+    # Internal KeyError is excluded from USER_ERRORS and returns HTTP 500 without leaking raw key name
+    assert KeyError not in server.USER_ERRORS
+
+    def boom(*_args, **_kwargs):
+        raise KeyError("secret_internal_key")
+
+    monkeypatch.setattr(server.retention, "sizes", boom)
+    client = TestClient(server.app, raise_server_exceptions=False)
+    resp = client.get(f"/api/p/{slug}/storage", headers=AUTH)
+    assert resp.status_code == 500
+    assert "secret_internal_key" not in resp.text
+
+

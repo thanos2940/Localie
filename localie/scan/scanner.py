@@ -209,7 +209,10 @@ def _read_entries(fmt, data: bytes, name: str, source_lang: str):
 
 def _evaluate(res: Resource, data: bytes, name: str, source_lang: str, known_lang: str | None) -> None:
     """Fill in format, options, counts and language from the bytes; mark as detected if unreadable."""
+    low = name.lower()
+    is_loc_candidate = _ext(low) in ALWAYS_EXTS or bool(STRONG_WORDS.search(low)) or bool(LOC_WORDS.search(low))
     first_error = ""
+    last_error = ""
     for score, fmt in formats.candidates(name, data[:65536]):
         if score < 0.3:
             break
@@ -222,6 +225,8 @@ def _evaluate(res: Resource, data: bytes, name: str, source_lang: str, known_lan
         except Exception as exc:
             if not first_error:
                 first_error = f"{fmt.id}: {exc}" if str(exc) else f"{fmt.id}: {type(exc).__name__}"
+            if is_loc_candidate:
+                last_error = f"{fmt.id}: {exc}"[:200]
             continue
         texts = [e.text for e in entries if re.search(r"[^\W\d_]", e.text)]
         if not texts:
@@ -242,7 +247,7 @@ def _evaluate(res: Resource, data: bytes, name: str, source_lang: str, known_lan
         res.language = declared or seen
         return
     res.support = "detected"
-    res.why = res.why or first_error or "no string table found in this file"
+    res.why = res.why or first_error or last_error or "no string table found in this file"
 
 
 # ---- the scan ---------------------------------------------------------------------------------------
@@ -481,6 +486,8 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
         res.size = len(data)
         _evaluate(res, data, name, source_lang, None)
         if not res.format or not res.strings:
+            if res.why and res.why != "no string table found in this file":
+                resources.append(res)
             return 0
         res.support = "archive"
         kind = name.split("/", 1)[0]
@@ -511,9 +518,10 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
             ar = archives.open_archive(root / rel, "unity")
         except archives.ArchiveError as exc:
             msg = str(exc)
-            problems.add(msg)
+            problems.add(f"{rel}: {msg}" if rel not in msg else msg)
             if _UNITY_MAIN.search(rel.lower()) or LOC_WORDS.search(rel.lower()) or file_lang:
-                resources.append(Resource(path=rel, container="unity", support="detected", why=msg, size=size))
+                resources.append(Resource(path=rel, container="unity", support="detected",
+                                          why=msg[:200], size=size, language=file_lang))
             continue
         opened += 1
         ar.collect_on_close = False     # hundreds of files: one collection at the end instead of one each
@@ -549,6 +557,7 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
                             unreadable_fonts += 1
                 except Exception:
                     unreadable_fonts += 1
+            problems.update(ar.problems)
     if primary < 20:
         # no localization system found: the text is typed into script objects and UI components
         for i, (rel, names) in enumerate(later):
@@ -559,7 +568,8 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
             try:
                 ar = archives.open_archive(root / rel, "unity")
             except archives.ArchiveError as exc:
-                problems.add(str(exc))
+                msg = str(exc)
+                problems.add(f"{rel}: {msg}" if rel not in msg else msg)
                 continue
             ar.collect_on_close = False
             with ar:
@@ -571,8 +581,9 @@ def _unity_pass(report: Report, root: Path, files, resources: list[Resource], so
                 finally:
                     problems.update(ar.problems)
     gc.collect()                       # lets go of the game's files (see UnityArchive.close)
-    for p in sorted(problems)[:5]:
-        report.notes.append(f"Unity: {p}.")
+    ordered_problems = sorted(problems, key=lambda p: (not p.startswith("TypeTreeGenerator:"), p))
+    for p in ordered_problems[:5]:
+        report.notes.append(f"Unity: {p.rstrip('.')}.")
     report.stats["unity_files"] = opened
     return unreadable_fonts
 
@@ -634,8 +645,10 @@ def _iostore_datatables(report: Report, root: Path, utoc: Path, resources: list[
                         source_lang: str, target_lang: str, budget: _Budget, progress) -> bool:
     """Scan a UE5 ``.utoc`` container for localized ``FString`` DataTable assets (e.g. ``messageData.uasset``)."""
     utoc_rel = str(utoc.relative_to(root)).replace("\\", "/")
-
     def _record_utoc_error(msg: str) -> None:
+        note = f"UE5 IoStore ({utoc_rel}): {msg}"
+        if note not in report.notes:
+            report.notes.append(note)
         if not any(r.path == utoc_rel and r.member == "" for r in resources):
             try:
                 sz = utoc.stat().st_size
@@ -669,6 +682,8 @@ def _iostore_datatables(report: Report, root: Path, utoc: Path, resources: list[
         found_res: list[Resource] = []
         found_tags: set[str] = set()
         pending_others: dict[str, list[Resource]] = {}
+        read_errors = 0
+        first_read_err = ""
         for m in candidates:
             if budget.over():
                 break
@@ -689,6 +704,9 @@ def _iostore_datatables(report: Report, root: Path, utoc: Path, resources: list[
             try:
                 data = ar.read(m.name)
             except Exception as exc:
+                read_errors += 1
+                if not first_read_err:
+                    first_read_err = str(exc)[:200]
                 res.language, res.support, res.why = mlang, "detected", str(exc)[:200]
                 if not any(r.path == utoc_rel and r.member == m.name for r in resources):
                     resources.append(res)
@@ -698,6 +716,10 @@ def _iostore_datatables(report: Report, root: Path, utoc: Path, resources: list[
                 res.support = "archive"
                 found_tags.add(tag)
                 found_res.append(res)
+        if read_errors:
+            note = f"UE5 IoStore ({utoc_rel}): could not extract {read_errors} asset(s) ({first_read_err})"
+            if note not in report.notes:
+                report.notes.append(note)
         if not found_res:
             return False
         resources.extend(found_res)
@@ -712,6 +734,8 @@ def _asset_text(report: Report, ar, rel: str, resources: list[Resource], source_
         found = ar.asset_text(source_lang, progress, budget.over)
     except archives.ArchiveError as exc:
         msg = str(exc)
+        if msg not in report.notes:
+            report.notes.append(msg)
         ar_path = getattr(ar, "path", None)
         utoc = ar_path.with_suffix(".utoc") if ar_path is not None else None
         if utoc is not None and utoc.is_file():
@@ -723,8 +747,6 @@ def _asset_text(report: Report, ar, rel: str, resources: list[Resource], source_
                     except OSError:
                         sz = 0
                     resources.append(Resource(path=utoc_rel, container="ue_iostore", support="detected", why=msg, size=sz))
-                elif msg not in report.notes:
-                    report.notes.append(msg)
         else:
             if not any(r.path == rel and r.member == "" and r.why == msg for r in resources):
                 try:
@@ -734,9 +756,9 @@ def _asset_text(report: Report, ar, rel: str, resources: list[Resource], source_
                 resources.append(Resource(path=rel, container="ue_pak", support="detected", why=msg, size=sz))
         return
     except Exception as exc:
-        msg = f"{rel}: failed collecting asset text ({exc})"
-        if msg not in report.notes:
-            report.notes.append(msg)
+        note = f"{rel}: could not extract asset text ({str(exc)[:200]})"
+        if note not in report.notes:
+            report.notes.append(note)
         return
     if not found:
         return

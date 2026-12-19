@@ -78,13 +78,19 @@ def _host_name(value: str) -> str:
     return s
 
 TARGET_LANGUAGES = langs.target_languages()
-USER_ERRORS = (ValueError, LookupError, FileNotFoundError, FileExistsError, tasks.TaskError, KeyError, db.SchemaError, FormatError)
+USER_ERRORS = (ValueError, LookupError, FileNotFoundError, FileExistsError, tasks.TaskError, db.SchemaError, FormatError)
+
+
+@app.exception_handler(tasks.TaskNotFoundError)
+async def _task_not_found(request: Request, exc: tasks.TaskNotFoundError):
+    return JSONResponse({"error": str(exc) or "task not found"}, status_code=404)
 
 
 @app.exception_handler(Exception)
 async def _errors(request: Request, exc: Exception):
-    status = 400 if isinstance(exc, USER_ERRORS) else 500
-    return JSONResponse({"error": str(exc) or exc.__class__.__name__}, status_code=status)
+    if isinstance(exc, USER_ERRORS) and not isinstance(exc, KeyError):
+        return JSONResponse({"error": str(exc) or exc.__class__.__name__}, status_code=400)
+    return JSONResponse({"error": "Internal server error"}, status_code=500)
 
 
 @app.middleware("http")
@@ -1001,6 +1007,8 @@ def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid
 def validate_unit(slug: str, uid: int, body: dict = Body(...)):
     with opened(slug) as p:
         r = p.conn.execute("SELECT uid, source, kind FROM units WHERE id=?", (uid,)).fetchone()
+        if r is None:
+            raise HTTPException(404, f"unit {uid} not found")
         issues = _validate(p, r["source"], body.get("target", ""), r["kind"], uid=r["uid"])
         if body.get("target_f"):
             issues += [dict(i, msg="feminine: " + i["msg"]) for i in
@@ -1464,12 +1472,15 @@ def glossary_add(slug: str, body: dict = Body(...)):
     status = body.get("status") or "approved"
     keep_original = int(bool(body.get("keep_original")))
     with opened(slug) as p:
-        p.conn.execute(
-            "INSERT INTO glossary(term, translation, type, gender, note, sense, status, case_sensitive, keep_original, origin, "
-            "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (term, translation, ctype, body.get("gender") or "", body.get("note") or "", body.get("sense") or "",
-             status, int(body.get("case_sensitive", ctype in glossary.CASE_SENSITIVE_TYPES)),
-             keep_original, "human", db.now()))
+        try:
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, gender, note, sense, status, case_sensitive, keep_original, origin, "
+                "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (term, translation, ctype, body.get("gender") or "", body.get("note") or "", body.get("sense") or "",
+                 status, int(body.get("case_sensitive", ctype in glossary.CASE_SENSITIVE_TYPES)),
+                 keep_original, "human", db.now()))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, f"glossary term '{term}' already exists")
     job_id = None
     if status in glossary.USABLE and (translation.strip() or keep_original):
         job_id = _schedule_glossary_propagation(slug, [term])
@@ -1480,16 +1491,19 @@ def glossary_add(slug: str, body: dict = Body(...)):
 def glossary_edit(slug: str, gid: int, body: dict = Body(...)):
     allowed = ("term", "translation", "type", "gender", "note", "sense", "status", "case_sensitive", "keep_original")
     sets = {k: body[k] for k in allowed if k in body}
-    if not sets:
-        return {"ok": True}
     for k in ("case_sensitive", "keep_original"):
         if k in sets:
             sets[k] = int(bool(sets[k]))
     affected: list[str] = []
     with opened(slug) as p:
         before = _glossary_row(p, gid)
-        p.conn.execute(f"UPDATE glossary SET {', '.join(k + '=?' for k in sets)}, origin='human', updated_at=? WHERE id=?",
-                       (*sets.values(), db.now(), gid))
+        if not sets:
+            return {"ok": True}
+        try:
+            p.conn.execute(f"UPDATE glossary SET {', '.join(k + '=?' for k in sets)}, origin='human', updated_at=? WHERE id=?",
+                           (*sets.values(), db.now(), gid))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, f"glossary term '{sets.get('term', before['term'])}' already exists")
         after = dict(p.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone())
         if any(before.get(k) != after.get(k) for k in _PROPAGATE_FIELDS if k in sets):
             affected = [before["term"], after["term"]]
@@ -1592,7 +1606,7 @@ def glossary_requeue(slug: str, gid: int):
 def _glossary_row(p: Project, gid: int) -> dict:
     g = p.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone()
     if g is None:
-        raise HTTPException(404)
+        raise HTTPException(404, f"glossary term {gid} not found")
     return dict(g)
 
 
@@ -1926,7 +1940,11 @@ def install(slug: str, body: dict = Body(...)):
             p.update_settings({"game_dir": game_dir})
         if body.get("restore"):
             return builder.restore(p, game_dir, Path(p.config["source_path"]).name)
-        return builder.install(p, body["path"], game_dir)
+        raw_path = body.get("path")
+        path = raw_path.strip() if isinstance(raw_path, str) else raw_path
+        if not path:
+            raise HTTPException(400, "missing required field: path")
+        return builder.install(p, path, game_dir)
 
 
 # ---- run --------------------------------------------------------------------------------------
