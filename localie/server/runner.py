@@ -424,13 +424,16 @@ def parse_wait(text: str, now: datetime | None = None) -> float | None:
     m = re.search(r"retry[- ]after[\"':\s]+(\d+(?:\.\d+)?)", text, re.I)
     if m:
         return float(m.group(1))
-    m = re.search(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)", text)
-    if m and _CUE.search(text):
-        try:
-            ts = datetime.fromisoformat(m.group(1).replace("Z", "+00:00"))
-            return max(0.0, ts.timestamp() - time.time())
-        except ValueError:
-            pass
+    if _CUE.search(text):
+        now_ts = time.time()
+        for m in re.finditer(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)", text):
+            try:
+                ts = datetime.fromisoformat(m.group(1).replace("Z", "+00:00"))
+                delay = ts.timestamp() - now_ts
+                if delay > 0:
+                    return delay
+            except ValueError:
+                pass
     for cue in _CUE.finditer(text):                             # "reset after 4h3m12s", "retry in 37.5s"
         tail = text[cue.end(): cue.end() + 60]
         for d in _DUR.finditer(tail):
@@ -1115,6 +1118,8 @@ class Runner:
 
     def resume_now(self) -> dict:
         """Forget quota pauses and wake sleeping lanes immediately."""
+        with self.quota_lock:
+            self.quota = None
         with self.lock:
             self.pauses.clear()
             self.recovering.clear()
@@ -1326,11 +1331,12 @@ class Runner:
         self._settings_cache = None
         return self._check_budget()
 
-    def _pick(self, phase: str, lane: int | None = None, settings: dict | None = None) -> tuple[str | None, float]:
+    def _pick(self, phase: str, lane: int | None = None, settings: dict | None = None,
+              check_quota: bool = True) -> tuple[str | None, float]:
         """The first usable model for ``phase``. With ``lane`` (about to start a batch): after a pause,
         only one lane may test a model until that test succeeds, and the provider's quota is checked first."""
         s = self._settings() if settings is None else settings
-        if lane is not None:
+        if lane is not None and check_quota:
             self._check_quota(phase, settings=s)
         budget = self._check_budget(s)
         now = time.time()
@@ -1388,13 +1394,18 @@ class Runner:
     def quota_status(self, force: bool = False) -> dict | None:
         if self.config.get("engine") != "antigravity":
             return None
-        with self.quota_lock:
+        if not self.quota_lock.acquire(blocking=force):
+            q = self.quota
+            return q if q and q["groups"] else None
+        try:
             fresh = self.quota and time.time() - self.quota["fetched"] < QUOTA_CACHE_SECONDS
             if force or not fresh:
                 exe = self.exe_override.get("antigravity") or engine_command("antigravity")
                 groups = antigravity_quota(exe) if exe else None
                 self.quota = {"groups": groups or [], "fetched": time.time()}  # failures are cached too
             return self.quota if self.quota and self.quota["groups"] else None
+        finally:
+            self.quota_lock.release()
 
     def _configured_models(self, settings: dict | None = None) -> set[str]:
         s = self._settings() if settings is None else settings
@@ -1512,6 +1523,12 @@ class Runner:
             if self._no_new_work():
                 return None, None, 0.0, None
         s = self._settings() if settings is None else settings
+        phases_to_check = list(self.config["phases"])
+        for t in tasks.open_runner_tasks(project):
+            if t["kind"] not in phases_to_check:
+                phases_to_check.append(t["kind"])
+        for phase in phases_to_check:
+            self._check_quota(phase, settings=s)
         pending_workspace: tuple[str, str, list, set[str], str | None] | None = None
         with self.claim_lock:
             with self.lock:
@@ -1521,7 +1538,7 @@ class Runner:
                 with self.lock:
                     if t["id"] in self.held:
                         continue
-                model, w = self._pick(t["kind"], lane, settings=s)
+                model, w = self._pick(t["kind"], lane, settings=s, check_quota=False)
                 if model is None:
                     wait = max(wait, w)
                     continue
@@ -1533,7 +1550,7 @@ class Runner:
                     self.started += 1
                 return t, t["kind"], 0.0, model
             for phase in self.config["phases"]:
-                model, w = self._pick(phase, lane, settings=s)
+                model, w = self._pick(phase, lane, settings=s, check_quota=False)
                 if model is None:
                     wait = max(wait, w)
                     continue
@@ -1791,9 +1808,21 @@ class Runner:
                           failure=r.failure, message=r.message, wait=r.wait)
             engine = "api"
         else:
-            reply = call_model(engine, exe, model, prompt, folder, self.stop_event,
-                               on_proc=lambda p: self.procs.__setitem__(lane, p))
-            self.procs.pop(lane, None)
+            def _on_proc(proc: subprocess.Popen) -> None:
+                kill_now = False
+                with self.lock:
+                    if self.stop_event.is_set():
+                        kill_now = True
+                    else:
+                        self.procs[lane] = proc
+                if kill_now:
+                    _kill(proc)
+
+            try:
+                reply = call_model(engine, exe, model, prompt, folder, self.stop_event, on_proc=_on_proc)
+            finally:
+                with self.lock:
+                    self.procs.pop(lane, None)
         cost = float(reply.cost_usd or 0.0)
         cached_val = reply.cached_in or reply.cached_tokens
         with self.lock:
@@ -1814,6 +1843,12 @@ class Runner:
         return reply
 
     def _batch(self, project: Project, lane: int, task, phase: str, model: str) -> None:
+        try:
+            self._run_batch(project, lane, task, phase, model)
+        finally:
+            self._release_probe(model, lane)
+
+    def _run_batch(self, project: Project, lane: int, task, phase: str, model: str) -> None:
         cfg = self.config
         engine = cfg["engine"]
         exe = self.exe_override.get(engine) or engine_command(engine)
@@ -2210,6 +2245,7 @@ class Runner:
     # ---- reporting -----------------------------------------------------------------------------
     def info(self, log_since: int = 0) -> dict:
         now = time.time()
+        quota = self.quota
         with self.lock:
             pauses = {m: datetime.fromtimestamp(t).isoformat(timespec="seconds") for m, t in self.pauses.items() if t > now}
             out = {"enabled": self.enabled, "running": self.running(), "status": self.status, "message": self.message,
@@ -2219,8 +2255,8 @@ class Runner:
                    "quota": [{"name": g.get("name"), "buckets": [
                        {"window": b.get("window"), "name": b.get("name"), "remaining": b.get("remaining_fraction"),
                         "reset": b.get("reset_time")} for b in g.get("buckets") or []]}
-                       for g in (self.quota or {}).get("groups", [])] if self.quota else None,
-                   "quota_fetched": datetime.fromtimestamp(self.quota["fetched"]).isoformat(timespec="seconds") if self.quota else None,
+                       for g in (quota or {}).get("groups", [])] if quota else None,
+                   "quota_fetched": datetime.fromtimestamp(quota["fetched"]).isoformat(timespec="seconds") if quota else None,
                    "exporting": bool(self.export_thread and self.export_thread.is_alive()),
                    "log": [] if log_since >= self.seq else [e for e in self.log_lines if e["seq"] > log_since]}
         return out
@@ -2293,9 +2329,11 @@ def autostart() -> list[str]:
 def stop_all() -> None:
     """Shutdown: stop the processes but leave 'enabled' set so the runner resumes next time."""
     for r in list(_RUNNERS.values()):
-        r.stop_event.set()
+        with r.lock:
+            r.stop_event.set()
+            procs = list(r.procs.values())
         r._wake()
-        for p in list(r.procs.values()):
+        for p in procs:
             _kill(p)
 
 
