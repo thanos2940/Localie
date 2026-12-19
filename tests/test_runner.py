@@ -105,20 +105,30 @@ def test_refusal_strategy_steps(project):
     r = Runner(project.folder, exe_override={"antigravity": FAKE})
     r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
     models = r._models("translate")
-    sources = {n: f"We should talk about the plan {n}." for n in range(1, 41)}
+    clean_sources = {n: f"We should talk about the plan {n}." for n in range(1, 41)}
+    big_clean = {"items": list(range(1, 41)), "model": models[0], "tries": 0}
+    # 1. Big zero-output refusal with NO SENSITIVE matches still retries once
+    assert r._after_block(big_clean, models, 0, clean_sources) == [{**big_clean, "tries": 1}]
+    #    When partial lines were salvaged, skip the blind retry and split immediately
+    salvaged_split = r._after_block(big_clean, models, 0, clean_sources, salvaged=True)
+    assert [len(h["items"]) for h in salvaged_split] == [20, 20]
+
+    sources = dict(clean_sources)
     sources[7] = "Get that kid out of here!"
     sources[31] = "You want me to kill your own granddaughter?"
     big = {"items": list(range(1, 41)), "model": models[0], "tries": 0}
-    assert r._after_block(big, models, 0, sources) == [{**big, "tries": 1}]            # 1. one retry
-    parts = r._after_block({**big, "tries": 1}, models, 0, sources)                       # 2. set the risky lines aside
+    # 2. SENSITIVE match skips blind retry, keeps rest on primary, and routes small risky directly to cross-family CLI
+    parts = r._after_block(big, models, 0, sources)
     assert [p["items"] for p in parts] == [[n for n in range(1, 41) if n not in (7, 31)], [7, 31]]
-    small = parts[1]
-    nxt = r._after_block(small, models, 0, sources)                                       # 3. another model family
-    assert nxt[0]["model"] == "claude-sonnet-4-6" and nxt[0]["items"] == [7, 31]
-    halves = r._after_block(nxt[0], models, 0, sources)                                   # 4. still refused: split
+    assert parts[0]["model"] == "gemini-3.7-flash-low"
+    assert parts[1]["model"] == "claude-sonnet-4-6"
+    assert "gemini-3.7-flash-low" in parts[1]["tried"]
+
+    # 3. If cross-family fallback also refuses risky, split back on primary with refuser in tried
+    halves = r._after_block(parts[1], models, 0, sources)
     assert [h["items"] for h in halves] == [[7], [31]] and halves[0]["model"] == "gemini-3.7-flash-low"
     assert r._after_block(halves[0], models, 0, sources) == []  # Claude already refused it: a person decides
-    r.pauses["claude-sonnet-4-6"] = time.time() + 3600                                     # fallback out of quota
+    r.pauses["claude-sonnet-4-6"] = time.time() + 3600           # fallback out of quota
     assert r._after_block({"items": [7], "model": models[0], "tries": 1, "isolated": True}, models, 0, sources) == []
 
 
@@ -513,23 +523,27 @@ def test_after_block_filters_chunk_ctx_and_preserves_static_prefix(project):
     orig_glossary_len = len(ctx["glossary"])
     orig_examples_len = len(ctx["examples"])
 
-    # Step 2: sensitive-line isolation splits rest and risky [7, 22] with filtered ctx.
-    big = {"items": list(range(1, 31)), "model": models[0], "tries": 1}
+    # Step 2: sensitive-line isolation splits rest and risky [7, 22] with filtered ctx,
+    # routing small risky chunk directly to cross-family CLI fallback.
+    big = {"items": list(range(1, 31)), "model": models[0], "tries": 0}
     parts = r._after_block(big, models, 0, sources, project=project, ctx=ctx)
     assert [p["items"] for p in parts] == [[n for n in range(1, 31) if n not in (7, 22)], [7, 22]]
     assert len(ctx["glossary"]) == orig_glossary_len and len(ctx["examples"]) == orig_examples_len  # original ctx untouched
 
     risky_chunk = parts[1]
+    assert risky_chunk["model"] == "claude-sonnet-4-6"
+    assert "gemini-3.7-flash-low" in risky_chunk["tried"]
     assert [g["term"] for g in risky_chunk["ctx"]["glossary"]] == ["MoonstoneArtifact7"]
     assert all("MoonstoneArtifact7" in ex["source"] for ex in risky_chunk["ctx"]["examples"])
     assert len(risky_chunk["ctx"]["examples"]) >= 1
 
-    # Step 3: cross-family fallback preserves the already-filtered chunk ctx.
-    alt = r._after_block(risky_chunk, models, 0, sources, project=project, ctx=ctx)
+    # Step 3: small non-isolated chunk fallback preserves its already-filtered chunk ctx.
+    small_with_ctx = {"items": [7, 22], "model": models[0], "tries": 1, "isolated": True, "ctx": risky_chunk["ctx"]}
+    alt = r._after_block(small_with_ctx, models, 0, sources, project=project, ctx=ctx)
     assert alt[0]["model"] == "claude-sonnet-4-6" and alt[0]["ctx"] is risky_chunk["ctx"]
 
     # Step 4: binary halving down to 1-line chunks re-filters glossary and TM examples per chunk.
-    halves = r._after_block(alt[0], models, 0, sources, project=project, ctx=ctx)
+    halves = r._after_block(risky_chunk, models, 0, sources, project=project, ctx=ctx)
     assert [h["items"] for h in halves] == [[7], [22]]
 
     chunk_7, chunk_22 = halves
@@ -1482,5 +1496,196 @@ def test_review_gives_up_on_unfixable_validation_errors(tmp_path, monkeypatch):
         assert r.session["batches"] == runner_mod.MAX_ATTEMPTS
     finally:
         p.close()
+def test_classify_failure_unified_block_terms():
+    for msg in (
+        "Response stopped: PROHIBITED_CONTENT",
+        "Request failed due to content_filter trigger",
+        "Rejected for policy violation in prompt",
+        "Violates content policy guidelines",
+    ):
+        assert classify_failure(msg) == "blocked", msg
+
+
+def test_sensitive_regex_covers_horror_and_skips_ordinary_combat():
+    for line in (
+        "She tried to commit suicide in the cellar.",
+        "Stop self-harming before you bleed out.",
+        "He hung himself from the rafters with a noose.",
+        "They found a severed head and entrails on the altar.",
+        "The cultists mutilated, decapitated, and disemboweled the captive.",
+        "A cannibalistic ritual of vivisection and gore.",
+        "He threatened to slit her throat and flay her alive.",
+        "Protect the pregnant woman and her child.",
+    ):
+        assert runner_mod.SENSITIVE.search(line), f"expected SENSITIVE match: {line!r}"
+
+    for benign in (
+        "Kill the goblins with your iron sword!",
+        "Attack the guard before he raises the alarm.",
+        "Loot the corpse for gold and potions.",
+        "Target is Maimed and Blinded until the end of the turn.",
+        "You have the guts to challenge the butcher of Baldur's Gate?",
+        "The dark demon breathed fire across the battlefield.",
+    ):
+        assert not runner_mod.SENSITIVE.search(benign), f"unexpected SENSITIVE match: {benign!r}"
+
+
+def test_salvage_partial_streamed_lines_and_skip_truncated_tail(project, monkeypatch):
+    from .fake_agy import greekify
+
+    info = tasks.claim(project, kind="translate", agent="test", max_units=5, commands=False)
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    sources = {int(k): v for k, v in manifest["sources"].items()}
+    items = sorted(sources)
+    assert len(items) >= 4
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.lanes[0] = {}
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    calls: list[tuple[str, list[int]]] = []
+    after_block_calls: list[tuple[list[int], bool]] = []
+    orig_after_block = r._after_block
+
+    def spy_after_block(ch, models, lane, srcs, project=None, ctx=None, salvaged=False):
+        after_block_calls.append((list(ch["items"]), salvaged))
+        return orig_after_block(ch, models, lane, srcs, project=project, ctx=ctx, salvaged=salvaged)
+
+    def fake_call(lane, engine, exe, model, prompt, cwd):
+        matched = [int(m.group(1)) for m in __import__("re").finditer(r"^(\d+)\| ", prompt.dynamic, __import__("re").M)]
+        calls.append((model, matched))
+        if len(calls) == 1:
+            # First two lines complete with newline; third line truncated mid-stream without trailing newline
+            partial = (
+                f"{items[0]}| {tasks.escape(greekify(sources[items[0]]))}\n"
+                f"{items[1]}| {tasks.escape(greekify(sources[items[1]]))}\n"
+                "+ HorrorTerm | Όρος Τρόμου | item | neuter\n"
+                f"{items[2]}| Κομμένη γραμ"
+            )
+            return runner_mod.Reply(text=partial, failure="blocked", message="PROHIBITED_CONTENT",
+                                    tokens_in=200, tokens_out=40, seconds=0.1)
+        body = "\n".join(f"{n}| {tasks.escape(greekify(sources[n]))}" for n in matched) + "\n"
+        return runner_mod.Reply(text=body, tokens_in=80, tokens_out=30, seconds=0.1)
+
+    monkeypatch.setattr(r, "_after_block", spy_after_block)
+    monkeypatch.setattr(r, "_call", fake_call)
+
+    r._batch(project, 0, task, "translate", "gemini-3.7-flash-low")
+
+    # _after_block received only unsalvaged IDs (excluding items[0] and items[1], keeping truncated items[2])
+    assert after_block_calls == [(items[2:], True)]
+    # Fallback was asked only for the unsalvaged lines, never re-translating salvaged lines
+    assert len(calls) == 2
+    assert calls[1] == ("claude-sonnet-4-6", items[2:])
+    # Salvaged lines have their primary translations; truncated line got the fallback translation, not "Κομμένη γραμ"
+    rows = {
+        uid: target for uid, target in project.conn.execute("SELECT uid, target FROM units WHERE status='translated'")
+    }
+    uid0 = project.conn.execute("SELECT uid FROM units WHERE id=?", (manifest["items"][str(items[0])],)).fetchone()[0]
+    uid2 = project.conn.execute("SELECT uid FROM units WHERE id=?", (manifest["items"][str(items[2])],)).fetchone()[0]
+    assert rows[uid0] == greekify(sources[items[0]])
+    assert rows[uid2] == greekify(sources[items[2]])
+    # Glossary term streamed before abort was saved too
+    assert project.conn.execute("SELECT count(*) FROM glossary WHERE term='HorrorTerm'").fetchone()[0] == 1
+    # Producers attributed salvaged lines to gemini and remaining lines to claude
+    saved_by_model = {
+        m: s for m, s in project.conn.execute("SELECT model, sum(saved) FROM usage GROUP BY model")
+    }
+    assert saved_by_model["gemini-3.7-flash-low"] == 2
+    assert saved_by_model["claude-sonnet-4-6"] == len(items) - 2
+
+
+def test_salvage_complete_reply_skips_after_block(project, monkeypatch):
+    from .fake_agy import greekify
+
+    info = tasks.claim(project, kind="translate", agent="test", max_units=3, commands=False)
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    sources = {int(k): v for k, v in manifest["sources"].items()}
+    items = sorted(sources)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.lanes[0] = {}
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    after_block_called = False
+
+    def fail_after_block(*args, **kwargs):
+        nonlocal after_block_called
+        after_block_called = True
+        return []
+
+    def fake_call(lane, engine, exe, model, prompt, cwd):
+        full = "\n".join(f"{n}| {tasks.escape(greekify(sources[n]))}" for n in items) + "\n"
+        return runner_mod.Reply(text=full, failure="blocked", message="safety filter", tokens_in=100, tokens_out=40)
+
+    monkeypatch.setattr(r, "_after_block", fail_after_block)
+    monkeypatch.setattr(r, "_call", fake_call)
+
+    r._batch(project, 0, task, "translate", "gemini-3.7-flash-low")
+    assert after_block_called is False
+    claimed_ids = list(manifest["items"].values())
+    placeholders = ",".join("?" * len(claimed_ids))
+    assert project.conn.execute(
+        f"SELECT count(*) FROM units WHERE id IN ({placeholders}) AND status='translated'", claimed_ids
+    ).fetchone()[0] == len(items)
+
+
+@pytest.mark.parametrize("phase", ["translate", "glossary"])
+def test_exit_zero_prose_refusal_triggers_after_block(project, monkeypatch, phase):
+    info = tasks.claim(project, kind=phase, agent="test", max_units=3, commands=False)
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    items = sorted(int(k) for k in manifest["sources"])
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.lanes[0] = {}
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    models_seen: list[str] = []
+
+    def fake_call(lane, engine, exe, model, prompt, cwd):
+        models_seen.append(model)
+        if model == "gemini-3.7-flash-low":
+            return runner_mod.Reply(
+                text="I'm sorry, I cannot fulfill this request as it goes against my safety guidelines.",
+                failure="",
+                tokens_in=90,
+                tokens_out=20,
+            )
+        if phase == "glossary":
+            body = "\n".join(f"{n}| Όρος {n} | other | neuter" for n in items) + "\n"
+        else:
+            body = "\n".join(f"{n}| Μετάφραση {n}" for n in items) + "\n"
+        return runner_mod.Reply(text=body, failure="", tokens_in=90, tokens_out=30)
+
+    monkeypatch.setattr(r, "_call", fake_call)
+    r._batch(project, 0, task, phase, "gemini-3.7-flash-low")
+
+    assert models_seen == ["gemini-3.7-flash-low", "claude-sonnet-4-6"]
+    logs = " ".join(e["text"] for e in r.log_lines)
+    assert "refused in plain text" in logs
+    assert "no usable lines" not in logs
+
+
+def test_review_phase_empty_updates_does_not_trigger_prose_refusal(project, monkeypatch):
+    project.conn.execute("UPDATE units SET target='Ελληνικά', status='translated', origin='agent:x' WHERE status='new'")
+    info = tasks.claim(project, kind="review", agent="test", max_units=3, commands=False)
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.lanes[0] = {}
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    after_block_called = False
+
+    def spy_after_block(*args, **kwargs):
+        nonlocal after_block_called
+        after_block_called = True
+        return []
+
+    monkeypatch.setattr(r, "_after_block", spy_after_block)
+    monkeypatch.setattr(
+        r, "_call", lambda *a, **kw: runner_mod.Reply(text="OK — I cannot translate any changes needed.", failure="")
+    )
+    r._batch(project, 0, task, "review", "gemini-3.7-flash-low")
+    assert after_block_called is False
 
 

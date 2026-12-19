@@ -272,6 +272,16 @@ def test_http_errors(fake_server):
         ),
         ("api:gemini:x", 400, {}, {"error": {"message": "Invalid JSON payload"}}, "error", None),
         ("api:gemini:x", 404, {}, {"error": "not found"}, "error", None),
+        (429, {"Retry-After": "37"}, {"error": {"message": "Quota exceeded for this project"}}, "quota", 37.0),
+        (429, {}, {"error": "slow down"}, "rate", None),
+        (401, {}, {"error": "unauthorized"}, "auth", None),
+        (503, {}, {"error": "unavailable"}, "rate", None),
+        (400, {}, {"error": "blocked by safety filter"}, "blocked", None),
+        (400, {}, {"error": "PROHIBITED_CONTENT"}, "blocked", None),
+        (400, {}, {"error": "content_filter triggered"}, "blocked", None),
+        (400, {}, {"error": "policy violation"}, "blocked", None),
+        (400, {}, {"error": "violates content policy"}, "blocked", None),
+        (404, {}, {"error": "not found"}, "error", None),
     ]
     for model, status, hdrs, body, expected_failure, expected_wait in cases:
         queue.append((status, hdrs, body))

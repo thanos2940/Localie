@@ -56,7 +56,23 @@ _SAFETY_CATEGORIES = (
     "HARM_CATEGORY_SEXUALLY_EXPLICIT",
     "HARM_CATEGORY_DANGEROUS_CONTENT",
 )
-_BLOCK_TERMS = ("safety", "content_filter", "content policy", "blocked", "prohibited")
+SHARED_BLOCK_TERMS = (
+    "content safety",
+    "safety filter",
+    "prohibited use",
+    "prohibited_content",
+    "content_filter",
+    "content policy",
+    "policy violation",
+    "blocked by",
+    "harm_category",
+    "harm category",
+    "finish_reason: safety",
+    "finishreason.safety",
+    "recitation",
+    "violate google",
+)
+_BLOCK_TERMS = SHARED_BLOCK_TERMS + ("safety", "blocked", "prohibited")
 _QUOTA_TERMS = ("quota", "exhausted", "billing", "credit", "insufficient")
 _RATE_STATUSES = (500, 502, 503, 504, 529)
 _GEMINI_BLOCK_REASONS = {"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"}

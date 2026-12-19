@@ -195,19 +195,21 @@ def test_after_block_prefers_cli_other_family_before_api_and_splits_large_chunks
     sources[7] = "Get that kid out of here!"
     sources[31] = "Save the orphan now!"
 
-    # 1. Large chunk retries once on CLI
+    # 1. Large zero-output chunk WITHOUT SENSITIVE matches still retries once on CLI
+    clean_sources = {n: f"Plain tactical note {n}." for n in range(1, 41)}
+    big_clean = {"items": list(range(1, 41)), "model": models[0], "tries": 0}
+    assert r._after_block(big_clean, models, 0, clean_sources) == [{**big_clean, "tries": 1}]
+
+    # 2. SENSITIVE match skips blind retry, keeps rest on CLI, and routes small risky directly to CLI other-family
     big = {"items": list(range(1, 41)), "model": models[0], "tries": 0}
-    assert r._after_block(big, models, 0, sources) == [{**big, "tries": 1}]
-
-    # 2. SENSITIVE isolation runs on CLI before any API fallback
-    parts = r._after_block({**big, "tries": 1}, models, 0, sources)
+    parts = r._after_block(big, models, 0, sources)
     assert [p["items"] for p in parts] == [[n for n in range(1, 41) if n not in (7, 31)], [7, 31]]
-    assert all(p["model"] == "gemini-3.7-flash-low" for p in parts)
+    assert parts[0]["model"] == "gemini-3.7-flash-low"
+    assert parts[1]["model"] == "claude-sonnet-4-6"
+    assert "gemini-3.7-flash-low" in parts[1]["tried"]
 
-    # 3. Small refused chunk tries CLI other-family first, then API fallback
-    cli_alt = r._after_block(parts[1], models, 0, sources)
-    assert len(cli_alt) == 1 and cli_alt[0]["model"] == "claude-sonnet-4-6"
-    api_alt = r._after_block(cli_alt[0], models, 0, sources)
+    # 3. If CLI other-family also refuses risky, routes to API fallback
+    api_alt = r._after_block(parts[1], models, 0, sources)
     assert len(api_alt) == 1 and api_alt[0]["model"] == API
 
     # 4. If API also refuses, splits back on CLI; single refused line with all models tried returns []
@@ -215,8 +217,7 @@ def test_after_block_prefers_cli_other_family_before_api_and_splits_large_chunks
     assert [h["items"] for h in halves] == [[7], [31]] and halves[0]["model"] == "gemini-3.7-flash-low"
     assert r._after_block(halves[0], models, 0, sources) == []
 
-    # 5. Large chunk without SENSITIVE matches splits on CLI rather than going to API
-    clean_sources = {n: f"Plain tactical note {n}." for n in range(1, 41)}
+    # 5. Large chunk without SENSITIVE matches splits on CLI rather than going to API after retry
     split = r._after_block({"items": list(range(1, 41)), "model": models[0], "tries": 1}, models, 0, clean_sources)
     assert [len(s["items"]) for s in split] == [20, 20]
     assert all(s["model"] == "gemini-3.7-flash-low" for s in split)
@@ -593,3 +594,82 @@ def test_project_cost_budget_blocks_api_and_stops_cleanly_when_only_api(project,
     wait_done(r2)
     assert api == []
     assert project.conn.execute("SELECT count(*) FROM units WHERE kind='rules' AND status='translated'").fetchone()[0] > 0
+
+
+def test_after_block_isolated_risky_routes_to_api_only_within_budget_and_not_cli_only(project, api):
+    from localie.core import db
+
+    project.update_settings({"antigravity_fallbacks": "", "api_fallbacks": API, "cli_only": False})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=[])
+    models = r._models("translate")
+    sources = {n: f"Clean line {n}." for n in range(1, 41)}
+    sources[5] = "They discovered a mutilated corpse with a severed head."
+    big = {"items": list(range(1, 41)), "model": models[0], "tries": 0}
+
+    # Within budget & cli_only=False: risky chunk routes directly to API fallback
+    parts = r._after_block(big, models, 0, sources)
+    assert parts[0]["model"] == "gemini-3.7-flash-low"
+    assert parts[1]["model"] == API and parts[1]["items"] == [5]
+    assert "gemini-3.7-flash-low" in parts[1]["tried"]
+
+    # Daily budget exceeded: risky chunk must NOT route to API
+    project.update_settings({"budget_tokens_day": 100})
+    db.add_usage(project.conn, "api", API, calls=1, tokens_in=150, tokens_out=50)
+    r._settings_cache = None
+    parts_over_budget = r._after_block(big, models, 0, sources)
+    assert parts_over_budget[1]["model"] == "gemini-3.7-flash-low"
+
+    # cli_only=True: even if API appears in models list, risky chunk must NOT route to API
+    project.update_settings({"budget_tokens_day": 0, "cli_only": True})
+    r._settings_cache = None
+    parts_cli_only = r._after_block(big, ["gemini-3.7-flash-low", API], 0, sources)
+    assert parts_cli_only[1]["model"] == "gemini-3.7-flash-low"
+
+
+def test_salvage_partial_api_blocked_reply(tmp_path, monkeypatch):
+    strings = [(f"h{i:04d}", f"We walk down the dark corridor {i}.") for i in range(1, 6)]
+    strings[2] = ("h0003", "He tried to commit suicide in the basement.")
+    p = _make_batch_project(tmp_path, monkeypatch, strings, "ApiSalvage")
+    try:
+        from localie.core import tasks as core_tasks
+
+        api_calls: list[tuple[str, list[int]]] = []
+
+        def fake_api_call(model, prompt, stop=None, timeout=600.0):
+            matched = [int(m.group(1)) for m in re.finditer(r"^(\d+)\| ", prompt.dynamic, re.M)]
+            api_calls.append((model, matched))
+            if model == "api:openai:primary" and len(api_calls) == 1:
+                # Streamed 1 and 2 cleanly, aborted mid-line on 3 with content_filter
+                return ApiReply(
+                    text="1| Πρώτη γραμμή\n2| Δεύτερη γραμμή\n3| Κομμέν",
+                    tokens_in=120,
+                    tokens_out=30,
+                    failure="blocked",
+                    message="content_filter",
+                )
+            lines = [f"{n}| Μετάφραση {n}" for n in matched]
+            return ApiReply(text="\n".join(lines) + "\n", tokens_in=60, tokens_out=20)
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda model: True)
+        p.update_settings({"antigravity_fallbacks": "", "api_fallbacks": "api:anthropic:fallback"})
+        info = core_tasks.claim(p, kind="translate", agent="test", max_units=5, commands=False)
+        task = p.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.lanes[0] = {}
+        r.config.update(engine="antigravity", model="api:openai:primary", fallback_models=[])
+        r._batch(p, 0, task, "translate", "api:openai:primary")
+
+        # Line 1 & 2 salvaged; remaining [3, 4, 5] isolated into clean [4, 5] on primary and risky [3] on anthropic fallback
+        assert api_calls[0] == ("api:openai:primary", [1, 2, 3, 4, 5])
+        assert ("api:openai:primary", [4, 5]) in api_calls
+        assert ("api:anthropic:fallback", [3]) in api_calls
+        rows = p.conn.execute("SELECT status, target FROM units ORDER BY uid").fetchall()
+        assert len(rows) == 5 and all(row["status"] == "translated" for row in rows)
+        assert rows[0]["target"] == "Πρώτη γραμμή"
+        assert rows[1]["target"] == "Δεύτερη γραμμή"
+        assert rows[2]["target"] == "Μετάφραση 3"
+    finally:
+        p.close()
+
