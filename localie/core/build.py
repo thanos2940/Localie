@@ -165,9 +165,19 @@ def install(project: Project, built: str, game_dir: str) -> dict:
     hook = getattr(project.adapter, "install", None)
     if callable(hook):
         return hook(project, built, game_dir)
-    built_path = Path(built)
-    if not built_path.is_file():
+    if not built or "\x00" in str(built):
+        raise ValueError("build path is invalid")
+    build_root = project.path("build").resolve()
+    try:
+        built_path = Path(built).resolve()
+    except OSError as exc:
+        raise ValueError(f"invalid build path: {built}") from exc
+    if build_root not in built_path.parents:
+        raise ValueError("build artifact must reside inside the project's build directory")
+    if not built_path.exists():
         raise FileNotFoundError(built)
+    if not built_path.is_file():
+        raise ValueError(f"build artifact is not a regular file: {built}")
     dest = project.adapter.install_target(Path(game_dir), built_path.name)
     if not dest.parent.is_dir():
         raise FileNotFoundError(f"{dest.parent} does not exist — is the game folder right?")

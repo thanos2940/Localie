@@ -7,6 +7,7 @@ import concurrent.futures
 import hmac
 import io
 import json
+import ntpath
 import os
 import re
 import secrets
@@ -126,11 +127,48 @@ async def _guard(request: Request, call_next):
     return await call_next(request)
 
 
-def proj(slug: str) -> Project:
-    folder = PROJECTS_DIR / slug
-    if not (folder / "project.json").is_file():
+_DELETING_SLUGS: set[str] = set()
+_DELETING_LOCK = threading.Lock()
+DELETE_JOB_TIMEOUT = 10.0
+
+
+def _is_deleting(slug: str) -> bool:
+    with _DELETING_LOCK:
+        return slug in _DELETING_SLUGS
+
+
+def resolve_project_dir(slug: str) -> Path:
+    """Validate a project slug and return its resolved folder strictly inside PROJECTS_DIR."""
+    if (
+        not isinstance(slug, str)
+        or not slug
+        or "\x00" in slug
+        or "/" in slug
+        or "\\" in slug
+        or ":" in slug
+        or ntpath.splitdrive(slug)[0]
+        or slug in (".", "..")
+    ):
+        raise HTTPException(400, f"invalid project name '{slug}'")
+    projects_root = PROJECTS_DIR.resolve()
+    try:
+        folder = (PROJECTS_DIR / slug).resolve()
+    except OSError:
+        raise HTTPException(400, f"invalid project name '{slug}'")
+    if folder.parent != projects_root:
+        raise HTTPException(400, f"invalid project name '{slug}'")
+    return folder
+
+
+def _require_project_dir(slug: str) -> Path:
+    folder = resolve_project_dir(slug)
+    if _is_deleting(slug) or not (folder / "project.json").is_file():
         raise HTTPException(404, f"no project '{slug}'")
-    return Project(folder)
+    return folder
+
+
+def proj(slug: str) -> Project:
+    return Project(_require_project_dir(slug))
 
 
 class opened:
@@ -401,6 +439,10 @@ def test_provider(body: dict = Body(default={})):
 def list_projects():
     out = []
     for item in Project.all_safe():
+        if _is_deleting(item.slug):
+            if isinstance(item, Project):
+                item.close()
+            continue
         if isinstance(item, ProjectLoadError):
             out.append(item.to_dict())
             continue
@@ -467,7 +509,7 @@ def create_project(body: dict = Body(...)):
             if reference:
                 res["reference"] = pp.import_reference(progress=progress, as_editable=as_editable)
             return res
-    return {"slug": slug, "job": jobs.start("import", work)}
+    return {"slug": slug, "job": jobs.start("import", work, project=slug)}
 
 
 @app.post("/api/scan")
@@ -507,7 +549,8 @@ def create_from_scan(body: dict = Body(...)):
     resources = [r for r in body.get("resources") or [] if r.get("format") and not r.get("engine_text")]
     if not resources:
         raise ValueError("choose at least one file to translate")
-    if (PROJECTS_DIR / slugify(name)).exists():
+    slug = slugify(name)
+    if (PROJECTS_DIR / slug).exists():
         raise FileExistsError(f"a project named '{name}' already exists")
 
     reference_path = (body.get("reference_path") or "").strip().strip('"') or None
@@ -527,7 +570,7 @@ def create_from_scan(body: dict = Body(...)):
         if body.get("start"):
             res["started"] = start_translating(res["slug"], progress)
         return res
-    return {"job": jobs.start("import", work)}
+    return {"job": jobs.start("import", work, project=slug)}
 
 
 @app.get("/api/p/{slug}/sections")
@@ -659,11 +702,8 @@ def migrate_model(slug: str, body: dict = Body(default={})):
 
 @app.delete("/api/p/{slug}")
 def delete_one_project(slug: str, restore: bool = False, body: dict | None = Body(default=None)):
-    if not slug or "/" in slug or "\\" in slug or slug in (".", ".."):
-        raise HTTPException(400, f"invalid project name '{slug}'")
-    projects_root = PROJECTS_DIR.resolve()
-    folder = (PROJECTS_DIR / slug).resolve()
-    if folder.parent != projects_root or not folder.is_dir():
+    folder = resolve_project_dir(slug)
+    if not folder.is_dir():
         raise HTTPException(404, f"no project '{slug}'")
     do_restore = bool(restore or (body or {}).get("restore"))
     runner.drop(slug)
@@ -674,18 +714,34 @@ def delete_one_project(slug: str, restore: bool = False, body: dict | None = Bod
                 restored = gamefiles.restore_original(p, wait=True)
         except Exception:
             restored = None
-    # Remove project.json first so /api/events and /api/projects stop re-opening localie.db.
+    with _DELETING_LOCK:
+        if slug in _DELETING_SLUGS:
+            raise HTTPException(409, f"project '{slug}' is already being deleted")
+        _DELETING_SLUGS.add(slug)
     try:
-        (folder / "project.json").unlink(missing_ok=True)
-    except OSError:
-        pass
-    delete_project(folder)
+        runner.drop(slug)
+        if not jobs.cancel_and_wait(slug, timeout=DELETE_JOB_TIMEOUT):
+            raise HTTPException(
+                409,
+                f"project '{slug}' has active background jobs still running; retry deletion once they finish",
+            )
+        try:
+            delete_project(folder)
+        except PermissionError as exc:
+            raise HTTPException(
+                409,
+                f"project '{slug}' could not be deleted because a file is still in use ({exc}); retry later",
+            ) from exc
+    finally:
+        with _DELETING_LOCK:
+            _DELETING_SLUGS.discard(slug)
     return {"ok": True, "deleted": slug, "restored": restored}
 
 
 @app.get("/api/events")
 async def events(request: Request, slug: str = "", since: int = 0, limit: int = 0):
     """Server-Sent Events stream for live runner, lane, and project stats updates."""
+    folder = resolve_project_dir(slug) if slug else None
     log_cursor = since
     last_state_key: tuple | None = None
     last_stats: dict | None = None
@@ -699,7 +755,7 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
                 "lanes_active": sum(1 for l in list(r.lanes.values()) if l.get("state") == "working"),
             }
             for s, r in list(runner._RUNNERS.items())
-            if r.running()
+            if r.running() and not _is_deleting(s)
         ]
         has_project = False
         info: dict | None = None
@@ -707,9 +763,9 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
         new_logs: list[dict] = []
         runner_state: dict | None = None
 
-        if slug and (PROJECTS_DIR / slug / "project.json").is_file():
+        if folder is not None and not _is_deleting(slug) and (folder / "project.json").is_file():
             try:
-                r = runner.get(PROJECTS_DIR / slug)
+                r = runner.get(folder)
                 info = r.info(log_since=log_cursor)
                 with opened(slug) as p:
                     stats = p.stats(max_age=2)
@@ -766,6 +822,7 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
 
 @app.post("/api/p/{slug}/import")
 def reimport(slug: str, body: dict = Body(default={})):
+    _require_project_dir(slug)
     source = (body.get("source_path") or "").strip().strip('"') or None
     reference = (body.get("reference_path") or "").strip().strip('"') or None
     as_editable = bool(body.get("import_reference_as_editable"))
@@ -776,7 +833,7 @@ def reimport(slug: str, body: dict = Body(default={})):
             if reference or p.config.get("reference_path"):
                 res["reference"] = p.import_reference(reference, progress=progress, as_editable=as_editable)
             return res
-    return {"job": jobs.start("import", work)}
+    return {"job": jobs.start("import", work, project=slug)}
 
 
 @app.get("/api/p/{slug}/docs/{name}")
@@ -1463,14 +1520,15 @@ def _schedule_glossary_propagation(slug: str, terms) -> str | None:
     clean = [str(t or "").strip() for t in terms if str(t or "").strip()]
     if not clean:
         return None
+    folder = resolve_project_dir(slug)
 
     def work(batch: list[str], progress):
-        if not (PROJECTS_DIR / slug / "project.json").is_file():
+        if _is_deleting(slug) or not (folder / "project.json").is_file():
             return {"terms": 0, "checked": 0, "updated": 0, "flagged": 0, "cleared": 0, "stale": {}}
         with opened(slug) as p:
             return glossary.propagate(p.conn, p.lang, ordinary=p.vocab(), terms=batch, progress=progress)
 
-    return jobs.coalesce(f"glossary_propagate:{slug}", "glossary-propagate", clean, work)
+    return jobs.coalesce(f"glossary_propagate:{slug}", "glossary-propagate", clean, work, project=slug)
 
 
 @app.post("/api/p/{slug}/glossary")
@@ -1563,6 +1621,7 @@ def glossary_bulk(slug: str, body: dict = Body(...)):
 
 @app.post("/api/p/{slug}/glossary/bootstrap")
 def glossary_bootstrap(slug: str, body: dict = Body(default={})):
+    _require_project_dir(slug)
     min_freq = int(body.get("min_freq", 3))
     limit = int(body.get("limit", 4000))
 
@@ -1570,7 +1629,7 @@ def glossary_bootstrap(slug: str, body: dict = Body(default={})):
         with opened(slug) as p:
             return glossary.bootstrap(p.conn, progress, min_freq=min_freq, limit=limit,
                                       seeds=getattr(p.adapter, "GLOSSARY_SEEDS", None))
-    return {"job": jobs.start("glossary", work)}
+    return {"job": jobs.start("glossary", work, project=slug)}
 
 
 @app.get("/api/p/{slug}/glossary/export")
@@ -1760,6 +1819,7 @@ def game_settings(slug: str, body: dict = Body(...)):
 
 @app.post("/api/p/{slug}/game/{action}")
 def game_action(slug: str, action: str, body: dict = Body(default={})):
+    _require_project_dir(slug)
     if action == "original":
         with opened(slug) as p:
             res = gamefiles.ensure_original(p, (body.get("candidate") or "").strip().strip('"') or None)
@@ -1772,7 +1832,7 @@ def game_action(slug: str, action: str, body: dict = Body(default={})):
                 res = gamefiles.export_to_game(p, fallback=fallback, reason="manual", progress=progress)
             runner.get(proj(slug).folder).unexported = 0
             return res
-        return {"job": jobs.start("export", work)}
+        return {"job": jobs.start("export", work, project=slug)}
     if action == "restore":
         with opened(slug) as p:
             return gamefiles.restore_original(p)
@@ -1780,14 +1840,14 @@ def game_action(slug: str, action: str, body: dict = Body(default={})):
         def work(progress):
             with opened(slug) as p:
                 return context.mine(p, progress)
-        return {"job": jobs.start("context", work)}
+        return {"job": jobs.start("context", work, project=slug)}
     if action == "rescan":   # generic projects, after a game patch
         from ..core import gamefolder
 
         def work(progress):
             with opened(slug) as p:
                 return gamefolder.refresh(p, progress)
-        return {"job": jobs.start("rescan", work)}
+        return {"job": jobs.start("rescan", work, project=slug)}
     raise HTTPException(404)
 
 
@@ -1821,21 +1881,24 @@ def save_project_fonts(slug: str, body: dict = Body(...)):
 
 @app.post("/api/p/{slug}/fonts/match")
 def match_project_fonts(slug: str):
+    _require_project_dir(slug)
     from ..core import fontfix
 
     def work(progress):
         with opened(slug) as p:
             return fontfix.match_with_ai(p, progress=progress)
-    return {"job": jobs.start("fonts", work)}
+    return {"job": jobs.start("fonts", work, project=slug)}
 
 
 # ---- QA & build ---------------------------------------------------------------------------
 @app.post("/api/p/{slug}/qa")
 def qa_run(slug: str):
+    _require_project_dir(slug)
+
     def work(progress):
         with opened(slug) as p:
             return qa.run(p, progress)
-    return {"job": jobs.start("qa", work)}
+    return {"job": jobs.start("qa", work, project=slug)}
 
 
 @app.get("/api/p/{slug}/storage")
@@ -1847,13 +1910,15 @@ def storage(slug: str):
 @app.post("/api/p/{slug}/storage/clean")
 def storage_clean(slug: str, body: dict = Body(default={})):
     """Trim and pack finished batch folders, drop old history rows and builds (per the project's settings)."""
+    _require_project_dir(slug)
+
     def work(progress):
         with opened(slug) as p:
             busy = runner.get(p.folder).running()      # compacting needs the database to itself
             if busy:
                 progress("Translation is running: the database is compacted next time.")
             return retention.clean(p, vacuum=bool(body.get("vacuum", True)) and not busy, progress=progress)
-    return {"job": jobs.start("clean", work)}
+    return {"job": jobs.start("clean", work, project=slug)}
 
 
 @app.get("/api/p/{slug}/qa")
@@ -1936,12 +2001,13 @@ def build_download(slug: str, build_name: str):
 
 @app.post("/api/p/{slug}/build")
 def build_run(slug: str, body: dict = Body(default={})):
+    _require_project_dir(slug)
     fallback = body.get("fallback") or None
 
     def work(progress):
         with opened(slug) as p:
             return builder.build(p, fallback=fallback, progress=progress)
-    return {"job": jobs.start("build", work)}
+    return {"job": jobs.start("build", work, project=slug)}
 
 
 @app.post("/api/p/{slug}/install")
@@ -1949,16 +2015,27 @@ def install(slug: str, body: dict = Body(...)):
     with opened(slug) as p:
         game_dir = body.get("game_dir") or p.settings.get("game_dir")
         if not game_dir:
-            raise ValueError("set the game folder first")
+            raise HTTPException(400, "set the game folder first")
         if body.get("game_dir"):
             p.update_settings({"game_dir": game_dir})
         if body.get("restore"):
-            return builder.restore(p, game_dir, Path(p.config["source_path"]).name)
-        raw_path = body.get("path")
-        path = raw_path.strip() if isinstance(raw_path, str) else raw_path
-        if not path:
-            raise HTTPException(400, "missing required field: path")
-        return builder.install(p, path, game_dir)
+            try:
+                return builder.restore(p, game_dir, Path(p.config["source_path"]).name)
+            except (ValueError, FileNotFoundError) as exc:
+                raise HTTPException(400, str(exc)) from exc
+        build_name = (body.get("build_name") or "").strip()
+        try:
+            if build_name:
+                artifact, _, _ = builder.resolve_build_artifact(p, build_name)
+                built = str(artifact)
+            else:
+                raw_path = body.get("path")
+                built = raw_path.strip() if isinstance(raw_path, str) else ""
+                if not built:
+                    raise HTTPException(400, "missing required field: path")
+            return builder.install(p, built, game_dir)
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 # ---- run --------------------------------------------------------------------------------------
