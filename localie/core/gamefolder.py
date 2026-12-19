@@ -690,16 +690,12 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             _save_checkpoint(in_progress=True)
             try:
                 archives.replace_iostore_pair(stage_ucas, stage_utoc, ucas_out, utoc_out)
-<<<<<<< HEAD
-            except GameLocked:
-=======
             except PermissionError:
                 pending.pop(ucas_key, None)
                 pending.pop(utoc_key, None)
                 _save_checkpoint(in_progress=True)
                 raise GameLocked(f"{utoc_out.name} is in use — is the game running?") from None
-            except OSError:
->>>>>>> 65b1073
+            except (GameLocked, OSError):
                 pending.pop(ucas_key, None)
                 pending.pop(utoc_key, None)
                 _save_checkpoint(in_progress=True)
