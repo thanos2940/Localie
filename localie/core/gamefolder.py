@@ -962,16 +962,16 @@ def refresh(p: Project, progress: Callable[[str], None] = lambda m: None) -> dic
                     if backup.is_file() and live.is_file():
                         live_sha1 = _sha1_file(live)
                         known_ours = {s for s in (last_files.get(rel), last_pending.get(rel)) if s}
-                    orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
-                    if live_sha1 in known_ours:
-                        source = backup                      # the game still has our export
-                    elif in_progress:
-                        if live_sha1 == orig_sha1:
-                            atomic_copy(live, backup)        # live matches recorded original; non-destructive
+                        orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
+                        if live_sha1 in known_ours:
+                            source = backup                      # the game still has our export
+                        elif in_progress:
+                            if live_sha1 == orig_sha1:
+                                atomic_copy(live, backup)        # live matches recorded original; non-destructive
+                            else:
+                                source = backup                  # incomplete export: block destructive backup overwrite
                         else:
-                            source = backup                  # incomplete export: block destructive backup overwrite
-                    else:
-                        atomic_copy(live, backup)            # the game put a new original in place
+                            atomic_copy(live, backup)            # the game put a new original in place
                             backup_replaced = True
                             if rel in last_files or rel in last_pending:
                                 last_files.pop(rel, None)
