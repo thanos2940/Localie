@@ -578,10 +578,33 @@ def saved_replacements(p: Project) -> dict[str, dict]:
     return dict(raw) if isinstance(raw, dict) else {}
 
 
+ALLOWED_INSTALLS = frozenset({"replace", "unity-font", "patch-pak"})
+
+
+def _validate_rel_path(raw: str, label: str = "font path") -> str:
+    if "\x00" in raw:
+        raise ValueError(f"invalid {label}: {raw!r}")
+    cleaned = raw.replace("\\", "/")
+    if cleaned.startswith("/"):
+        raise ValueError(f"{label} escapes game folder: {raw!r}")
+    try:
+        normalized = archives.base.norm(cleaned)
+    except archives.ArchiveError as exc:
+        raise ValueError(str(exc)) from None
+    if not normalized:
+        raise ValueError(f"invalid {label}: {raw!r}")
+    return normalized
+
+
 def save_replacements(p: Project, mapping: dict[str, dict]) -> dict[str, dict]:
     """Save font replacements (font_key -> {font_id, reason, path, member, container, install, name, ...})."""
+    from .gamefolder import BACKUP, resolve_in_game_dir
+
     script = fontscan.script_for(p.config.get("target_code") or "el")
     valid_ids = {f["id"] for f in library(script)}
+    game_dir_str = p.settings.get("game_dir") or (getattr(p.adapter, "manifest", None) or {}).get("game_dir") or ""
+    game_dir = Path(game_dir_str) if game_dir_str else None
+    resolved_game_dir = game_dir.resolve() if game_dir is not None else None
     clean: dict[str, dict] = {}
     for key, val in (mapping or {}).items():
         if not isinstance(val, dict):
@@ -595,30 +618,48 @@ def save_replacements(p: Project, mapping: dict[str, dict]) -> dict[str, dict]:
                 continue
         elif not fid or fid not in valid_ids:
             continue
+        install = str(val.get("install") or ("patch-pak" if val.get("member") else "replace"))
+        if install not in ALLOWED_INSTALLS:
+            raise ValueError(f"invalid font install mode: {install!r}")
+        raw_path = str(val.get("path") or "")
+        if install in ("replace", "unity-font"):
+            norm_path = _validate_rel_path(raw_path, "font path")
+        elif raw_path:
+            norm_path = _validate_rel_path(raw_path, "font path")
+        else:
+            norm_path = ""
+        raw_member = str(val.get("member") or "")
+        if install == "patch-pak":
+            if not raw_member:
+                raise ValueError("patch-pak font replacement requires a member path")
+            norm_member = _validate_rel_path(raw_member, "font member path")
+        else:
+            norm_member = raw_member
         entry = {
             "font_id": fid,
             "reason": str(val.get("reason") or "")[:300],
-            "path": str(val.get("path") or ""),
-            "member": str(val.get("member") or ""),
+            "path": norm_path,
+            "member": norm_member,
             "container": str(val.get("container") or ""),
-            "install": str(val.get("install") or ("patch-pak" if val.get("member") else "replace")),
+            "install": install,
             "name": str(val.get("name") or ""),
         }
         for extra in ("action", "path_id", "file_idx", "settings_path_id", "settings_file_idx",
                       "fallback_path_id", "fallback_file_idx", "font_path_id", "font_file_idx", "sha1"):
             if val.get(extra) not in (None, ""):
                 entry[extra] = val[extra]
-        if "sha1" not in entry and entry["install"] in ("replace", "unity-font") and entry["path"]:
-            game_dir_str = p.settings.get("game_dir") or getattr(p.adapter, "manifest", {}).get("game_dir") or ""
-            if game_dir_str:
-                live = Path(game_dir_str) / entry["path"]
-                bak = live.with_name(live.name + ".localie-original")
-                src = bak if bak.is_file() else live
-                if src.is_file():
-                    try:
-                        entry["sha1"] = _sha1_file(src)
-                    except OSError:
-                        pass
+        if game_dir is not None and resolved_game_dir is not None and entry["path"]:
+            live = resolve_in_game_dir(game_dir, entry["path"])
+            if entry["install"] in ("replace", "unity-font"):
+                rel_norm = str(live.relative_to(resolved_game_dir)).replace("\\", "/")
+                bak = resolve_in_game_dir(game_dir, rel_norm + BACKUP)
+                if "sha1" not in entry:
+                    src = bak if bak.is_file() else live
+                    if src.is_file():
+                        try:
+                            entry["sha1"] = _sha1_file(src)
+                        except OSError:
+                            pass
         clean[str(key)] = entry
     db.set_meta(p.conn, META_KEY, clean)
     return clean

@@ -1812,7 +1812,10 @@ def project_fonts(slug: str):
 def save_project_fonts(slug: str, body: dict = Body(...)):
     from ..core import fontfix
     with opened(slug) as p:
-        saved = fontfix.save_replacements(p, body.get("replacements") or {})
+        try:
+            saved = fontfix.save_replacements(p, body.get("replacements") or {})
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
         return {"ok": True, "replacements": saved}
 
 
