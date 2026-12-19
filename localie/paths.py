@@ -6,6 +6,7 @@ import binascii
 import ctypes
 import json
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -362,9 +363,68 @@ def antigravity_cli() -> str | None:
     return find_executable("agy", [local / "agy" / "bin" / "agy.exe"])
 
 
-def gemini_cli() -> str | None:
+_NPM_ENTRYPOINT_RE = re.compile(
+    r'["\']?(?:%dp0%|%~dp0)[\\/]([^"\'%*\r\n]+\.(?:m?js|cjs))["\']?',
+    re.IGNORECASE,
+)
+
+
+def _find_node_for(cmd_path: Path) -> str | None:
+    for name in ("node.exe", "node"):
+        sibling = cmd_path.parent / name
+        if sibling.is_file():
+            return str(sibling)
+    return shutil.which("node")
+
+
+def _resolve_npm_cmd(found: str, package_rel: tuple[str, ...] = (), bin_name: str = "") -> list[str] | str:
+    """Resolve an npm ``.cmd``/``.bat`` shim to ``[node_exe, script_path]`` so ``cmd.exe`` is bypassed."""
+    p = Path(found)
+    if p.suffix.lower() not in (".cmd", ".bat") or not p.is_file():
+        return found
+    node = _find_node_for(p)
+    if not node:
+        return found
+    try:
+        content = p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        content = ""
+    for match in _NPM_ENTRYPOINT_RE.finditer(content):
+        rel = match.group(1).replace("\\", "/").lstrip("/")
+        candidate = (p.parent / rel).resolve()
+        if candidate.is_file():
+            return [node, str(candidate)]
+    if package_rel:
+        pkg_dir = p.parent.joinpath(*package_rel)
+        pkg_json = pkg_dir / "package.json"
+        if pkg_json.is_file():
+            try:
+                data = json.loads(pkg_json.read_text(encoding="utf-8"))
+                bin_field = data.get("bin")
+                rel_bin = None
+                if isinstance(bin_field, str):
+                    rel_bin = bin_field
+                elif isinstance(bin_field, dict):
+                    rel_bin = bin_field.get(bin_name) or next(iter(bin_field.values()), None)
+                if isinstance(rel_bin, str) and rel_bin.strip():
+                    candidate = (pkg_dir / rel_bin.replace("\\", "/")).resolve()
+                    if candidate.is_file():
+                        return [node, str(candidate)]
+            except (OSError, json.JSONDecodeError):
+                pass
+        for rel_fallback in ("dist/index.js", "bin/gemini.js"):
+            candidate = (pkg_dir / rel_fallback).resolve()
+            if candidate.is_file():
+                return [node, str(candidate)]
+    return found
+
+
+def gemini_cli() -> str | list[str] | None:
     appdata = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
-    return find_executable("gemini", [appdata / "npm" / "gemini.cmd"])
+    found = find_executable("gemini", [appdata / "npm" / "gemini.cmd"])
+    if not found:
+        return None
+    return _resolve_npm_cmd(found, ("node_modules", "@google", "gemini-cli"), bin_name="gemini")
 
 
 def aesdumpster_exe() -> str | None:

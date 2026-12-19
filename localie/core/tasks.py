@@ -11,8 +11,10 @@ Task kinds
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -850,6 +852,25 @@ def _claim_db(
     return task_id, picked, hashes
 
 
+def _commit_staged_dir(staging: Path, target: Path) -> None:
+    """Atomically move a staged workspace directory into its final location."""
+    if target.exists():
+        shutil.rmtree(target)
+    os.rename(staging, target)
+
+
+def _rollback_claim(project: Project, task_id: str, kind: str) -> None:
+    """Remove an uncommitted/failed task claim and release its units in SQLite."""
+    conn = project.conn
+    with db.Tx(conn):
+        if kind == "translate":
+            conn.execute("UPDATE units SET task_id=NULL, status='new' WHERE task_id=?", (task_id,))
+        elif kind == "review":
+            conn.execute("UPDATE units SET task_id=NULL WHERE task_id=?", (task_id,))
+        conn.execute("DELETE FROM task_items WHERE task_id=?", (task_id,))
+        conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+
+
 def _finalize_claim(
     project: Project,
     task_id: str,
@@ -858,16 +879,23 @@ def _finalize_claim(
     hashes: set[str],
     commands: bool = True,
 ) -> dict:
-    """Build workspace files and similar-example lookups outside the DB write transaction."""
+    """Build workspace files and similar-example lookups outside the DB write transaction.
+
+    Rolls back the SQLite claim if workspace staging fails so no orphaned open task remains.
+    """
     conn = project.conn
-    twins = {
-        r[0]: r[1]
-        for r in conn.execute(
-            f"SELECT source_hash, count(*) FROM units WHERE source_hash IN ({','.join('?' * len(hashes))}) GROUP BY source_hash",
-            list(hashes),
-        )
-    }
-    _write_workspace(project, task_id, kind, picked, twins, commands)
+    try:
+        twins = {
+            r[0]: r[1]
+            for r in conn.execute(
+                f"SELECT source_hash, count(*) FROM units WHERE source_hash IN ({','.join('?' * len(hashes))}) GROUP BY source_hash",
+                list(hashes),
+            )
+        }
+        _write_workspace(project, task_id, kind, picked, twins, commands)
+    except BaseException:
+        _rollback_claim(project, task_id, kind)
+        raise
     return task_info(project, task_id)
 
 
@@ -897,111 +925,98 @@ def claim(project: Project, kind: str = "translate", unit_kind: str | None = Non
 
 
 def _write_workspace(project: Project, task_id: str, kind: str, units: list, twins: dict, commands: bool) -> None:
-    folder = project.path("work", task_id)
-    if folder.exists():
-        shutil.rmtree(folder)
-    folder.mkdir(parents=True)
-    m = glossary.matcher(project.conn, project.vocab())
-    matches: dict[int, dict] = {}
-    for u in units:
-        for hit in m.find(u["source"]):
-            matches[hit["id"]] = hit
-    around_ids: set[int] = set()
-    around = _around(project, units, seen_ids=around_ids)
-    examples = (similar_examples(project, units, project.settings["tm_examples"],
-                                 project.settings.get("tm_example_chars"),
-                                 exclude_ids=around_ids)
-                if kind == "translate" else [])
-    (folder / BRIEF).write_text(_brief(project, task_id, kind, units, list(matches.values()), examples, commands),
-                                encoding="utf-8")
-    # what the brief was built from, so prompts for this batch (and resumed batches) stay identical
-    (folder / CONTEXT).write_text(json.dumps({
-        "glossary": list(matches.values()),
-        "examples": [{"source": e["source"], "target": e["target"]} for e in examples],
-        "kinds": [u["kind"] for u in units],
-        "speakers": [u["speaker"] for u in units],
-        "groups": [u["grp"] for u in units],
-        "notes": [u["context"] for u in units] if project.settings.get("stage_notes", True) else [],
-        "note_label": getattr(project.adapter, "PROMPT_NOTE_LABEL", None) or getattr(project.adapter, "NOTE_LABEL", "context"),
-        "dialogs": _dialog_info(project, units),
-        "group_label": group_label(project),
-        "group_titles": {g: group_title(project, g) for g in {u["grp"] for u in units if u["grp"]}},
-        "genders": _speaker_genders(project, units),
-        "refs": [u["ref"] for u in units] if project.settings.get("include_reference") else [],
-        "around": around,
-    }, ensure_ascii=False), encoding="utf-8")
-    what = "translations to review" if kind == "review" else "strings"
-    lines = _header(project, task_id, len(units), what)
-    if kind == "review":
-        lines.append(f"# Each '#   EN:' note shows the original; the 'N|' line below it is the current translation. "
-                     f"Fix the 'N|' lines that need it and leave the rest exactly as they are.")
-    else:
-        lines.append(f"# Replace the text after each 'N|' with {project.config['target_lang']}. Keep every number exactly once.")
-    lines.append("# Keep all tags/placeholders exactly. '\\n' = line break. Lines starting with # are ignored.")
-    src_lines = list(lines)
-    current_kind = current_grp = None
-    dinfo = _dialog_info(project, units)
-    for n, u in enumerate(units, 1):
-        if u["kind"] != current_kind and not u["grp"]:
-            current_kind = u["kind"]
-            count = sum(1 for x in units if x["kind"] == current_kind)
-            block = ["", f"# ===== {KIND_LABEL.get(current_kind, current_kind)} ({count}) ====="]
-            lines += block
-            src_lines += block
-        if u["grp"] and u["grp"] != current_grp:
-            current_grp = u["grp"]
-            block = ["", f"# === {group_label(project)}: {group_title(project, current_grp)} ==="]
-            info = dinfo.get(current_grp) or {}
-            if info.get("synopsis"):
-                block.append(f"# About: {escape(info['synopsis'])[:500]}")
-            lines += block
-            src_lines += block
-        near = around.get(str(n), {})
-        notes = around_lines(near.get("before", [])) + _context_notes(project, u, twins.get(u["source_hash"], 1))
+    work_root = project.path("work")
+    work_root.mkdir(parents=True, exist_ok=True)
+    target = work_root / task_id
+    staging = Path(tempfile.mkdtemp(dir=str(work_root), prefix=f".stage-{task_id}-"))
+    try:
+        m = glossary.matcher(project.conn, project.vocab())
+        matches: dict[int, dict] = {}
+        for u in units:
+            for hit in m.find(u["source"]):
+                matches[hit["id"]] = hit
+        around_ids: set[int] = set()
+        around = _around(project, units, seen_ids=around_ids)
+        examples = (similar_examples(project, units, project.settings["tm_examples"],
+                                     project.settings.get("tm_example_chars"),
+                                     exclude_ids=around_ids)
+                    if kind == "translate" else [])
+        (staging / BRIEF).write_text(_brief(project, task_id, kind, units, list(matches.values()), examples, commands),
+                                     encoding="utf-8")
+        # what the brief was built from, so prompts for this batch (and resumed batches) stay identical
+        (staging / CONTEXT).write_text(json.dumps({
+            "glossary": list(matches.values()),
+            "examples": [{"source": e["source"], "target": e["target"]} for e in examples],
+            "kinds": [u["kind"] for u in units],
+            "speakers": [u["speaker"] for u in units],
+            "groups": [u["grp"] for u in units],
+            "notes": [u["context"] for u in units] if project.settings.get("stage_notes", True) else [],
+            "note_label": getattr(project.adapter, "PROMPT_NOTE_LABEL", None) or getattr(project.adapter, "NOTE_LABEL", "context"),
+            "dialogs": _dialog_info(project, units),
+            "group_label": group_label(project),
+            "group_titles": {g: group_title(project, g) for g in {u["grp"] for u in units if u["grp"]}},
+            "genders": _speaker_genders(project, units),
+            "refs": [u["ref"] for u in units] if project.settings.get("include_reference") else [],
+            "around": around,
+        }, ensure_ascii=False), encoding="utf-8")
+        what = "translations to review" if kind == "review" else "strings"
+        lines = _header(project, task_id, len(units), what)
         if kind == "review":
-            notes.append(f"#   EN: {escape(u['source'])}")
-            body = escape(u["target"] or "")
-            if u["target_f"]:
-                body += f"\n{n}.f| {escape(u['target_f'])}"
-            flags = json.loads(u["flags"] or "[]")
-            if flags:
-                notes.append("#   QA: " + "; ".join(f["msg"] for f in flags)[:300])
+            lines.append(f"# Each '#   EN:' note shows the original; the 'N|' line below it is the current translation. "
+                         f"Fix the 'N|' lines that need it and leave the rest exactly as they are.")
         else:
-            body = escape(u["source"])
-        after = around_lines(near.get("after", []))
-        lines += notes + [f"{n}| {body}"] + after
-        src_lines += notes + [f"{n}| {escape(u['source'])}"] + after
-    (folder / WORK).write_text("\n".join(lines) + "\n", encoding="utf-8")
-    if kind == "translate":
-        (folder / SOURCE).write_text("\n".join(src_lines) + "\n", encoding="utf-8")
-    (folder / TERMS).write_text("[]\n", encoding="utf-8")
-    manifest = {"task_id": task_id, "kind": kind, "project": project.slug, "created_at": db.now(),
-                "items": {str(n): u["id"] for n, u in enumerate(units, 1)},
-                "sources": {str(n): u["source"] for n, u in enumerate(units, 1)},
-                "before": {str(n): (u["target"] or "") for n, u in enumerate(units, 1)} if kind == "review" else {}}
-    (folder / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+            lines.append(f"# Replace the text after each 'N|' with {project.config['target_lang']}. Keep every number exactly once.")
+        lines.append("# Keep all tags/placeholders exactly. '\\n' = line break. Lines starting with # are ignored.")
+        src_lines = list(lines)
+        current_kind = current_grp = None
+        dinfo = _dialog_info(project, units)
+        for n, u in enumerate(units, 1):
+            if u["kind"] != current_kind and not u["grp"]:
+                current_kind = u["kind"]
+                count = sum(1 for x in units if x["kind"] == current_kind)
+                block = ["", f"# ===== {KIND_LABEL.get(current_kind, current_kind)} ({count}) ====="]
+                lines += block
+                src_lines += block
+            if u["grp"] and u["grp"] != current_grp:
+                current_grp = u["grp"]
+                block = ["", f"# === {group_label(project)}: {group_title(project, current_grp)} ==="]
+                info = dinfo.get(current_grp) or {}
+                if info.get("synopsis"):
+                    block.append(f"# About: {escape(info['synopsis'])[:500]}")
+                lines += block
+                src_lines += block
+            near = around.get(str(n), {})
+            notes = around_lines(near.get("before", [])) + _context_notes(project, u, twins.get(u["source_hash"], 1))
+            if kind == "review":
+                notes.append(f"#   EN: {escape(u['source'])}")
+                body = escape(u["target"] or "")
+                if u["target_f"]:
+                    body += f"\n{n}.f| {escape(u['target_f'])}"
+                flags = json.loads(u["flags"] or "[]")
+                if flags:
+                    notes.append("#   QA: " + "; ".join(f["msg"] for f in flags)[:300])
+            else:
+                body = escape(u["source"])
+            after = around_lines(near.get("after", []))
+            lines += notes + [f"{n}| {body}"] + after
+            src_lines += notes + [f"{n}| {escape(u['source'])}"] + after
+        (staging / WORK).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if kind == "translate":
+            (staging / SOURCE).write_text("\n".join(src_lines) + "\n", encoding="utf-8")
+        (staging / TERMS).write_text("[]\n", encoding="utf-8")
+        manifest = {"task_id": task_id, "kind": kind, "project": project.slug, "created_at": db.now(),
+                    "items": {str(n): u["id"] for n, u in enumerate(units, 1)},
+                    "sources": {str(n): u["source"] for n, u in enumerate(units, 1)},
+                    "before": {str(n): (u["target"] or "") for n, u in enumerate(units, 1)} if kind == "review" else {}}
+        (staging / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+        _commit_staged_dir(staging, target)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
 
 
-def claim_glossary(project: Project, agent: str = "manual", max_units: int | None = None,
-                   commands: bool = True) -> dict | None:
+def _write_glossary_workspace(project: Project, task_id: str, rows: list, commands: bool, staging: Path) -> None:
     conn = project.conn
-    max_units = max_units or project.settings["glossary_units"]
-    with db.Tx(conn):
-        rows = conn.execute(
-            "SELECT * FROM glossary WHERE status='candidate' AND id NOT IN ("
-            " SELECT ti.ref_id FROM task_items ti JOIN tasks t ON t.id = ti.task_id WHERE t.kind='glossary' AND t.status='open')"
-            " ORDER BY freq DESC, term LIMIT ?", (max_units,)).fetchall()
-        if not rows:
-            return None
-        task_id = _new_task_id(conn, "glossary")
-        folder = project.path("work", task_id)
-        conn.executemany("INSERT INTO task_items(task_id, n, ref_id) VALUES (?,?,?)",
-                         [(task_id, i, r["id"]) for i, r in enumerate(rows, 1)])
-        conn.execute("INSERT INTO tasks(id, kind, status, agent, filter, unit_count, path, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                     (task_id, "glossary", "open", agent, "", len(rows), str(folder), db.now()))
-    if folder.exists():
-        shutil.rmtree(folder)
-    folder.mkdir(parents=True)
     c = project.config
     lang = c["target_lang"]
     known = conn.execute("SELECT term, translation, type, gender, status, keep_original, note, sense FROM glossary "
@@ -1043,7 +1058,7 @@ def claim_glossary(project: Project, agent: str = "manual", max_units: int | Non
     if known:
         brief.append("## Terms already in the glossary (stay consistent with their style)\n")
         brief.extend(glossary.brief_lines([dict(k) for k in known]))
-    (folder / BRIEF).write_text("\n".join(brief) + "\n", encoding="utf-8")
+    (staging / BRIEF).write_text("\n".join(brief) + "\n", encoding="utf-8")
     lines = _header(project, task_id, len(rows), "glossary candidates")
     lines.append("# Replace each term with:  translation | type | gender | note | used as     ('=' keep as is, '-' reject)")
     for n, r in enumerate(rows, 1):
@@ -1057,11 +1072,65 @@ def claim_glossary(project: Project, agent: str = "manual", max_units: int | Non
         for ex in json.loads(r["examples"] or "[]")[:3]:
             lines.append(f"#   e.g. {ex}")
         lines.append(f"{n}| {r['term']}")
-    (folder / GLOSSARY_WORK).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (staging / GLOSSARY_WORK).write_text("\n".join(lines) + "\n", encoding="utf-8")
     manifest = {"task_id": task_id, "kind": "glossary", "project": project.slug, "created_at": db.now(),
                 "items": {str(n): r["id"] for n, r in enumerate(rows, 1)},
                 "sources": {str(n): r["term"] for n, r in enumerate(rows, 1)}}
-    (folder / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    (staging / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def claim_glossary(project: Project, agent: str = "manual", max_units: int | None = None,
+                   commands: bool = True) -> dict | None:
+    conn = project.conn
+    max_units = max_units or project.settings["glossary_units"]
+    rows = conn.execute(
+        "SELECT * FROM glossary WHERE status='candidate' AND id NOT IN ("
+        " SELECT ti.ref_id FROM task_items ti JOIN tasks t ON t.id = ti.task_id WHERE t.kind='glossary' AND t.status='open')"
+        " ORDER BY freq DESC, term LIMIT ?", (max_units,)).fetchall()
+    if not rows:
+        return None
+    task_id = _new_task_id(conn, "glossary")
+    work_root = project.path("work")
+    work_root.mkdir(parents=True, exist_ok=True)
+    folder = work_root / task_id
+    staging = Path(tempfile.mkdtemp(dir=str(work_root), prefix=f".stage-{task_id}-"))
+    committed = False
+    try:
+        _write_glossary_workspace(project, task_id, rows, commands, staging)
+        with db.Tx(conn):
+            open_ids = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT ti.ref_id FROM task_items ti JOIN tasks t ON t.id = ti.task_id "
+                    "WHERE t.kind='glossary' AND t.status='open'"
+                )
+            }
+            fresh_rows = [r for r in rows if r["id"] not in open_ids]
+            if not fresh_rows:
+                shutil.rmtree(staging, ignore_errors=True)
+                return None
+            if len(fresh_rows) != len(rows):
+                rows = fresh_rows
+                shutil.rmtree(staging, ignore_errors=True)
+                staging = Path(tempfile.mkdtemp(dir=str(work_root), prefix=f".stage-{task_id}-"))
+                _write_glossary_workspace(project, task_id, rows, commands, staging)
+            if conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+                task_id = _new_task_id(conn, "glossary")
+                folder = work_root / task_id
+                shutil.rmtree(staging, ignore_errors=True)
+                staging = Path(tempfile.mkdtemp(dir=str(work_root), prefix=f".stage-{task_id}-"))
+                _write_glossary_workspace(project, task_id, rows, commands, staging)
+            conn.executemany("INSERT INTO task_items(task_id, n, ref_id) VALUES (?,?,?)",
+                             [(task_id, i, r["id"]) for i, r in enumerate(rows, 1)])
+            conn.execute("INSERT INTO tasks(id, kind, status, agent, filter, unit_count, path, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                         (task_id, "glossary", "open", agent, "", len(rows), str(folder), db.now()))
+            committed = True
+        _commit_staged_dir(staging, folder)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        if committed:
+            _rollback_claim(project, task_id, "glossary")
+        raise
     return task_info(project, task_id)
 
 
