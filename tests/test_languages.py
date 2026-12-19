@@ -95,6 +95,100 @@ def test_markup_latin_guardrails_short_names_and_keep_original():
     assert not any(c == "untranslated" for _, c in issue_codes(src, tgt, "fr", allow_latin={"Tavern of the Moon"}))
 
 
+def test_markup_latin_validation_context_allowlist_and_parity():
+    vocab = {"out", "of", "bounds", "continue", "save", "game", "load", "quit", "attack", "menu", "pause"}
+    allow = {"out of bounds", "Tavern of the Moon"}
+
+    # 2-letter token "of" stays in ctx.allowed_latin and prevents false untranslated errors
+    for code in ("fr", "de", "es"):
+        lang = langs.get(code)
+        ctx = markup.context(bg3, lang, allow_latin=allow, vocab=vocab)
+        assert "of" in ctx.allowed_latin
+        assert ctx.src_only and ctx.tgt_only
+        issues = markup.validate("out of bounds", "out of bounds", bg3, lang, "ui", ctx=ctx)
+        assert not any(i["code"] == "untranslated" for i in issues), (code, issues)
+
+    latin_profiles = [p for p in langs.all_profiles().values() if p.script is None and p.code != "en"]
+    assert len(latin_profiles) == 17
+
+    cases = [
+        ("out of bounds", "out of bounds", "ui"),
+        ("Go to the Tavern of the Moon now.", "Allez à la Tavern of the Moon maintenant.", "dialogue"),
+        ("Continue", "Continue", "ui"),
+        ("Save Game", "Save Game", "ui"),
+        ("Go back", "Go back", "ui"),
+        ("Not now", "Not now", "dialogue"),
+        ("Take all", "Take all", "ui"),
+        ("OK", "OK", "ui"),
+        ("Baldur's Gate: Astarion, Gale", "Baldur's Gate: Astarion, Gale", "dialogue"),
+        ("Continue", "Continue", "name"),
+        ("<i>Continue</i>", "<i>Continue</i>", "dialogue"),
+    ]
+    for lang in latin_profiles:
+        ctx = markup.context(bg3, lang, allow_latin=allow, vocab=vocab)
+        # Keep-original term with 2-letter word passes cleanly on all 17 Latin-script profiles
+        oob_issues = markup.validate("out of bounds", "out of bounds", bg3, lang, "ui", ctx=ctx)
+        assert not any(i["code"] == "untranslated" for i in oob_issues), (lang.code, oob_issues)
+        # ValidationContext (allow_latin=None) matches direct allow_latin identically
+        for src, tgt, kind in cases:
+            direct = markup.validate(src, tgt, bg3, lang, kind, allow_latin=allow, vocab=vocab)
+            with_ctx = markup.validate(src, tgt, bg3, lang, kind, ctx=ctx)
+            assert with_ctx == direct, (lang.code, src, tgt, kind)
+
+
+def test_markup_latin_tiered_short_string_checks():
+    vocab = {"continue", "save", "game", "load", "quit", "attack", "menu", "pause", "ok"}
+
+    for code in ("fr", "de", "es"):
+        lang = langs.get(code)
+        ctx = markup.context(bg3, lang, vocab=vocab)
+
+        # 1-word and 2-word English UI labels -> WARNING kept (non-blocking)
+        for label in ("Continue", "Save Game", "Load Game", "Quit", "Attack"):
+            direct = {(i["level"], i["code"]) for i in markup.validate(label, label, bg3, lang, "ui", vocab=vocab)}
+            with_ctx = {(i["level"], i["code"]) for i in markup.validate(label, label, bg3, lang, "ui", ctx=ctx)}
+            assert direct == with_ctx
+            assert ("warning", "kept") in direct, (code, label, direct)
+            assert not any(lvl == "error" for lvl, _ in direct), (code, label, direct)
+
+        # 2-word phrases with English-only stopwords -> ERROR untranslated
+        for phrase in ("Go back", "Not now", "Take all"):
+            direct = {(i["level"], i["code"]) for i in markup.validate(phrase, phrase, bg3, lang, "ui", vocab=vocab)}
+            with_ctx = {(i["level"], i["code"]) for i in markup.validate(phrase, phrase, bg3, lang, "ui", ctx=ctx)}
+            assert direct == with_ctx
+            assert ("error", "untranslated") in direct, (code, phrase, direct)
+
+        # Cognates never raise blocking errors
+        for cognate in ("OK", "Menu", "Pause"):
+            issues = markup.validate(cognate, cognate, bg3, lang, "ui", ctx=ctx)
+            assert not markup.has_errors(issues), (code, cognate, issues)
+
+        # Acronyms, proper nouns, kind=="name", italic, and allowlisted short strings produce no untranslated/kept
+        for src, kind in (
+            ("OK", "ui"),
+            ("HUD", "ui"),
+            ("Astarion", "dialogue"),
+            ("Baldur's Gate: Astarion, Gale", "dialogue"),
+            ("Continue", "name"),
+            ("Go back", "name"),
+            ("<i>Continue</i>", "dialogue"),
+        ):
+            issues = markup.validate(src, src, bg3, lang, kind, ctx=ctx)
+            assert not any(i["code"] in ("untranslated", "kept") for i in issues), (code, src, kind, issues)
+
+        ctx_allow = markup.context(bg3, lang, allow_latin={"Continue"}, vocab=vocab)
+        assert not any(
+            i["code"] in ("untranslated", "kept")
+            for i in markup.validate("Continue", "Continue", bg3, lang, "ui", ctx=ctx_allow)
+        )
+
+        # Translated short strings pass cleanly
+        assert not any(
+            i["code"] in ("untranslated", "kept")
+            for i in markup.validate("Continue", "Continuer", bg3, lang, "ui", ctx=ctx)
+        )
+
+
 def test_markup_length_scales_with_expansion_for_cjk():
     src = "Open the heavy wooden door and take the golden key from the table."
     ja_tgt = "重い木のドアを開けて、机から金の鍵を取って。"
@@ -149,3 +243,114 @@ def test_gui_target_languages_includes_major_profiles():
     assert server_app.TARGET_LANGUAGES[0][0] == "el"
     for expected in ("el", "fr", "de", "es", "it", "pt", "pl", "ar", "zh-hans", "zh-hant", "ja", "ko", "ru", "bg", "sr"):
         assert expected in codes, f"{expected} missing from TARGET_LANGUAGES"
+
+
+def test_combining_marks_class_covers_unicode_mn_and_mc():
+    import re
+    import unicodedata
+
+    mark_re = re.compile(f"[{langs._COMBINING_MARKS}]")
+    for cp in range(0x110000):
+        ch = chr(cp)
+        cat = unicodedata.category(ch)
+        if cat in ("Mn", "Mc"):
+            assert mark_re.fullmatch(ch), f"Missing {cat} mark U+{cp:04X}"
+        elif cat != "Cn":
+            assert not mark_re.fullmatch(ch), f"Unexpected {cat} char U+{cp:04X}"
+
+
+def test_words_preserves_combining_marks_and_existing_scripts():
+    # Thai (Mn vowels/tone marks), vocalized Arabic (harakat), vocalized Hebrew (niqqud), NFD Latin
+    assert langs.words("ผู้กล้า") == ["ผู้กล้า"]
+    assert langs.words("สวัสดี") == ["สวัสดี"]
+    assert langs.words("مَرْحَبًا") == ["مَرْحَبًا"]
+    assert langs.words("الشَّجَاعَة") == ["الشَّجَاعَة"]
+    assert langs.words("שָׁלוֹם") == ["שָׁלוֹם"]
+    assert langs.words("cafe\u0301") == ["cafe\u0301"]
+    # Spacing combining marks (Mc), e.g. Devanagari vowel signs
+    assert langs.words("हिन्दी का") == ["हिन्दी", "का"]
+    # Contractions, apostrophes, hyphenated identifiers, Greek, Cyrillic, NFC Latin unchanged
+    assert langs.words("don't l’épée Lae'zel") == ["don't", "l’épée", "Lae'zel"]
+    assert langs.words("Shadow-Cursed foo_bar") == ["Shadow", "Cursed", "foo", "bar"]
+    assert langs.words("Δοκιμασία Привет Crèche") == ["Δοκιμασία", "Привет", "Crèche"]
+
+
+def test_glossary_check_terms_with_combining_marks():
+    th = langs.get("th")
+    ar = langs.get("ar")
+    he = langs.get("he")
+
+    # Missing Thai, vocalized Arabic, and vocalized Hebrew terms must emit warnings (no silent skips)
+    assert glossary.check_terms("ข้อความอื่น", [{"term": "Hero", "translation": "ผู้กล้า"}], th)
+    assert not glossary.check_terms("พบผู้กล้าแล้ว", [{"term": "Hero", "translation": "ผู้กล้า"}], th)
+    assert glossary.check_terms("ข้อความอื่น", [{"term": "Hello", "translation": "สวัสดี"}], th)
+    assert not glossary.check_terms("สวัสดีทุกคน", [{"term": "Hello", "translation": "สวัสดี"}], th)
+    assert glossary.check_terms("نص مختلف تماما", [{"term": "Hello", "translation": "مَرْحَبًا"}], ar)
+    assert not glossary.check_terms("مَرْحَبًا بك", [{"term": "Hello", "translation": "مَرْحَبًا"}], ar)
+    assert glossary.check_terms("טקסט אחר לגמרי", [{"term": "Peace", "translation": "שָׁלוֹם"}], he)
+    assert not glossary.check_terms("שָׁלוֹם לכולם", [{"term": "Peace", "translation": "שָׁלוֹם"}], he)
+
+    # Unrelated Arabic prefix collision must not occur
+    assert glossary.check_terms("الشمس", [{"term": "Courage", "translation": "الشَّجَاعَة"}], ar)
+    # Unvocalized glossary term matches vocalized inflected target
+    assert not glossary.check_terms("أَظْهَرَ شَجَاعَتَهُمْ", [{"term": "Courage", "translation": "شجاعة"}], ar)
+
+    # NFD Latin glossary term matches NFC target and flags missing target
+    fr = langs.get("fr")
+    assert not glossary.check_terms("Le café est prêt.", [{"term": "Coffee", "translation": "cafe\u0301"}], fr)
+    assert glossary.check_terms("Le thé est prêt.", [{"term": "Coffee", "translation": "cafe\u0301"}], fr)
+
+
+def test_is_prose_with_vocalized_and_decomposed_words():
+    # Vocalized Arabic & Hebrew single-word utterances match their unvocalized forms
+    assert langs.is_prose("مَرْحَبًا!") is True
+    assert langs.is_prose("مرحبا!") is True
+    assert langs.is_prose("שָׁלוֹם!") is True
+    assert langs.is_prose("שלום!") is True
+    # Decomposed Latin spoken word accepted; uppercase constant and 1-base-letter rejected
+    assert langs.is_prose("Cafe\u0301!") is True
+    assert langs.is_prose("E\u0301coute!") is True
+    assert langs.is_prose("CAFE\u0301!") is False
+    assert langs.is_prose("cA\u0301fe!") is False
+    assert langs.is_prose("a\u0301!") is False
+    # Existing Greek, Cyrillic, and Latin cases
+    assert langs.is_prose("Περίμενε!") is True
+    assert langs.is_prose("Подожди!") is True
+    assert langs.is_prose("ERROR!") is False
+
+
+def test_mixed_script_words_preserves_combining_marks():
+    ar = langs.get("ar")
+    th = langs.get("th")
+    he = langs.get("he")
+    el = langs.get("el")
+    ru = langs.get("ru")
+
+    assert langs.mixed_script_words("الشَّجَاعَةtest", ar) == ["الشَّجَاعَةtest"]
+    assert langs.mixed_script_words("testالشَّجَاعَة", ar) == ["testالشَّجَاعَة"]
+    assert langs.mixed_script_words("مَرْحَبَtest", ar) == ["مَرْحَبَtest"]
+    assert langs.mixed_script_words("الشَّجَاعَة test", ar) == []
+
+    assert langs.mixed_script_words("ผู้กล้าtest", th) == ["ผู้กล้าtest"]
+    assert langs.mixed_script_words("testผู้กล้า", th) == ["testผู้กล้า"]
+    assert langs.mixed_script_words("ผู้กล้า test", th) == []
+
+    assert langs.mixed_script_words("שָׁלוֹםtest", he) == ["שָׁלוֹםtest"]
+    assert langs.mixed_script_words("testשָׁלוֹם", he) == ["testשָׁלוֹם"]
+
+    # Boundary-adjacent, trailing, and leading combining marks on Greek/Cyrillic + NFD Latin
+    assert langs.mixed_script_words("cafe\u0301κρε", el) == ["cafe\u0301κρε"]
+    assert langs.mixed_script_words("κρεcafe\u0301", el) == ["κρεcafe\u0301"]
+    assert langs.mixed_script_words(" \u0301κρεtest", el) == ["\u0301κρεtest"]
+    assert langs.mixed_script_words("κρεèche", el) == ["κρεèche"]
+    assert langs.mixed_script_words("Привeт", ru) == ["Привeт"]
+
+    # Cached re.Pattern identity preserved and markup.validate reports full token
+    assert langs.mixed_script_pattern(el) is langs.mixed_script_pattern(el)
+    issues = markup.validate("Courage", "الشَّجَاعَةtest", bg3, ar)
+    script_issues = [i["msg"] for i in issues if i["code"] == "script"]
+    assert script_issues and "الشَّجَاعَةtest" in script_issues[0]
+    th_issues = markup.validate("Hero", "ผู้กล้าtest", bg3, th)
+    th_script = [i["msg"] for i in th_issues if i["code"] == "script"]
+    assert th_script and "ผู้กล้าtest" in th_script[0]
+

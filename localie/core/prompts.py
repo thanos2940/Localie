@@ -1,19 +1,19 @@
 """Prompts for direct model calls: one request per batch, all context inline, no tool use.
 
-Every prompt starts with a static block (role, output format, game context, style rules) that is
-identical for all batches of the same kind, so the CLIs' prompt caching can reuse it; the batch-
-specific part (glossary hits, examples, lines) comes last. Fix rounds resend only broken lines.
+Every prompt starts with a static block ordered for maximum prefix-cache reuse: shared project
+header, game context, and style rules first; shared translate/review guidance next; and phase-
+specific role and answer format last. The batch-specific part (glossary hits, examples, lines)
+comes in the dynamic payload. Fix rounds resend only broken lines.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import json
 import re
-from dataclasses import dataclass
 
 from . import glossary
 from .project import Project
-from .tasks import KIND_LABEL, KIND_NOTES, around_lines, escape
+from .tasks import KIND_LABEL, KIND_NOTES, KIND_ORDER, around_lines, escape, group_label
 
 ROLES = {"translate": "translating", "review": "reviewing the translation of", "glossary": "building the terminology for"}
 
@@ -52,10 +52,18 @@ def _static(project: Project, kind: str) -> str:
     game = project.adapter.GAME_NAME
     markup = getattr(project.adapter, "MARKUP_HELP", "Keep every tag and placeholder exactly as written.")
     extras = getattr(project.adapter, "PROMPT_EXTRAS", None) or {}
-    out = [f"You are an expert video-game localizer {ROLES[kind]} {game} from {src} into {lang}. "
-           f"Accuracy, natural {lang} and consistency matter more than speed.",
-           "Do not use tools and do not open or write files: everything you need is in this message. "
-           "Answer with plain text only, in exactly the format below."]
+    out = [
+        f"You are an expert video-game localizer working on {game} from {src} into {lang}. "
+        f"Accuracy, natural {lang} and consistency matter more than speed.",
+        "Do not use tools and do not open or write files: everything you need is in this message. "
+        "Answer with plain text only, in exactly the format below.",
+    ]
+    guide = project.read_text("context_guide.md").strip()
+    if guide:
+        out.append("## Game context\n" + guide)
+    style = project.read_text("style_rules.md").strip()
+    if style:
+        out.append(f"## {lang} style rules\n" + style)
     if kind in ("translate", "review"):
         out.append("## How to translate\n"
                    "- Translate what each line means in its scene, not word by word. Read the whole conversation "
@@ -66,7 +74,18 @@ def _static(project: Project, kind: str) -> str:
                    "an everyday word, a verb, part of an idiom or a different thing altogether (\"a heavy load\" is "
                    "not the \"Load\" menu command; \"hold on\" is not the Hold spell): then translate it by its "
                    "meaning in the sentence. A term marked \"only as …\" applies only in that sense.")
+        out.append(SECTION_NOTES if group_label(project) == "Section" else CONVERSATION_NOTES)
+    out.append(f"Your current task is {ROLES[kind]} {game} from {src} into {lang}.")
     if kind == "translate":
+        adapter_notes = getattr(project.adapter, "KIND_NOTES", KIND_NOTES)
+        kind_keys = list(KIND_ORDER) + [k for k in adapter_notes if k not in KIND_ORDER]
+        kind_lines = [
+            f"- {KIND_LABEL.get(k, k)}: {adapter_notes.get(k, KIND_NOTES.get(k, ''))}"
+            for k in kind_keys
+            if adapter_notes.get(k, KIND_NOTES.get(k, ""))
+        ]
+        if kind_lines:
+            out.append("## Kinds of text\n" + "\n".join(kind_lines))
         out.append("## Answer format\n"
                    f"- One answer line per input line: `N| translation`, with the same number N. Never skip, merge, "
                    f"split or reorder lines. No code fences, no comments, no {src} text in the answer.\n"
@@ -112,12 +131,6 @@ def _static(project: Project, kind: str) -> str:
                    "already has a rendering that was questioned: confirm it, correct it or reject the term.\n"
                    "- `N| =` keeps the term exactly as written (Latin letters). `N| -` rejects a candidate that is not a "
                    "real term (an ordinary capitalised word or phrase).")
-    guide = project.read_text("context_guide.md").strip()
-    if guide:
-        out.append("## Game context\n" + guide)
-    style = project.read_text("style_rules.md").strip()
-    if style:
-        out.append(f"## {lang} style rules\n" + style)
     return "\n\n".join(out)
 
 
@@ -147,20 +160,7 @@ def filter_glossary(project: Project, entries: list[dict], items: list[int], sou
 
 
 def translate_prompt_parts(project: Project, ctx: dict, items: list[int], sources: dict[int, str]) -> PromptParts:
-    kinds = ctx.get("kinds") or []
-    present = []
-    for n in items:
-        k = kinds[n - 1] if n - 1 < len(kinds) else ""
-        if k and k not in present:
-            present.append(k)
     batch_parts: list[str] = []
-    groups = ctx.get("groups") or []
-    if any(groups[n - 1] for n in items if n - 1 < len(groups)):
-        batch_parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
-    if present:
-        batch_parts.append("## Kinds of text in this batch\n" + "\n".join(
-            f"- {KIND_LABEL.get(k, k)}: {getattr(project.adapter, 'KIND_NOTES', KIND_NOTES).get(k, KIND_NOTES.get(k, ''))}"
-            for k in present))
     g = _glossary_section(ctx.get("glossary") or [])
     if g:
         batch_parts.append(g)
@@ -271,9 +271,17 @@ def fix_prompt_parts(project: Project, kind: str, ctx: dict, report: dict, sourc
     g = _glossary_section(filter_glossary(project, ctx.get("glossary") or [], target, sources))
     if g:
         batch_parts.append(g)
-    lines = ["## Lines to fix",
-             "Your previous answer left these lines missing or wrong. Answer with the corrected lines only, in the "
-             "same format."]
+    if kind == "review":
+        intro = (
+            "Your previous answer left these lines missing or wrong. Every line listed below needs a fix — "
+            "answer with `N| corrected translation` for every listed line, rather than `OK`."
+        )
+    else:
+        intro = (
+            "Your previous answer left these lines missing or wrong. Answer with the corrected lines only, in the "
+            "same format."
+        )
+    lines = ["## Lines to fix", intro]
     for n in target:
         lines.append(f"{n}| {escape(sources[n])}")
         prev = current.get(n)
@@ -283,7 +291,7 @@ def fix_prompt_parts(project: Project, kind: str, ctx: dict, report: dict, sourc
         else:
             lines.append("#   problem: not translated yet")
     batch_parts.append("\n".join(lines))
-    return PromptParts(static=_static(project, "translate" if kind == "translate" else kind),
+    return PromptParts(static=_static(project, kind),
                        batch="\n\n".join(batch_parts))
 
 
@@ -296,9 +304,6 @@ def fix_prompt(project: Project, kind: str, ctx: dict, report: dict, sources: di
 def review_prompt_parts(project: Project, ctx: dict, items: list[int], sources: dict[int, str],
                         current: dict[int, str], flags: dict[int, list]) -> PromptParts:
     batch_parts: list[str] = []
-    groups = ctx.get("groups") or []
-    if any(groups[n - 1] for n in items if n - 1 < len(groups)):
-        batch_parts.append(SECTION_NOTES if ctx.get("group_label") == "Section" else CONVERSATION_NOTES)
     g = _glossary_section(ctx.get("glossary") or [])
     if g:
         batch_parts.append(g)

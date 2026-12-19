@@ -1,12 +1,14 @@
 """Unit tests for cache-aligned prompt layout, lossless speaker header compaction, and TM char budgets."""
 from __future__ import annotations
 
+import json
 import re
 
 import pytest
 
 from localie.core import db, glossary, project as project_mod, prompts, tasks
 from localie.core.project import DEFAULT_SETTINGS, Project
+from localie.server.runner import Runner
 
 from .fixtures import make_english_pak
 
@@ -35,8 +37,19 @@ def _sample_glossary(term: str, translation: str) -> dict:
 
 
 def test_translate_prompt_cacheable_prefix_and_section_order(project):
-    """Two dialogue batches share a byte-identical prefix containing _static + CONVERSATION_NOTES."""
-    expected_prefix = prompts._static(project, "translate") + "\n\n" + prompts.CONVERSATION_NOTES + "\n\n"
+    """Two dialogue batches share a byte-identical static prefix containing context, style, and notes."""
+    static = prompts._static(project, "translate")
+    expected_prefix = static + "\n\n"
+
+    assert "## Game context" in static
+    assert "## Greek style rules" in static
+    assert prompts.CONVERSATION_NOTES in static
+    assert "## Kinds of text\n" in static
+    assert static.index("## Game context") < static.index("## Greek style rules")
+    assert static.index("## Greek style rules") < static.index("## How to translate")
+    assert static.index("## How to translate") < static.index("## Conversations")
+    assert static.index("## Conversations") < static.index("## Kinds of text")
+    assert static.index("## Kinds of text") < static.index("## Answer format")
 
     ctx_a = {
         "kinds": ["dialogue", "dialogue"],
@@ -55,22 +68,39 @@ def test_translate_prompt_cacheable_prefix_and_section_order(project):
         "examples": [{"source": "The tower stands tall.", "target": "Ο πύργος στέκει ψηλός."}],
     }
 
-    prompt_a = prompts.translate_prompt(project, ctx_a, [1, 2], {1: "Hello there.", 2: "Indeed."})
-    prompt_b = prompts.translate_prompt(project, ctx_b, [1, 2], {1: "Magic awaits.", 2: "*Silence falls.*"})
+    parts_a = prompts.translate_prompt_parts(project, ctx_a, [1, 2], {1: "Hello there.", 2: "Indeed."})
+    parts_b = prompts.translate_prompt_parts(project, ctx_b, [1, 2], {1: "Magic awaits.", 2: "*Silence falls.*"})
+    prompt_a = parts_a.combined
+    prompt_b = parts_b.combined
 
+    assert parts_a.static == parts_b.static == static
     assert prompt_a.startswith(expected_prefix)
     assert prompt_b.startswith(expected_prefix)
     assert prompt_a[:len(expected_prefix)] == prompt_b[:len(expected_prefix)]
 
-    # Static CONVERSATION_NOTES must appear before dynamic sections
-    assert prompt_a.index("## Conversations") < prompt_a.index("## Kinds of text in this batch")
-    assert prompt_a.index("## Kinds of text in this batch") < prompt_a.index("## Glossary terms in these lines")
+    # Static notes must not leak into uncached dynamic batch payloads
+    assert prompts.CONVERSATION_NOTES not in parts_a.batch
+    assert prompts.SECTION_NOTES not in parts_a.batch
+    assert "## Kinds of text" not in parts_a.batch
+
+    # Static sections appear before dynamic sections
+    assert prompt_a.index("## Conversations") < prompt_a.index("## Kinds of text")
+    assert prompt_a.index("## Kinds of text") < prompt_a.index("## Glossary terms in these lines")
     assert prompt_a.index("## Glossary terms in these lines") < prompt_a.index("## Lines translated earlier")
 
 
 def test_review_prompt_cacheable_prefix_and_section_order(project):
-    """Two review dialogue batches share a byte-identical prefix containing _static + CONVERSATION_NOTES."""
-    expected_prefix = prompts._static(project, "review") + "\n\n" + prompts.CONVERSATION_NOTES + "\n\n"
+    """Two review dialogue batches share a byte-identical static prefix containing context, style, and notes."""
+    static = prompts._static(project, "review")
+    expected_prefix = static + "\n\n"
+
+    assert "## Game context" in static
+    assert "## Greek style rules" in static
+    assert prompts.CONVERSATION_NOTES in static
+    assert static.index("## Game context") < static.index("## Greek style rules")
+    assert static.index("## Greek style rules") < static.index("## How to translate")
+    assert static.index("## How to translate") < static.index("## Conversations")
+    assert static.index("## Conversations") < static.index("## Answer format")
 
     ctx_a = {
         "kinds": ["dialogue"],
@@ -87,36 +117,54 @@ def test_review_prompt_cacheable_prefix_and_section_order(project):
         "glossary": [_sample_glossary("Shar", "Σαρ")],
     }
 
-    prompt_a = prompts.review_prompt(project, ctx_a, [1], {1: "Hello."}, {1: "Γεια."}, {})
-    prompt_b = prompts.review_prompt(project, ctx_b, [1], {1: "Goodbye."}, {1: "Αντίο."}, {})
+    parts_a = prompts.review_prompt_parts(project, ctx_a, [1], {1: "Hello."}, {1: "Γεια."}, {})
+    parts_b = prompts.review_prompt_parts(project, ctx_b, [1], {1: "Goodbye."}, {1: "Αντίο."}, {})
+    prompt_a = parts_a.combined
+    prompt_b = parts_b.combined
 
+    assert parts_a.static == parts_b.static == static
     assert prompt_a.startswith(expected_prefix)
     assert prompt_b.startswith(expected_prefix)
     assert prompt_a[:len(expected_prefix)] == prompt_b[:len(expected_prefix)]
+    assert prompts.CONVERSATION_NOTES not in parts_a.batch
+    assert prompts.SECTION_NOTES not in parts_a.batch
     assert prompt_a.index("## Conversations") < prompt_a.index("## Glossary terms in these lines")
 
 
-def test_section_notes_placement_and_speaker_header_wording(project):
-    """SECTION_NOTES is placed directly after _static, and both note blocks explain speaker header persistence."""
+def test_section_notes_placement_and_speaker_header_wording(tmp_path, monkeypatch):
+    """SECTION_NOTES is placed inside _static for section-grouped adapters, and both note blocks explain speaker header persistence."""
     for notes in (prompts.CONVERSATION_NOTES, prompts.SECTION_NOTES):
         assert "following lines" in notes
         assert "until the next" in notes
         assert "section boundary" in notes
 
-    ctx = {
-        "kinds": ["dialogue"],
-        "speakers": ["Hero"],
-        "groups": ["r1:attic"],
-        "group_label": "Section",
-        "glossary": [_sample_glossary("Attic", "Σοφίτα")],
-    }
-    t_prompt = prompts.translate_prompt(project, ctx, [1], {1: "Up the stairs."})
-    r_prompt = prompts.review_prompt(project, ctx, [1], {1: "Up the stairs."}, {1: "Πάνω στις σκάλες."}, {})
+    monkeypatch.setattr(project_mod, "PROJECTS_DIR", tmp_path / "projects")
+    gen = Project.create("GenericPromptTest", "generic", "Greek", "el")
+    try:
+        ctx = {
+            "kinds": ["dialogue"],
+            "speakers": ["Hero"],
+            "groups": ["r1:attic"],
+            "group_label": "Section",
+            "glossary": [_sample_glossary("Attic", "Σοφίτα")],
+        }
+        t_parts = prompts.translate_prompt_parts(gen, ctx, [1], {1: "Up the stairs."})
+        r_parts = prompts.review_prompt_parts(gen, ctx, [1], {1: "Up the stairs."}, {1: "Πάνω στις σκάλες."}, {})
 
-    assert t_prompt.startswith(prompts._static(project, "translate") + "\n\n" + prompts.SECTION_NOTES + "\n\n")
-    assert r_prompt.startswith(prompts._static(project, "review") + "\n\n" + prompts.SECTION_NOTES + "\n\n")
-    assert t_prompt.index("## Sections") < t_prompt.index("## Kinds of text in this batch")
-    assert r_prompt.index("## Sections") < r_prompt.index("## Glossary terms in these lines")
+        assert prompts.SECTION_NOTES in t_parts.static
+        assert prompts.SECTION_NOTES in r_parts.static
+        assert prompts.CONVERSATION_NOTES not in t_parts.static
+        assert prompts.CONVERSATION_NOTES not in r_parts.static
+        assert prompts.SECTION_NOTES not in t_parts.batch
+        assert prompts.SECTION_NOTES not in r_parts.batch
+
+        t_prompt = t_parts.combined
+        r_prompt = r_parts.combined
+        assert t_prompt.index("## Sections") < t_prompt.index("## Kinds of text")
+        assert t_prompt.index("## Kinds of text") < t_prompt.index("## Glossary terms in these lines")
+        assert r_prompt.index("## Sections") < r_prompt.index("## Glossary terms in these lines")
+    finally:
+        gen.close()
 
 
 def test_line_block_200_line_40_turns_compaction():
@@ -289,3 +337,160 @@ def test_qa_and_alignment_unaffected_on_dialogue_batch(project):
     assert report["warnings"] == {}
     assert report["remaining"] == []
     assert report["done"] == 2
+
+
+def test_similar_examples_deduplicates_source_hash_and_excludes_propagated(project):
+    """similar_examples skips propagated twins, deduplicates by source_hash keeping highest score, and skips batch hashes."""
+    conn = project.conn
+    stamp = db.now()
+    dup_src = "Ancient citadel guardians protect the obsidian vault."
+    dup_hash = project_mod.text_hash(dup_src)
+    other_src = "Ancient citadel guardians patrol the obsidian gate."
+    other_hash = project_mod.text_hash(other_src)
+    batch_src = "Ancient citadel guardians defend the obsidian hall."
+    batch_hash = project_mod.text_hash(batch_src)
+
+    rows = [
+        # Two non-propagated rows with identical source_hash; reviewed should win over translated
+        ("dup_t", 1, dup_src, dup_hash, "dialogue", "translated", "agent:test", "Μετάφραση θόλου.", stamp),
+        ("dup_r", 1, dup_src, dup_hash, "dialogue", "reviewed", "human", "Ελεγμένη μετάφραση θόλου.", stamp),
+        # Four propagated twins that would previously fill LIMIT 4 FTS slots
+        ("prop_1", 1, dup_src, dup_hash, "dialogue", "translated", "propagated", "Δίδυμο 1.", stamp),
+        ("prop_2", 1, dup_src, dup_hash, "dialogue", "translated", "propagated", "Δίδυμο 2.", stamp),
+        ("prop_3", 1, dup_src, dup_hash, "dialogue", "translated", "propagated", "Δίδυμο 3.", stamp),
+        ("prop_4", 1, dup_src, dup_hash, "dialogue", "translated", "propagated", "Δίδυμο 4.", stamp),
+        # A propagated-only distinct source should also be excluded
+        ("prop_only", 1, "Ancient citadel guardians watch the obsidian bridge.",
+         project_mod.text_hash("Ancient citadel guardians watch the obsidian bridge."),
+         "dialogue", "translated", "propagated", "Γέφυρα.", stamp),
+        # A distinct non-propagated example
+        ("other_1", 1, other_src, other_hash, "dialogue", "translated", "agent:test", "Πύλη οψιδιανού.", stamp),
+        # A non-propagated row with the exact same source_hash as the query/batch unit
+        ("same_batch", 1, batch_src, batch_hash, "dialogue", "reviewed", "human", "Αίθουσα οψιδιανού.", stamp),
+    ]
+    with db.Tx(conn):
+        conn.executemany(
+            "INSERT INTO units(uid, version, source, source_hash, kind, status, origin, target, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+
+    query_unit = {"id": -1, "kind": "dialogue", "source": batch_src, "source_hash": batch_hash}
+    picked = tasks.similar_examples(project, [query_unit], limit=10)
+
+    picked_hashes = [e["source_hash"] for e in picked]
+    # No duplicate source_hashes, no propagated rows, no match for batch_hash
+    assert len(picked_hashes) == len(set(picked_hashes))
+    assert batch_hash not in picked_hashes
+    assert dup_hash in picked_hashes
+    assert other_hash in picked_hashes
+    assert all("Δίδυμο" not in e["target"] and e["target"] != "Γέφυρα." for e in picked)
+    # Highest-scoring (reviewed) row won for dup_hash
+    dup_entry = next(e for e in picked if e["source_hash"] == dup_hash)
+    assert dup_entry["status"] == "reviewed"
+    assert dup_entry["target"] == "Ελεγμένη μετάφραση θόλου."
+
+
+def test_write_workspace_excludes_around_neighbors_from_similar_examples(project):
+    """_write_workspace computes _around first and excludes shown neighbor IDs from similar_examples."""
+    conn = project.conn
+    stamp = db.now()
+    neighbor_before = "Crimson lantern flickers inside the cavern passage."
+    batch_line = "Crimson lantern flickers inside the cavern chamber."
+    neighbor_after = "Crimson lantern flickers inside the cavern tunnel."
+    distant_similar = "Crimson lantern flickers inside the cavern vault."
+
+    with db.Tx(conn):
+        conn.execute("UPDATE units SET status='skip'")
+        conn.executemany(
+            "INSERT INTO units(uid, version, source, source_hash, kind, grp, ord, speaker, status, origin, target, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("nb_1", 1, neighbor_before, project_mod.text_hash(neighbor_before), "dialogue",
+                 "dlg_cavern", 1, "Guide", "translated", "agent:test", "Πέρασμα σπηλιάς.", stamp),
+                ("nb_2", 1, batch_line, project_mod.text_hash(batch_line), "dialogue",
+                 "dlg_cavern", 2, "Guide", "new", None, None, stamp),
+                ("nb_3", 1, neighbor_after, project_mod.text_hash(neighbor_after), "dialogue",
+                 "dlg_cavern", 3, "Guide", "translated", "agent:test", "Σήραγγα σπηλιάς.", stamp),
+                ("dist_1", 1, distant_similar, project_mod.text_hash(distant_similar), "dialogue",
+                 "dlg_other", 1, "Scout", "translated", "agent:test", "Θόλος σπηλιάς.", stamp),
+            ],
+        )
+
+    info = tasks.claim(project, kind="translate", agent="test", commands=False)
+    assert info is not None and info["unit_count"] == 1
+    ctx = json.loads((project.path("work", info["id"]) / tasks.CONTEXT).read_text(encoding="utf-8"))
+
+    # _around output format is unchanged and includes both neighbors
+    assert "1" in ctx["around"]
+    assert ctx["around"]["1"]["before"] == [["Guide", neighbor_before, "Πέρασμα σπηλιάς."]]
+    assert ctx["around"]["1"]["after"] == [["Guide", neighbor_after, "Σήραγγα σπηλιάς."]]
+
+    # Neighbors shown in _around must not be duplicated in examples, while distant similar line is kept
+    example_sources = {e["source"] for e in ctx["examples"]}
+    assert neighbor_before not in example_sources
+    assert neighbor_after not in example_sources
+    assert distant_similar in example_sources
+
+    # Direct exclude_ids parameter also works on similar_examples
+    dist_id = conn.execute("SELECT id FROM units WHERE uid='dist_1'").fetchone()["id"]
+    nb2_row = conn.execute("SELECT * FROM units WHERE uid='nb_2'").fetchone()
+    direct = tasks.similar_examples(project, [nb2_row], limit=10, exclude_ids={dist_id})
+    assert all(e["id"] != dist_id for e in direct)
+
+
+def test_content_words_and_filtering_reject_stopwords_and_placeholders(project):
+    """Stopwords and tag/bracket/brace placeholders are stripped so unrelated lines do not match."""
+    assert tasks._content_words("The and you for are not that this with have") == set()
+    assert tasks._content_words("<LSTag Type='Image'>[PlayerName]</LSTag> {speaker} [1]") == set()
+    assert tasks._content_words("The [PlayerName] forged {weapon} <i/> silver blade!") == {"forged", "silver", "blade"}
+
+    conn = project.conn
+    stamp = db.now()
+    stop_src = "You are not the ones for this and that with them, apples orchard."
+    placeholder_src = "[PlayerName] {target_name} [ActionValue] <LSTag Info='Combat'/> forge anvil."
+    unrelated_stop = "You are not the ones for this and that with her, bananas jungle."
+    unrelated_placeholder = "[PlayerName] {target_name} [ActionValue] <LSTag Info='Combat'/> sleep pillow."
+    related_src = "Silver blade glows beneath moonlight."
+
+    with db.Tx(conn):
+        conn.execute("UPDATE units SET status='skip'")
+        conn.executemany(
+            "INSERT INTO units(uid, version, source, source_hash, kind, status, origin, target, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                ("sw_1", 1, stop_src, project_mod.text_hash(stop_src), "dialogue",
+                 "translated", "agent:test", "Άσχετο 1.", stamp),
+                ("ph_1", 1, placeholder_src, project_mod.text_hash(placeholder_src), "dialogue",
+                 "translated", "agent:test", "Άσχετο 2.", stamp),
+                ("rel_1", 1, related_src, project_mod.text_hash(related_src), "dialogue",
+                 "translated", "agent:test", "Ασημένια λεπίδα λάμπει.", stamp),
+            ],
+        )
+
+    # Stopword-only and placeholder-heavy queries must not return false positives or divide by zero
+    assert tasks.similar_examples(project, [{"id": -1, "kind": "dialogue", "source": unrelated_stop}], limit=5) == []
+    assert tasks.similar_examples(project, [{"id": -2, "kind": "dialogue", "source": unrelated_placeholder}], limit=5) == []
+    assert tasks.similar_examples(project, [{"id": -3, "kind": "dialogue", "source": "[PlayerName] {0} the and"}], limit=5) == []
+
+    # Real content-word match still succeeds
+    rel = tasks.similar_examples(
+        project,
+        [{"id": -4, "kind": "dialogue", "source": "The silver blade glows brightly."}],
+        limit=5,
+    )
+    assert [e["source"] for e in rel] == [related_src]
+
+    # Runner._filter_examples also rejects stopword/placeholder-only overlap and handles empty sets safely
+    examples = [
+        {"source": stop_src, "target": "Άσχετο 1."},
+        {"source": placeholder_src, "target": "Άσχετο 2."},
+        {"source": "[PlayerName] {0} the and", "target": "Κενό."},
+        {"source": related_src, "target": "Ασημένια λεπίδα λάμπει."},
+    ]
+    assert Runner._filter_examples(examples, [1], {1: unrelated_stop}) == []
+    assert Runner._filter_examples(examples, [1], {1: unrelated_placeholder}) == []
+    assert Runner._filter_examples(examples, [1], {1: "The and you [1] {x}"}) == []
+    kept = Runner._filter_examples(examples, [1], {1: "The silver blade glows brightly."})
+    assert kept == [{"source": related_src, "target": "Ασημένια λεπίδα λάμπει."}]
+

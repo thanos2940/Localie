@@ -16,7 +16,10 @@ from . import language
 from .base import Entry, Format, FormatError, decode, encode, informative_key, splice, unique_keys
 
 _HEADER = re.compile(r"^﻿?\s*(l_[A-Za-z_]+)\s*:\s*(?:#.*)?$", re.M)
-_ENTRY = re.compile(r'^([ \t]*)([^\s#:"][^:\s]*):(\d*)[ \t]*"([^\r\n]*?)"[ \t]*(?:#[^\r\n]*)?\r?$', re.M)
+_ENTRY = re.compile(
+    r'^([ \t]*)([^\s#:"][^:\s]*):(\d*)[ \t]*"([^\r\n]*?)"[ \t]*(?:#[^"\r\n]*(?:"[^"\r\n]*"[^"\r\n]*)*)?\r?$',
+    re.M,
+)
 
 
 class ParadoxFormat(Format):

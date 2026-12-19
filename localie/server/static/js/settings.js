@@ -1,6 +1,7 @@
 import {
-  antigravityModelSelect, api, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, runJob, state, toast,
+  antigravityModelSelect, api, confirmDialog, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, runJob, state, toast,
 } from './core.js';
+import { createProvidersSummaryCard } from './providers.js';
 
 export async function settings(params = {}) {
   const i = state.info;
@@ -216,293 +217,86 @@ export async function settings(params = {}) {
   renderBanner();
 
   // Storage card
+  let lastStorage = null;
   const storageEl = h('div', { class: 'small' }, 'Measuring…');
   const cleanStatus = h('span', { class: 'progress-msgs' });
-  const showStorage = (z) => fill(storageEl,
-    h('div', { class: 'grid g4' },
-      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Whole project'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.total))),
-      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Database'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.database)), h('div', { class: 'sub' }, `${fmt(z.history)} history rows`)),
-      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Batch folders'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.work.bytes)), h('div', { class: 'sub' }, `${fmt(z.work.folders)} folders, ${z.work.archives} zips`)),
-      h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Builds & Backups'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.builds.bytes + z.backups)), h('div', { class: 'sub' }, `${z.builds.count} builds · src ${mb(z.source)}`))));
+  const showStorage = (z) => {
+    lastStorage = z;
+    fill(storageEl,
+      h('div', { class: 'grid g4' },
+        h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Whole project'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.total))),
+        h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Database'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.database)), h('div', { class: 'sub' }, `${fmt(z.history)} history rows`)),
+        h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Batch folders'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.work.bytes)), h('div', { class: 'sub' }, `${fmt(z.work.folders)} folders, ${z.work.archives} zips`)),
+        h('div', { class: 'card tile', style: { padding: '10px 12px' } }, h('div', { class: 'label' }, 'Builds & Backups'), h('div', { class: 'value', style: { fontSize: '18px' } }, mb(z.builds.bytes + z.backups)), h('div', { class: 'sub' }, `${z.builds.count} builds · src ${mb(z.source)}`))));
+  };
   api(`/p/${slug}/storage`).then(showStorage).catch(() => fill(storageEl, 'Could not measure the folder.'));
 
+  const readRetention = (el, fallback) => {
+    const raw = String(el.value ?? '').trim();
+    if (raw === '') return fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+  };
+
   const cleanBtn = h('button', {
+    type: 'button',
     title: 'Packs finished batch folders into monthly zip files, removes old history rows and old builds as set above, and compacts the database. Translations, your own edits and backups of game files are never removed.',
     onclick: async (e) => {
-      e.target.disabled = true;
+      const btn = e.currentTarget;
+      const keepWorkDays = readRetention(inputs.keep_work_days, s.keep_work_days ?? 30);
+      const keepHistory = readRetention(inputs.keep_history, s.keep_history ?? 3);
+      const keepBuilds = readRetention(inputs.keep_builds, s.keep_builds ?? 3);
+      const curFolders = lastStorage?.work?.folders ?? 0;
+      const curArchives = lastStorage?.work?.archives ?? 0;
+      const curHistory = lastStorage?.history ?? 0;
+      const curBuilds = lastStorage?.builds?.count ?? 0;
+      const buildsToRemove = keepBuilds > 0 ? Math.max(0, curBuilds - keepBuilds) : 0;
+
+      const archiveSummary = keepWorkDays > 0
+        ? `Pack finished batch folders older than ${fmt(keepWorkDays)} day${keepWorkDays === 1 ? '' : 's'} into monthly zip archives (currently ${fmt(curFolders)} folders, ${fmt(curArchives)} zips).`
+        : `Keep batch folders unarchived (0 days; rebuildable files in finished batches will still be trimmed).`;
+      const historySummary = keepHistory > 0
+        ? `Prune older model translation history beyond the newest ${fmt(keepHistory)} per string (currently ${fmt(curHistory)} history rows; your own edits are always kept).`
+        : `Keep all ${fmt(curHistory)} history rows (0 = keep everything).`;
+      const buildsSummary = keepBuilds > 0
+        ? `Remove old standalone builds beyond the newest ${fmt(keepBuilds)} (${fmt(curBuilds)} currently on disk; ${fmt(buildsToRemove)} will be removed).`
+        : `Keep all ${fmt(curBuilds)} standalone builds (0 = keep every build).`;
+
+      const ok = await confirmDialog({
+        title: 'Clean up project storage?',
+        message: h('div', { class: 'stack', style: { gap: '6px' } },
+          h('p', { style: { margin: 0 } }, 'This cleanup runs with the storage retention values shown on this tab without saving edits from other settings tabs:'),
+          h('ul', { class: 'small', style: { margin: '2px 0 0 18px', padding: 0 } },
+            h('li', {}, archiveSummary),
+            h('li', {}, historySummary),
+            h('li', {}, buildsSummary),
+            h('li', {}, 'Compact the SQLite database if translation is not running.')),
+          h('p', { class: 'small muted', style: { margin: 0 } }, 'Translations, your own edits, and game file backups are never removed.')),
+        confirmLabel: 'Clean up now',
+      });
+      if (!ok) return;
+
+      btn.disabled = true;
       try {
-        await save();
-        const { job } = await api(`/p/${slug}/storage/clean`, { method: 'POST', body: {} });
+        const { job } = await api(`/p/${slug}/storage/clean`, {
+          method: 'POST',
+          body: {
+            keep_work_days: keepWorkDays,
+            keep_history: keepHistory,
+            keep_builds: keepBuilds,
+          },
+        });
         const r = await runJob(job, cleanStatus);
         showStorage(r.after);
         cleanStatus.textContent = '';
         toast(`Freed ${mb(Math.max(0, r.freed))}.`, 'ok');
       } catch (err) { fail(err); }
-      e.target.disabled = false;
+      btn.disabled = false;
     },
   }, 'Clean up now');
 
   const t = state.meta.tools;
-
-  // ---- Provider Credentials & CLI Auth Readiness ----------------------------------------------
-  const providersHost = h('div', { class: 'provider-section' },
-    h('div', { class: 'provider-section-head' },
-      h('h2', {}, 'Provider Credentials & Connection'),
-      h('span', { class: 'small muted' }, 'Loading…')));
-  const cliHost = h('div', { class: 'provider-section' },
-    h('h2', { style: { margin: 0 } }, 'CLI Agents & Auth Readiness'),
-    h('div', { class: 'small muted' }, 'Loading…'));
-
-  let providerData = { api: [], cli: [] };
-  const testingKeys = new Set();
-  const showCustomUrl = new Set();
-  let testingAll = false;
-  let autoProbedCli = false;
-
-  const apiStatusInfo = (p) => {
-    if (testingKeys.has(`api:${p.id}`)) return { cls: 'muted', text: 'Testing connection…' };
-    const lt = p.last_test;
-    if (lt) {
-      if (lt.status === 'ok') {
-        const src = p.source === 'env' ? 'environment variable' : (p.source || 'localie.json');
-        const ms = typeof lt.latency_ms === 'number' ? ` (${lt.latency_ms} ms)` : '';
-        return { cls: 'ok', text: `Connected · ${src}${ms}` };
-      }
-      if (lt.status === 'auth_error' || lt.status === 'unreachable') {
-        return { cls: 'err', text: lt.message || 'Connection failed' };
-      }
-    }
-    if (p.source === 'env') {
-      return { cls: 'env', text: 'Controlled by environment variable' };
-    }
-    if (p.configured) {
-      const preview = p.masked_key ? ` · ${p.masked_key}` : '';
-      return { cls: 'ok', text: `Configured · localie.json${preview}` };
-    }
-    return { cls: 'muted', text: 'Not configured' };
-  };
-
-  const cliStatusInfo = (c) => {
-    if (!c.installed) return { cls: 'muted', text: 'Not installed' };
-    if (testingKeys.has(`cli:${c.id}`)) return { cls: 'muted', text: 'Checking…' };
-    if (c.status === 'ok') return { cls: 'ok', text: 'Ready' };
-    if (c.status === 'auth_error') return { cls: 'warn', text: c.message || 'Not logged in' };
-    if (c.status === 'unreachable') return { cls: 'err', text: c.message || 'Unreachable' };
-    return { cls: 'muted', text: 'Installed — click Test' };
-  };
-
-  const runSingleTest = async (kind, id, { silent = false } = {}) => {
-    const key = `${kind}:${id}`;
-    testingKeys.add(key);
-    renderProviders();
-    try {
-      const res = await api('/providers/test', { method: 'POST', body: { provider: id, kind } });
-      if (kind === 'api') {
-        providerData.api = providerData.api.map((p) => (p.id === id ? { ...p, last_test: res } : p));
-      } else {
-        providerData.cli = providerData.cli.map((c) => (c.id === id
-          ? { ...c, status: res.status, message: res.message, ok: Boolean(res.ok), last_test: res }
-          : c));
-      }
-      if (!silent) {
-        if (res.ok) toast(`${res.name || id}: connected.`, 'ok');
-        else toast(`${res.name || id}: ${res.message || res.status}`, res.status === 'not_configured' ? 'warn' : 'error');
-      }
-    } catch (e) {
-      if (!silent) fail(e);
-    } finally {
-      testingKeys.delete(key);
-      renderProviders();
-    }
-  };
-
-  const runTestAll = async () => {
-    testingAll = true;
-    providerData.api.forEach((p) => testingKeys.add(`api:${p.id}`));
-    providerData.cli.filter((c) => c.installed).forEach((c) => testingKeys.add(`cli:${c.id}`));
-    renderProviders();
-    try {
-      const res = await api('/providers/test', { method: 'POST', body: { provider: 'all' } });
-      if (res.providers) providerData = res.providers;
-      toast('Connection checks completed.', 'ok');
-    } catch (e) {
-      fail(e);
-    } finally {
-      testingAll = false;
-      testingKeys.clear();
-      renderProviders();
-    }
-  };
-
-  const renderProviders = () => {
-    const testAllBtn = h('button', {
-      type: 'button',
-      class: 'small',
-      disabled: testingAll,
-      onclick: runTestAll,
-    }, testingAll ? 'Testing…' : 'Test all');
-
-    const apiRows = providerData.api.map((p) => {
-      const st = apiStatusInfo(p);
-      const isEnvKey = p.source === 'env' && Boolean(p.env_var);
-      const isEnvUrl = p.base_url_source === 'env' && Boolean(p.base_url_env_var);
-      const busy = testingAll || testingKeys.has(`api:${p.id}`);
-
-      const keyInput = isEnvKey
-        ? h('input', {
-            type: 'text',
-            disabled: true,
-            value: `Controlled by ${p.env_var}`,
-            'aria-label': `${p.name} key`,
-          })
-        : h('input', {
-            type: 'password',
-            autocomplete: 'off',
-            placeholder: p.masked_key || 'Enter API key',
-            'aria-label': `${p.name} key`,
-          });
-
-      const showUrlInline = p.id === 'openai' || Boolean(p.base_url) || showCustomUrl.has(p.id);
-      const urlInput = showUrlInline
-        ? h('input', {
-            type: 'url',
-            class: 'url-input',
-            disabled: isEnvUrl,
-            value: isEnvUrl ? `Controlled by ${p.base_url_env_var}` : (p.base_url || ''),
-            placeholder: p.default_base_url,
-            title: 'Base URL (optional)',
-            'aria-label': `${p.name} base URL (optional)`,
-          })
-        : null;
-
-      const saveBtn = !isEnvKey
-        ? h('button', {
-            type: 'button',
-            class: 'primary small',
-            disabled: busy,
-            onclick: async () => {
-              const payload = {};
-              const rawKey = keyInput.value.trim();
-              if (rawKey) payload.api_key = rawKey;
-              if (urlInput && !isEnvUrl) {
-                const rawUrl = urlInput.value.trim();
-                if (rawUrl !== (p.base_url || '')) payload.base_url = rawUrl;
-                else if (!rawKey && rawUrl) payload.base_url = rawUrl;
-              }
-              if (!Object.keys(payload).length) {
-                toast('Enter an API key or base URL to save.', 'warn');
-                return;
-              }
-              saveBtn.disabled = true;
-              try {
-                const updated = await api(`/providers/${p.id}`, { method: 'PUT', body: payload });
-                providerData.api = providerData.api.map((x) => (x.id === p.id ? { ...updated, last_test: null } : x));
-                toast(`${p.name} credentials saved.`, 'ok');
-                renderProviders();
-              } catch (e) {
-                fail(e);
-                saveBtn.disabled = false;
-              }
-            },
-          }, 'Save')
-        : null;
-
-      const testBtn = h('button', {
-        type: 'button',
-        class: 'small',
-        disabled: busy,
-        onclick: () => runSingleTest('api', p.id),
-      }, testingKeys.has(`api:${p.id}`) ? 'Testing…' : 'Test');
-
-      const clearBtn = (p.has_stored_key || p.has_stored_url)
-        ? h('button', {
-            type: 'button',
-            class: 'danger small',
-            disabled: busy,
-            onclick: async () => {
-              clearBtn.disabled = true;
-              try {
-                const updated = await api(`/providers/${p.id}`, { method: 'DELETE' });
-                providerData.api = providerData.api.map((x) => (x.id === p.id ? { ...updated, last_test: null } : x));
-                showCustomUrl.delete(p.id);
-                toast(`${p.name} stored credentials cleared.`, 'ok');
-                renderProviders();
-              } catch (e) {
-                fail(e);
-                clearBtn.disabled = false;
-              }
-            },
-          }, 'Clear')
-        : null;
-
-      const urlToggle = (!showUrlInline && !isEnvKey)
-        ? h('button', {
-            type: 'button',
-            class: 'ghost small',
-            title: 'Set a custom base URL for this provider',
-            onclick: () => { showCustomUrl.add(p.id); renderProviders(); },
-          }, '+ URL')
-        : null;
-
-      return h('div', { class: 'provider-row', 'data-provider': p.id },
-        h('div', { class: 'provider-meta' },
-          h('div', { class: 'provider-name' }, p.name),
-          h('div', { class: `provider-status ${st.cls}` }, st.text)),
-        h('div', { class: 'provider-controls' },
-          keyInput,
-          urlInput,
-          saveBtn,
-          testBtn,
-          clearBtn,
-          urlToggle));
-    });
-
-    fill(providersHost,
-      h('div', { class: 'provider-section-head' },
-        h('h2', {}, 'Provider Credentials & Connection'),
-        testAllBtn),
-      h('div', { class: 'provider-list' }, apiRows));
-
-    const cliRows = providerData.cli.map((c) => {
-      const st = cliStatusInfo(c);
-      const busy = testingAll || testingKeys.has(`cli:${c.id}`);
-      return h('div', { class: 'cli-row', 'data-cli': c.id },
-        h('div', { class: 'cli-info' },
-          h('span', { class: 'cli-name' }, c.name),
-          c.installed && c.path ? h('code', { class: 'cli-path' }, c.path) : null,
-          h('span', { class: `provider-status ${st.cls}` }, st.text)),
-        c.installed
-          ? h('button', {
-              type: 'button',
-              class: 'small',
-              disabled: busy,
-              onclick: () => runSingleTest('cli', c.id),
-            }, testingKeys.has(`cli:${c.id}`) ? 'Testing…' : 'Test')
-          : null);
-    });
-
-    fill(cliHost,
-      h('h2', { style: { margin: 0 } }, 'CLI Agents & Auth Readiness'),
-      h('div', { class: 'cli-list' }, cliRows));
-  };
-
-  const loadProviders = async () => {
-    try {
-      providerData = await api('/providers');
-      renderProviders();
-      if (!autoProbedCli) {
-        autoProbedCli = true;
-        const toProbe = providerData.cli.filter((c) => c.installed && !c.last_test);
-        for (const c of toProbe) {
-          runSingleTest('cli', c.id, { silent: true });
-        }
-      }
-    } catch (e) {
-      fill(providersHost, h('div', { class: 'issue error' }, `Could not load provider credentials: ${e.message}`));
-      fill(cliHost);
-    }
-  };
-  loadProviders();
+  const providersSummary = createProvidersSummaryCard();
 
   // Tab panels (all stay mounted so Save preserves edits across tabs)
   const panels = {
@@ -522,11 +316,10 @@ export async function settings(params = {}) {
       h('label', { class: 'check' }, inputs.stage_notes, 'Include the game’s stage notes for dialogue lines (better tone, ~25% more tokens)')),
 
     models: h('div', { class: 'card stack', style: { gap: '16px' } },
-      providersHost,
-      cliHost,
+      providersSummary,
       h('div', { class: 'provider-section' },
         h('h3', { style: { margin: 0 } }, 'API models & fallback options'),
-        field('API fallback models', inputs.api_fallbacks, 'Used only when CLI agents cannot work (quota exhausted or safety filter refusal). Format: api:<gemini|anthropic|openai>:<model>, comma-separated. Configure provider keys above or via environment variables.'),
+        field('API fallback models', inputs.api_fallbacks, 'Used only when CLI agents cannot work (quota exhausted or safety filter refusal). Format: api:<gemini|anthropic|openai>:<model>, comma-separated. Configure provider keys in Providers & Keys or via environment variables.'),
         h('label', { class: 'check' }, inputs.cli_only, 'CLI only: never call an API model, even if one is listed'),
         h('h3', {}, 'API spend budgets'),
         h('div', { class: 'grid g3' },

@@ -383,9 +383,10 @@ export async function agentsPage() {
       const lim = b?.limits || { tokens_day: 0, tokens_project: 0, cost_project: 0 };
       const hasBudget = (lim.tokens_day > 0) || (lim.tokens_project > 0) || (lim.cost_project > 0);
 
-      const hasUnknownCost = Boolean(b?.has_unknown_cost || apiSpend.has_unknown_cost);
-      const todayUnknownCost = Boolean(apiSpend.today_has_unknown_cost);
-      const unknownTokens = Number(apiSpend.unknown_cost_tokens || b?.unknown_cost_tokens || 0);
+      const projectUnpriced = Number(apiSpend.project_unpriced_tokens ?? apiSpend.unknown_cost_tokens ?? b?.unknown_cost_tokens ?? 0);
+      const todayUnpriced = Number(apiSpend.today_unpriced_tokens ?? apiSpend.today_unknown_cost_tokens ?? 0);
+      const hasUnknownCost = Boolean(b?.has_unknown_cost || apiSpend.has_unknown_cost) || projectUnpriced > 0;
+      const todayUnknownCost = Boolean(apiSpend.today_has_unknown_cost) || todayUnpriced > 0;
       const unpricedBlocked = Boolean(b?.unpriced_blocked);
       const unpricedModels = Array.isArray(b?.unpriced_models) ? b.unpriced_models : [];
 
@@ -439,10 +440,12 @@ export async function agentsPage() {
             `USD budget paused unpriced model(s) (${unpricedModels.join(', ')}) because they are absent from prices.json. Pick a priced model or switch to a token cap.`)
         : (hasUnknownCost
             ? h('div', { class: 'issue warning', style: { marginTop: '6px' } },
-                `USD totals exclude ${tok(unknownTokens)} tokens from unpriced API model(s) not listed in prices.json.`)
+                `Tracked USD excludes ${tok(projectUnpriced)} unpriced API token${projectUnpriced === 1 ? '' : 's'}`
+                + (todayUnpriced > 0 ? ` (${tok(todayUnpriced)} today)` : '')
+                + ' from unlisted model(s) not listed in prices.json.')
             : null);
 
-      const spendBanner = (apiSpend.project_tokens > 0 || apiSpend.project_cost > 0 || hasBudget || hasUnknownCost || unpricedBlocked)
+      const spendBanner = (apiSpend.project_tokens > 0 || apiSpend.project_cost > 0 || projectUnpriced > 0 || hasBudget || hasUnknownCost || unpricedBlocked)
         ? h('div', { class: 'card', style: { padding: '9px 12px', marginBottom: '10px', background: 'var(--panel-2)' } },
             h('div', { class: 'row between', style: { gap: '8px' } },
               h('div', { class: 'small' },

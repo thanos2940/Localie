@@ -255,9 +255,13 @@ def decode(data: bytes, encoding: str | None = None, lenient: bool = False) -> T
     """Decode by BOM, else UTF-16 by its zero bytes, else UTF-8, else Windows-1252."""
     errors = "replace" if lenient else "strict"
     if encoding:
+        req_name = codecs.lookup(require_codec(encoding, "decode")).name
         try:
             for bom, enc in _BOMS:
-                if data.startswith(bom) and codecs.lookup(enc).name == codecs.lookup(encoding).name:
+                if data.startswith(bom) and (
+                    codecs.lookup(enc).name == req_name
+                    or (req_name == "utf-16" and enc in ("utf-16-le", "utf-16-be"))
+                ):
                     raw = data[len(bom):]
                     if lenient and enc.startswith("utf-16") and len(raw) % 2 != 0:
                         raw = raw[:-1]
