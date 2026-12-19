@@ -512,3 +512,36 @@ def test_connection_rejects_redirects_without_forwarding_auth_headers():
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=2)
+def test_env_key_allows_saving_custom_base_url(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-only-1234")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env-5678")
+
+    status, body = _call("PUT", "/api/providers/openai", AUTH, {"base_url": "https://proxy.example.com/v1/"})
+    assert status == 200
+    data = json.loads(body)
+    assert data["source"] == "env"
+    assert data["env_var"] == "OPENAI_API_KEY"
+    assert data["base_url"] == "https://proxy.example.com/v1"
+    assert data["base_url_source"] == "localie.json"
+    assert data["has_stored_url"] is True
+
+    status_a, body_a = _call("PUT", "/api/providers/anthropic", AUTH, {"base_url": "https://ant-proxy.example.com"})
+    assert status_a == 200
+    data_a = json.loads(body_a)
+    assert data_a["source"] == "env"
+    assert data_a["base_url"] == "https://ant-proxy.example.com"
+    assert data_a["has_stored_url"] is True
+
+    cfg = paths.load_config()
+    assert cfg["keys"]["openai_base_url"] == "https://proxy.example.com/v1"
+    assert cfg["keys"]["anthropic_base_url"] == "https://ant-proxy.example.com"
+    assert "openai_api_key" not in cfg["keys"]
+    assert "anthropic_api_key" not in cfg["keys"]
+
+
+def test_static_providers_module_served():
+    status, body = _call("GET", "/static/js/providers.js", {"Host": "127.0.0.1:8765"})
+    assert status == 200
+    assert b"export async function providersPage" in body
+    assert b"export function createProvidersSummaryCard" in body
+
