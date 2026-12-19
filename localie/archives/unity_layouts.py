@@ -63,7 +63,8 @@ class Layouts:
 
     def _read_stderr_snippet(self, limit: int = 300) -> str:
         proc = self._proc
-        if proc is None or proc.stderr is None:
+        stderr = getattr(proc, "stderr", None)
+        if proc is None or stderr is None:
             return ""
         try:
             if proc.stdin is not None:
@@ -106,7 +107,11 @@ class Layouts:
 
     def close(self) -> None:
         if self._proc is not None:
-            for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+            for stream in (
+            getattr(self._proc, "stdin", None),
+            getattr(self._proc, "stdout", None),
+            getattr(self._proc, "stderr", None),
+        ):
                 if stream is not None:
                     try:
                         stream.close()

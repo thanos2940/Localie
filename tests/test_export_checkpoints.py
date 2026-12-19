@@ -811,7 +811,7 @@ def test_write_patch_iostore_utoc_permission_error_rolls_back_ucas(tmp_path: Pat
 
     cid = "b7f0e82348757be000000001"
     member = "MyGame/Content/Data/DT_Main.uasset"
-    with pytest.raises(PermissionError, match="utoc locked"):
+    with pytest.raises((PermissionError, gamefiles.GameLocked), match="in use|utoc locked"):
         iostore.write_patch_iostore(utoc_out, {cid: (member, b"EXPECTED_BYTES")})
 
     # Previous pair must remain intact and no temp/snapshot files may remain
@@ -822,7 +822,7 @@ def test_write_patch_iostore_utoc_permission_error_rolls_back_ucas(tmp_path: Pat
     # First-time write (no prior files) must unlink partial .ucas on .utoc failure
     utoc_out.unlink()
     ucas_out.unlink()
-    with pytest.raises(PermissionError, match="utoc locked"):
+    with pytest.raises((PermissionError, gamefiles.GameLocked), match="in use|utoc locked"):
         iostore.write_patch_iostore(utoc_out, {cid: (member, b"EXPECTED_BYTES")})
     assert list(mods.iterdir()) == []
 

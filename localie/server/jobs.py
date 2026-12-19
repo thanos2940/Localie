@@ -25,7 +25,7 @@ class Cancelled(Exception):
 def _forget_old_locked() -> None:
     now = time.monotonic()
     limit = now - KEEP_SECONDS
-    unseen_limit = now - max(KEEP_SECONDS, 0.01) if KEEP_SECONDS >= 0 else limit
+    unseen_limit = now - max(KEEP_SECONDS, 0.5) if KEEP_SECONDS >= 0 else limit
     for job_id in [
         k for k, j in _JOBS.items()
         if j["_done"] and j["_done"] < (limit if j.get("_seen") else unseen_limit)

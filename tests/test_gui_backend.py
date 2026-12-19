@@ -843,13 +843,15 @@ def test_api_hardening_missing_fields_not_found_and_internal_keyerror(tmp_path, 
     slug, _, game_dir, _ = _make_generic_project(tmp_path, monkeypatch, name="Hardening Game")
     headers = {**AUTH, "Content-Type": "application/json"}
 
-    # install() without path returns HTTP 400 with readable message naming path
-    status, body = _call(
-        "POST",
-        f"/api/p/{slug}/install",
-        headers=headers,
-        body=json.dumps({"game_dir": str(game_dir)}).encode(),
-    )
+    # install() without path returns HTTP 400 with readable message naming path for non-generic adapters
+    with server.opened(slug) as p:
+        monkeypatch.setattr(type(p.adapter), "install", None)
+        status, body = _call(
+            "POST",
+            f"/api/p/{slug}/install",
+            headers=headers,
+            body=json.dumps({"game_dir": str(game_dir)}).encode(),
+        )
     assert status == 400
     msg = json.loads(body).get("detail") or json.loads(body).get("error") or ""
     assert "path" in msg.lower()

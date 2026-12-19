@@ -171,6 +171,7 @@ def test_delete_one_project_stops_runner_waits_for_lock_and_restores(tmp_path: P
 
         # Simulate an active auto-export holding gamefiles._lock(p)
         lock = gamefiles._lock(p)
+        p.close()
         assert lock.acquire(blocking=False)
         released_at = {"t": 0.0}
 

@@ -252,7 +252,9 @@ def test_build_install_and_restore_use_atomic_copy_and_gamelocked(setup, monkeyp
 
     p, game, live = setup
     orig = live.read_bytes()
-    built = tmp_path / "English.pak"
+    build_dir = p.path("build")
+    build_dir.mkdir(parents=True, exist_ok=True)
+    built = build_dir / "English.pak"
     bg3.build(live, built, {"h0001": "Μετάφραση"})
     built_bytes = built.read_bytes()
     backup = live.with_name("English.pak.localie-original")

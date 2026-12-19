@@ -515,7 +515,6 @@ class UnityAssets(Archive):
                 cls = spec.get("class") or "MonoBehaviour"
                 msg = f"{self.path.name}: {failed} {cls} object(s) could not be read ({first_err})"
                 self._record_problem(msg)
-                self._record_skips("MonoBehaviour object", failed)
             _lang_fields(rows)
         doc["rows"] = rows
         return doc
@@ -772,12 +771,6 @@ class UnityAssets(Archive):
             "multi_file": multi,
             "file_names": file_names,
         }
-
-    def verify_font_patches(self, patches: list[dict]) -> list[str]:
-        """Verify that every patch in ``patches`` is present and valid in this archive's font inventory."""
-        if not patches:
-            return []
-        return verify_font_inventory(self.font_inventory(), patches)
 
     def patch_fonts(self, patches: list[dict]) -> int:
         """Apply font and TextMeshPro patches to objects in this file."""

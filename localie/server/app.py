@@ -85,7 +85,6 @@ USER_ERRORS = (
     FileNotFoundError,
     FileExistsError,
     tasks.TaskError,
-    KeyError,
     db.SchemaError,
     FormatError,
     gamefiles.GameBusy,
@@ -2031,7 +2030,7 @@ def install(slug: str, body: dict = Body(...)):
             else:
                 raw_path = body.get("path")
                 built = raw_path.strip() if isinstance(raw_path, str) else ""
-                if not built:
+                if not built and not callable(getattr(p.adapter, "install", None)):
                     raise HTTPException(400, "missing required field: path")
             return builder.install(p, built, game_dir)
         except (ValueError, FileNotFoundError) as exc:

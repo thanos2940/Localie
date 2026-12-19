@@ -432,6 +432,8 @@ def replace_iostore_pair(
             if had_prev and prev_ucas.is_file():
                 try:
                     os.replace(prev_ucas, out_ucas)
+                except PermissionError:
+                    raise
                 except OSError:
                     shutil.copy2(prev_ucas, out_ucas)
                     prev_ucas.unlink(missing_ok=True)
