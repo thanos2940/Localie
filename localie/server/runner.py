@@ -59,10 +59,12 @@ CLAUDE_SYSTEM_PROMPT_MAX_CHARS = 24_000
 
 # Optional minimal-harness flags probed once per (engine, exe) via `<cli> --help`.
 # Within each group, the first advertised flag is used.
+ANTIGRAVITY_SYSTEM_PROMPT_FLAGS: tuple[str, ...] = ("--system-prompt", "--system-instruction", "--system")
 ANTIGRAVITY_FLAG_GROUPS: tuple[tuple[tuple[str, tuple[str, ...]], ...], ...] = (
     (("--no-tools", ("--no-tools",)), ("--disable-tools", ("--disable-tools",)), ("--tools", ("--tools", ""))),
     (("--no-mcp", ("--no-mcp",)), ("--disable-mcp", ("--disable-mcp",)), ("--strict-mcp-config", ("--strict-mcp-config",))),
     (("--no-workspace", ("--no-workspace",)), ("--no-context", ("--no-context",))),
+    (("--system-prompt", ("--system-prompt",)), ("--system-instruction", ("--system-instruction",)), ("--system", ("--system",))),
 )
 GEMINI_FLAG_GROUPS: tuple[tuple[tuple[str, tuple[str, ...]], ...], ...] = (
     (("--no-extensions", ("--no-extensions",)), ("--extensions", ("--extensions", "none"))),
@@ -544,19 +546,19 @@ def _split_prompt(prompt: str | prompts.PromptParts, system_prompt: str = "") ->
     return static, batch, combined
 
 
-def _extract_token_counts(tokens: dict) -> tuple[int, int]:
-    """Extract ``(tokens_in, tokens_out)`` from a Gemini CLI token counter dict."""
+def _extract_token_counts(tokens: dict) -> tuple[int, int, int]:
+    """Extract ``(uncached_in, cached_in, tokens_out)`` from a Gemini CLI token counter dict."""
     if not isinstance(tokens, dict):
-        return 0, 0
+        return 0, 0, 0
     if tokens.get("input") is not None:
-        base_in = int(tokens["input"] or 0)
+        uncached_in = int(tokens["input"] or 0)
     elif tokens.get("input_tokens") is not None:
-        base_in = int(tokens["input_tokens"] or 0)
+        uncached_in = int(tokens["input_tokens"] or 0)
     elif tokens.get("prompt") is not None:
-        base_in = int(tokens["prompt"] or 0)
+        uncached_in = int(tokens["prompt"] or 0)
     else:
-        base_in = 0
-    tokens_in = base_in + int(tokens.get("cached") or 0)
+        uncached_in = 0
+    cached_in = int(tokens.get("cached") or 0)
 
     if tokens.get("output") is not None:
         base_out = int(tokens["output"] or 0)
@@ -567,39 +569,62 @@ def _extract_token_counts(tokens: dict) -> tuple[int, int]:
     else:
         base_out = 0
     tokens_out = base_out + int(tokens.get("thoughts") or 0)
-    return tokens_in, tokens_out
+    return uncached_in, cached_in, tokens_out
 
 
-def _extract_usage(ev: dict) -> tuple[int, int]:
-    """Extract ``(tokens_in, tokens_out)`` from Claude Code flat ``usage`` or Gemini CLI nested ``stats.models``."""
+def _extract_antigravity_usage(u: dict) -> tuple[int, int, int]:
+    """Extract ``(uncached_in, cached_in, tokens_out)`` from an Antigravity ``result.usage`` dict."""
+    if not isinstance(u, dict) or not u:
+        return 0, 0, 0
+    raw_in = int(u.get("input_tokens") or 0)
+    cache_create = int(u.get("cache_creation_input_tokens") or 0)
+    cache_read = int(u.get("cache_read_input_tokens") or 0)
+    if cache_read > 0:
+        # Anthropic-style usage: input_tokens excludes cache_read_input_tokens and cache_creation_input_tokens.
+        cached_in = cache_read
+        uncached_in = raw_in + cache_create
+    else:
+        cached_in = int(u.get("cached_input_tokens") or u.get("cached_tokens") or 0)
+        # Subtract cached_in only when raw_in includes it (OpenAI/Gemini-style total input counter).
+        uncached_in = (raw_in - cached_in) if (cached_in and raw_in >= cached_in) else raw_in
+        uncached_in += cache_create
+    tokens_out = int(u.get("output_tokens") or 0) + int(u.get("thinking_tokens") or 0)
+    return uncached_in, cached_in, tokens_out
+
+
+def _extract_usage(ev: dict) -> tuple[int, int, int]:
+    """Extract ``(uncached_in, cached_in, tokens_out)`` from Claude Code flat ``usage`` or Gemini CLI ``stats``."""
     u = ev.get("usage")
     if isinstance(u, dict) and u:
-        tokens_in = (int(u.get("input_tokens") or 0)
-                     + int(u.get("cache_read_input_tokens") or 0)
-                     + int(u.get("cache_creation_input_tokens") or 0))
+        cached_in = int(u.get("cache_read_input_tokens") or 0)
+        uncached_in = (int(u.get("input_tokens") or 0)
+                       + int(u.get("cache_creation_input_tokens") or 0))
         tokens_out = int(u.get("output_tokens") or 0)
-        return tokens_in, tokens_out
+        return uncached_in, cached_in, tokens_out
     stats = ev.get("stats")
     if not isinstance(stats, dict):
-        return 0, 0
+        return 0, 0, 0
     models = stats.get("models")
     if isinstance(models, dict) and models:
         total_in = 0
+        total_cached = 0
         total_out = 0
         for model_data in models.values():
             if not isinstance(model_data, dict):
                 continue
             tok = model_data.get("tokens")
             if isinstance(tok, dict):
-                ti, to = _extract_token_counts(tok)
+                ti, ci, to = _extract_token_counts(tok)
                 total_in += ti
+                total_cached += ci
                 total_out += to
             else:
-                ti, to = _extract_token_counts(model_data)
+                ti, ci, to = _extract_token_counts(model_data)
                 total_in += ti
+                total_cached += ci
                 total_out += to
-        if total_in or total_out:
-            return total_in, total_out
+        if total_in or total_cached or total_out:
+            return total_in, total_cached, total_out
     return _extract_token_counts(stats)
 
 
@@ -670,16 +695,29 @@ def budget_status(conn, settings: dict) -> dict:
 
 def build_command(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts,
                   system_prompt: str = "",
-                  extra_flags: tuple[str, ...] | list[str] | None = None) -> tuple[list[str], str, dict]:
+                  extra_flags: tuple[str, ...] | list[str] | None = None,
+                  system_md_path: Path | str | None = None) -> tuple[list[str], str, dict]:
     env = dict(os.environ)
     static, batch, combined = _split_prompt(prompt, system_prompt)
     if engine == "antigravity":
         opt = _probe_cli_flags("antigravity", exe) if extra_flags is None else tuple(extra_flags)
+        sys_flag = ""
+        base_opt: list[str] = []
+        for f in opt:
+            if not sys_flag and f in ANTIGRAVITY_SYSTEM_PROMPT_FLAGS:
+                sys_flag = f
+            else:
+                base_opt.append(f)
         cmd = [*exe, "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
-               *opt, "--print-timeout", f"{CALL_TIMEOUT // 60}m"]
+               *base_opt, "--print-timeout", f"{CALL_TIMEOUT // 60}m"]
+        if sys_flag and static and len(static) <= CLAUDE_SYSTEM_PROMPT_MAX_CHARS:
+            cmd += [sys_flag, static]
+            user_content = batch
+        else:
+            user_content = combined
         if model:
             cmd += ["--model", model]
-        stdin = json.dumps({"event": "user", "message": {"content": combined}}, ensure_ascii=False) + "\n"
+        stdin = json.dumps({"event": "user", "message": {"content": user_content}}, ensure_ascii=False) + "\n"
     elif engine == "claude":
         if static and len(static) <= CLAUDE_SYSTEM_PROMPT_MAX_CHARS:
             sys_prompt = static
@@ -697,19 +735,29 @@ def build_command(engine: str, exe: list[str], model: str, prompt: str | prompts
         if model:
             cmd += ["-m", model]
         env.pop("GEMINI_CLI_TRUST_WORKSPACE", None)
-        stdin = combined
+        if static and system_md_path is not None:
+            Path(system_md_path).write_text(static, encoding="utf-8")
+            env["GEMINI_SYSTEM_MD"] = str(system_md_path)
+            stdin = batch + ("\n" if batch and not batch.endswith("\n") else "")
+        else:
+            env.pop("GEMINI_SYSTEM_MD", None)
+            stdin = combined
     return cmd, stdin, env
 
 
 def _run_cli_once(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts, cwd: Path,
                   stop: threading.Event, on_proc, system_prompt: str,
                   extra_flags: tuple[str, ...] | list[str] | None) -> tuple[Reply, str]:
-    cmd, stdin, env = build_command(engine, exe, model, prompt, system_prompt=system_prompt, extra_flags=extra_flags)
-    started = time.time()
-    flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
-    temp_dir = tempfile.TemporaryDirectory(prefix="localie-gemini-") if engine == "gemini" else None
-    run_cwd = temp_dir.name if temp_dir is not None else str(cwd)
+    temp_dir = tempfile.TemporaryDirectory(prefix=f"localie-{engine}-")
     try:
+        work_dir = Path(temp_dir.name) / "cwd"
+        work_dir.mkdir()
+        run_cwd = str(work_dir)
+        system_md_path = (Path(temp_dir.name) / "system.md") if engine == "gemini" else None
+        cmd, stdin, env = build_command(engine, exe, model, prompt, system_prompt=system_prompt,
+                                        extra_flags=extra_flags, system_md_path=system_md_path)
+        started = time.time()
+        flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
         try:
             proc = subprocess.Popen(cmd, cwd=run_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, encoding="utf-8", errors="replace", creationflags=flags, env=env)
@@ -748,9 +796,11 @@ def _run_cli_once(engine: str, exe: list[str], model: str, prompt: str | prompts
                 elif ev.get("event") == "result":
                     r = ev.get("result") or {}
                     reply.text = r.get("response") or "".join(deltas)
-                    u = r.get("usage") or {}
-                    reply.tokens_in += u.get("input_tokens") or 0
-                    reply.tokens_out += (u.get("output_tokens") or 0) + (u.get("thinking_tokens") or 0)
+                    tok_in, cached_in, tok_out = _extract_antigravity_usage(r.get("usage") or {})
+                    reply.tokens_in += tok_in
+                    reply.cached_in += cached_in
+                    reply.cached_tokens += cached_in
+                    reply.tokens_out += tok_out
                     if str(r.get("status", "")).upper() not in ("SUCCESS", ""):
                         status_error = str(r.get("error") or r.get("status"))
                 elif ev.get("event") == "error":
@@ -766,8 +816,10 @@ def _run_cli_once(engine: str, exe: list[str], model: str, prompt: str | prompts
                         reply.text = ev["result"]
                     elif not reply.text:
                         reply.text = "".join(deltas)
-                    tok_in, tok_out = _extract_usage(ev)
+                    tok_in, cached_in, tok_out = _extract_usage(ev)
                     reply.tokens_in += tok_in
+                    reply.cached_in += cached_in
+                    reply.cached_tokens += cached_in
                     reply.tokens_out += tok_out
                     if ev.get("is_error") or ev.get("status") == "error":
                         status_error = str(ev.get("result") or ev.get("error") or "error")
@@ -793,8 +845,7 @@ def _run_cli_once(engine: str, exe: list[str], model: str, prompt: str | prompts
             reply.wait = parse_wait(blob)
         return reply, blob
     finally:
-        if temp_dir is not None:
-            temp_dir.cleanup()
+        temp_dir.cleanup()
 
 
 def call_model(engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts, cwd: Path,

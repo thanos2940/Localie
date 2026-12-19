@@ -712,6 +712,8 @@ def test_gemini_minimal_harness_isolation_and_nested_stats(tmp_path, monkeypatch
         "    'cwd': os.getcwd(),\n"
         "    'files': os.listdir('.'),\n"
         "    'trust_env': os.environ.get('GEMINI_CLI_TRUST_WORKSPACE'),\n"
+        "    'system_md': os.environ.get('GEMINI_SYSTEM_MD'),\n"
+        "    'system_md_text': pathlib.Path(os.environ['GEMINI_SYSTEM_MD']).read_text(encoding='utf-8') if os.environ.get('GEMINI_SYSTEM_MD') else None,\n"
         "    'argv': sys.argv[1:],\n"
         "    'prompt': prompt,\n"
         "}))\n"
@@ -735,18 +737,25 @@ def test_gemini_minimal_harness_isolation_and_nested_stats(tmp_path, monkeypatch
     reply = runner_mod.call_model("gemini", exe, "gemini-2.5-flash", parts, work_dir, threading.Event())
     assert reply.failure == ""
     assert reply.text == "1| Κόσμε\n"
-    assert reply.tokens_in == (1000 + 200) + (80 + 20)
+    assert reply.tokens_in == 1000 + 80
+    assert reply.cached_in == 200 + 20
+    assert reply.cached_tokens == 200 + 20
     assert reply.tokens_out == (150 + 30) + (40 + 10)
 
     seen = json.loads(record.read_text(encoding="utf-8"))
     assert seen["trust_env"] is None
+    assert seen["system_md"] is not None
+    assert seen["system_md_text"] == parts.static
+    assert seen["prompt"] == parts.batch + "\n"
+    assert parts.static not in seen["prompt"]
     assert Path(seen["cwd"]) != work_dir
     assert seen["files"] == []
     assert not Path(seen["cwd"]).exists()  # scratch dir cleaned up after subprocess exit
+    assert not Path(seen["system_md"]).exists()  # GEMINI_SYSTEM_MD file cleaned up too
 
 
 def test_extract_usage_nested_gemini_and_flat_claude():
-    # Claude Code flat usage preserved
+    # Claude Code flat usage splits uncached (input + cache_creation) and cached (cache_read)
     claude_ev = {
         "type": "result",
         "usage": {
@@ -756,7 +765,7 @@ def test_extract_usage_nested_gemini_and_flat_claude():
             "output_tokens": 90,
         },
     }
-    assert runner_mod._extract_usage(claude_ev) == (1650, 90)
+    assert runner_mod._extract_usage(claude_ev) == (650, 1000, 90)
 
     # Gemini nested stats.models with mixed counter names and zero uncached input
     gemini_ev = {
@@ -770,11 +779,11 @@ def test_extract_usage_nested_gemini_and_flat_claude():
             }
         },
     }
-    assert runner_mod._extract_usage(gemini_ev) == (1000, 280)
+    assert runner_mod._extract_usage(gemini_ev) == (500, 500, 280)
 
     # Flat stats fallback when models is absent
     flat_stats_ev = {"type": "result", "stats": {"input_tokens": 700, "output_tokens": 140}}
-    assert runner_mod._extract_usage(flat_stats_ev) == (700, 140)
+    assert runner_mod._extract_usage(flat_stats_ev) == (700, 0, 140)
 
 
 def test_runner_models_live_validation_and_retired_fallback(project, monkeypatch):
@@ -867,4 +876,245 @@ def test_resume_now_wakes_sleeping_lane(project):
     assert r.pauses == {}
     assert info["pauses"] == {}
     assert any("Pauses cleared by you" in e["text"] for e in r.log_lines)
+
+
+def test_all_cli_engines_isolated_in_empty_temp_dir(tmp_path):
+    import threading
+
+    task_dir = tmp_path / "live_task"
+    task_dir.mkdir()
+    for fname in ("BRIEF.md", "source.txt", "context.json", "task.json"):
+        (task_dir / fname).write_text("sensitive task file", encoding="utf-8")
+
+    parts = prompts.PromptParts(static="Static localization guide.", batch="1| Hello")
+
+    for engine in ("antigravity", "claude", "gemini"):
+        record = tmp_path / f"rec_{engine}.json"
+        cli = tmp_path / f"fake_{engine}.py"
+        if engine == "antigravity":
+            out_line = (
+                "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '1| Γειά', "
+                "'usage': {'input_tokens': 100, 'cached_input_tokens': 60, 'output_tokens': 10}}}))\n"
+            )
+        elif engine == "claude":
+            out_line = (
+                "print(json.dumps({'type': 'result', 'result': '1| Γειά', "
+                "'usage': {'input_tokens': 40, 'cache_read_input_tokens': 60, 'output_tokens': 10}}))\n"
+            )
+        else:
+            out_line = (
+                "print(json.dumps({'type': 'message', 'role': 'assistant', 'content': '1| Γειά\\n'}))\n"
+                "print(json.dumps({'type': 'result', 'status': 'success', "
+                "'stats': {'input': 40, 'cached': 60, 'output': 10}}))\n"
+            )
+        cli.write_text(
+            "import json, os, pathlib, sys\n"
+            "if '--help' in sys.argv:\n"
+            "    print('Usage: cli')\n"
+            "    sys.exit(0)\n"
+            "sys.stdin.read()\n"
+            f"pathlib.Path({str(record)!r}).write_text(json.dumps({{'cwd': os.getcwd(), 'files': os.listdir('.')}}))\n"
+            + out_line,
+            encoding="utf-8",
+        )
+        reply = runner_mod.call_model(engine, [sys.executable, str(cli)], "m1", parts, task_dir, threading.Event())
+        assert reply.failure == ""
+        seen = json.loads(record.read_text(encoding="utf-8"))
+        assert Path(seen["cwd"]) != task_dir
+        assert seen["files"] == []
+        for forbidden in ("BRIEF.md", "source.txt", "context.json", "task.json"):
+            assert forbidden not in seen["files"]
+        assert not Path(seen["cwd"]).exists()
+
+    # Subprocess error still cleans up the temporary directory
+    err_rec = tmp_path / "rec_err.json"
+    err_cli = tmp_path / "fake_err.py"
+    err_cli.write_text(
+        "import json, os, pathlib, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    sys.exit(0)\n"
+        f"pathlib.Path({str(err_rec)!r}).write_text(json.dumps({{'cwd': os.getcwd()}}))\n"
+        "sys.stderr.write('boom\\n')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    err_reply = runner_mod.call_model("claude", [sys.executable, str(err_cli)], "m1", parts, task_dir, threading.Event())
+    assert err_reply.failure != ""
+    err_seen = json.loads(err_rec.read_text(encoding="utf-8"))
+    assert not Path(err_seen["cwd"]).exists()
+
+
+def test_antigravity_system_prompt_probe_and_runtime_fallback(tmp_path):
+    import threading
+
+    # 1. Supported --system-prompt sends static via flag and batch-only in user payload
+    record = tmp_path / "agy_sys_rec.json"
+    cli_ok = tmp_path / "fake_agy_sys_ok.py"
+    cli_ok.write_text(
+        "import json, pathlib, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('Options:\\n  --no-tools  disable tools\\n  --system-prompt <text>  system prompt')\n"
+        "    sys.exit(0)\n"
+        "msg = json.loads(sys.stdin.readline())\n"
+        f"pathlib.Path({str(record)!r}).write_text(json.dumps({{'argv': sys.argv[1:], 'content': msg['message']['content']}}))\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '1| Γειά', "
+        "'usage': {'input_tokens': 100, 'cached_input_tokens': 70, 'output_tokens': 15}}}))\n",
+        encoding="utf-8",
+    )
+    exe_ok = [sys.executable, str(cli_ok)]
+    parts = prompts.PromptParts(static="Static guide rules.", batch="1| Hello")
+
+    cmd, stdin, _ = runner_mod.build_command("antigravity", exe_ok, "m1", parts)
+    assert cmd[cmd.index("--system-prompt") + 1] == parts.static
+    assert json.loads(stdin)["message"]["content"] == parts.batch
+    assert parts.static not in json.loads(stdin)["message"]["content"]
+
+    reply = runner_mod.call_model("antigravity", exe_ok, "m1", parts, tmp_path, threading.Event())
+    assert reply.failure == "" and reply.text == "1| Γειά"
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    assert seen["argv"][seen["argv"].index("--system-prompt") + 1] == parts.static
+    assert seen["content"] == parts.batch
+
+    # Oversized static falls back to combined payload without passing --system-prompt
+    huge_parts = prompts.PromptParts(static="S" * (runner_mod.CLAUDE_SYSTEM_PROMPT_MAX_CHARS + 50), batch="1| Hi")
+    cmd_huge, stdin_huge, _ = runner_mod.build_command("antigravity", exe_ok, "m1", huge_parts)
+    assert "--system-prompt" not in cmd_huge
+    assert json.loads(stdin_huge)["message"]["content"] == huge_parts.combined
+
+    # 2. Runtime rejection of --system-prompt falls back to combined and caches rejection
+    calls_rec = tmp_path / "agy_reject_calls.jsonl"
+    cli_rej = tmp_path / "fake_agy_sys_rej.py"
+    cli_rej.write_text(
+        "import json, pathlib, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('Options:\\n  --system-prompt <text>  system prompt')\n"
+        "    sys.exit(0)\n"
+        "msg = json.loads(sys.stdin.readline())\n"
+        f"with open({str(calls_rec)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps({'argv': sys.argv[1:], 'content': msg['message']['content']}) + '\\n')\n"
+        "if '--system-prompt' in sys.argv:\n"
+        "    sys.stderr.write('error: unknown option --system-prompt\\n')\n"
+        "    sys.exit(2)\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '1| Γειά', "
+        "'usage': {'input_tokens': 50, 'output_tokens': 5}}}))\n",
+        encoding="utf-8",
+    )
+    exe_rej = [sys.executable, str(cli_rej)]
+    r_rej = runner_mod.call_model("antigravity", exe_rej, "m1", parts, tmp_path, threading.Event())
+    assert r_rej.failure == "" and r_rej.text == "1| Γειά"
+    attempts = [json.loads(line) for line in calls_rec.read_text(encoding="utf-8").splitlines()]
+    assert len(attempts) == 2
+    assert "--system-prompt" in attempts[0]["argv"]
+    assert attempts[0]["content"] == parts.batch
+    assert "--system-prompt" not in attempts[1]["argv"]
+    assert attempts[1]["content"] == parts.combined
+
+    # Rejection is cached: subsequent build_command skips --system-prompt and uses combined
+    cmd_after, stdin_after, _ = runner_mod.build_command("antigravity", exe_rej, "m1", parts)
+    assert "--system-prompt" not in cmd_after
+    assert json.loads(stdin_after)["message"]["content"] == parts.combined
+
+
+def test_gemini_system_md_empty_static_unsets_env(tmp_path, monkeypatch):
+    import threading
+
+    monkeypatch.setenv("GEMINI_SYSTEM_MD", "/preexisting/system.md")
+    record = tmp_path / "gemini_empty_static.json"
+    cli = tmp_path / "fake_gemini_empty.py"
+    cli.write_text(
+        "import json, os, pathlib, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    sys.exit(0)\n"
+        "prompt = sys.stdin.read()\n"
+        f"pathlib.Path({str(record)!r}).write_text(json.dumps({{'system_md': os.environ.get('GEMINI_SYSTEM_MD'), 'prompt': prompt}}))\n"
+        "print(json.dumps({'type': 'message', 'role': 'assistant', 'content': '1| ΟΚ\\n'}))\n"
+        "print(json.dumps({'type': 'result', 'status': 'success', 'stats': {'input': 20, 'output': 5}}))\n",
+        encoding="utf-8",
+    )
+    exe = [sys.executable, str(cli)]
+    empty_static_parts = prompts.PromptParts(static="", batch="1| OK")
+    reply = runner_mod.call_model("gemini", exe, "gemini-2.5-flash", empty_static_parts, tmp_path, threading.Event())
+    assert reply.failure == ""
+    seen = json.loads(record.read_text(encoding="utf-8"))
+    assert seen["system_md"] is None
+    assert seen["prompt"] == empty_static_parts.combined
+
+
+def test_antigravity_cached_token_parsing(tmp_path):
+    import threading
+
+    # Direct unit checks for all supported Antigravity usage schemas
+    # 1. cached_input_tokens included in input_tokens
+    assert runner_mod._extract_antigravity_usage(
+        {"input_tokens": 1500, "cached_input_tokens": 1000, "output_tokens": 120, "thinking_tokens": 30}
+    ) == (500, 1000, 150)
+    # 2. cached_tokens included in input_tokens
+    assert runner_mod._extract_antigravity_usage(
+        {"input_tokens": 1000, "cached_tokens": 750, "output_tokens": 80}
+    ) == (250, 750, 80)
+    # 3. cached_input_tokens when input_tokens is already uncached (< cached_input_tokens)
+    assert runner_mod._extract_antigravity_usage(
+        {"input_tokens": 200, "cached_input_tokens": 1000, "output_tokens": 50}
+    ) == (200, 1000, 50)
+    # 4. Anthropic-style cache_read_input_tokens + cache_creation_input_tokens (never subtracted from input_tokens)
+    assert runner_mod._extract_antigravity_usage(
+        {"input_tokens": 1200, "cache_read_input_tokens": 500, "cache_creation_input_tokens": 100, "output_tokens": 90}
+    ) == (1300, 500, 90)
+
+    # End-to-end call_model populates reply.tokens_in, reply.cached_in, and reply.cached_tokens without double-counting
+    cli = tmp_path / "fake_agy_cache.py"
+    cli.write_text(
+        "import json, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    sys.exit(0)\n"
+        "sys.stdin.readline()\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '1| Γειά', "
+        "'usage': {'input_tokens': 2000, 'cached_input_tokens': 1600, 'output_tokens': 100, 'thinking_tokens': 20}}}))\n",
+        encoding="utf-8",
+    )
+    reply = runner_mod.call_model("antigravity", [sys.executable, str(cli)], "m1", "1| Hi", tmp_path, threading.Event())
+    assert reply.failure == ""
+    assert reply.tokens_in == 400
+    assert reply.cached_in == 1600
+    assert reply.cached_tokens == 1600
+    assert reply.tokens_in + reply.cached_in == 2000
+    assert reply.tokens_out == 120
+
+
+def test_runner_call_records_cli_cached_in_for_historical_rates(project, tmp_path):
+    from localie.core import estimate
+
+    cli = tmp_path / "fake_agy_hist.py"
+    cli.write_text(
+        "import json, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    sys.exit(0)\n"
+        "sys.stdin.readline()\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '1| Γειά', "
+        "'usage': {'input_tokens': 1000, 'cached_input_tokens': 750, 'output_tokens': 200}}}))\n",
+        encoding="utf-8",
+    )
+    exe = [sys.executable, str(cli)]
+    r = Runner(project.folder, exe_override={"antigravity": exe})
+    r.config.update(engine="antigravity", model="m1")
+    reply = r._call(0, "antigravity", exe, "m1", prompts.PromptParts(static="Guide", batch="1| Hello"), tmp_path)
+    assert reply.tokens_in == 250
+    assert reply.cached_in == 750
+    assert r.session["tokens_in"] == 250
+    assert r.session["cached_in"] == 750
+
+    # Record enough saved lines to satisfy MIN_HISTORY_SAVED and check _historical_rates
+    r._usage("antigravity", "m1", saved=20)
+    row = project.conn.execute(
+        "SELECT tokens_in, cached_in, tokens_out, saved FROM usage WHERE engine='antigravity' AND model='m1'"
+    ).fetchone()
+    assert (row["tokens_in"], row["cached_in"], row["tokens_out"], row["saved"]) == (250, 750, 200, 20)
+
+    rates = estimate._historical_rates(project)
+    assert rates is not None
+    in_per_saved, out_per_saved, cache_ratio = rates
+    assert in_per_saved == pytest.approx(1000 / 20)
+    assert out_per_saved == pytest.approx(200 / 20)
+    assert cache_ratio == pytest.approx(0.75)
+
 
