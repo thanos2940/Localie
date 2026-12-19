@@ -16,6 +16,7 @@ except ImportError:
     Cipher = algorithms = modes = None
 
 from localie import paths
+from .base import ArchiveMissingCodecError
 
 _CRYPTO_ERR = (
     "encrypted pak: install the AES library once with '.venv\\Scripts\\python.exe -m pip install cryptography'"
@@ -53,7 +54,7 @@ def parse_key(text: str) -> bytes:
 def decrypt(data: bytes, key: bytes) -> bytes:
     """Decrypt AES-256-ECB data in 16-byte blocks."""
     if Cipher is None:
-        raise RuntimeError(_CRYPTO_ERR)
+        raise ArchiveMissingCodecError(_CRYPTO_ERR)
     if len(data) % 16 != 0:
         raise ValueError(f"Data length ({len(data)}) must be a multiple of 16")
     if not data:
@@ -65,7 +66,7 @@ def decrypt(data: bytes, key: bytes) -> bytes:
 def encrypt(data: bytes, key: bytes) -> bytes:
     """Encrypt AES-256-ECB data in 16-byte blocks."""
     if Cipher is None:
-        raise RuntimeError(_CRYPTO_ERR)
+        raise ArchiveMissingCodecError(_CRYPTO_ERR)
     if len(data) % 16 != 0:
         raise ValueError(f"Data length ({len(data)}) must be a multiple of 16")
     if not data:
@@ -80,6 +81,8 @@ def key_fits(key: bytes, first_block: bytes) -> bool:
         return False
     try:
         dec = decrypt(first_block[:16], key)
+    except ArchiveMissingCodecError:
+        raise
     except Exception:
         return False
     (n,) = struct.unpack_from("<i", dec, 0)

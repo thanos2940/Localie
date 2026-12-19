@@ -406,16 +406,31 @@ export async function agentsPage() {
       if (lim.tokens_project > 0) capParts.push(`Project cap: ${tok(apiSpend.project_tokens)} / ${tok(lim.tokens_project)} tok`);
       if (lim.cost_project > 0) capParts.push(`Project cost cap: ${usd(apiSpend.project_cost)} / ${usd(lim.cost_project)}`);
 
-      const spendBanner = (apiSpend.project_tokens > 0 || apiSpend.project_cost > 0 || hasBudget)
+      const projectUnpriced = Number(apiSpend.project_unpriced_tokens || 0);
+      const todayUnpriced = Number(apiSpend.today_unpriced_tokens || 0);
+      const hasUnknownCost = Boolean(b?.has_unknown_cost) || projectUnpriced > 0;
+      const spendPill = b?.blocked
+        ? h('span', { class: 'pill error' }, 'Budget reached')
+        : hasUnknownCost
+          ? h('span', { class: 'pill warning' }, 'Partial cost')
+          : hasBudget
+            ? h('span', { class: 'pill approved' }, 'Within budget')
+            : null;
+
+      const spendBanner = (apiSpend.project_tokens > 0 || apiSpend.project_cost > 0 || projectUnpriced > 0 || hasUnknownCost || hasBudget)
         ? h('div', { class: 'card', style: { padding: '9px 12px', marginBottom: '10px', background: 'var(--panel-2)' } },
             h('div', { class: 'row between', style: { gap: '8px' } },
               h('div', { class: 'small' },
                 h('b', {}, 'API spend: '),
                 `Today ${usd(apiSpend.today_cost)} (${tok(apiSpend.today_tokens)} tok) · `,
                 `Project ${usd(apiSpend.project_cost)} (${tok(apiSpend.project_tokens)} tok)`),
-              hasBudget
-                ? h('span', { class: `pill ${b?.blocked ? 'error' : 'approved'}` }, b?.blocked ? 'Budget reached' : 'Within budget')
-                : null),
+              spendPill),
+            hasUnknownCost
+              ? h('div', { class: 'small', style: { marginTop: '4px', color: 'var(--warn)' } },
+                  `Tracked USD excludes ${tok(projectUnpriced)} unpriced API token${projectUnpriced === 1 ? '' : 's'}`
+                  + (todayUnpriced > 0 ? ` (${tok(todayUnpriced)} today)` : '')
+                  + ' from unlisted model(s).')
+              : null,
             capParts.length
               ? h('div', { class: 'small muted', style: { marginTop: '4px' } },
                   capParts.join(' · '),
@@ -570,7 +585,7 @@ export async function agentsPage() {
       h('div', { style: { marginTop: '10px' } },
         field('Fallback models', h('div', { class: 'stack', style: { gap: '4px' } }, fallbacks, fallbackChipsHost),
           'Used in order while the main model is out of quota. Click chips to toggle.')),
-      h('div', { class: 'grid g3', style: { marginTop: '10px' } },
+      h('div', { class: 'grid g3 agents-model-row', style: { marginTop: '10px' } },
         field('Review model', reviewHost, 'A stronger model here improves the review pass.'),
         field('Kind of text', unitKind),
         field('Stop after batches (0 = until done)', maxBatches)),

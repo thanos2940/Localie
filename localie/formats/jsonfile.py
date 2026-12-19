@@ -114,8 +114,9 @@ class JsonFormat(Format):
         lang_field = opts.get("lang_field")
         id_field = opts.get("id_field")
         langs = set(opts.get("languages") or [])
+        note_cache: dict[int, str] = {}
         out = []
-        for path, node in jsonspan.walk_strings(root):
+        for path, node, parent in _walk_strings_with_parent(root):
             if not path:
                 continue
             last = path[-1]
@@ -131,15 +132,19 @@ class JsonFormat(Format):
                 continue
             key = jsonspan.path_key(key_path) if key_path else str(last)
             note = ""
-            parent = _parent(root, path)
             if parent is not None and parent.kind == "object":
-                for f in NOTE_FIELDS:
-                    nv = parent.get(f)
-                    if nv is not None and nv.kind == "string" and nv is not node and nv.value.strip():
-                        note = nv.value.strip()
-                        break
                 if isinstance(last, str) and last in NOTE_FIELDS:
                     continue  # a description of another field, not a text of its own
+                pid = id(parent)
+                note = note_cache.get(pid)
+                if note is None:
+                    note = ""
+                    for f in NOTE_FIELDS:
+                        nv = parent.get(f)
+                        if nv is not None and nv.kind == "string" and nv.value.strip():
+                            note = nv.value.strip()
+                            break
+                    note_cache[pid] = note
                 if id_field and mode == "records":
                     idv = parent.get(id_field)
                     if idv is not None and idv is not node and idv.kind in ("string", "number"):
@@ -182,13 +187,13 @@ def _walk_containers(node, path=()):
             yield from _walk_containers(v, path + (i,))
 
 
-def _parent(root, path):
-    node = root
-    for p in path[:-1]:
-        if node.kind == "object":
-            node = node.get(p)
-        elif node.kind == "array":
-            node = node.items[p]
-        if node is None:
-            return None
-    return node
+def _walk_strings_with_parent(node: jsonspan.Value, path: tuple = (), parent: jsonspan.Value | None = None):
+    """Yield ``(path, Value, parent)`` for every string value."""
+    if node.kind == "string":
+        yield path, node, parent
+    elif node.kind == "object":
+        for k, _, v in node.items:
+            yield from _walk_strings_with_parent(v, path + (k,), node)
+    elif node.kind == "array":
+        for idx, v in enumerate(node.items):
+            yield from _walk_strings_with_parent(v, path + (idx,), node)

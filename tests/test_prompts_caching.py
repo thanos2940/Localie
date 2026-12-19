@@ -92,3 +92,82 @@ def test_review_and_glossary_prompt_parts(project):
         assert "## Candidate terms" in gl.dynamic
         assert "## Candidate terms" not in gl.static
         assert prompts.glossary_prompt(project, rows, items) == gl.joined()
+
+
+def test_cross_phase_static_prefix_alignment(project):
+    import os
+    from localie.server import runner as runner_mod
+
+    t_static = prompts._static(project, "translate")
+    r_static = prompts._static(project, "review")
+    g_static = prompts._static(project, "glossary")
+
+    # All three phases share a byte-identical leading prefix containing header, game context, and style rules.
+    shared_all = os.path.commonprefix([t_static, r_static, g_static])
+    assert "You are an expert video-game localizer working on" in shared_all
+    assert "## Game context\n" in shared_all
+    assert "## Greek style rules\n" in shared_all
+    assert "## Answer format" not in shared_all
+
+    # Translate and review also share How to translate and project group notes before diverging.
+    shared_tr = os.path.commonprefix([t_static, r_static])
+    assert len(shared_tr) > len(shared_all)
+    assert shared_tr.startswith(shared_all)
+    assert "## How to translate\n" in shared_tr
+    assert prompts.CONVERSATION_NOTES in shared_tr
+    assert "## Answer format" not in shared_tr
+
+    # All static prefixes stay safely under the Claude CLI --system-prompt character limit.
+    for static in (t_static, r_static, g_static):
+        assert len(static) < runner_mod.CLAUDE_SYSTEM_PROMPT_MAX_CHARS
+
+
+def test_review_fix_prompt_preserves_review_static_prefix_and_clarifies_format(project):
+    info = tasks.claim(project, agent="test", unit_kind="rules", max_units=2, commands=False)
+    ctx = tasks.batch_context(project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone())
+    src = {int(k): v for k, v in json.loads((Path(info["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))["sources"].items()}
+    cur = {n: "Μετάφραση" for n in src}
+
+    rev = prompts.review_prompt_parts(project, ctx, sorted(src), src, cur, {})
+    fix = prompts.fix_prompt_parts(
+        project,
+        "review",
+        ctx,
+        {"remaining": [], "errors": {1: [{"msg": "missing tag"}]}},
+        src,
+        {1: "broken"},
+    )
+
+    assert rev.static == fix.static == prompts._static(project, "review")
+    assert rev.static.encode("utf-8") == fix.static.encode("utf-8")
+    assert "## Lines to fix" in fix.dynamic
+    assert "N| corrected translation" in fix.dynamic
+    assert "`OK`" in fix.dynamic
+
+
+def test_generic_french_review_static_exceeds_cache_floor_and_excludes_notes_from_batch(tmp_path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    p = Project.create("Generic FR Cache", "generic", "French", "fr")
+    try:
+        ctx = {
+            "kinds": ["dialogue", "rules"],
+            "speakers": ["Hero", None],
+            "groups": ["sec_1", "sec_1"],
+            "group_label": "Section",
+            "glossary": [],
+        }
+        t_parts = prompts.translate_prompt_parts(p, ctx, [1, 2], {1: "Hello!", 2: "Deal [1] damage."})
+        r_parts = prompts.review_prompt_parts(p, ctx, [1, 2], {1: "Hello!", 2: "Deal [1] damage."}, {1: "Salut !", 2: "Inflige [1] dégâts."}, {})
+
+        assert prompts.SECTION_NOTES in t_parts.static
+        assert prompts.SECTION_NOTES in r_parts.static
+        assert "## Kinds of text\n" in t_parts.static
+        for parts in (t_parts, r_parts):
+            assert prompts.SECTION_NOTES not in parts.batch
+            assert prompts.CONVERSATION_NOTES not in parts.batch
+            assert "## Kinds of text" not in parts.batch
+
+        # Generic French review static prompt exceeds the 1024-token cache minimum (4 chars/token heuristic).
+        assert len(r_parts.static) / 4.0 > 1024
+    finally:
+        p.close()

@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import struct
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +91,9 @@ class AsarArchive(Archive):
 
     def __init__(self, path: str | Path):
         super().__init__(path)
+        self._load()
+
+    def _load(self) -> None:
         try:
             self._file_size = self.path.stat().st_size
         except OSError as exc:
@@ -141,11 +145,21 @@ class AsarArchive(Archive):
         self._parse_tree(self._header_json)
 
         for name, entry in self._files.items():
-            if not entry.get("unpacked"):
+            if entry.get("unpacked"):
+                raw_size = entry.get("size")
+                if raw_size is not None and (
+                    isinstance(raw_size, bool) or not isinstance(raw_size, int) or raw_size < 0
+                ):
+                    raise ArchiveError(f"{self.path.name}: invalid size for {name}")
+            else:
                 try:
-                    off = int(entry["offset"])
-                    sz = int(entry["size"])
-                except (KeyError, ValueError):
+                    raw_off = entry["offset"]
+                    raw_sz = entry["size"]
+                    if isinstance(raw_off, bool) or isinstance(raw_sz, bool):
+                        raise ValueError("boolean not allowed")
+                    off = int(raw_off)
+                    sz = int(raw_sz)
+                except (KeyError, TypeError, ValueError):
                     raise ArchiveError(f"{self.path.name}: invalid offset or size for {name}") from None
                 if off < 0 or sz < 0 or self._base_offset + off + sz > self._file_size:
                     raise ArchiveError(f"{self.path.name}: archive truncated (file {name} extends beyond file size)")
@@ -179,7 +193,17 @@ class AsarArchive(Archive):
         out: list[Member] = []
         for name, entry in self._files.items():
             raw_size = entry.get("size")
-            size = int(raw_size) if raw_size is not None else 0
+            if raw_size is None:
+                size = 0
+            elif isinstance(raw_size, bool) or (entry.get("unpacked") and not isinstance(raw_size, int)):
+                raise ArchiveError(f"{self.path.name}: invalid size for {name}")
+            else:
+                try:
+                    size = int(raw_size)
+                except (TypeError, ValueError):
+                    raise ArchiveError(f"{self.path.name}: invalid size for {name}") from None
+                if size < 0:
+                    raise ArchiveError(f"{self.path.name}: invalid size for {name}")
             if entry.get("unpacked"):
                 try:
                     unpacked_path = self._resolve_unpacked(name)
@@ -296,11 +320,14 @@ class AsarArchive(Archive):
         except OSError:
             pass
 
-        target = out_path.with_name(f"{out_path.name}.tmp_{os.getpid()}") if same_file else out_path
-        target.parent.mkdir(parents=True, exist_ok=True)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp", delete=False
+        ) as tf:
+            tmp_path = Path(tf.name)
 
         try:
-            with open(target, "wb") as dst:
+            with open(tmp_path, "wb") as dst:
                 dst.write(header)
                 with open(self.path, "rb") as src:
                     for name in packed_names:
@@ -318,14 +345,14 @@ class AsarArchive(Archive):
                                     raise ArchiveError(f"{self.path.name}: truncated while reading {name}")
                                 dst.write(chunk)
                                 remaining -= len(chunk)
+            os.replace(tmp_path, out_path)
             if same_file:
-                os.replace(target, out_path)
+                self._load()
         except Exception:
-            if same_file and target.exists():
-                try:
-                    target.unlink()
-                except OSError:
-                    pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise
 
         return {"path": str(out_path), "replaced": len(norm_replace), "files": len(self._files)}

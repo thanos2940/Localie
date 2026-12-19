@@ -121,6 +121,79 @@ def test_stored_as_detects_dropped_sibling_duplicate_keys_and_parser_exception(p
         p.close()
 
 
+def test_stored_as_preserves_baseline_duplicate_keys_and_rejects_partial_or_new_dups(projects, monkeypatch):
+    po_data = (
+        b'msgid ""\n'
+        b'msgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\n'
+        b'msgid "Hello"\n'
+        b'msgstr ""\n\n'
+        b'msgid "World"\n'
+        b'msgstr ""\n\n'
+        b'msgid "Hello"\n'
+        b'msgstr ""\n'
+    )
+    p, _ = _make_single_file_project(projects, "po_dups", "loc/en.po", po_data, "po")
+    try:
+        # Valid translation of a baseline duplicate key is preserved across stored_as, write_resource, filter_texts
+        texts = {"r01:Hello": "Γεια", "r01:World": "Κόσμος"}
+        assert p.adapter.stored_as(texts) == {}
+
+        kept, not_stored = p.adapter.filter_texts(texts)
+        assert kept == texts
+        assert not_stored == {}
+
+        res = p.adapter.manifest["resources"][0]
+        written_bytes, lost = p.adapter.write_resource(res, p.adapter.manifest_path.parent, texts)
+        assert lost == {}
+        written_entries = formats.get("po").read(written_bytes, {**res["options"], "view": "written"})
+        assert [(e.key, e.text) for e in written_entries] == [
+            ("Hello", "Γεια"),
+            ("World", "Κόσμος"),
+            ("Hello", "Γεια"),
+        ]
+
+        real_po = formats.get("po")
+
+        # Partial update of a baseline duplicate key (only one occurrence updated) is rejected
+        class PartialDupPoFmt(Format):
+            id = "po"
+            def read(self, raw, opts=None):
+                entries = real_po.read(raw, opts)
+                if (opts or {}).get("view") == "written":
+                    seen = 0
+                    out = []
+                    for e in entries:
+                        if e.key == "Hello":
+                            seen += 1
+                            if seen == 2 and e.text == "Γεια":
+                                out.append(Entry(key=e.key, text="Hello", note=e.note))
+                                continue
+                        out.append(e)
+                    return out
+                return entries
+            def write(self, raw, texts_map, opts=None):
+                return real_po.write(raw, texts_map, opts)
+
+        monkeypatch.setattr(formats, "get", lambda fid: PartialDupPoFmt() if fid == "po" else real_po)
+        assert p.adapter.stored_as({"r01:Hello": "Γεια", "r01:World": "Κόσμος"}) == {"r01:Hello": "Hello"}
+
+        # Newly introduced duplicate on a previously unique key is rejected
+        class NewDupPoFmt(Format):
+            id = "po"
+            def read(self, raw, opts=None):
+                entries = real_po.read(raw, opts)
+                if (opts or {}).get("view") == "written" and any(e.key == "World" and e.text == "Κόσμος" for e in entries):
+                    return entries + [Entry(key="World", text="Κόσμος")]
+                return entries
+            def write(self, raw, texts_map, opts=None):
+                return real_po.write(raw, texts_map, opts)
+
+        monkeypatch.setattr(formats, "get", lambda fid: NewDupPoFmt() if fid == "po" else real_po)
+        assert p.adapter.stored_as({"r01:Hello": "Γεια", "r01:World": "Κόσμος"}) == {"r01:World": None}
+    finally:
+        p.close()
+
+
 # ---- 2. Format.validate & baseline-gated XML / YAML syntax checks ---------------------------------
 def test_xml_validate_and_baseline_gating(projects):
     valid_xml = (
@@ -145,15 +218,15 @@ def test_xml_validate_and_baseline_gating(projects):
         })
         assert lost_ctrl == {"r01:k2": None}
 
-        lost_amp = p.adapter.stored_as({
+        # PR #13 escapes bare '&' inside inline XML markup cleanly so it round-trips as valid XML.
+        assert p.adapter.stored_as({
             "r01:k1": "Γεια <b>Tom & Jerry</b>",
             "r01:k2": "Κανονικό κείμενο",
-        })
-        assert lost_amp == {"r01:k1": None}
+        }) == {}
 
-        # Export preserves valid translation and flags only the offending key
+        # Export preserves valid translation and flags only the offending control-char key
         with db.Tx(p.conn):
-            p.conn.execute("UPDATE units SET target=?, status='translated' WHERE uid=?", ("Γεια <b>Tom & Jerry</b>", "r01:k1"))
+            p.conn.execute("UPDATE units SET target=?, status='translated' WHERE uid=?", ("Κακό\x0bκείμενο", "r01:k1"))
             p.conn.execute("UPDATE units SET target=?, status='translated' WHERE uid=?", ("Κανονικό κείμενο", "r01:k2"))
         exp = gamefolder.export(p)
         assert exp["not_stored"] == ["r01:k1"]
@@ -198,17 +271,16 @@ def test_yaml_validate_and_baseline_gating(projects, monkeypatch):
 
     p, _ = _make_single_file_project(projects, "yaml_strict", "loc/en.yml", valid_yaml, "yaml")
     try:
-        lost_colon = p.adapter.stored_as({
+        # PR #13 quotes YAML scalars containing ':' so they serialize and round-trip cleanly.
+        assert p.adapter.stored_as({
             "r01:en.greeting": "Γεια σου:",
             "r01:en.farewell": "Αντίο",
-        })
-        assert lost_colon == {"r01:en.greeting": None}
+        }) == {}
 
-        lost_tab = p.adapter.stored_as({
+        assert p.adapter.stored_as({
             "r01:en.greeting": "Γεια\tσου",
             "r01:en.farewell": "Αντίο",
-        })
-        assert lost_tab == {"r01:en.greeting": None}
+        }) == {}
     finally:
         p.close()
 
@@ -363,6 +435,77 @@ def test_unity_verify_font_inventory_checks_all_patch_actions():
     }
     errs = unity.verify_font_inventory(bad_inv, patches)
     assert len(errs) >= 4
+
+
+def test_unity_verify_font_inventory_multifile_collisions_m_file_id_and_unknown_action():
+    good_bytes = b"\x00\x01\x00\x00GOOD_TTF"
+    stale_bytes = b"\x00\x01\x00\x00STALE_TTF"
+
+    # Colliding path_id=10 across file_idx=0 (stale) and file_idx=1 (matching): must fail for file_idx=0
+    colliding_inv = {
+        "fonts": [
+            {"file_idx": 0, "path_id": 10, "file_name": "cab-0", "data": stale_bytes},
+            {"file_idx": 1, "path_id": 10, "file_name": "cab-1", "data": good_bytes},
+        ],
+        "tmp_fonts": [],
+        "tmp_settings": None,
+    }
+    errs = unity.verify_font_inventory(colliding_inv, [{"action": "replace_font", "file_idx": 0, "path_id": 10, "data": good_bytes}])
+    assert len(errs) == 1
+    assert "file_idx=0" in errs[0] and "mismatch" in errs[0]
+    assert unity.verify_font_inventory(colliding_inv, [{"action": "replace_font", "file_idx": 1, "path_id": 10, "data": good_bytes}]) == []
+
+    # Cross-file tmp_global_fallback checks settings_file_idx and expected 1-based m_FileID
+    cross_patch = {
+        "action": "tmp_global_fallback",
+        "settings_file_idx": 0,
+        "settings_path_id": 300,
+        "fallback_file_idx": 1,
+        "fallback_path_id": 200,
+        "font_file_idx": 1,
+        "font_path_id": 20,
+        "data": good_bytes,
+    }
+    cross_inv_ok = {
+        "fonts": [{"file_idx": 1, "path_id": 20, "file_name": "cab-fb", "data": good_bytes}],
+        "tmp_fonts": [{"file_idx": 1, "path_id": 200, "file_name": "cab-fb", "multi_atlas": True, "pop_mode": 1}],
+        "tmp_settings": {
+            "file_idx": 0,
+            "path_id": 300,
+            "externals": ["cab-other", "cab-fb"],
+            "fallbacks": [{"m_FileID": 2, "m_PathID": 200}],
+        },
+        "file_names": {0: "cab-main", 1: "cab-fb"},
+    }
+    assert unity.verify_font_inventory(cross_inv_ok, [cross_patch]) == []
+
+    # Wrong m_FileID (0 instead of 2) fails
+    cross_inv_bad_fid = {
+        **cross_inv_ok,
+        "tmp_settings": {**cross_inv_ok["tmp_settings"], "fallbacks": [{"m_FileID": 0, "m_PathID": 200}]},
+    }
+    fid_errs = unity.verify_font_inventory(cross_inv_bad_fid, [cross_patch])
+    assert any("m_FileID=2" in e for e in fid_errs)
+
+    # Wrong settings_file_idx fails
+    cross_inv_bad_st_fidx = {
+        **cross_inv_ok,
+        "tmp_settings": {**cross_inv_ok["tmp_settings"], "file_idx": 1},
+    }
+    st_errs = unity.verify_font_inventory(cross_inv_bad_st_fidx, [cross_patch])
+    assert any("TMP_Settings 300" in e for e in st_errs)
+
+    # Unknown action returns error string
+    unk_errs = unity.verify_font_inventory(cross_inv_ok, [{"action": "invalid_op"}])
+    assert len(unk_errs) == 1 and "unknown Unity font patch action" in unk_errs[0]
+
+    # gamefolder._verify_unity_fonts delegates font_inventory() fallback through verify_font_inventory
+    class InventoryOnlyArchive:
+        def font_inventory(self):
+            return cross_inv_bad_fid
+
+    with pytest.raises(RuntimeError, match="m_FileID=2"):
+        gamefolder._verify_unity_fonts(InventoryOnlyArchive(), [cross_patch], rel="Game_Data/multi.bundle")
 
 
 def test_unity_export_verifies_patched_fonts_and_enforces_original_ok(projects, monkeypatch):

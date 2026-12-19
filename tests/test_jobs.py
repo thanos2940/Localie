@@ -63,3 +63,72 @@ def test_finished_jobs_are_forgotten_later(monkeypatch):
     time.sleep(0.02)
     new = jobs.start("qa", lambda progress: 2)
     assert jobs.get(old) is None and wait(new)["result"] == 2
+
+
+def test_finished_jobs_are_forgotten_on_get(monkeypatch):
+    old = jobs.start("scan", lambda progress: {"ok": True})
+    assert wait(old)["status"] == "done"
+    monkeypatch.setattr(jobs, "KEEP_SECONDS", 0)
+    time.sleep(0.02)
+    assert jobs.get(old) is None
+
+
+def test_concurrent_get_during_progress_and_error_trace_has_no_dict_race():
+    errors: list[Exception] = []
+    done = threading.Event()
+
+    def work(progress):
+        for i in range(400):
+            progress(f"step {i}")
+        raise RuntimeError("boom")
+
+    job_id = jobs.start("qa", work)
+
+    def poller():
+        while not done.is_set():
+            try:
+                snap = jobs.get(job_id)
+                if snap is not None:
+                    # Iterating messages snapshot must never race with runner mutations
+                    _ = list(snap["messages"])
+                    if snap["status"] == "error":
+                        assert "trace" in snap
+                        done.set()
+            except Exception as exc:
+                errors.append(exc)
+                done.set()
+
+    threads = [threading.Thread(target=poller) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert not errors
+    final = wait(job_id)
+    assert final["status"] == "error" and final["error"] == "boom" and "RuntimeError: boom" in final["trace"]
+
+
+def test_read_only_and_idempotent_jobs_are_cancellable_while_import_is_not():
+    for label in ("context", "fonts", "rescan", "glossary"):
+        gate, reached = threading.Event(), []
+
+        def work(progress, g=gate, r=reached):
+            progress("starting")
+            g.wait(5)
+            progress("next")
+            r.append("after")
+
+        job_id = jobs.start(label, work)
+        assert jobs.get(job_id)["can_cancel"] is True
+        assert jobs.cancel(job_id) is True
+        gate.set()
+        j = wait(job_id)
+        assert j["status"] == "cancelled" and reached == []
+
+    imp_gate = threading.Event()
+    imp_id = jobs.start("import", lambda progress: imp_gate.wait(5))
+    assert jobs.get(imp_id)["can_cancel"] is False and jobs.cancel(imp_id) is False
+    imp_gate.set()
+    assert wait(imp_id)["status"] == "done"
+

@@ -718,4 +718,346 @@ def test_patch_fonts_isolates_unreadable_tmp_and_resets_legacy_and_cross_file() 
     assert cross_tmp.tree["m_CharacterTable"] == []
     assert cross_tmp.tree["m_AtlasPopulationMode"] == 1
     assert cross_tmp.tree["m_IsMultiAtlasTexturesEnabled"] is True
+    # Corrupt TMP_FontAsset was isolated AND recorded in ar.problems
+    assert any("TMP_FontAsset" in p and "file_idx=0" in p and "path_id=20" in p and "corrupt TMP typetree" in p for p in ar.problems)
+
+
+def test_unity_assets_defines_verify_font_patches_once() -> None:
+    import ast
+    src = Path(unity.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "UnityAssets")
+    defs = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "verify_font_patches"]
+    assert len(defs) == 1
+
+
+def test_cross_file_tmp_global_fallback_resolves_m_file_id_and_verifies() -> None:
+    import struct
+    from types import SimpleNamespace
+    from localie.core import fontfix
+
+    sf0 = SimpleNamespace(
+        name="CAB-settings",
+        header=SimpleNamespace(endian="<"),
+        externals=[
+            SimpleNamespace(path="archive:/CAB-other/CAB-other"),
+            SimpleNamespace(path="archive:/CAB-fallback/CAB-fallback"),
+        ],
+    )
+    sf1 = SimpleNamespace(
+        name="CAB-fallback",
+        header=SimpleNamespace(endian="<"),
+        externals=[],
+    )
+    sf2 = SimpleNamespace(
+        name="CAB-unreachable",
+        header=SimpleNamespace(endian="<"),
+        externals=[],
+    )
+
+    ttf_old = fontfix.font_bytes("open-sans-regular")
+    ttf_new = fontfix.font_bytes("noto-sans-regular")
+    pad = (-len(ttf_old)) & 3
+    font_raw = struct.pack("<i", 8) + b"GameFont" + struct.pack("<I", len(ttf_old)) + ttf_old + (b"\x00" * pad) + b"\x01\x00\x00\x00"
+
+    class FakeFontObj:
+        def __init__(self, af, pid: int, raw: bytes):
+            self.assets_file = af
+            self.path_id = pid
+            self.type = SimpleNamespace(name="Font")
+            self._raw = raw
+
+        def get_raw_data(self):
+            return self._raw
+
+        def set_raw_data(self, data: bytes):
+            self._raw = data
+
+    class FakeMonoObj:
+        def __init__(self, af, pid: int, tree: dict):
+            self.assets_file = af
+            self.path_id = pid
+            self.type = SimpleNamespace(name="MonoBehaviour")
+            self.serialized_type = SimpleNamespace(node=object())
+            self.tree = tree
+
+        def read_typetree(self, nodes=None):
+            return self.tree
+
+        def save_typetree(self, tree, nodes=None):
+            self.tree = tree
+
+    settings_obj = FakeMonoObj(sf0, 300, {"m_defaultFontAsset": {}, "m_fallbackFontAssets": []})
+    fb_font = FakeFontObj(sf1, 10, font_raw)
+    fb_tmp = FakeMonoObj(sf1, 200, {
+        "m_Name": "FallbackSDF",
+        "m_SourceFontFile": {"m_FileID": 0, "m_PathID": 10},
+        "m_AtlasPopulationMode": 1,
+        "m_IsMultiAtlasTexturesEnabled": False,
+        "m_CharacterTable": [{"m_Unicode": 65}],
+        "m_GlyphTable": [{"m_Index": 1}],
+        "m_UsedGlyphRects": [],
+        "m_AtlasWidth": 512,
+        "m_AtlasHeight": 512,
+    })
+    unreach_font = FakeFontObj(sf2, 11, font_raw)
+    unreach_tmp = FakeMonoObj(sf2, 201, {
+        "m_Name": "UnreachSDF",
+        "m_SourceFontFile": {"m_FileID": 0, "m_PathID": 11},
+        "m_AtlasPopulationMode": 1,
+        "m_IsMultiAtlasTexturesEnabled": False,
+        "m_CharacterTable": [],
+        "m_GlyphTable": [],
+        "m_UsedGlyphRects": [],
+        "m_AtlasWidth": 512,
+        "m_AtlasHeight": 512,
+    })
+
+    ar = _make_fake_unity_archive([settings_obj, fb_font, fb_tmp, unreach_font, unreach_tmp])
+    ar._obj_script[(id(sf0), 300)] = ("Unity.TextMeshPro.dll", "TMPro.TMP_Settings", "TMP_Settings")
+    ar._obj_script[(id(sf1), 200)] = ("Unity.TextMeshPro.dll", "TMPro.TMP_FontAsset", "TMP_FontAsset")
+    ar._obj_script[(id(sf2), 201)] = ("Unity.TextMeshPro.dll", "TMPro.TMP_FontAsset", "TMP_FontAsset")
+
+    # _resolve_external_file_id helper checks
+    file_names = {0: "cab-settings", 1: "cab-fallback", 2: "cab-unreachable"}
+    assert unity._resolve_external_file_id(settings_obj, 0, 0, file_names) == 0
+    assert unity._resolve_external_file_id(settings_obj, 0, 1, file_names) == 2
+    assert unity._resolve_external_file_id(settings_obj, 0, 2, file_names) is None
+
+    # Cross-file fallback with matching external entry writes m_FileID=2 (1-based index)
+    patch = {
+        "action": "tmp_global_fallback",
+        "settings_file_idx": 0,
+        "settings_path_id": 300,
+        "fallback_file_idx": 1,
+        "fallback_path_id": 200,
+        "font_file_idx": 1,
+        "font_path_id": 10,
+        "data": ttf_new,
+    }
+    assert ar.patch_fonts([patch]) == 1
+    assert {"m_FileID": 2, "m_PathID": 200} in settings_obj.tree["m_fallbackFontAssets"]
+    assert ar.verify_font_patches([patch]) == []
+    assert unity.verify_font_inventory(ar.font_inventory(), [patch]) == []
+
+    # Corrupting m_FileID to 0 while keeping m_PathID=200 must fail both verifiers
+    settings_obj.tree["m_fallbackFontAssets"] = [{"m_FileID": 0, "m_PathID": 200}]
+    errs = ar.verify_font_patches([patch])
+    assert any("m_FileID=2" in e and "m_PathID=200" in e for e in errs)
+    inv_errs = unity.verify_font_inventory(ar.font_inventory(), [patch])
+    assert any("m_FileID=2" in e and "m_PathID=200" in e for e in inv_errs)
+
+    # Cross-file fallback with NO matching external entry raises ArchiveError
+    unreach_patch = {
+        "action": "tmp_global_fallback",
+        "settings_file_idx": 0,
+        "settings_path_id": 300,
+        "fallback_file_idx": 2,
+        "fallback_path_id": 201,
+        "font_file_idx": 2,
+        "font_path_id": 11,
+        "data": ttf_new,
+    }
+    with pytest.raises(unity.ArchiveError, match="no external reference"):
+        ar.patch_fonts([unreach_patch])
+    assert unity._font_blob(unreach_font.get_raw_data())[1] == ttf_old
+
+
+def test_unknown_font_patch_action_rejected() -> None:
+    ar = _make_fake_unity_archive([])
+    with pytest.raises(unity.ArchiveError, match="unknown Unity font patch action"):
+        ar.patch_fonts([{"action": "bogus_action"}])
+    errs = ar.verify_font_patches([{"action": "bogus_action"}])
+    assert len(errs) == 1 and "unknown Unity font patch action" in errs[0]
+
+
+def test_font_parse_failures_record_deduplicated_problems() -> None:
+    from types import SimpleNamespace
+
+    sf0 = SimpleNamespace(name="CAB-broken", header=SimpleNamespace(endian="<"), externals=[])
+
+    class BrokenFontObj:
+        def __init__(self, af, pid: int):
+            self.assets_file = af
+            self.path_id = pid
+            self.type = SimpleNamespace(name="Font")
+
+        def get_raw_data(self):
+            raise ValueError("truncated font buffer")
+
+    class BrokenMonoObj:
+        def __init__(self, af, pid: int, msg: str):
+            self.assets_file = af
+            self.path_id = pid
+            self.type = SimpleNamespace(name="MonoBehaviour")
+            self.serialized_type = SimpleNamespace(node=object())
+            self._msg = msg
+
+        def read_typetree(self, nodes=None):
+            raise RuntimeError(self._msg)
+
+    bad_font = BrokenFontObj(sf0, 10)
+    bad_tmp = BrokenMonoObj(sf0, 20, "bad tmp layout")
+    bad_settings = BrokenMonoObj(sf0, 30, "bad settings layout")
+
+    ar = _make_fake_unity_archive([bad_font, bad_tmp, bad_settings])
+    ar._obj_script[(id(sf0), 20)] = ("Unity.TextMeshPro.dll", "TMPro.TMP_FontAsset", "TMP_FontAsset")
+    ar._obj_script[(id(sf0), 30)] = ("Unity.TextMeshPro.dll", "TMPro.TMP_Settings", "TMP_Settings")
+
+    assert ar.fonts() == []
+    assert any("Font" in p and "file_idx=0" in p and "path_id=10" in p and "truncated font buffer" in p for p in ar.problems)
+    assert any("TMP_FontAsset" in p and "file_idx=0" in p and "path_id=20" in p and "bad tmp layout" in p for p in ar.problems)
+
+    inv = ar.font_inventory()
+    assert inv["fonts"] == [] and inv["tmp_fonts"] == [] and inv["tmp_settings"] is None
+    assert any("TMP_Settings" in p and "file_idx=0" in p and "path_id=30" in p and "bad settings layout" in p for p in ar.problems)
+
+    # Calling again does not duplicate existing diagnostics
+    before = list(ar.problems)
+    ar.fonts()
+    ar.font_inventory()
+    assert ar.problems == before
+
+
+def test_unity_rebuild_writes_atomically_and_cleans_up_temp_on_error(tmp_path: Path, monkeypatch) -> None:
+    import os
+    from types import SimpleNamespace
+
+    ar = _make_fake_unity_archive([])
+    ar.file = SimpleNamespace(save=lambda **kw: b"REBUILT_UNITY_BYTES")
+
+    target = tmp_path / "resources.assets"
+    target.write_bytes(b"ORIGINAL_BYTES")
+
+    replace_calls: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def spy_replace(src, dst):
+        replace_calls.append((Path(src), Path(dst)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy_replace)
+    res = ar.rebuild(target, {})
+    assert res["path"] == str(target)
+    assert target.read_bytes() == b"REBUILT_UNITY_BYTES"
+    assert len(replace_calls) == 1
+    assert replace_calls[0][1] == target
+    assert replace_calls[0][0].parent == target.parent
+    assert not replace_calls[0][0].exists()
+
+    # On replace failure, temp file is cleaned up and target retains previous contents
+    def fail_replace(src, dst):
+        raise OSError("disk full or locked")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="disk full or locked"):
+        ar.rebuild(target, {})
+    assert target.read_bytes() == b"REBUILT_UNITY_BYTES"
+    assert [p.name for p in tmp_path.iterdir()] == ["resources.assets"]
+
+
+
+def test_unity_doc_records_read_typetree_failures_in_problems() -> None:
+    from types import SimpleNamespace
+
+    sf = SimpleNamespace(name="resources.assets", header=SimpleNamespace(endian="<"), externals=[])
+
+    class FailingMonoObj:
+        def __init__(self, pid: int):
+            self.assets_file = sf
+            self.path_id = pid
+            self.type = SimpleNamespace(name="MonoBehaviour")
+
+        def read_typetree(self, nodes=None):
+            raise ValueError(f"corrupt stream at object {self.path_id}")
+
+    ar = _make_fake_unity_archive([FailingMonoObj(1), FailingMonoObj(2)])
+    ar.path = Path("resources.assets")
+    spec = {"type": "mono", "class": "DialogueData", "objs": [FailingMonoObj(1), FailingMonoObj(2)], "nodes": None}
+    doc = ar._doc(spec)
+    assert doc["rows"] == []
+    assert len(ar.problems) == 1
+    assert "DialogueData" in ar.problems[0]
+    assert "2" in ar.problems[0]
+    assert "corrupt stream" in ar.problems[0]
+
+
+def test_layouts_start_preserves_worker_error_and_surfaces_in_unity_and_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    from types import SimpleNamespace
+    from localie import archives
+    from localie.scan import scanner
+
+    # 1. Worker emits {"ready": false, "error": "..."}
+    class FakeProc:
+        def __init__(self, line: bytes):
+            self.stdout = io.BytesIO(line)
+            self.stdin = io.BytesIO()
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+    monkeypatch.setattr(
+        unity_layouts.subprocess,
+        "Popen",
+        lambda *a, **kw: FakeProc(b'{"ready": false, "error": "dotnet runtime missing"}\n'),
+    )
+    layouts = unity_layouts.Layouts(tmp_path, "2022.3.10f1")
+    assert layouts.nodes("Assembly-CSharp.dll", "DialogueManager") is None
+    assert layouts.dead is True
+    assert layouts.error == "dotnet runtime missing"
+
+    # 2. Launch OSError is also retained on layouts.error
+    monkeypatch.setattr(
+        unity_layouts.subprocess,
+        "Popen",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("spawn permission denied")),
+    )
+    layouts2 = unity_layouts.Layouts(tmp_path, "2022.3.10f1")
+    assert layouts2.nodes("Assembly-CSharp.dll", "DialogueManager") is None
+    assert layouts2.dead is True
+    assert "spawn permission denied" in layouts2.error
+
+    # 3. UnityAssets._class_nodes records Layouts.error in self.problems and scanner.scan surfaces it in Report.notes
+    game_dir = tmp_path / "MyUnityGame"
+    data_dir = game_dir / "MyUnityGame_Data"
+    data_dir.mkdir(parents=True)
+    (game_dir / "MyUnityGame.exe").write_bytes(b"MZ" + b"\0" * 64)
+    (game_dir / "UnityPlayer.dll").write_bytes(b"MZ" + b"\0" * 64)
+    assets_file = data_dir / "resources.assets"
+    assets_file.write_bytes(b"\0" * 512)
+
+    sf = SimpleNamespace(name="resources.assets", unity_version="2022.3.10f1", header=SimpleNamespace(endian="<"), externals=[])
+
+    class FakeMonoObj:
+        def __init__(self):
+            self.assets_file = sf
+            self.path_id = 77
+            self.type = SimpleNamespace(name="MonoBehaviour")
+            self.serialized_type = SimpleNamespace(node=None)
+
+    fake_obj = FakeMonoObj()
+    fake_ar = _make_fake_unity_archive([fake_obj])
+    fake_ar.path = assets_file
+    fake_ar.root = game_dir
+    fake_ar._obj_script[(id(sf), 77)] = ("Assembly-CSharp.dll", "DialogueManager", "DialogueManager")
+
+    monkeypatch.setattr(unity, "_GENERATORS", {str(game_dir).lower(): layouts})
+    assert fake_ar._class_nodes(fake_obj, ("Assembly-CSharp.dll", "DialogueManager", "DialogueManager")) is None
+    assert any("dotnet runtime missing" in p for p in fake_ar.problems)
+
+    # Reset and run through scanner.scan to verify Report.notes contains the worker error
+    fake_ar.problems = []
+    fake_ar._nodes = {}
+    fake_ar._index = None
+    monkeypatch.setattr(unity, "have_unitypy", lambda: True)
+    monkeypatch.setattr(archives, "open_archive", lambda path, kind=None, **kw: fake_ar)
+    rep = scanner.scan(game_dir, "en", "el")
+    assert any("dotnet runtime missing" in n for n in rep.notes)
+
 

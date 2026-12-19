@@ -140,3 +140,66 @@ def test_a_reply_that_loses_its_place_cuts_the_next_batch(project, monkeypatch):
     assert r._batch_size("fake-1") == 150, texts
     assert "Batch size for fake-1: 300 → 150 lines (a reply lost its place)" in texts
     assert Runner(project.folder, exe_override={"antigravity": FAKE})._batch_size("fake-1") == 150   # saved
+
+
+def test_char_capped_clean_batches_recover_batch_size(project):
+    r = runner(project)
+    r.batch_sizes["m1"] = {"size": 150, "clean": 0, "strikes": 1}
+
+    # First clean char-capped batch (100 < 0.8 * 150, but char_capped=True): clears strike, clean=1
+    r._adapt_batch_size("m1", 100, 100, slipped=False, char_capped=True)
+    assert r._batch_size("m1") == 150
+    assert r.batch_sizes["m1"] == {"size": 150, "clean": 1}
+
+    # Second consecutive clean char-capped batch: grows 25% toward ceiling (150 -> 188)
+    r._adapt_batch_size("m1", 100, 100, slipped=False, char_capped=True)
+    assert r._batch_size("m1") == 188
+    assert r.batch_sizes["m1"] == {"size": 188, "clean": 0}
+
+    # Continued clean char-capped batches recover all the way to _batch_ceiling()
+    for _ in range(6):
+        r._adapt_batch_size("m1", 100, 100, slipped=False, char_capped=True)
+    assert r._batch_size("m1") == r._batch_ceiling() == 300
+
+
+def test_short_non_capped_tail_and_tiny_capped_batches_do_not_increment_clean(project):
+    r = runner(project)
+    r.batch_sizes["m1"] = {"size": 280, "clean": 1}
+
+    # Short non-capped tail batch does not count toward growth
+    r._adapt_batch_size("m1", 20, 20, slipped=False, char_capped=False)
+    assert r.batch_sizes["m1"] == {"size": 280, "clean": 1}
+
+    # Even if char-capped, fewer than 20 lines is too small to count as a clean batch
+    r._adapt_batch_size("m1", 10, 10, slipped=False, char_capped=True)
+    assert r.batch_sizes["m1"] == {"size": 280, "clean": 1}
+
+
+def test_batch_wiring_passes_char_capped_and_recovers_size(tmp_path, monkeypatch):
+    """End-to-end wiring: clean char-capped translation batches recover batch size in Runner._batch."""
+    from localie.core import db
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setenv("FAKE_STATE", str(tmp_path / "calls.txt"))
+
+    # 60 lines of ~200 chars each, with batch_chars=5000 -> ~25 lines per batch (>= 20 lines, >= 80% of 5000 chars)
+    entries = [(f"b{i:04}", f"Long book entry {i:04}: " + "word " * 36) for i in range(60)]
+    pak = make_english_pak(tmp_path / "LongBooks.pak", entries)
+    p = Project.create("Char Cap Wiring", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET kind='book', grp=NULL")
+        p.update_settings({"batch_chars": 5000})
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.batch_sizes["fake-1"] = {"size": 150, "clean": 0}
+        r._save()
+        r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "max_batches": 2})
+        wait_done(r)
+
+        assert r._batch_size("fake-1") == 188, [e["text"] for e in r.log_lines]
+    finally:
+        p.close()
+
