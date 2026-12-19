@@ -775,6 +775,19 @@ def import_strings(
             ):
                 by_uid[r["uid"]] = r
 
+    by_source: dict[str, list] = {}
+    need_sources = list({rec["source"] for rec in records if rec.get("source") and (detected_fmt == "tmx" or not rec.get("uid"))})
+    if need_sources:
+        for i in range(0, len(need_sources), 500):
+            chunk = need_sources[i:i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                f"SELECT id, uid, source, target, status, kind, task_id, note FROM units "
+                f"WHERE status != 'obsolete' AND source IN ({placeholders})",
+                chunk,
+            ):
+                by_source.setdefault(r["source"], []).append(r)
+
     validator = BulkImportValidator(project)
 
     matched = 0
@@ -840,21 +853,7 @@ def import_strings(
                 skipped += 1
                 continue
 
-        if unit["task_id"]:
-            skipped += 1
-            _add_preview({
-                "uid": uid,
-                "source": unit["source"],
-                "old_target": old_target,
-                "new_target": new_target,
-                "action": "skipped",
-                "reason": f"Locked by open task {unit['task_id']}",
-            })
-            continue
-
-        status = unit["status"]
-        if conflict_mode == "fill_empty":
-            if old_target.strip() or status == "reviewed":
+            if unit["task_id"]:
                 skipped += 1
                 _add_preview({
                     "uid": uid,
@@ -862,7 +861,7 @@ def import_strings(
                     "old_target": old_target,
                     "new_target": new_target,
                     "action": "skipped",
-                    "reason": "Already has a translation (fill empty only)",
+                    "reason": f"Locked by open task {unit['task_id']}",
                 })
                 continue
 
@@ -870,78 +869,61 @@ def import_strings(
             if conflict_mode == "fill_empty":
                 if old_target.strip() or status == "reviewed":
                     skipped += 1
-                    if len(preview) < preview_limit:
-                        preview.append({
-                            "uid": uid,
-                            "source": unit["source"],
-                            "old_target": old_target,
-                            "new_target": new_target,
-                            "action": "skipped",
-                            "reason": "Already has a translation (fill empty only)",
-                        })
+                    _add_preview({
+                        "uid": uid,
+                        "source": unit["source"],
+                        "old_target": old_target,
+                        "new_target": new_target,
+                        "action": "skipped",
+                        "reason": "Already has a translation (fill empty only)",
+                    })
                     continue
             elif conflict_mode == "overwrite_unapproved":
                 if status == "reviewed":
                     skipped += 1
-                    if len(preview) < preview_limit:
-                        preview.append({
-                            "uid": uid,
-                            "source": unit["source"],
-                            "old_target": old_target,
-                            "new_target": new_target,
-                            "action": "skipped",
-                            "reason": "Approved translation protected",
-                        })
+                    _add_preview({
+                        "uid": uid,
+                        "source": unit["source"],
+                        "old_target": old_target,
+                        "new_target": new_target,
+                        "action": "skipped",
+                        "reason": "Approved translation protected",
+                    })
                     continue
 
-            issues = _validate_candidate(project, uid, unit["source"], new_target, unit["kind"], keep_original, vocab)
+            issues = validator.validate(uid, unit["source"], new_target, unit["kind"])
             err_msgs = [i["msg"] for i in issues if i["level"] == markup.ERROR]
             if err_msgs:
                 invalid += 1
                 skipped += 1
+                err_entry = {"uid": uid, "errors": err_msgs}
+                if len(errors) < preview_limit:
+                    errors.append(err_entry)
                 _add_preview({
                     "uid": uid,
                     "source": unit["source"],
                     "old_target": old_target,
                     "new_target": new_target,
-                    "action": "skipped",
-                    "reason": "Approved translation protected",
+                    "action": "invalid",
+                    "reason": "; ".join(err_msgs),
                 })
                 continue
 
-        issues = validator.validate(uid, unit["source"], new_target, unit["kind"])
-        err_msgs = [i["msg"] for i in issues if i["level"] == markup.ERROR]
-        if err_msgs:
-            invalid += 1
-            skipped += 1
-            err_entry = {"uid": uid, "errors": err_msgs}
-            if len(errors) < preview_limit:
-                errors.append(err_entry)
+            warns = [i for i in issues if i["level"] != markup.ERROR] or None
+            new_note = unit["note"]
+            if rec.get("note") and not (unit["note"] or "").strip():
+                new_note = rec["note"]
+            to_apply.append((unit, new_target, new_note, warns))
+            updated += 1
             _add_preview({
                 "uid": uid,
                 "source": unit["source"],
                 "old_target": old_target,
                 "new_target": new_target,
-                "action": "invalid",
-                "reason": "; ".join(err_msgs),
+                "action": "update",
+                "reason": "Fill empty" if not old_target.strip() else "Overwrite",
+                **({"warnings": [w["msg"] for w in warns]} if warns else {}),
             })
-            continue
-
-        warns = [i for i in issues if i["level"] != markup.ERROR] or None
-        new_note = unit["note"]
-        if rec.get("note") and not (unit["note"] or "").strip():
-            new_note = rec["note"]
-        to_apply.append((unit, new_target, new_note, warns))
-        updated += 1
-        _add_preview({
-            "uid": uid,
-            "source": unit["source"],
-            "old_target": old_target,
-            "new_target": new_target,
-            "action": "update",
-            "reason": "Fill empty" if not old_target.strip() else "Overwrite",
-            **({"warnings": [w["msg"] for w in warns]} if warns else {}),
-        })
 
     if not dry_run and to_apply:
         stamp = db.now()

@@ -1569,10 +1569,8 @@ def unit_detail(slug: str, uid: int):
                 (r["grp"], r["ord"] or 0)).fetchall()
             conversation = {"group": r["grp"], "synopsis": d["synopsis"] if d else None, "trigger": d["trigger"] if d else None,
                             "lines": sorted((dict(x) for x in around), key=lambda x: (x["ord"] or 0, x["id"]))}
-        return {**_row(r), "glossary": m, "history": [dict(h) for h in hist], "twins": twins,
-                "similar": similar, "issues": issues, "dismissed_issues": dismissed_issues, "conversation": conversation}
         return {**_row(r), "glossary": m, "history": hist_list, "twins": twins,
-                "similar": similar, "issues": issues, "conversation": conversation}
+                "similar": similar, "issues": issues, "dismissed_issues": dismissed_issues, "conversation": conversation}
 
 
 def _trim_breaks(text: str, source: str) -> str:
@@ -2185,7 +2183,7 @@ def _select_bulk_units(
             for i in range(0, len(clean_ids), BULK_WRITE_CHUNK):
                 chunk = clean_ids[i:i + BULK_WRITE_CHUNK]
                 page = p.conn.execute(
-                    f"SELECT id, uid, kind, status, source, target, target_f, origin, task_id, flags FROM units "
+                    f"SELECT id, uid, kind, status, source, source_hash, target, target_f, origin, task_id, flags FROM units "
                     f"WHERE status != 'obsolete' AND id IN ({','.join('?' * len(chunk))}) ORDER BY id",
                     chunk,
                 ).fetchall()
@@ -2229,7 +2227,7 @@ def _select_bulk_units(
         else:
             order = "u.id ASC"
         all_rows = p.conn.execute(
-            f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.target_f, u.origin, u.task_id, u.flags FROM {from_sql} "
+            f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.source_hash, u.target, u.target_f, u.origin, u.task_id, u.flags FROM {from_sql} "
             f"WHERE {sql_where} ORDER BY {order}",
             params,
         ).fetchall()
@@ -2448,6 +2446,7 @@ def units_bulk(slug: str, body: dict = Body(...)):
         write_chunk = BULK_WRITE_CHUNK
 
         if action == "pretranslate":
+            rows = [r for page in pages for r in page]
             conflict_mode = str(body.get("conflict_mode") or "fill_empty")
             if conflict_mode not in tm.PRETRANSLATE_CONFLICT_MODES:
                 raise HTTPException(400, f"invalid conflict_mode: {conflict_mode}")
