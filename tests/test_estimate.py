@@ -107,4 +107,17 @@ def test_estimate_ignores_legacy_zero_cache_cli_history(project):
     assert est["basis"] == "heuristic"
     assert est["requests"] > 1
     assert est["cached_in"] == (est["requests"] - 1) * est["static_tokens"]
+def test_estimate_canonicalizes_prefixed_api_models(project):
+    project.update_settings({
+        "api_fallbacks": (
+            "api:gemini:gemini-2.5-flash, api:gemini:models/gemini-2.5-flash, "
+            "api:openai:gpt-4o-mini, api:openai:openai/gpt-4o-mini"
+        ),
+    })
+    est = estimate.estimate_project(project)
+    by_model = {m["model"]: m for m in est["models"]}
+    assert by_model["api:gemini:models/gemini-2.5-flash"]["known"] is True
+    assert by_model["api:gemini:models/gemini-2.5-flash"]["cost_usd"] == by_model["api:gemini:gemini-2.5-flash"]["cost_usd"]
+    assert by_model["api:openai:openai/gpt-4o-mini"]["known"] is True
+    assert by_model["api:openai:openai/gpt-4o-mini"]["cost_usd"] == by_model["api:openai:gpt-4o-mini"]["cost_usd"]
 

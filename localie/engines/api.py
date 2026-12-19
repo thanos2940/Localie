@@ -347,13 +347,34 @@ def price_updated() -> str:
     return str(price_table().get("updated") or "")
 
 
+_MODEL_PREFIXES = ("models/", "openai/", "anthropic/", "google/", "gemini/")
+
+
+def _normalize_model_name(model_name: str, provider: str = "") -> str:
+    """Strip common resource/vendor prefixes (e.g. ``models/``, ``openai/``) for price lookups."""
+    target = (model_name or "").strip().lower().lstrip("/")
+    prefixes = _MODEL_PREFIXES
+    prov = (provider or "").strip().lower()
+    if prov and f"{prov}/" not in prefixes:
+        prefixes = (*prefixes, f"{prov}/")
+    changed = True
+    while changed and target:
+        changed = False
+        for prefix in prefixes:
+            if target.startswith(prefix):
+                target = target[len(prefix):].lstrip("/")
+                changed = True
+                break
+    return target
+
+
 def price_for(provider: str, model_name: str) -> dict[str, float] | None:
     """Look up per-million token rates (``in``, ``out``, ``cached_in``) for a provider/model, or None."""
     providers = price_table().get("providers") or {}
     models = providers.get((provider or "").lower())
     if not isinstance(models, dict):
         return None
-    target = (model_name or "").strip().lower()
+    target = _normalize_model_name(model_name, provider)
     if not target:
         return None
     # Exact match first (case-insensitive)

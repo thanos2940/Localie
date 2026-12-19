@@ -740,21 +740,41 @@ def _seconds_until_midnight(now: datetime | None = None) -> float:
     return max(1.0, (next_day - now).total_seconds())
 
 
+def _is_priced_api_model(model: str) -> bool:
+    """Return True when ``model`` is a valid ``api:<provider>:<name>`` with known per-token rates."""
+    try:
+        provider, model_name = api_engine.parse(model)
+    except ValueError:
+        return False
+    return api_engine.price_for(provider, model_name) is not None
+
+
+def _unpriced_cap_message(model: str, lim_proj_cost: float) -> str:
+    return (
+        f"Blocked unpriced API model {model} while project USD cap (${lim_proj_cost:.2f}) is active — "
+        f"pick a priced model, set a token cap, or clear the USD cap in Settings"
+    )
+
+
 def api_spend(conn) -> dict:
     """Daily and cumulative project spend recorded for ``engine = 'api'``."""
     today = conn.execute(
-        "SELECT COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), COALESCE(SUM(cost_usd), 0.0) "
+        "SELECT COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), COALESCE(SUM(cost_usd), 0.0), "
+        "COALESCE(SUM(unpriced_tokens), 0) "
         "FROM usage WHERE engine='api' AND day=date('now','localtime')"
     ).fetchone()
     proj = conn.execute(
-        "SELECT COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), COALESCE(SUM(cost_usd), 0.0) "
+        "SELECT COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), COALESCE(SUM(cost_usd), 0.0), "
+        "COALESCE(SUM(unpriced_tokens), 0) "
         "FROM usage WHERE engine='api'"
     ).fetchone()
     return {
         "today_tokens": int(today[0] or 0),
         "today_cost": float(today[1] or 0.0),
+        "today_unpriced_tokens": int(today[2] or 0),
         "project_tokens": int(proj[0] or 0),
         "project_cost": float(proj[1] or 0.0),
+        "project_unpriced_tokens": int(proj[2] or 0),
     }
 
 
@@ -764,6 +784,7 @@ def budget_status(conn, settings: dict) -> dict:
     lim_proj_tok = max(0, int(settings.get("budget_tokens_project") or 0))
     lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
     spend = api_spend(conn)
+    has_unknown_cost = spend["project_unpriced_tokens"] > 0
 
     reasons: list[str] = []
     project_hit = False
@@ -772,6 +793,13 @@ def budget_status(conn, settings: dict) -> dict:
         project_hit = True
         reasons.append(
             f"Project API cost budget reached (${spend['project_cost']:.4f} / ${lim_proj_cost:.2f})"
+        )
+    elif lim_proj_cost > 0 and has_unknown_cost:
+        project_hit = True
+        reasons.append(
+            f"Project API cost budget (${lim_proj_cost:.2f}) cannot be verified because "
+            f"{spend['project_unpriced_tokens']:,} unpriced API tokens were recorded — "
+            f"pick a priced model, set a token cap, or clear the USD cap in Settings"
         )
     if lim_proj_tok > 0 and spend["project_tokens"] >= lim_proj_tok:
         project_hit = True
@@ -790,6 +818,7 @@ def budget_status(conn, settings: dict) -> dict:
         "scope": scope,
         "reason": reasons[0] if reasons else "",
         "reasons": reasons,
+        "has_unknown_cost": has_unknown_cost,
         "limits": {
             "tokens_day": lim_day,
             "tokens_project": lim_proj_tok,
@@ -1386,14 +1415,6 @@ class Runner:
                     seen.append(m)
         return seen
 
-<<<<<<< HEAD
-    def _check_budget(self, settings: dict | None = None, live_models: list[str] | None = None) -> dict:
-        """Check API-only budget caps and pause/unpause configured ``api:`` models accordingly."""
-        s = self._settings() if settings is None else settings
-        with self._conn() as conn:
-            status = budget_status(conn, s)
-        api_models = self._all_api_models(s, live_models=live_models)
-=======
     def _reserved_spend(self) -> dict:
         """Aggregate active in-flight API budget reservations under ``self.lock``."""
         with self.lock:
@@ -1473,10 +1494,9 @@ class Runner:
             return True
         return False
 
-    def _apply_budget_status(self, status: dict, settings: dict) -> None:
+    def _apply_budget_status(self, status: dict, settings: dict, live_models: list[str] | None = None) -> None:
         """Update committed-cap pause state and logging without holding ``self.lock`` during I/O."""
-        api_models = self._all_api_models(settings)
->>>>>>> f935ed7
+        api_models = self._all_api_models(settings, live_models=live_models)
         save_needed = False
         log_msg = ""
         with self.lock:
@@ -1512,7 +1532,7 @@ class Runner:
         if log_msg:
             self.log(log_msg, "warn")
 
-    def _check_budget(self, settings: dict | None = None) -> dict:
+    def _check_budget(self, settings: dict | None = None, live_models: list[str] | None = None) -> dict:
         """Check API-only budget caps and pause/unpause configured ``api:`` models accordingly."""
         s = self._settings() if settings is None else settings
         with self._conn() as conn:
@@ -1613,7 +1633,10 @@ class Runner:
             self._check_quota(phase, settings=s, live_models=live_models)
         budget = self._check_budget(s, live_models=live_models)
         models = self._models(phase, s, live_models=live_models)
+        lim_proj_cost = max(0.0, float(s.get("budget_cost_project") or 0.0))
         now = time.time()
+        unpriced_log = ""
+        unpriced_skipped = False
         with self.lock:
             if not models:
                 return None, 0.0
@@ -1623,6 +1646,14 @@ class Runner:
                     if budget["blocked"]:
                         if budget["scope"] == "day":
                             waits.append(_seconds_until_midnight())
+                        continue
+                    if lim_proj_cost > 0 and not _is_priced_api_model(m):
+                        unpriced_skipped = True
+                        self._budget_paused.add(m)
+                        msg = _unpriced_cap_message(m, lim_proj_cost)
+                        if self._budget_logged != msg:
+                            self._budget_logged = msg
+                            unpriced_log = msg
                         continue
                     if self._is_reservation_saturated(budget, model=m):
                         waits.append(API_RESERVATION_WAIT)
@@ -1640,9 +1671,11 @@ class Runner:
                     if lane is not None:
                         self.recovering[key] = lane
                 return m, 0.0
+        if unpriced_log:
+            self.log(f"{unpriced_log}.", "warn")
         if waits:
             return None, min(waits)
-        if budget["blocked"] and budget["scope"] == "project":
+        if (budget["blocked"] and budget["scope"] == "project") or unpriced_skipped:
             return None, 0.0
         return None, 60.0
 
@@ -1913,7 +1946,17 @@ class Runner:
                     wait = min(w for _, w in phase_models)
                     if wait <= 0:
                         budget = self._check_budget(settings, live_models=live_models)
-                        msg = budget["reason"] or "API budget reached and no usable models remain."
+                        msg = budget["reason"]
+                        if not msg:
+                            lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
+                            unpriced = [
+                                m for p in self.config["phases"]
+                                for m in self._models(p, settings, live_models=live_models)
+                                if api_engine.is_api(m) and not _is_priced_api_model(m)
+                            ]
+                            if lim_proj_cost > 0 and unpriced:
+                                msg = _unpriced_cap_message(unpriced[0], lim_proj_cost)
+                        msg = msg or "API budget reached and no usable models remain."
                         self._finish("stopped", msg, "warn")
                         break
                     with self.lock:
@@ -2084,10 +2127,18 @@ class Runner:
         model = (model or "").strip()
         reservation_id: int | None = None
         if api_engine.is_api(model):       # a fallback model reached over HTTP, not through the agent CLI
-            if bool(self._settings().get("cli_only")):
+            settings = self._settings()
+            if bool(settings.get("cli_only")):
                 msg = f"Blocked API model {model} because 'CLI only' is enabled."
                 self.log(f"Lane {lane + 1}: {msg}", "warn")
                 return Reply(failure="error", message=msg)
+            lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
+            if lim_proj_cost > 0 and not _is_priced_api_model(model):
+                msg = _unpriced_cap_message(model, lim_proj_cost)
+                with self.lock:
+                    self._budget_paused.add(model)
+                self.log(f"Lane {lane + 1}: {msg}.", "warn")
+                return Reply(failure="budget", message=msg)
             reservation_id, reason, _saturated = self._reserve_api_budget(model, prompt)
             if reservation_id is None:
                 return Reply(failure="budget", message=reason)
@@ -2118,6 +2169,7 @@ class Runner:
                         self.procs.pop(lane, None)
             cost = float(reply.cost_usd or 0.0)
             cached_val = reply.cached_in or reply.cached_tokens
+            unpriced = (reply.tokens_in + reply.tokens_out + cached_val) if (engine == "api" and reply.cost_unknown) else 0
             with self.lock:
                 self.session["calls"] += 1
                 self.session["tokens_in"] += reply.tokens_in
@@ -2127,7 +2179,7 @@ class Runner:
                 if engine == "api" and reply.tokens_out > 0:
                     self._api_recent_out.append(int(reply.tokens_out))
             self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
-                        cached_in=cached_val, cost_usd=cost, seconds=reply.seconds,
+                        cached_in=cached_val, cost_usd=cost, unpriced_tokens=unpriced, seconds=reply.seconds,
                         failures=int(bool(reply.failure) and reply.failure not in ("stopped", "blocked")),
                         quota_hits=int(reply.failure == "quota"))
         finally:
@@ -2391,9 +2443,12 @@ class Runner:
             if (not api_engine.is_api(alt) and alt != current_model and _family(alt) != family
                     and self._available(alt) and alt not in tried):
                 return alt, (*tried, current_model), False
+        lim_proj_cost = max(0.0, float(self._settings().get("budget_cost_project") or 0.0))
         if not budget["blocked"] and not self._settings().get("cli_only"):
             for alt in models:
                 if (api_engine.is_api(alt) and alt != current_model and api_engine.available(alt)
+                        and (lim_proj_cost <= 0 or _is_priced_api_model(alt))
+                        and not self._is_reservation_saturated(budget, model=alt)
                         and self._available(alt) and alt not in tried):
                     return alt, (*tried, current_model, alt), True
         return None, None, False
@@ -2655,6 +2710,8 @@ def usage_summary(project: Project) -> dict:
                 cost_unknown = api_engine.price_for(provider, model_name) is None
             except ValueError:
                 cost_unknown = True
+        if int(r.get("unpriced_tokens") or 0) > 0:
+            cost_unknown = True
         r["cost_unknown"] = cost_unknown
         today.append(r)
     week = conn.execute(

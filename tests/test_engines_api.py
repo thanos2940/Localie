@@ -641,4 +641,27 @@ def test_anthropic_cache_write_pricing_at_1_25x(fake_server):
     assert reply.tokens_out == 500
     assert reply.cost_unknown is False
     assert reply.cost_usd == pytest.approx(0.025500)
+def test_price_for_canonicalizes_prefixes():
+    flash = api.price_for("gemini", "gemini-2.5-flash")
+    assert flash is not None
+    assert api.price_for("gemini", "models/gemini-2.5-flash") == flash
+    assert api.price_for("gemini", "google/gemini-2.5-flash") == flash
+    assert api.price_for("gemini", "gemini/gemini-2.5-flash") == flash
+    assert api.price_for("gemini", "google/models/gemini-2.5-flash-001") == flash
+    assert api.calculate_cost("gemini", "models/gemini-2.5-flash", 1000, 200, 500) == pytest.approx(
+        api.calculate_cost("gemini", "gemini-2.5-flash", 1000, 200, 500)
+    )
+
+    mini = api.price_for("openai", "gpt-4o-mini")
+    assert mini is not None
+    assert api.price_for("openai", "openai/gpt-4o-mini") == mini
+    assert api.price_for("openai", "OPENAI/GPT-4O-MINI-2024-07-18") == mini
+
+    sonnet = api.price_for("anthropic", "claude-sonnet-4-5")
+    assert sonnet is not None
+    assert api.price_for("anthropic", "anthropic/claude-sonnet-4-5-20250929") == sonnet
+
+    assert api.price_for("openai", "deepseek-chat") is None
+    assert api.price_for("anthropic", "claude-opus-4-7") is None
+    assert api.price_for("openai", "openai/") is None
 
