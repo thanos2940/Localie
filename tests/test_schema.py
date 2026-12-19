@@ -59,9 +59,9 @@ def test_add_usage_accumulates_cached_in_and_cost_usd(tmp_path):
 def test_usage_unpriced_tokens_migration_and_accumulation(tmp_path):
     conn = db.connect(tmp_path / "pre_unpriced.db")
     conn.executescript(db.SCHEMA)
-    for step in db.MIGRATIONS[:-1]:
+    for step in db.MIGRATIONS[:10]:
         step(conn)
-    db.set_meta(conn, "schema_version", len(db.MIGRATIONS) - 1)
+    db.set_meta(conn, "schema_version", 10)
     conn.execute(
         "INSERT INTO usage(day, engine, model, calls, tokens_in, tokens_out, cached_in, cost_usd, saved) "
         "VALUES (date('now','localtime'), 'api', 'api:openai:deepseek-chat', 1, 500, 100, 0, 0.0, 5)"

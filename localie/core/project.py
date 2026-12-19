@@ -620,8 +620,18 @@ class Project:
             self.config["source_path"] = str(path)
         self.config["imported_at"] = db.now()
         self.save_config()
+        pretranslated = 0
+        tm_invalid = 0
+        if self.settings.get("auto_pretranslate_tm", True):
+            from . import tm
+
+            if tm.tm_db_path(self).is_file():
+                progress("Checking shared TM for 100% matches…")
+                pre = tm.pretranslate_project(self, conflict_mode="fill_empty", dry_run=False)
+                pretranslated = pre["updated"]
+                tm_invalid = pre["invalid"]
         return {"total": len(entries), "added": added, "changed": changed, "kept": kept, "obsolete": len(gone),
-                "reclassified": len(reclass)}
+                "reclassified": len(reclass), "pretranslated": pretranslated, "tm_invalid": tm_invalid}
 
     def _extract_reference_texts(self, path: str) -> dict[str, str]:
         """Extract uid -> text from a reference translation file for both BG3 and generic projects."""

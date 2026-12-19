@@ -1174,7 +1174,7 @@ def _as_bool(raw) -> bool:
 
 
 def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "both",
-                 flagged: bool = False, code: str = "", sort: str = "",
+                 flagged: bool = False, ignored: bool = False, code: str = "", sort: str = "",
                  grp: str = "", speaker: str = "", origin: str = "",
                  has_note: bool = False, include_obsolete: bool = False) -> tuple[str, list[str], list]:
     where: list[str] = []
@@ -1208,7 +1208,13 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
         params.append(origin)
     if has_note:
         where.append("u.note IS NOT NULL AND u.note != ''")
-    if code:
+    if ignored:
+        if code:
+            where.append("u.id IN (SELECT unit_id FROM dismissed_flags WHERE code = ?)")
+            params.append(code)
+        else:
+            where.append("u.id IN (SELECT unit_id FROM dismissed_flags)")
+    elif code:
         where.append("u.id IN (SELECT unit_id FROM unit_flags WHERE code = ?)")
         params.append(code)
     elif flagged:
@@ -1246,6 +1252,7 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
 
 @app.get("/api/p/{slug}/units")
 def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str = "both", flagged: bool = False,
+          ignored: bool = False,
           code: str = "", grp: str = "", speaker: str = "", origin: str = "",
           has_note: bool = False, include_obsolete: bool = False,
           offset: int = 0, limit: int = 50, sort: str = "",
@@ -1256,7 +1263,7 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
         raise HTTPException(400, "invalid sort")
     norm_sort = "" if sort == "default" else sort
     from_sql, where, params = _units_query(
-        status=status, kind=kind, q=q, field=field, flagged=flagged, code=code, sort=norm_sort,
+        status=status, kind=kind, q=q, field=field, flagged=flagged, ignored=ignored, code=code, sort=norm_sort,
         grp=grp, speaker=speaker, origin=origin, has_note=has_note, include_obsolete=include_obsolete,
     )
     page_limit = max(1, min(limit, 500))
@@ -1348,21 +1355,20 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
     sql_page_where = " AND ".join(page_where) or "1=1"
     select_cols = (
         "u.id, u.uid, u.kind, u.status, u.source, u.target, u.ref, u.flags, "
-        "u.origin, u.task_id, u.risk, u.grp, u.ord, u.speaker, u.note, u.updated_at"
+        "u.origin, u.task_id, u.risk, u.grp, u.ord, u.speaker, u.note, u.updated_at, "
+        "u.previous_source, u.source_changed_at"
     )
     with opened(slug) as p:
         total = (p.conn.execute(f"SELECT count(*) FROM {from_sql} WHERE {base_where}", params).fetchone()[0]
                  if include_total else None)
         if cur_vals is not None:
             fetched = p.conn.execute(
-                f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.ref, u.flags, u.origin, u.task_id, u.risk, "
-                f"u.previous_source, u.source_changed_at "
+                f"SELECT {select_cols} "
                 f"FROM {from_sql} WHERE {sql_page_where} ORDER BY {order_sql} LIMIT ?",
                 (*page_params, page_limit + 1)).fetchall()
         else:
             fetched = p.conn.execute(
-                f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.ref, u.flags, u.origin, u.task_id, u.risk, "
-                f"u.previous_source, u.source_changed_at "
+                f"SELECT {select_cols} "
                 f"FROM {from_sql} WHERE {sql_page_where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
                 (*page_params, page_limit + 1, max(0, offset))).fetchall()
         has_extra = len(fetched) > page_limit
@@ -1863,6 +1869,7 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
         status = "reviewed" if approved else ("translated" if r["status"] not in TRANSLATED else r["status"])
         if body.get("approve") is False and r["status"] == "reviewed":
             status = "translated"
+        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, target, issues)
         warns = [i for i in issues if i["level"] != "error"] or None
         th = db.target_hash(target)
         with db.Tx(p.conn):
@@ -1917,6 +1924,7 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                         ),
                     )
                     prev_history_id = cur.lastrowid
+            p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (uid, th))
             if approved:
                 p.conn.execute(
                     "UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
@@ -1931,20 +1939,6 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                     (target, target_f, status, json.dumps(warns, ensure_ascii=False) if warns else None,
                      body.get("note", r["note"]), stamp, uid),
                 )
-            p.conn.execute("INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)", (uid, target, "human", stamp))
-            p.conn.execute(
-                "UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
-                "attempts=0, risk=0 WHERE id=?",
-                (
-                    target,
-                    target_f,
-                    status,
-                    json.dumps(warns, ensure_ascii=False) if warns else None,
-                    body.get("note", r["note"]),
-                    stamp,
-                    uid,
-                ),
-            )
             p.conn.execute(
                 "INSERT INTO history(unit_id, target, target_f, status, origin, at) VALUES (?,?,?,?,?,?)",
                 (uid, target, target_f, status, "human", stamp),
@@ -1979,11 +1973,6 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                 pass
         return {"ok": True, "status": status, "issues": issues, "dismissed_issues": dismissed_issues,
                 "propagated": propagated, "history_id": prev_history_id}
-                    f"UPDATE units SET target=?, target_f=?, status=CASE WHEN status='new' THEN 'translated' ELSE status END, "
-                    f"origin='propagated', updated_at=? WHERE id IN ({placeholders}) AND task_id IS NULL",
-                    (target, target_f, stamp, *twin_ids),
-                ).rowcount
-        return {"ok": True, "status": status, "issues": issues, "propagated": propagated, "history_id": prev_history_id}
 
 
 @app.post("/api/p/{slug}/units/{uid}/history/{hid}/restore")
@@ -2002,12 +1991,6 @@ def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body
             raise HTTPException(
                 400, f"this string is part of open task {r['task_id']}; edit it there or release the task"
             )
-        restored = hist["target"] or ""
-        raw_issues = _validate(p, r["source"], restored, r["kind"], uid=r["uid"]) if restored else []
-        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, restored, raw_issues)
-        status = "translated" if r["status"] not in TRANSLATED else r["status"]
-        stamp = db.now()
-        th = db.target_hash(restored)
         restored_status = hist["status"] or "translated"
         if hist["target"] is None and restored_status == "new":
             restored_target = None
@@ -2017,7 +2000,9 @@ def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body
             restored_str = restored_target
         restored_f = hist["target_f"] or None
         restored_origin = hist["origin"] if (restored_target is None and restored_status == "new") else "human"
-        issues = _validate(p, r["source"], restored_str, r["kind"], uid=r["uid"]) if restored_str else []
+        raw_issues = _validate(p, r["source"], restored_str, r["kind"], uid=r["uid"]) if restored_str else []
+        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, restored_str, raw_issues)
+        th = db.target_hash(restored_str)
         revert_batch = bool((body or {}).get("revert_batch", False))
         stamp = db.now()
         undo_history_id = None
@@ -2050,8 +2035,8 @@ def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body
                         "INSERT INTO history(unit_id, target, target_f, status, origin, at) VALUES (?,?,?,?,?,?)",
                         (uid, r["target"], r["target_f"], r["status"], r["origin"] or "human", r["updated_at"] or stamp),
                     )
-            p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (uid, th))
                     undo_history_id = snap_cur.lastrowid
+            p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (uid, th))
             p.conn.execute(
                 "UPDATE units SET target=?, target_f=?, status=?, origin=?, flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
                 (
@@ -2068,8 +2053,6 @@ def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body
                 "INSERT INTO history(unit_id, target, target_f, status, origin, at) VALUES (?,?,?,?,?,?)",
                 (uid, restored_target, restored_f, restored_status, restored_origin, stamp),
             )
-        return {"ok": True, "target": restored, "status": status, "issues": issues,
-                "dismissed_issues": dismissed_issues, "history_id": cur.lastrowid}
             if revert_batch and hist["batch_id"]:
                 twin_hist_rows = p.conn.execute(
                     "SELECT id, unit_id, target, target_f, status, origin FROM history "
@@ -2194,33 +2177,39 @@ def _select_bulk_units(
     cols = _BULK_COLUMNS.get(action, _BULK_COLUMNS["replace"])
 
     if ids is not None:
-        clean_ids = [int(i) for i in ids]
+        clean_ids = list(dict.fromkeys(_parse_int_id_list(ids, "ids")))
         if not clean_ids:
-            return []
-        rows: list[sqlite3.Row] = []
-        for i in range(0, len(clean_ids), 500):
-            chunk = clean_ids[i:i + 500]
-            rows += p.conn.execute(
-                f"SELECT id, uid, kind, status, source, target, target_f, origin, task_id FROM units "
-                f"WHERE status != 'obsolete' AND id IN ({','.join('?' * len(chunk))}) ORDER BY id",
-                chunk,
-            ).fetchall()
-        return rows
-    if isinstance(flt, dict):
-        flagged = _as_bool(flt.get("flagged", False))
+            return iter(())
+
+        def _iter_ids() -> Iterator[list[sqlite3.Row]]:
+            for i in range(0, len(clean_ids), BULK_WRITE_CHUNK):
+                chunk = clean_ids[i:i + BULK_WRITE_CHUNK]
+                page = p.conn.execute(
+                    f"SELECT id, uid, kind, status, source, target, target_f, origin, task_id, flags FROM units "
+                    f"WHERE status != 'obsolete' AND id IN ({','.join('?' * len(chunk))}) ORDER BY id",
+                    chunk,
+                ).fetchall()
+                if page:
+                    yield page
+
+        return _iter_ids()
+    if flt is not None:
+        pf = _parse_bulk_filter(flt)
+        flagged = pf["flagged"]
         has_note = _as_bool(flt.get("has_note", False))
         include_obsolete = _as_bool(flt.get("include_obsolete", False))
-        sort = flt.get("sort") or ""
-        if sort not in _VALID_UNIT_SORTS:
+        sort = pf["sort"]
+        if sort and sort not in _VALID_UNIT_SORTS:
             raise HTTPException(400, "invalid sort")
         norm_sort = "" if sort == "default" else sort
         from_sql, where, params = _units_query(
-            status=flt.get("status") or "",
-            kind=flt.get("kind") or "",
-            q=flt.get("q") or "",
-            field=flt.get("field") or "both",
+            status=pf["status"],
+            kind=pf["kind"],
+            q=pf["q"],
+            field=pf["field"],
             flagged=flagged,
-            code=flt.get("code") or "",
+            ignored=_as_bool(flt.get("ignored", False)),
+            code=pf["code"],
             sort=norm_sort,
             grp=flt.get("grp") or "",
             speaker=flt.get("speaker") or "",
@@ -2239,11 +2228,17 @@ def _select_bulk_units(
             order = "(u.grp IS NULL OR u.grp = '') ASC, coalesce(u.grp, '') ASC, (u.ord IS NULL) ASC, coalesce(u.ord, 0) ASC, u.id ASC"
         else:
             order = "u.id ASC"
-        return p.conn.execute(
-            f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.target_f, u.origin, u.task_id FROM {from_sql} "
+        all_rows = p.conn.execute(
+            f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.target_f, u.origin, u.task_id, u.flags FROM {from_sql} "
             f"WHERE {sql_where} ORDER BY {order}",
             params,
         ).fetchall()
+
+        def _iter_filter() -> Iterator[list[sqlite3.Row]]:
+            for i in range(0, len(all_rows), BULK_PAGE_SIZE):
+                yield all_rows[i:i + BULK_PAGE_SIZE]
+
+        return _iter_filter()
     raise HTTPException(400, "either ids or filter is required")
 
 
@@ -2627,6 +2622,9 @@ def units_bulk(slug: str, body: dict = Body(...)):
             }
 
         if action == "dismiss_warnings":
+            all_bulk_rows = [r for page in pages for r in page]
+            locked = [r for r in all_bulk_rows if r["task_id"] is not None]
+            unlocked = [r for r in all_bulk_rows if r["task_id"] is None]
             raw_code = str(body.get("code") or "").strip()
             raw_codes = body.get("codes")
             target_codes: set[str] | None = None
@@ -2694,6 +2692,9 @@ def units_bulk(slug: str, body: dict = Body(...)):
             }
 
         if action == "restore_warnings":
+            all_bulk_rows = [r for page in pages for r in page]
+            locked = [r for r in all_bulk_rows if r["task_id"] is not None]
+            unlocked = [r for r in all_bulk_rows if r["task_id"] is None]
             raw_code = str(body.get("code") or "").strip()
             raw_codes = body.get("codes")
             target_codes_r: list[str] | None = None

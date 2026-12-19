@@ -423,7 +423,7 @@ def test_csv_and_glossary_formula_neutralization(tmp_path, isolated_projects):
         assert len(parsed) == 8  # header + 7 entries
         assert parsed[0].fields["msgid"][0] == ""
         hdr = parsed[0].fields["msgstr"][0]
-        assert 'Project-Id-Version: Quote "Test"Evil: injected\n' in hdr
+        assert 'Project-Id-Version: Quote "Test"\nEvil: injected\n' in hdr
         assert "Language: el\n" in hdr
         assert "MIME-Version: 1.0\n" in hdr
     finally:

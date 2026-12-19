@@ -946,6 +946,26 @@ def refresh(
 
     When ``dry_run`` is True, reads updated files in memory without overwriting backups, cached
     originals, ``manifest.json``, or database rows."""
+    with _acquire_lock(p, blocking=False, action="rescan"):
+        return _refresh_locked(
+            p, progress=progress, dry_run=dry_run, keep_uids=keep_uids,
+            keep_all=keep_all, exclude_uids=exclude_uids,
+            keep_approvals=keep_approvals, diff_offset=diff_offset, diff_limit=diff_limit,
+        )
+
+
+def _refresh_locked(
+    p: Project,
+    progress: Callable[[str], None] = lambda m: None,
+    *,
+    dry_run: bool = False,
+    keep_uids: list[str] | set[str] | tuple[str, ...] | None = None,
+    keep_all: bool = False,
+    exclude_uids: list[str] | set[str] | tuple[str, ...] | None = None,
+    keep_approvals: bool = False,
+    diff_offset: int = 0,
+    diff_limit: int = 200,
+) -> dict:
     game_dir = Path(p.settings.get("game_dir") or "")
     if not game_dir.is_dir():
         raise ValueError("set the game folder first")
