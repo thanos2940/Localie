@@ -796,6 +796,10 @@ def test_xliff20_inline_mrk_unescape_and_unit_notes(tmp_path, isolated_projects)
         row = p.conn.execute("SELECT target, note FROM units WHERE uid='h004'").fetchone()
         assert row["target"] == "Το σπαθί & η ασπίδα λάμπουν."
         assert row["note"] == "Weapon & combat note"
+    finally:
+        p.close()
+
+
 # ---- Bulk Import Validation, Risk Scoring & Glossary Propagation ------------------------------
 
 def _unit_flag_codes(conn, unit_id: int) -> set[str]:

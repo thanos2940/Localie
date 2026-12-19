@@ -700,6 +700,13 @@ def test_price_for_canonicalizes_prefixes():
     assert api.price_for("anthropic", "claude-opus-4-7") is None
     assert api.price_for("openai", "openai/") is None
 
+
+def test_gemini_model_name_is_url_encoded(fake_server):
+    _, recorded, queue = fake_server
+    queue.append((
+        200,
+        {},
+        {
             "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
             "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2},
         },
