@@ -13,10 +13,10 @@ from xml.sax.saxutils import quoteattr as xml_quoteattr
 from .. import formats
 from ..formats import csvtable, gettext as po_fmt, xmlspan
 from ..formats.base import FormatError, decode
-from . import db, glossary, langs, markup, risk
-from .project import TRANSLATED, Project, clear_caches
+from . import db, glossary, langs, markup, risk, tm
+from .project import TRANSLATED, Project, clear_caches, slugify
 
-STRING_EXPORT_FORMATS = ("csv", "xliff", "po")
+STRING_EXPORT_FORMATS = ("csv", "xliff", "po", "tmx")
 STRING_EXPORT_SCOPES = ("active", "untranslated", "translated", "flagged")
 CONFLICT_MODES = ("fill_empty", "overwrite_unapproved", "overwrite_all")
 GLOSSARY_FORMATS = ("csv", "tsv", "tbx")
@@ -224,16 +224,83 @@ def _export_strings_po(project: Project, rows: list[dict]) -> bytes:
     return "\n".join(chunks).encode("utf-8")
 
 
+def _tmx_timestamp(iso: str | None) -> str:
+    if not iso:
+        return ""
+    digits = re.sub(r"[^0-9]", "", iso)
+    if len(digits) >= 14:
+        return f"{digits[:8]}T{digits[8:14]}Z"
+    return ""
+
+
+def build_tmx(entries: list[dict], source_lang: str, target_code: str) -> bytes:
+    """Serialize translation entries into a standards-compliant TMX 1.4b document."""
+    src_code = tm.normalize_source_lang(source_lang)
+    tgt_code = tm.normalize_target_code(target_code)
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<tmx version="1.4">',
+        f'  <header creationtool="Localie" creationtoolversion="1.0" datatype="plaintext" '
+        f'segtype="sentence" adminlang="en" srclang={_xml_attr(src_code)} o-tmf="Localie"/>',
+        "  <body>",
+    ]
+    for r in entries:
+        source = r.get("source") or ""
+        target = r.get("target") or ""
+        if not source.strip():
+            continue
+        attrs = []
+        tuid = r.get("uid") or r.get("tuid") or ""
+        if tuid:
+            attrs.append(f"tuid={_xml_attr(str(tuid))}")
+        cdate = _tmx_timestamp(r.get("updated_at"))
+        if cdate:
+            attrs.append(f"changedate={_xml_attr(cdate)}")
+        origin = r.get("origin") or ""
+        if origin:
+            attrs.append(f"creationid={_xml_attr(origin)}")
+        attr_str = (" " + " ".join(attrs)) if attrs else ""
+        lines.append(f"    <tu{attr_str}>")
+        if r.get("project_slug"):
+            lines.append(f'      <prop type="x-project">{_xml_text(r["project_slug"])}</prop>')
+        if r.get("status"):
+            lines.append(f'      <prop type="x-status">{_xml_text(r["status"])}</prop>')
+        if r.get("note"):
+            lines.append(f"      <note>{_xml_text(r['note'])}</note>")
+        lines.append(f"      <tuv xml:lang={_xml_attr(src_code)}>")
+        lines.append(f"        <seg>{_xml_text(source)}</seg>")
+        lines.append("      </tuv>")
+        lines.append(f"      <tuv xml:lang={_xml_attr(tgt_code)}>")
+        lines.append(f"        <seg>{_xml_text(target)}</seg>")
+        lines.append("      </tuv>")
+        lines.append("    </tu>")
+    lines.extend([
+        "  </body>",
+        "</tmx>",
+        "",
+    ])
+    return "\n".join(lines).encode("utf-8")
+
+
+def _export_strings_tmx(project: Project, rows: list[dict]) -> bytes:
+    src_lang = _source_lang_code(project)
+    tgt_lang = project.config.get("target_code") or "el"
+    enriched = [{**r, "project_slug": project.slug} for r in rows]
+    return build_tmx(enriched, src_lang, tgt_lang)
+
+
 def export_strings(project: Project, fmt: str = "csv", scope: str = "active") -> tuple[bytes, str, str, int]:
-    """Export project strings in CSV, XLIFF 1.2, or PO format.
+    """Export project strings in CSV, XLIFF 1.2, PO, or TMX 1.4b format.
 
     Returns ``(data_bytes, filename, media_type, row_count)``.
     """
     norm_fmt = (fmt or "csv").strip().lower()
     if norm_fmt in ("xlf", "xliff12", "xliff-1.2"):
         norm_fmt = "xliff"
+    if norm_fmt in ("tmx14", "tmx-1.4"):
+        norm_fmt = "tmx"
     if norm_fmt not in STRING_EXPORT_FORMATS:
-        raise ValueError(f"unsupported export format: {fmt!r} (expected csv, xliff, or po)")
+        raise ValueError(f"unsupported export format: {fmt!r} (expected csv, xliff, po, or tmx)")
     norm_scope = (scope or "active").strip().lower()
     rows = _query_units_for_export(project, norm_scope)
     suffix = f"-{norm_scope}" if norm_scope != "active" else ""
@@ -246,7 +313,23 @@ def export_strings(project: Project, fmt: str = "csv", scope: str = "active") ->
             "application/xliff+xml; charset=utf-8",
             len(rows),
         )
+    if norm_fmt == "tmx":
+        return (
+            _export_strings_tmx(project, rows),
+            f"{project.slug}{suffix}.tmx",
+            "application/x-tmx+xml; charset=utf-8",
+            len(rows),
+        )
     return _export_strings_po(project, rows), f"{project.slug}{suffix}.po", "text/x-gettext-translation; charset=utf-8", len(rows)
+
+
+def export_workspace_tm_tmx(project: Project) -> tuple[bytes, str, str, int]:
+    """Export the workspace shared TM for the project's language pair as TMX 1.4b."""
+    src_code, tgt_code = tm.project_lang_pair(project)
+    entries = tm.list_workspace_entries(project)
+    data = build_tmx(entries, src_code, tgt_code)
+    filename = f"workspace-tm-{src_code}-{tgt_code}.tmx"
+    return data, filename, "application/x-tmx+xml; charset=utf-8", len(entries)
 
 
 # ---------------------------------------------------------------------------
@@ -262,15 +345,21 @@ def _detect_string_import_format(filename: str, data: bytes, fmt_hint: str | Non
             return "csv"
         if h in ("po", "pot"):
             return "po"
+        if h in ("tmx", "tmx14", "tmx-1.4"):
+            return "tmx"
         raise ValueError(f"unsupported import format: {fmt_hint!r}")
     low = (filename or "").lower()
     if low.endswith((".xlf", ".xliff")):
         return "xliff"
+    if low.endswith(".tmx"):
+        return "tmx"
     if low.endswith((".po", ".pot")):
         return "po"
     if low.endswith((".csv", ".tsv", ".tab")):
         return "csv"
     head = decode(data[:4096]).text
+    if "<tmx" in head:
+        return "tmx"
     if "<xliff" in head:
         return "xliff"
     if "msgid " in head and "msgstr" in head:
@@ -399,8 +488,100 @@ def _parse_po_import(data: bytes) -> list[dict]:
     return records
 
 
+def _tuv_lang_code(el: ET.Element) -> str:
+    for k, v in el.attrib.items():
+        if k == "lang" or k.endswith("}lang"):
+            return v.strip().lower().replace("_", "-")
+    return ""
+
+
+def _lang_matches(code: str, wanted: str) -> int:
+    """Return 2 for exact match, 1 for base-language match, 0 for no match."""
+    if not code or not wanted:
+        return 0
+    if code == wanted:
+        return 2
+    if code.split("-")[0] == wanted.split("-")[0]:
+        return 1
+    return 0
+
+
+def parse_tmx(data: bytes, source_code: str, target_code: str, *, include_invalid: bool = False) -> list[dict]:
+    """Parse a TMX 1.4b document into normalized segment dicts."""
+    doc = decode(data)
+    try:
+        root = ET.fromstring(doc.text)
+    except ET.ParseError as exc:
+        raise ValueError(f"malformed TMX XML: {exc}") from None
+    if _local_tag(root.tag).lower() != "tmx":
+        raise ValueError("not a valid TMX document (missing <tmx> root element)")
+
+    src_wanted = tm.normalize_source_lang(source_code)
+    tgt_wanted = tm.normalize_target_code(target_code)
+    header_srclang = ""
+    for child in root:
+        if _local_tag(child.tag).lower() == "header":
+            raw_srclang = (child.attrib.get("srclang") or "").strip().lower()
+            if raw_srclang and raw_srclang != "*all*":
+                header_srclang = tm.normalize_source_lang(raw_srclang)
+            break
+    if not src_wanted and header_srclang:
+        src_wanted = header_srclang
+
+    records: list[dict] = []
+    for tu in root.iter():
+        if _local_tag(tu.tag).lower() != "tu":
+            continue
+        tuid = (tu.attrib.get("tuid") or "").strip()
+        origin = (tu.attrib.get("creationid") or "").strip()
+        changedate = (tu.attrib.get("changedate") or "").strip()
+        note_parts: list[str] = []
+        src_best = (0, "")
+        tgt_best = (0, "")
+
+        for child in tu:
+            cname = _local_tag(child.tag).lower()
+            if cname == "note":
+                val = "".join(child.itertext()).strip()
+                if val:
+                    note_parts.append(val)
+            elif cname == "tuv":
+                lang = _tuv_lang_code(child)
+                seg_el = next((c for c in child if _local_tag(c.tag).lower() == "seg"), None)
+                seg_text = "".join(seg_el.itertext()).replace("\r\n", "\n") if seg_el is not None else ""
+                s_score = _lang_matches(lang, src_wanted)
+                t_score = _lang_matches(lang, tgt_wanted)
+                if s_score > src_best[0] and (s_score > t_score or src_wanted == tgt_wanted):
+                    src_best = (s_score, seg_text)
+                elif t_score > tgt_best[0]:
+                    tgt_best = (t_score, seg_text)
+
+        source = src_best[1]
+        target = tgt_best[1]
+        error = ""
+        if not source.strip():
+            error = f"Missing source segment ({src_wanted})"
+        elif not target.strip():
+            error = f"Missing target segment ({tgt_wanted})"
+
+        if error and not include_invalid:
+            continue
+        rec = {
+            "uid": tuid,
+            "source": source,
+            "target": target,
+            "note": "; ".join(note_parts),
+            "origin": origin or "tmx:import",
+            "updated_at": changedate,
+        }
+        if error:
+            rec["error"] = error
+        records.append(rec)
+    return records
+
+
 def parse_string_import(project: Project, data: bytes, filename: str = "", fmt: str | None = None) -> tuple[str, list[dict]]:
-    """Parse an uploaded CSV, XLIFF 1.2/2.0, or PO file into normalized string records."""
+    """Parse an uploaded CSV, XLIFF 1.2/2.0, PO, or TMX 1.4b file into normalized string records."""
     if not data or not data.strip():
         raise ValueError("uploaded file is empty")
     detected = _detect_string_import_format(filename, data, fmt)
@@ -408,6 +589,8 @@ def parse_string_import(project: Project, data: bytes, filename: str = "", fmt: 
         return detected, _parse_csv_import(data, filename, project.config["target_code"], project.config["target_lang"])
     if detected == "xliff":
         return detected, _parse_xliff_import(data)
+    if detected == "tmx":
+        return detected, parse_tmx(data, _source_lang_code(project), project.config["target_code"])
     return detected, _parse_po_import(data)
 
 
@@ -481,6 +664,30 @@ def apply_imported_units(
     )
     risk.rescore(conn, ids=updated_ids)
     return updated_ids
+
+
+def import_workspace_tm_tmx(
+    project: Project,
+    data: bytes,
+    filename: str = "",
+    *,
+    dry_run: bool = True,
+    preview_limit: int = 50,
+) -> dict:
+    """Validate and (when ``dry_run=False``) import a TMX 1.4b file into workspace tm.db."""
+    if not data or not data.strip():
+        raise ValueError("uploaded TMX file is empty")
+    src_code, tgt_code = tm.project_lang_pair(project)
+    segments = parse_tmx(data, src_code, tgt_code, include_invalid=True)
+    stem = slugify(filename.rsplit(".", 1)[0]) if filename else "import"
+    source_slug = f"tmx:{stem}"
+    return tm.import_entries(
+        project,
+        segments,
+        source_slug=source_slug,
+        dry_run=dry_run,
+        preview_limit=preview_limit,
+    )
 
 
 def apply_editable_reference(
@@ -577,12 +784,16 @@ def import_strings(
     for rec in records:
         uid = rec["uid"]
         unit = by_uid.get(uid) if uid else None
-        if unit is None and not uid and rec.get("source"):
+        matched_units: list = []
+        if unit is not None:
+            matched_units = [unit]
+        elif rec.get("source"):
             cands = by_source.get(rec["source"], [])
-            if len(cands) == 1:
-                unit = cands[0]
-                uid = unit["uid"]
-        if unit is None:
+            if detected_fmt == "tmx" and cands:
+                matched_units = cands
+            elif not uid and len(cands) == 1:
+                matched_units = [cands[0]]
+        if not matched_units:
             unknown_uids += 1
             _add_preview({
                 "uid": uid or "(missing)",
@@ -594,22 +805,24 @@ def import_strings(
             })
             continue
 
-        if uid in seen_uids:
-            skipped += 1
-            continue
-        seen_uids.add(uid)
-        matched += 1
+        for unit in matched_units:
+            uid = unit["uid"]
+            if uid in seen_uids:
+                skipped += 1
+                continue
+            seen_uids.add(uid)
+            matched += 1
 
-        new_target = (rec.get("target") or "").replace("\r\n", "\n")
-        if not new_target.strip():
-            skipped += 1
-            continue
+            new_target = (rec.get("target") or "").replace("\r\n", "\n")
+            if not new_target.strip():
+                skipped += 1
+                continue
 
-        old_target = (unit["target"] or "").replace("\r\n", "\n")
-        if new_target == old_target:
-            unchanged += 1
-            skipped += 1
-            continue
+            old_target = (unit["target"] or "").replace("\r\n", "\n")
+            if new_target == old_target:
+                unchanged += 1
+                skipped += 1
+                continue
 
         if unit["task_id"]:
             skipped += 1
@@ -636,8 +849,39 @@ def import_strings(
                     "reason": "Already has a translation (fill empty only)",
                 })
                 continue
-        elif conflict_mode == "overwrite_unapproved":
-            if status == "reviewed":
+
+            status = unit["status"]
+            if conflict_mode == "fill_empty":
+                if old_target.strip() or status == "reviewed":
+                    skipped += 1
+                    if len(preview) < preview_limit:
+                        preview.append({
+                            "uid": uid,
+                            "source": unit["source"],
+                            "old_target": old_target,
+                            "new_target": new_target,
+                            "action": "skipped",
+                            "reason": "Already has a translation (fill empty only)",
+                        })
+                    continue
+            elif conflict_mode == "overwrite_unapproved":
+                if status == "reviewed":
+                    skipped += 1
+                    if len(preview) < preview_limit:
+                        preview.append({
+                            "uid": uid,
+                            "source": unit["source"],
+                            "old_target": old_target,
+                            "new_target": new_target,
+                            "action": "skipped",
+                            "reason": "Approved translation protected",
+                        })
+                    continue
+
+            issues = _validate_candidate(project, uid, unit["source"], new_target, unit["kind"], keep_original, vocab)
+            err_msgs = [i["msg"] for i in issues if i["level"] == markup.ERROR]
+            if err_msgs:
+                invalid += 1
                 skipped += 1
                 _add_preview({
                     "uid": uid,

@@ -87,6 +87,8 @@ DEFAULT_SETTINGS = {
     "stage_notes": True,         # include the game's stage directions for dialogue lines (more tokens, better tone)
     "tm_examples": 18,           # similar already-translated lines shown in each brief
     "tm_example_chars": 4000,    # max total source+target characters across those examples
+    "share_tm": True,            # sync approved/reviewed strings into the workspace shared TM
+    "auto_pretranslate_tm": True,  # fill 100% exact TM matches automatically during source import
     "build_fallback": "reference",  # untranslated strings in a build: reference | source
     "game_dir": "",              # the game's install folder; its files are read and written in place
     "game_source_file": "",      # override: the game's localization file (default: from the game folder)
@@ -560,8 +562,18 @@ class Project:
                 self.config["source_path"] = str(path)
         self.config["imported_at"] = db.now()
         self.save_config()
+        pretranslated = 0
+        tm_invalid = 0
+        if self.settings.get("auto_pretranslate_tm", True):
+            from . import tm
+
+            if tm.tm_db_path(self).is_file():
+                progress("Checking shared TM for 100% matches…")
+                pre = tm.pretranslate_project(self, conflict_mode="fill_empty", dry_run=False)
+                pretranslated = pre["updated"]
+                tm_invalid = pre["invalid"]
         return {"total": len(entries), "added": added, "changed": changed, "obsolete": len(gone),
-                "reclassified": len(reclass)}
+                "reclassified": len(reclass), "pretranslated": pretranslated, "tm_invalid": tm_invalid}
 
     def _extract_reference_texts(self, path: str) -> dict[str, str]:
         """Extract uid -> text from a reference translation file for both BG3 and generic projects."""

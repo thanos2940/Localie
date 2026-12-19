@@ -34,6 +34,7 @@ from .. import __version__, adapters, paths
 from ..adapters.bg3 import lslib
 from ..core import build as builder
 from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, prompts, qa, retention, sections, tasks
+from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, qa, retention, sections, tasks, tm
 from ..formats.base import FormatError
 from ..core.project import (
     DEFAULT_SETTINGS,
@@ -1538,6 +1539,18 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                     "origin='propagated', updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
                     "AND (status='new' OR origin='propagated')",
                     (target, target_f, stamp, r["source_hash"], uid)).rowcount
+        if status == "reviewed" and target.strip() and p.settings.get("share_tm", True):
+            try:
+                tm.sync_units(p, [{
+                    "source": r["source"],
+                    "source_hash": r["source_hash"],
+                    "target": target,
+                    "status": "reviewed",
+                    "origin": "human",
+                    "updated_at": stamp,
+                }])
+            except Exception:
+                pass
         return {"ok": True, "status": status, "issues": issues, "propagated": propagated, "history_id": prev_history_id}
 
 
@@ -1707,7 +1720,6 @@ def _select_bulk_units(
                 last_key = (last_row["risk"], last_row["id"]) if use_risk_order else last_row["id"]
 
         return _iter_filter()
-
     raise HTTPException(400, "either ids or filter is required")
 
 
@@ -1775,7 +1787,7 @@ def _make_replacer(find: str, replace: str, *, case_sensitive: bool = True, rege
 @app.post("/api/p/{slug}/units/bulk")
 def units_bulk(slug: str, body: dict = Body(...)):
     action = body.get("action")
-    if not isinstance(action, str) or action not in ("approve", "reset", "skip", "unskip", "replace"):
+    if not isinstance(action, str) or action not in ("approve", "reset", "skip", "unskip", "replace", "pretranslate"):
         raise HTTPException(400, f"unknown action {action}")
 
     if action == "replace":
@@ -1915,6 +1927,20 @@ def units_bulk(slug: str, body: dict = Body(...)):
         pages = _select_bulk_units(p, body, action=action, dry_run=dry_run)
         stamp = db.now()
         write_chunk = BULK_WRITE_CHUNK
+
+        if action == "pretranslate":
+            conflict_mode = str(body.get("conflict_mode") or "fill_empty")
+            if conflict_mode not in tm.PRETRANSLATE_CONFLICT_MODES:
+                raise HTTPException(400, f"invalid conflict_mode: {conflict_mode}")
+            dry_run = bool(body.get("dry_run", False))
+            exclude_ids = {int(i) for i in (body.get("exclude_ids") or [])}
+            return tm.pretranslate_units(
+                p,
+                rows,
+                conflict_mode=conflict_mode,
+                dry_run=dry_run,
+                exclude_ids=exclude_ids,
+            )
 
         if action == "replace":
             replacer = _make_replacer(
@@ -2118,6 +2144,24 @@ def units_bulk(slug: str, body: dict = Body(...)):
         res = {"ok": True, "action": action, "updated": updated, "skipped_locked": skipped_locked}
         if action == "approve":
             res["skipped_untranslated"] = skipped_untranslated
+            if updated > 0 and p.settings.get("share_tm", True):
+                try:
+                    tm.sync_units(
+                        p,
+                        [
+                            {
+                                "source": r["source"],
+                                "source_hash": r["source_hash"],
+                                "target": r["target"],
+                                "status": "reviewed",
+                                "origin": r["origin"] or "human",
+                                "updated_at": stamp,
+                            }
+                            for r in eligible
+                        ],
+                    )
+                except Exception:
+                    pass
         return res
 
 
@@ -2695,7 +2739,10 @@ def qa_send_back(slug: str, body: dict = Body(...)):
 @app.get("/api/p/{slug}/interchange/export")
 def interchange_export(slug: str, format: str = "csv", scope: str = "active"):
     with opened(slug) as p:
-        data, filename, media_type, _ = interchange.export_strings(p, fmt=format, scope=scope)
+        try:
+            data, filename, media_type, _ = interchange.export_strings(p, fmt=format, scope=scope)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
     return Response(
         content=data,
         media_type=media_type,
@@ -2713,13 +2760,99 @@ async def interchange_import(
 ):
     data = await _read_upload_bounded(file)
     with opened(slug) as p:
-        return interchange.import_strings(
+        try:
+            return interchange.import_strings(
+                p,
+                data,
+                filename=file.filename or "",
+                fmt=format or None,
+                conflict_mode=conflict_mode,
+                dry_run=dry_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+
+@app.get("/api/p/{slug}/tm")
+def tm_info(slug: str):
+    with opened(slug) as p:
+        return tm.workspace_stats(p)
+
+
+@app.put("/api/p/{slug}/tm/settings")
+def tm_settings(slug: str, body: dict = Body(...)):
+    changes = {}
+    for key in ("share_tm", "auto_pretranslate_tm"):
+        if key in body:
+            changes[key] = bool(body[key])
+    with opened(slug) as p:
+        prev_share = bool(p.settings.get("share_tm", True))
+        if changes:
+            p.update_settings(changes)
+        if changes.get("share_tm") and not prev_share:
+            try:
+                tm.sync_project(p)
+            except Exception:
+                pass
+        return tm.workspace_stats(p)
+
+
+@app.post("/api/p/{slug}/tm/sync")
+def tm_sync(slug: str, body: dict = Body(default={})):
+    all_projects = bool(body.get("all_projects", False))
+    with opened(slug) as p:
+        if all_projects:
+            rebuilt = tm.rebuild_workspace_tm(p.folder.parent)
+            synced = rebuilt["entries"]
+        else:
+            synced = tm.sync_project(p, force=bool(body.get("force", False)))
+        stats = tm.workspace_stats(p)
+        return {"ok": True, "synced": synced, **stats}
+
+
+@app.get("/api/p/{slug}/tm/export")
+def tm_export(slug: str):
+    with opened(slug) as p:
+        data, filename, media_type, _ = interchange.export_workspace_tm_tmx(p)
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/p/{slug}/tm/import")
+async def tm_import(
+    slug: str,
+    file: UploadFile = File(...),
+    dry_run: bool = Form(True),
+):
+    data = await file.read()
+    with opened(slug) as p:
+        try:
+            return interchange.import_workspace_tm_tmx(
+                p,
+                data,
+                filename=file.filename or "",
+                dry_run=dry_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+
+@app.post("/api/p/{slug}/tm/pretranslate")
+def tm_pretranslate(slug: str, body: dict = Body(default={})):
+    conflict_mode = str(body.get("conflict_mode") or "fill_empty")
+    if conflict_mode not in tm.PRETRANSLATE_CONFLICT_MODES:
+        raise HTTPException(400, f"invalid conflict_mode: {conflict_mode}")
+    dry_run = bool(body.get("dry_run", True))
+    exclude_ids = {int(i) for i in (body.get("exclude_ids") or [])}
+    with opened(slug) as p:
+        return tm.pretranslate_project(
             p,
-            data,
-            filename=file.filename or "",
-            fmt=format or None,
             conflict_mode=conflict_mode,
             dry_run=dry_run,
+            exclude_ids=exclude_ids,
         )
 
 

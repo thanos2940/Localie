@@ -204,6 +204,19 @@ def similar_examples(project: Project, units: list, limit: int, max_chars: int |
         total_chars += size
         if len(picked) >= limit:
             break
+    if len(picked) < limit and total_chars < max_chars:
+        from . import tm
+
+        exclude_sources = {r["source"] for r in picked} | {u["source"] for u in units}
+        picked.extend(
+            tm.query_similar(
+                project,
+                sample,
+                limit=limit - len(picked),
+                max_chars=max_chars - total_chars,
+                exclude_sources=exclude_sources,
+            )
+        )
     return picked
 
 
@@ -1493,6 +1506,13 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                      (stamp, json.dumps({"saved": saved, "released": released, "terms": terms_result}), task["id"]))
     if affected_terms:
         glossary.propagate(conn, project.lang, ordinary=project.vocab(), terms=affected_terms)
+    if task["kind"] == "review" and saved_ids and project.settings.get("share_tm", True):
+        from . import tm
+
+        try:
+            tm.sync_unit_ids(project, saved_ids)
+        except Exception:
+            pass
     retention.trim_task(project.path("work", task["id"]))   # the brief and the context are not read again
     report.update(ok=True, saved=saved, released=released, terms=terms_result)
     return report

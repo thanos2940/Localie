@@ -305,6 +305,7 @@ export async function strings(params = {}) {
         f.status === 'skip'
           ? h('button', { type: 'button', onclick: () => runBulkAction('unskip') }, 'Un-skip')
           : h('button', { type: 'button', onclick: () => runBulkAction('skip') }, 'Skip'),
+        h('button', { type: 'button', onclick: () => openPretranslateModal() }, 'Pre-translate (TM)'),
         h('button', { type: 'button', class: 'primary', onclick: () => openFindReplaceModal() }, 'Find & Replace')));
   }
 
@@ -342,6 +343,143 @@ export async function strings(params = {}) {
     } catch (e) {
       fail(e);
     }
+  }
+
+  function openPretranslateModal() {
+    const count = selectedCount();
+    if (!count) return;
+    const targetPayload = bulkTargetPayload();
+    const scopeText = selectAllMatching
+      ? `all ${fmt(total)} matching strings`
+      : `${fmt(count)} selected string${count === 1 ? '' : 's'}`;
+
+    const conflictSel = select([
+      ['fill_empty', 'Fill empty strings only'],
+      ['overwrite_unapproved', 'Overwrite unapproved translations'],
+    ], 'fill_empty');
+    const previewWrap = h('div', { class: 'stack', style: { marginTop: '10px' } },
+      h('div', { class: 'muted small' }, 'Checking workspace TM for 100% exact matches…'));
+
+    let closeFn = () => {};
+    const excludedIds = new Set();
+
+    async function runPreview() {
+      fill(previewWrap, h('div', { class: 'muted small' }, 'Checking workspace TM for 100% exact matches…'));
+      excludedIds.clear();
+      try {
+        const res = await api(`/p/${state.slug}/units/bulk`, {
+          method: 'POST',
+          body: {
+            ...targetPayload,
+            action: 'pretranslate',
+            conflict_mode: conflictSel.value,
+            dry_run: true,
+          },
+        });
+        renderPreview(res);
+      } catch (e) {
+        fill(previewWrap, h('div', { class: 'issue error' }, e.message || String(e)));
+      }
+    }
+
+    function renderPreview(res) {
+      const stats = h('div', { class: 'preview-stats' },
+        h('span', { class: 'pill checked' }, `100% matches: ${fmt(res.matched)}`),
+        h('span', { class: 'pill approved' }, `Valid to apply: ${fmt(res.valid)}`),
+        res.invalid ? h('span', { class: 'pill error' }, `Invalid markup skipped: ${fmt(res.invalid)}`) : null,
+        res.skipped_locked ? h('span', { class: 'pill' }, `Locked skipped: ${fmt(res.skipped_locked)}`) : null);
+
+      if (!res.matched) {
+        fill(previewWrap, stats, h('div', { class: 'empty', style: { padding: '18px' } },
+          'No exact 100% TM matches found for the selected unlocked strings.'));
+        return;
+      }
+
+      const actionsRow = h('div', { class: 'row between', style: { marginTop: '8px' } });
+      function updateApply() {
+        const validCount = Math.max(0, res.valid - excludedIds.size);
+        const applyBtn = h('button', {
+          type: 'button',
+          class: 'primary',
+          disabled: validCount === 0,
+          onclick: async () => {
+            applyBtn.disabled = true;
+            try {
+              const out = await api(`/p/${state.slug}/units/bulk`, {
+                method: 'POST',
+                body: {
+                  ...targetPayload,
+                  action: 'pretranslate',
+                  conflict_mode: conflictSel.value,
+                  dry_run: false,
+                  exclude_ids: [...excludedIds],
+                },
+              });
+              const parts = [`Pre-translated ${fmt(out.updated)} string${out.updated === 1 ? '' : 's'} from workspace TM.`];
+              if (out.invalid) parts.push(`${fmt(out.invalid)} invalid skipped.`);
+              if (out.skipped_locked) parts.push(`${fmt(out.skipped_locked)} locked skipped.`);
+              toast(parts.join(' '), out.updated > 0 ? 'ok' : 'warn');
+              closeFn();
+              clearSelection();
+              await load();
+              if (selected) open(selected).catch(() => {});
+              state.onSidebarRefresh?.();
+            } catch (e) {
+              fail(e);
+              applyBtn.disabled = false;
+            }
+          },
+        }, `Apply (${fmt(validCount)})`);
+        fill(actionsRow,
+          h('span', { class: 'small muted' }, `${fmt(validCount)} of ${fmt(res.matched)} matched string${res.matched === 1 ? '' : 's'} will be updated.`),
+          applyBtn);
+      }
+
+      const previewTable = h('div', { style: { maxHeight: '45vh', overflow: 'auto', border: '1px solid var(--border)', borderRadius: '8px' } },
+        h('table', { class: 'fixed' },
+          h('thead', {}, h('tr', {},
+            h('th', { class: 'col-check' }, ''),
+            h('th', { style: { width: '26%' } }, i.source_lang),
+            h('th', {}, 'Before → After'),
+            h('th', { style: { width: '16%' } }, 'From'),
+            h('th', { style: { width: '22%' } }, 'Validation'))),
+          h('tbody', {}, (res.rows || []).map((r) => {
+            const cb = h('input', {
+              type: 'checkbox',
+              checked: !r.has_error,
+              disabled: r.has_error,
+              onchange: (e) => {
+                if (e.target.checked) excludedIds.delete(r.id);
+                else excludedIds.add(r.id);
+                updateApply();
+              },
+            });
+            return h('tr', {},
+              h('td', { class: 'col-check' }, cb),
+              h('td', {}, h('div', { class: 'cell-text small' }, rich(r.source))),
+              h('td', {},
+                r.before ? h('div', { class: 'diff-before' }, rich(r.before)) : null,
+                h('div', { class: 'diff-after' }, rich(r.after))),
+              h('td', {}, h('span', { class: 'pill' }, r.source_project)),
+              h('td', {}, r.has_error
+                ? h('div', { class: 'issues' }, r.issues.map((x) => h('div', { class: `issue ${x.level} small` }, x.msg)))
+                : h('span', { class: 'pill approved' }, 'ok')));
+          }))));
+
+      updateApply();
+      fill(previewWrap,
+        stats,
+        res.preview_truncated ? h('div', { class: 'small muted' }, `Showing first ${fmt(res.rows.length)} of ${fmt(res.matched)} matches.`) : null,
+        previewTable,
+        actionsRow);
+    }
+
+    conflictSel.addEventListener('change', runPreview);
+    closeFn = modal(`Pre-translate (TM) — ${scopeText}`, h('div', { class: 'stack' },
+      h('div', { class: 'small muted' }, 'Exact 100% matches from the workspace TM are validated for placeholders and markup before saving. Locked and approved strings are never overwritten.'),
+      field('Conflict rule', conflictSel),
+      previewWrap), []);
+    runPreview();
   }
 
   function openFindReplaceModal() {
