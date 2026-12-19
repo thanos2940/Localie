@@ -1932,12 +1932,12 @@ class Runner:
         """Keep only translation-memory examples that overlap with at least one line in ``items``."""
         if not examples or not items:
             return []
-        line_words = [w for n in items if (w := tasks._plain_words(sources.get(n, "")))]
+        line_words = [w for n in items if (w := tasks._content_words(sources.get(n, "")))]
         if not line_words:
             return []
         kept = []
         for ex in examples:
-            theirs = tasks._plain_words(ex.get("source", ""))
+            theirs = tasks._content_words(ex.get("source", ""))
             if not theirs:
                 continue
             if any(len(mine & theirs) / max(1, len(mine | theirs)) >= 0.3 for mine in line_words):

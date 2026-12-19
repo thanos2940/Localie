@@ -17,7 +17,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import align, db, glossary, langs, markup, retention, risk
-from .project import TRANSLATED, Project
+from .project import TRANSLATED, Project, text_hash
 
 WORK = "translation.txt"
 SOURCE = "source.txt"
@@ -130,44 +130,61 @@ def _plain_words(text: str) -> set[str]:
     return {w.lower() for w in re.findall(r"[A-Za-z]{3,}", re.sub(r"<[^>]+>", " ", text))}
 
 
-_STOP = set("that this with have from they them their there what when where which would could should about "
+_STOP = set("the and you for are not but was has had her him his she its our out who how why can may all any too "
+            "did don won now yet nor off "
+            "that this with have from they them their there what when where which would could should about "
             "your yours been were will just like into than then only some more very also here want know".split())
 
 
-def similar_examples(project: Project, units: list, limit: int, max_chars: int | None = None) -> list[dict]:
+def _content_words(text: str) -> set[str]:
+    cleaned = re.sub(r"<[^>]+>|\[[^\]]+\]|\{[^}]+\}", " ", text)
+    return {w.lower() for w in re.findall(r"[A-Za-z]{3,}", cleaned) if w.lower() not in _STOP}
+
+
+def similar_examples(project: Project, units: list, limit: int, max_chars: int | None = None,
+                     exclude_ids: set[int] | None = None) -> list[dict]:
     """Already-translated lines that share vocabulary with this batch (translation memory)."""
     if max_chars is None:
         max_chars = project.settings.get("tm_example_chars", 4000)
     if limit <= 0 or max_chars <= 0:
         return []
     conn = project.conn
-    batch_ids = {u["id"] for u in units}
-    scored: dict[int, tuple[float, dict]] = {}
+    excluded_ids = {u["id"] for u in units} | (exclude_ids or set())
+    batch_hashes = {
+        u["source_hash"] if "source_hash" in u.keys() else text_hash(u["source"])
+        for u in units
+    }
+    scored: dict[str, tuple[float, dict]] = {}
     sample = [u for u in units if u["kind"] != "name"][:80]
     for u in sample:
-        words = [w for w in _plain_words(u["source"]) if len(w) >= 4 and w not in _STOP]
+        mine = _content_words(u["source"])
+        words = [w for w in mine if len(w) >= 4]
         if len(words) < 2:
             continue
         words = sorted(words, key=len, reverse=True)[:10]
         query = "source : (" + " OR ".join(f'"{w}"' for w in words) + ")"
         try:
             rows = conn.execute(
-                "SELECT u.id, u.source, u.target, u.status FROM units_fts f JOIN units u ON u.id = f.rowid "
-                "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') ORDER BY f.rank LIMIT 4",
+                "SELECT u.id, u.source, u.target, u.status, u.source_hash FROM units_fts f JOIN units u ON u.id = f.rowid "
+                "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') "
+                "AND COALESCE(u.origin, '') != 'propagated' ORDER BY f.rank LIMIT 4",
                 (query,)).fetchall()
         except Exception:
             continue
-        mine = _plain_words(u["source"])
         for r in rows:
-            if r["id"] in batch_ids or not r["target"] or len(r["source"]) > 400:
+            if (r["id"] in excluded_ids or r["source_hash"] in batch_hashes
+                    or not r["target"] or len(r["source"]) > 400):
                 continue  # long passages make poor, expensive examples
-            theirs = _plain_words(r["source"])
+            theirs = _content_words(r["source"])
+            if not theirs:
+                continue
             sim = len(mine & theirs) / max(1, len(mine | theirs))
             if sim < 0.3:
                 continue
             bonus = {"reviewed": 0.3, "checked": 0.1}.get(r["status"], 0)
-            if r["id"] not in scored or scored[r["id"]][0] < sim + bonus:
-                scored[r["id"]] = (sim + bonus, dict(r))
+            key = r["source_hash"] or str(r["id"])
+            if key not in scored or scored[key][0] < sim + bonus:
+                scored[key] = (sim + bonus, dict(r))
     ranked = sorted(scored.values(), key=lambda x: (-x[0], x[1]["id"]))
     picked: list[dict] = []
     total_chars = 0
@@ -301,7 +318,7 @@ def _speaker_genders(project: Project, units: list) -> dict:
 AROUND = 2  # translated lines shown before/after a line whose conversation is not all in the batch
 
 
-def _around(project: Project, units: list) -> dict[str, dict]:
+def _around(project: Project, units: list, seen_ids: set[int] | None = None) -> dict[str, dict]:
     """For a batch that holds only part of a conversation (strings sent back to be translated
     again, leftovers), the already translated lines next to each of its lines, so the model still
     sees the exchange: {n: {"before": [[speaker, source, translation], ...], "after": [...]}}."""
@@ -321,10 +338,16 @@ def _around(project: Project, units: list) -> dict[str, dict]:
         for k, (o, n) in enumerate(items):
             lo = o - AROUND if k == 0 else max(o - AROUND, items[k - 1][0] + AROUND + 1)
             hi = o + AROUND if k + 1 == len(items) else min(o + AROUND, items[k + 1][0] - 1)
-            pick = lambda a, b: [[r["speaker"] or "", r["source"], r["target"]] for r in rows if a <= r["ord"] <= b]  # noqa: E731
-            before, after = pick(lo, o - 1), pick(o + 1, hi)
-            if before or after:
-                out[str(n)] = {"before": before, "after": after}
+            before_rows = [r for r in rows if lo <= r["ord"] <= o - 1]
+            after_rows = [r for r in rows if o + 1 <= r["ord"] <= hi]
+            if before_rows or after_rows:
+                if seen_ids is not None:
+                    seen_ids.update(r["id"] for r in before_rows)
+                    seen_ids.update(r["id"] for r in after_rows)
+                out[str(n)] = {
+                    "before": [[r["speaker"] or "", r["source"], r["target"]] for r in before_rows],
+                    "after": [[r["speaker"] or "", r["source"], r["target"]] for r in after_rows],
+                }
     return out
 
 
@@ -677,10 +700,12 @@ def _write_workspace(project: Project, task_id: str, kind: str, units: list, twi
     for u in units:
         for hit in m.find(u["source"]):
             matches[hit["id"]] = hit
+    around_ids: set[int] = set()
+    around = _around(project, units, seen_ids=around_ids)
     examples = (similar_examples(project, units, project.settings["tm_examples"],
-                                 project.settings.get("tm_example_chars"))
+                                 project.settings.get("tm_example_chars"),
+                                 exclude_ids=around_ids)
                 if kind == "translate" else [])
-    around = _around(project, units)
     (folder / BRIEF).write_text(_brief(project, task_id, kind, units, list(matches.values()), examples, commands),
                                 encoding="utf-8")
     # what the brief was built from, so prompts for this batch (and resumed batches) stay identical
