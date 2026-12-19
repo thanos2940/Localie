@@ -93,6 +93,115 @@ def test_json_yes_no_is_not_norwegian():
     assert opts.get("mode") != "langfield"
 
 
+def test_jsonspan_duplicate_keys_first_wins():
+    from localie.formats import jsonspan
+
+    src = '{"dup": "first", "other": "keep", "dup": "second"}'
+    root = jsonspan.parse(src)
+    # First occurrence wins in Value.get (matching prior linear scan) across repeated lookups
+    first = root.get("dup")
+    assert first is not None and first.value == "first"
+    assert root.get("dup") is first
+    assert root.get("other").value == "keep"
+    assert root.get("missing", "fallback") == "fallback"
+    assert first.get("anything", "fallback") == "fallback"
+    # items preserves exact order, duplicates, and spans; py() stays unchanged
+    assert [k for k, _, _ in root.items] == ["dup", "other", "dup"]
+    assert [v.value for _, _, v in root.items] == ["first", "keep", "second"]
+    assert src[root.items[0][2].start:root.items[0][2].end] == '"first"'
+    assert src[root.items[2][2].start:root.items[2][2].end] == '"second"'
+    assert root.py() == {"dup": "second", "other": "keep"}
+
+
+def test_json_note_fields_precedence_modes_and_byte_preservation():
+    fmt = formats.get("json")
+
+    # Whitespace-only description falls back to comment (precedence over note), and note keys are excluded
+    src = (
+        '{\n'
+        '  // keep this comment and formatting\n'
+        '  "card": {\n'
+        '    "description": "   \\t  ",\n'
+        '    "comment": "  Card tooltip  ",\n'
+        '    "note": "Lower priority note",\n'
+        '    "title": "Fireball",\n'
+        '    "body": "Deals 10 damage",\n'
+        '  },\n'
+        '  "typed": {\n'
+        '    "description": 42,\n'
+        '    "context": "From context",\n'
+        '    "label": "Confirm",\n'
+        '  },\n'
+        '}\n'
+    ).encode("utf-8")
+    opts = fmt.detect(src, "cards.jsonc")
+    entries = fmt.read(src, opts)
+    assert [(e.key, e.text, e.note) for e in entries] == [
+        ("card.title", "Fireball", "Card tooltip"),
+        ("card.body", "Deals 10 damage", "Card tooltip"),
+        ("typed.label", "Confirm", "From context"),
+    ]
+    assert fmt.write(src, {}, opts) == src
+    out = fmt.write(src, {"card.title": "Πύρινη σφαίρα"}, opts)
+    expected = src.replace(b'"Fireball"', '"Πύρινη σφαίρα"'.encode("utf-8"))
+    assert out == expected
+
+    # records mode with blank-note fallback and multiple fields sharing one cached note
+    records = (
+        '[\n'
+        '  {"id": "q1", "description": "  ", "note": "Quest header", "title": "Lost Ring", "body": "Find the ring."},\n'
+        '  {"id": "q2", "title": "Open Gate"}\n'
+        ']\n'
+    ).encode("utf-8")
+    entries, out, opts = roundtrip("json", "quests.json", records)
+    assert opts["mode"] == "records"
+    by = {e.key: e for e in entries}
+    assert by["[q1].title"].note == "Quest header"
+    assert by["[q1].body"].note == "Quest header"
+    assert "[q1].note" not in by and "[q1].description" not in by
+
+    # langfield mode preserves sibling languages and note fields untouched
+    multi = (
+        '{\n'
+        '  "greet": {"en": "Hello", "de": "Hallo", "description": "   ", "comment": "Greeting"}\n'
+        '}\n'
+    ).encode("utf-8")
+    entries, out, opts = roundtrip("json", "multi.json", multi)
+    assert opts["mode"] == "langfield"
+    assert [(e.key, e.text, e.note) for e in entries] == [("greet", "Hello", "Greeting")]
+    parsed = json.loads(out)
+    assert parsed["greet"]["de"] == "Hallo"
+    assert parsed["greet"]["comment"] == "Greeting"
+
+
+def test_json_flat_catalog_linear_scaling():
+    import time
+
+    fmt = formats.get("json")
+    n = 4000
+    data = json.dumps({f"k{i}": f"Hello world {i}" for i in range(n)}, indent=2).encode("utf-8")
+
+    t0 = time.perf_counter()
+    entries = fmt.read(data)
+    read_s = time.perf_counter() - t0
+    assert len(entries) == n
+    assert entries[0].key == "k0" and entries[-1].key == f"k{n - 1}"
+    assert read_s < 1.0, f"JsonFormat.read took {read_s:.3f}s on {n} flat keys (expected linear < 1.0s)"
+
+    assert fmt.write(data, {}) == data
+
+    updates = {"k0": "Γεια 0", f"k{n // 2}": "Γεια mid", f"k{n - 1}": "Γεια last"}
+    t0 = time.perf_counter()
+    out = fmt.write(data, updates)
+    write_s = time.perf_counter() - t0
+    assert write_s < 1.0, f"JsonFormat.write took {write_s:.3f}s on {n} flat keys (expected linear < 1.0s)"
+
+    back = {e.key: e.text for e in fmt.read(out)}
+    for k, v in updates.items():
+        assert back[k] == v
+    assert back["k1"] == "Hello world 1"
+
+
 # ---- Paradox -------------------------------------------------------------------------------------
 def test_paradox_yml():
     src = ('﻿l_english:\n # comment\n GAME_TITLE:0 "Hearts of Iron IV"\n tooltip_key: "§YYellow§! and $VAR$ [Root.GetName]"\n'
