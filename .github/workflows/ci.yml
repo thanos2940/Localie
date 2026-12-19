@@ -5,14 +5,26 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    # ready_for_review is not a default type; without it, a draft PR
+    # marked ready would never trigger CI.
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    # Localie is Windows-only, so CI stays on windows-latest.
+    # Pull requests run a single Python version; pushes to main keep the
+    # full 3.11 + 3.12 matrix.
     runs-on: windows-latest
+    timeout-minutes: 15
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ${{ github.event_name == 'pull_request' && fromJSON('["3.12"]') || fromJSON('["3.11", "3.12"]') }}
 
     steps:
       - uses: actions/checkout@v4
@@ -22,11 +34,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+        run: pip install -e ".[dev]"
 
       - name: Run tests
         run: pytest -q
