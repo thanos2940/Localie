@@ -1088,11 +1088,28 @@ def reimport(slug: str, body: dict = Body(default={})):
     source = (body.get("source_path") or "").strip().strip('"') or None
     reference = (body.get("reference_path") or "").strip().strip('"') or None
     as_editable = bool(body.get("import_reference_as_editable"))
+    dry_run = bool(body.get("dry_run", False))
+    keep_uids = body.get("keep_uids")
+    keep_all = bool(body.get("keep_all", False))
+    exclude_uids = body.get("exclude_uids")
+    keep_approvals = bool(body.get("keep_approvals", False))
+    diff_offset = int(body.get("diff_offset", 0) or 0)
+    diff_limit = int(body.get("diff_limit", 200) or 200)
 
     def work(progress):
         with opened(slug) as p:
-            res = p.import_source(source, progress=progress)
-            if reference or p.config.get("reference_path"):
+            res = p.import_source(
+                source,
+                progress=progress,
+                dry_run=dry_run,
+                keep_uids=keep_uids,
+                keep_all=keep_all,
+                exclude_uids=exclude_uids,
+                keep_approvals=keep_approvals,
+                diff_offset=diff_offset,
+                diff_limit=diff_limit,
+            )
+            if not dry_run and (reference or p.config.get("reference_path")):
                 res["reference"] = p.import_reference(reference, progress=progress, as_editable=as_editable)
             return res
     return {"job": jobs.start("import", work, project=slug)}
@@ -1169,6 +1186,8 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
         where.append("u.status IN ('translated','checked') AND u.risk > 0")
     if status == "stuck":
         where.append(f"u.status='new' AND u.attempts >= {STUCK_AFTER}")
+    elif status == "source_changed":
+        where.append("u.previous_source IS NOT NULL")
     elif status in STATUS_GROUPS:
         where.append(f"u.status IN ({','.join('?' * len(STATUS_GROUPS[status]))})")
         params += STATUS_GROUPS[status]
@@ -1199,6 +1218,9 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
         if field == "uid":
             where.append("u.uid LIKE ?")
             params.append(q + "%")
+        elif field == "note":
+            where.append("fold(coalesce(u.note, '')) LIKE ?")
+            params.append(f"%{langs.fold(q)}%")
         else:
             cols = _UNIT_FTS_COLS.get(field, ("source", "target", "ref"))
             match_expr = db.fts_query(q, cols)
@@ -1333,12 +1355,14 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
                  if include_total else None)
         if cur_vals is not None:
             fetched = p.conn.execute(
-                f"SELECT {select_cols} "
+                f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.ref, u.flags, u.origin, u.task_id, u.risk, "
+                f"u.previous_source, u.source_changed_at "
                 f"FROM {from_sql} WHERE {sql_page_where} ORDER BY {order_sql} LIMIT ?",
                 (*page_params, page_limit + 1)).fetchall()
         else:
             fetched = p.conn.execute(
-                f"SELECT {select_cols} "
+                f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.ref, u.flags, u.origin, u.task_id, u.risk, "
+                f"u.previous_source, u.source_changed_at "
                 f"FROM {from_sql} WHERE {sql_page_where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
                 (*page_params, page_limit + 1, max(0, offset))).fetchall()
         has_extra = len(fetched) > page_limit
@@ -1811,6 +1835,13 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
             raise HTTPException(404)
         action = body.get("action", "save")
         stamp = db.now()
+        if action == "dismiss_diff":
+            with db.Tx(p.conn):
+                p.conn.execute(
+                    "UPDATE units SET previous_source=NULL, source_changed_at=NULL, updated_at=? WHERE id=?",
+                    (stamp, uid),
+                )
+            return {"ok": True, "status": r["status"]}
         if action in ("skip", "unskip", "reset"):
             status = {"skip": "skip", "unskip": "new", "reset": "new"}[action]
             if r["task_id"]:
@@ -1825,11 +1856,11 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
         if body.get("target_f"):
             body["target_f"] = _trim_breaks(body["target_f"], r["source"])
         target_f = body.get("target_f") or None
-        raw_issues = _validate(p, r["source"], target, r["kind"], uid=r["uid"])
-        if markup.has_errors(raw_issues) and not body.get("force"):
-            return {"ok": False, "issues": raw_issues}
-        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, target, raw_issues)
-        status = "reviewed" if body.get("approve") else ("translated" if r["status"] not in TRANSLATED else r["status"])
+        issues = _validate(p, r["source"], target, r["kind"], uid=r["uid"])
+        if markup.has_errors(issues) and not body.get("force"):
+            return {"ok": False, "issues": issues}
+        approved = bool(body.get("approve"))
+        status = "reviewed" if approved else ("translated" if r["status"] not in TRANSLATED else r["status"])
         if body.get("approve") is False and r["status"] == "reviewed":
             status = "translated"
         warns = [i for i in issues if i["level"] != "error"] or None
@@ -1886,10 +1917,20 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                         ),
                     )
                     prev_history_id = cur.lastrowid
-            p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (uid, th))
-            p.conn.execute("UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
-                           "attempts=0, risk=0 WHERE id=?", (target, target_f, status, json.dumps(warns, ensure_ascii=False) if warns else None,
-                                         body.get("note", r["note"]), stamp, uid))
+            if approved:
+                p.conn.execute(
+                    "UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
+                    "attempts=0, risk=0, previous_source=NULL, source_changed_at=NULL WHERE id=?",
+                    (target, target_f, status, json.dumps(warns, ensure_ascii=False) if warns else None,
+                     body.get("note", r["note"]), stamp, uid),
+                )
+            else:
+                p.conn.execute(
+                    "UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
+                    "attempts=0, risk=0 WHERE id=?",
+                    (target, target_f, status, json.dumps(warns, ensure_ascii=False) if warns else None,
+                     body.get("note", r["note"]), stamp, uid),
+                )
             p.conn.execute("INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)", (uid, target, "human", stamp))
             p.conn.execute(
                 "UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
@@ -2712,17 +2753,14 @@ def units_bulk(slug: str, body: dict = Body(...)):
                 continue
 
             if action == "approve":
-                eligible = [r["id"] for r in unlocked if r["target"] and r["target"].strip()]
-                skipped_untranslated += len(unlocked) - len(eligible)
-                for i in range(0, len(eligible), write_chunk):
-                    chunk = eligible[i:i + write_chunk]
-                    with db.Tx(p.conn):
-                        cur = p.conn.executemany(
-                            "UPDATE units SET status='reviewed', risk=0, updated_at=? WHERE id=? AND task_id IS NULL",
-                            [(stamp, uid) for uid in chunk],
-                        )
-                        updated += cur.rowcount
-                        skipped_locked += len(chunk) - cur.rowcount
+                eligible = [r for r in unlocked if r["target"] and r["target"].strip()]
+                skipped_untranslated = len(unlocked) - len(eligible)
+                p.conn.executemany(
+                    "UPDATE units SET status='reviewed', risk=0, previous_source=NULL, source_changed_at=NULL, "
+                    "updated_at=? WHERE id=? AND task_id IS NULL",
+                    [(stamp, r["id"]) for r in eligible],
+                )
+                updated = len(eligible)
             elif action == "reset":
                 for i in range(0, len(unlocked), write_chunk):
                     chunk = unlocked[i:i + write_chunk]
@@ -3241,11 +3279,28 @@ def game_action(slug: str, action: str, body: dict = Body(default={})):
         return {"job": jobs.start("context", work, project=slug)}
     if action == "rescan":   # generic projects, after a game patch
         from ..core import gamefolder
+        dry_run = bool(body.get("dry_run", False))
+        keep_uids = body.get("keep_uids")
+        keep_all = bool(body.get("keep_all", False))
+        exclude_uids = body.get("exclude_uids")
+        keep_approvals = bool(body.get("keep_approvals", False))
+        diff_offset = int(body.get("diff_offset", 0) or 0)
+        diff_limit = int(body.get("diff_limit", 200) or 200)
 
         def work(progress):
             with opened(slug) as p:
-                return gamefolder.refresh(p, progress)
-        return {"job": jobs.start("rescan", work, project=slug)}
+                return gamefolder.refresh(
+                    p,
+                    progress,
+                    dry_run=dry_run,
+                    keep_uids=keep_uids,
+                    keep_all=keep_all,
+                    exclude_uids=exclude_uids,
+                    keep_approvals=keep_approvals,
+                    diff_offset=diff_offset,
+                    diff_limit=diff_limit,
+                )
+        return {"job": jobs.start("rescan", work)}
     raise HTTPException(404)
 
 

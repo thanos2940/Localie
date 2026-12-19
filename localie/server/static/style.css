@@ -707,4 +707,21 @@ button.link-btn:hover { border-color: transparent; text-decoration: underline; }
 .tm-actions-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .tm-actions-row > button { width: 100%; white-space: normal; line-height: 1.25; min-height: 36px; }
 .tm-sync-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 2px; }
+/* patch diff preview modal & editor source diff */
+.patch-summary-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.patch-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-top: 2px; }
+.patch-keep-approvals { font-weight: 500; cursor: pointer; user-select: none; }
+.patch-table-wrap { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.patch-diff-table { margin: 0; }
+.patch-diff-table thead th { background: var(--panel-2); padding: 9px 12px; font-size: 11px; }
+.patch-diff-table tbody td { padding: 11px 12px; line-height: 1.5; }
+.patch-diff-table tbody tr:last-child td { border-bottom: none; }
+.patch-diff-table tbody tr:hover td { background: var(--panel-2); }
+.patch-col-keep { text-align: center; }
+.patch-col-handle { font-weight: 600; color: var(--text); }
+.patch-col-diff, .patch-col-target { white-space: pre-wrap; word-break: break-word; }
+.patch-pager { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 4px; }
+.patch-footer-hint { font-size: 12px; }
+.pill.source-changed { background: var(--warn-bg); color: var(--warn); }
+.source-changed-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 14px 0 6px; }
 

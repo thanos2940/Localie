@@ -1,6 +1,7 @@
 import {
-  api, bar, fail, fill, fmt, h, head, main, pct, runJob, state, toast,
+  api, bar, fail, fill, fmt, h, head, main, pct, state, toast,
 } from './core.js';
+import { runPatchFlow } from './patch.js';
 
 function svgEl(tag, attrs = {}) {
   const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -264,19 +265,16 @@ export async function overview() {
         onclick: async (e) => {
           e.target.disabled = true;
           try {
-            if (i.game === 'generic') {
-              const r = await api(`/p/${state.slug}/game/rescan`, { method: 'POST' });
-              const res = await runJob(r.job, reimportStatus);
-              toast(res.changed.length
-                ? `${res.changed.length} file(s) changed: ${fmt(res.import.added)} new, ${fmt(res.import.changed)} changed, ${fmt(res.import.obsolete)} removed.`
-                : 'The game\'s text has not changed.', 'ok');
-              window.dispatchEvent(new HashChangeEvent('hashchange'));
-              return;
-            }
-            const r = await api(`/p/${state.slug}/import`, { method: 'POST', body: {} });
-            const res = await runJob(r.job, reimportStatus);
-            toast(`Re-imported: ${fmt(res.added)} new, ${fmt(res.changed)} changed, ${fmt(res.obsolete)} removed.`, 'ok');
-            window.dispatchEvent(new HashChangeEvent('hashchange'));
+            await runPatchFlow({
+              slug: state.slug,
+              isGeneric: i.game === 'generic',
+              sourceLang: i.source_lang,
+              targetLang: i.target_lang,
+              statusEl: reimportStatus,
+              onApplied: () => {
+                window.dispatchEvent(new HashChangeEvent('hashchange'));
+              },
+            });
           } catch (err) {
             fail(err);
           } finally {

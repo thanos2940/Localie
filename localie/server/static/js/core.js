@@ -256,6 +256,79 @@ export function rich(text, pattern) {
   return frag;
 }
 
+const DIFF_TOKEN = /<LSTag\b[^>]*>|<\/LSTag>|<\/?(?:i|b|hl|B|I)>|<[Bb][Rr]\s*\/?>|\[\d+\]|\[[A-Za-z][A-Za-z0-9]*_[\w-]+\]|\{[^{}\s]+\}|%(?:\d+\$)?[sdif]|[\p{L}\p{N}_'-]+|\s+|./gu;
+
+export function diffTokens(oldText, newText) {
+  const a = (oldText || '').match(DIFF_TOKEN) || [];
+  const b = (newText || '').match(DIFF_TOKEN) || [];
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  const midA = a.slice(start, endA);
+  const midB = b.slice(start, endB);
+  const ops = [];
+  if (start > 0) ops.push({ type: 'eq', text: a.slice(0, start).join('') });
+
+  if (!midA.length && !midB.length) {
+    // identical
+  } else if (midA.length * midB.length > 250000) {
+    if (midA.length) ops.push({ type: 'del', text: midA.join('') });
+    if (midB.length) ops.push({ type: 'add', text: midB.join('') });
+  } else {
+    const m = midA.length;
+    const n = midB.length;
+    const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i][j] = midA[i] === midB[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        ops.push({ type: 'eq', text: midA[i] });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ type: 'del', text: midA[i] });
+        i++;
+      } else {
+        ops.push({ type: 'add', text: midB[j] });
+        j++;
+      }
+    }
+    while (i < m) ops.push({ type: 'del', text: midA[i++] });
+    while (j < n) ops.push({ type: 'add', text: midB[j++] });
+  }
+
+  if (endA < a.length) ops.push({ type: 'eq', text: a.slice(endA).join('') });
+
+  const merged = [];
+  for (const op of ops) {
+    if (!op.text) continue;
+    const last = merged[merged.length - 1];
+    if (last && last.type === op.type) last.text += op.text;
+    else merged.push({ ...op });
+  }
+  return merged;
+}
+
+export function renderDiff(oldText, newText) {
+  const frag = document.createDocumentFragment();
+  for (const seg of diffTokens(oldText, newText)) {
+    if (seg.type === 'del') frag.append(h('span', { class: 'diff-del' }, seg.text));
+    else if (seg.type === 'add') frag.append(h('span', { class: 'diff-add' }, seg.text));
+    else frag.append(document.createTextNode(seg.text));
+  }
+  return frag;
+}
+
 export const pill = (s) => h('span', { class: `pill ${s}` }, s);
 export const bar = (p, big, tone = '') => h('div', { class: `bar${big ? ' big' : ''}${tone ? ' ' + tone : ''}` },
   h('span', { style: { width: `${Math.min(100, Math.max(0, p || 0))}%` } }));
@@ -349,7 +422,7 @@ export function modal(title, body, actions = [], opts = {}) {
     h('h2', { id: titleId, style: { margin: 0 } }, title),
     h('div', { class: 'spacer' }),
     actions,
-    h('button', { type: 'button', class: 'ghost small', onclick: close }, 'Close')),
+    h('button', { type: 'button', class: 'ghost small', 'aria-label': 'Close modal', onclick: close }, opts.closeLabel || 'Close')),
   h('div', { class: 'body' }, body),
   opts.footer ? h('footer', {}, opts.footer) : null);
 

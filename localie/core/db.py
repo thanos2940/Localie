@@ -642,6 +642,14 @@ def _export_file_state(conn: sqlite3.Connection) -> None:
         "pending_sha1 TEXT, "
         "updated_at   TEXT NOT NULL)"
     )
+
+
+def _source_diff_columns(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "units", "previous_source", "TEXT")
+    _add_column(conn, "units", "source_changed_at", "TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_source_changed ON units(id) WHERE previous_source IS NOT NULL"
+    )
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -661,6 +669,7 @@ MIGRATIONS = [
     _history_metadata,
     _facets_and_saved_filters,
     _export_file_state,
+    _source_diff_columns,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
