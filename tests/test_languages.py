@@ -149,3 +149,114 @@ def test_gui_target_languages_includes_major_profiles():
     assert server_app.TARGET_LANGUAGES[0][0] == "el"
     for expected in ("el", "fr", "de", "es", "it", "pt", "pl", "ar", "zh-hans", "zh-hant", "ja", "ko", "ru", "bg", "sr"):
         assert expected in codes, f"{expected} missing from TARGET_LANGUAGES"
+
+
+def test_combining_marks_class_covers_unicode_mn_and_mc():
+    import re
+    import unicodedata
+
+    mark_re = re.compile(f"[{langs._COMBINING_MARKS}]")
+    for cp in range(0x110000):
+        ch = chr(cp)
+        cat = unicodedata.category(ch)
+        if cat in ("Mn", "Mc"):
+            assert mark_re.fullmatch(ch), f"Missing {cat} mark U+{cp:04X}"
+        elif cat != "Cn":
+            assert not mark_re.fullmatch(ch), f"Unexpected {cat} char U+{cp:04X}"
+
+
+def test_words_preserves_combining_marks_and_existing_scripts():
+    # Thai (Mn vowels/tone marks), vocalized Arabic (harakat), vocalized Hebrew (niqqud), NFD Latin
+    assert langs.words("ผู้กล้า") == ["ผู้กล้า"]
+    assert langs.words("สวัสดี") == ["สวัสดี"]
+    assert langs.words("مَرْحَبًا") == ["مَرْحَبًا"]
+    assert langs.words("الشَّجَاعَة") == ["الشَّجَاعَة"]
+    assert langs.words("שָׁלוֹם") == ["שָׁלוֹם"]
+    assert langs.words("cafe\u0301") == ["cafe\u0301"]
+    # Spacing combining marks (Mc), e.g. Devanagari vowel signs
+    assert langs.words("हिन्दी का") == ["हिन्दी", "का"]
+    # Contractions, apostrophes, hyphenated identifiers, Greek, Cyrillic, NFC Latin unchanged
+    assert langs.words("don't l’épée Lae'zel") == ["don't", "l’épée", "Lae'zel"]
+    assert langs.words("Shadow-Cursed foo_bar") == ["Shadow", "Cursed", "foo", "bar"]
+    assert langs.words("Δοκιμασία Привет Crèche") == ["Δοκιμασία", "Привет", "Crèche"]
+
+
+def test_glossary_check_terms_with_combining_marks():
+    th = langs.get("th")
+    ar = langs.get("ar")
+    he = langs.get("he")
+
+    # Missing Thai, vocalized Arabic, and vocalized Hebrew terms must emit warnings (no silent skips)
+    assert glossary.check_terms("ข้อความอื่น", [{"term": "Hero", "translation": "ผู้กล้า"}], th)
+    assert not glossary.check_terms("พบผู้กล้าแล้ว", [{"term": "Hero", "translation": "ผู้กล้า"}], th)
+    assert glossary.check_terms("ข้อความอื่น", [{"term": "Hello", "translation": "สวัสดี"}], th)
+    assert not glossary.check_terms("สวัสดีทุกคน", [{"term": "Hello", "translation": "สวัสดี"}], th)
+    assert glossary.check_terms("نص مختلف تماما", [{"term": "Hello", "translation": "مَرْحَبًا"}], ar)
+    assert not glossary.check_terms("مَرْحَبًا بك", [{"term": "Hello", "translation": "مَرْحَبًا"}], ar)
+    assert glossary.check_terms("טקסט אחר לגמרי", [{"term": "Peace", "translation": "שָׁלוֹם"}], he)
+    assert not glossary.check_terms("שָׁלוֹם לכולם", [{"term": "Peace", "translation": "שָׁלוֹם"}], he)
+
+    # Unrelated Arabic prefix collision must not occur
+    assert glossary.check_terms("الشمس", [{"term": "Courage", "translation": "الشَّجَاعَة"}], ar)
+    # Unvocalized glossary term matches vocalized inflected target
+    assert not glossary.check_terms("أَظْهَرَ شَجَاعَتَهُمْ", [{"term": "Courage", "translation": "شجاعة"}], ar)
+
+    # NFD Latin glossary term matches NFC target and flags missing target
+    fr = langs.get("fr")
+    assert not glossary.check_terms("Le café est prêt.", [{"term": "Coffee", "translation": "cafe\u0301"}], fr)
+    assert glossary.check_terms("Le thé est prêt.", [{"term": "Coffee", "translation": "cafe\u0301"}], fr)
+
+
+def test_is_prose_with_vocalized_and_decomposed_words():
+    # Vocalized Arabic & Hebrew single-word utterances match their unvocalized forms
+    assert langs.is_prose("مَرْحَبًا!") is True
+    assert langs.is_prose("مرحبا!") is True
+    assert langs.is_prose("שָׁלוֹם!") is True
+    assert langs.is_prose("שלום!") is True
+    # Decomposed Latin spoken word accepted; uppercase constant and 1-base-letter rejected
+    assert langs.is_prose("Cafe\u0301!") is True
+    assert langs.is_prose("E\u0301coute!") is True
+    assert langs.is_prose("CAFE\u0301!") is False
+    assert langs.is_prose("cA\u0301fe!") is False
+    assert langs.is_prose("a\u0301!") is False
+    # Existing Greek, Cyrillic, and Latin cases
+    assert langs.is_prose("Περίμενε!") is True
+    assert langs.is_prose("Подожди!") is True
+    assert langs.is_prose("ERROR!") is False
+
+
+def test_mixed_script_words_preserves_combining_marks():
+    ar = langs.get("ar")
+    th = langs.get("th")
+    he = langs.get("he")
+    el = langs.get("el")
+    ru = langs.get("ru")
+
+    assert langs.mixed_script_words("الشَّجَاعَةtest", ar) == ["الشَّجَاعَةtest"]
+    assert langs.mixed_script_words("testالشَّجَاعَة", ar) == ["testالشَّجَاعَة"]
+    assert langs.mixed_script_words("مَرْحَبَtest", ar) == ["مَرْحَبَtest"]
+    assert langs.mixed_script_words("الشَّجَاعَة test", ar) == []
+
+    assert langs.mixed_script_words("ผู้กล้าtest", th) == ["ผู้กล้าtest"]
+    assert langs.mixed_script_words("testผู้กล้า", th) == ["testผู้กล้า"]
+    assert langs.mixed_script_words("ผู้กล้า test", th) == []
+
+    assert langs.mixed_script_words("שָׁלוֹםtest", he) == ["שָׁלוֹםtest"]
+    assert langs.mixed_script_words("testשָׁלוֹם", he) == ["testשָׁלוֹם"]
+
+    # Boundary-adjacent, trailing, and leading combining marks on Greek/Cyrillic + NFD Latin
+    assert langs.mixed_script_words("cafe\u0301κρε", el) == ["cafe\u0301κρε"]
+    assert langs.mixed_script_words("κρεcafe\u0301", el) == ["κρεcafe\u0301"]
+    assert langs.mixed_script_words(" \u0301κρεtest", el) == ["\u0301κρεtest"]
+    assert langs.mixed_script_words("κρεèche", el) == ["κρεèche"]
+    assert langs.mixed_script_words("Привeт", ru) == ["Привeт"]
+
+    # Cached re.Pattern identity preserved and markup.validate reports full token
+    assert langs.mixed_script_pattern(el) is langs.mixed_script_pattern(el)
+    issues = markup.validate("Courage", "الشَّجَاعَةtest", bg3, ar)
+    script_issues = [i["msg"] for i in issues if i["code"] == "script"]
+    assert script_issues and "الشَّجَاعَةtest" in script_issues[0]
+    th_issues = markup.validate("Hero", "ผู้กล้าtest", bg3, th)
+    th_script = [i["msg"] for i in th_issues if i["code"] == "script"]
+    assert th_script and "ผู้กล้าtest" in th_script[0]
+
