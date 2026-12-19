@@ -39,32 +39,32 @@ def _dump_flags(issues: list[dict]) -> str | None:
 
 
 def _inconsistent_counts(conn) -> tuple[int, dict[str, int]]:
-    """Lightweight keyset-paginated read pass to count translated rows and detect inconsistent source_hashes."""
-    total = 0
+    """Count translated rows and detect inconsistent source_hashes via SQLite pre-filtering."""
+    total = conn.execute(
+        f"SELECT count(*) FROM units WHERE status IN {_TRANSLATED_SQL} AND target IS NOT NULL"
+    ).fetchone()[0]
     seen: dict[str, str | set[str]] = {}
-    last_id = 0
-    while True:
-        page = conn.execute(
-            f"SELECT id, source_hash, target FROM units "
-            f"WHERE id > ? AND status IN {_TRANSLATED_SQL} AND target IS NOT NULL "
-            f"ORDER BY id LIMIT ?",
-            (last_id, PAGE_SIZE),
-        ).fetchall()
-        if not page:
-            break
-        total += len(page)
-        for r in page:
-            sh = r["source_hash"]
-            folded = langs.fold(r["target"].strip())
-            prev = seen.get(sh)
-            if prev is None:
-                seen[sh] = folded
-            elif isinstance(prev, str):
-                if prev != folded:
-                    seen[sh] = {prev, folded}
-            else:
-                prev.add(folded)
-        last_id = page[-1]["id"]
+    for r in conn.execute(
+        f"SELECT DISTINCT u.source_hash, u.target "
+        f"FROM units u "
+        f"JOIN ("
+        f"    SELECT source_hash FROM units "
+        f"    WHERE status IN {_TRANSLATED_SQL} AND target IS NOT NULL "
+        f"    GROUP BY source_hash "
+        f"    HAVING min(target) != max(target)"
+        f") dup ON u.source_hash = dup.source_hash "
+        f"WHERE u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL"
+    ):
+        sh = r["source_hash"]
+        folded = langs.fold(r["target"].strip())
+        prev = seen.get(sh)
+        if prev is None:
+            seen[sh] = folded
+        elif isinstance(prev, str):
+            if prev != folded:
+                seen[sh] = {prev, folded}
+        else:
+            prev.add(folded)
     inconsistent = {h: len(v) for h, v in seen.items() if isinstance(v, set)}
     return total, inconsistent
 
@@ -92,7 +92,9 @@ def _validate_unit(
         issues = [i for i in issues if i["code"] not in ("untranslated", "kept")]
         issues.append(markup.issue(markup.WARNING, "kept", "left unchanged — check that it should stay in the original language"))
     if tgt_stripped != src_stripped:  # a line kept as it is has no renderings to check
-        issues += glossary.check_terms(tgt, matcher.find(src), project.lang)
+        hits = matcher.find(src)
+        if hits:
+            issues += glossary.check_terms(tgt, hits, project.lang)
     n_diff = inconsistent.get(r["source_hash"])
     if n_diff:
         issues.append(markup.issue(markup.WARNING, "inconsistent",
