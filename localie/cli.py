@@ -432,6 +432,8 @@ def doctor_report() -> list[dict]:
         "ok": py_ok,
         "detail": py_ver,
         "fix": "" if py_ok else "Install Python 3.11 or newer",
+        "fix_command": None,
+        "fix_instruction": None if py_ok else "Install Python 3.11 or newer",
     })
 
     # Optional packages
@@ -456,6 +458,8 @@ def doctor_report() -> list[dict]:
         "ok": unity_ok,
         "detail": unity_detail,
         "fix": unity_fix,
+        "fix_command": None if unity_ok else unity_fix,
+        "fix_instruction": None,
     })
 
     # ooz — pip name pyooz (Oodle-compressed Unreal text)
@@ -465,6 +469,8 @@ def doctor_report() -> list[dict]:
         "ok": has_ooz,
         "detail": "installed (Oodle-compressed Unreal text)" if has_ooz else "Oodle-compressed Unreal text",
         "fix": "" if has_ooz else "pip install pyooz",
+        "fix_command": None if has_ooz else "pip install pyooz",
+        "fix_instruction": None,
     })
 
     # zstandard (Total War packs)
@@ -474,6 +480,8 @@ def doctor_report() -> list[dict]:
         "ok": has_zstd,
         "detail": "installed (Total War packs)" if has_zstd else "Total War packs",
         "fix": "" if has_zstd else "pip install zstandard",
+        "fix_command": None if has_zstd else "pip install zstandard",
+        "fix_instruction": None,
     })
 
     # cryptography (encrypted Unreal paks)
@@ -483,6 +491,8 @@ def doctor_report() -> list[dict]:
         "ok": has_crypto,
         "detail": "installed (encrypted Unreal paks)" if has_crypto else "encrypted Unreal paks",
         "fix": "" if has_crypto else "pip install cryptography",
+        "fix_command": None if has_crypto else "pip install cryptography",
+        "fix_instruction": None,
     })
 
     # lz4 (Baldur's Gate 3 paks)
@@ -492,13 +502,33 @@ def doctor_report() -> list[dict]:
         "ok": has_lz4,
         "detail": "installed (Baldur's Gate 3 paks)" if has_lz4 else "Baldur's Gate 3 paks",
         "fix": "" if has_lz4 else "pip install lz4",
+        "fix_command": None if has_lz4 else "pip install lz4",
+        "fix_instruction": None,
     })
 
     # Agent CLIs (from localie.paths: antigravity_cli, claude_cli, gemini_cli)
-    for name, locator, install_hint in (
-        ("antigravity", paths.antigravity_cli, "install Antigravity CLI (agy)"),
-        ("claude", paths.claude_cli, "install Claude Code (npm i -g @anthropic-ai/claude-code)"),
-        ("gemini", paths.gemini_cli, "install Gemini CLI (npm i -g @google/gemini-cli)"),
+    for name, locator, install_hint, fix_cmd, fix_instr in (
+        (
+            "antigravity",
+            paths.antigravity_cli,
+            "install Antigravity CLI (agy)",
+            None,
+            "Manual setup: install Antigravity CLI (agy) and ensure it is on your PATH.",
+        ),
+        (
+            "claude",
+            paths.claude_cli,
+            "install Claude Code (npm i -g @anthropic-ai/claude-code)",
+            "npm i -g @anthropic-ai/claude-code",
+            None,
+        ),
+        (
+            "gemini",
+            paths.gemini_cli,
+            "install Gemini CLI (npm i -g @google/gemini-cli)",
+            "npm i -g @google/gemini-cli",
+            None,
+        ),
     ):
         cli_path = locator()
         cli_ok = bool(cli_path)
@@ -508,6 +538,8 @@ def doctor_report() -> list[dict]:
             "ok": cli_ok,
             "detail": cli_detail if cli_ok else "not installed",
             "fix": "" if cli_ok else install_hint,
+            "fix_command": None if cli_ok else fix_cmd,
+            "fix_instruction": None if cli_ok else fix_instr,
         })
 
     # Projects folder (localie.paths.PROJECTS_DIR): exists/writable
@@ -525,6 +557,8 @@ def doctor_report() -> list[dict]:
         "ok": pdir_writable,
         "detail": str(pdir) if pdir_writable else f"{pdir} (not writable)",
         "fix": "" if pdir_writable else f"create or make writable: {pdir}",
+        "fix_command": None,
+        "fix_instruction": None if pdir_writable else f"Create or make writable: {pdir}",
     })
 
     # LSLib (localie.paths.LSLIB_DIVINE) for BG3
@@ -535,6 +569,8 @@ def doctor_report() -> list[dict]:
         "ok": lslib_ok,
         "detail": str(lslib) if lslib_ok else "not installed (BG3)",
         "fix": "" if lslib_ok else f"place Divine.exe in {lslib}",
+        "fix_command": None,
+        "fix_instruction": None if lslib_ok else f"Place Divine.exe in {lslib}",
     })
 
     # AESDumpster (Unreal Engine 4/5 AES key extractor)
@@ -545,6 +581,8 @@ def doctor_report() -> list[dict]:
         "ok": aes_ok,
         "detail": aes_exe if aes_ok else "not installed (Unreal AES key finder)",
         "fix": "" if aes_ok else f"place AESDumpster-Win64.exe in {paths.AESDUMPSTER}",
+        "fix_command": None,
+        "fix_instruction": None if aes_ok else f"Place AESDumpster-Win64.exe in {paths.AESDUMPSTER}",
     })
 
     # retoc (Unreal Engine 5 IoStore .utoc/.ucas tool)
@@ -555,6 +593,8 @@ def doctor_report() -> list[dict]:
         "ok": retoc_ok,
         "detail": retoc_path if retoc_ok else "not installed (UE5 IoStore containers)",
         "fix": "" if retoc_ok else f"place retoc.exe in {paths.RETOC}",
+        "fix_command": None,
+        "fix_instruction": None if retoc_ok else f"Place retoc.exe in {paths.RETOC}",
     })
 
     return report

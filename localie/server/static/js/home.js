@@ -1,7 +1,7 @@
 import {
   api, bar, fail, field, fill, fmt, h, head, isBrokenProject, langName, main, openDeleteProjectModal, pathInput, runJob, select, state, toast,
 } from './core.js';
-import { createAgentSetupDrawer, createReadinessChecklist, ensureDoctor } from './doctor.js';
+import { createAgentSetupDrawer, createReadinessChecklist, ensureDoctor, refreshEnvironment } from './doctor.js';
 
 const ERROR_LABELS = {
   schema_version: 'Update required',
@@ -150,11 +150,22 @@ export async function home(params = {}) {
 
   const readiness = createReadinessChecklist({ projectsCount: projects.length });
   main.append(readiness.el);
+  const loadDoctor = async () => {
+    const { doctor } = await refreshEnvironment();
+    readiness.update(doctor, { initial: true });
+  };
   if (state.doctor) {
     readiness.update(state.doctor, { initial: true });
   } else {
     readiness.update(null);
-    ensureDoctor().then((doc) => readiness.update(doc, { initial: true })).catch(() => {});
+    ensureDoctor()
+      .then((doc) => {
+        if (state.onSidebarDoctorRefresh) state.onSidebarDoctorRefresh(doc);
+        readiness.update(doc, { initial: true });
+      })
+      .catch((err) => {
+        readiness.setError(err, loadDoctor);
+      });
   }
 
   const activeDrawers = new Set();
