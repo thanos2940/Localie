@@ -616,10 +616,11 @@ def exhausted_until(group: dict | None, limit: float = 0.001) -> float | None:
 @dataclass
 class Reply:
     text: str = ""
-    tokens_in: int = 0
+    tokens_in: int = 0       # includes cache_write_in (all non-cache-read input tokens)
     cached_tokens: int = 0
     tokens_out: int = 0
     cached_in: int = 0
+    cache_write_in: int = 0  # subset of tokens_in written to prompt cache (metadata; do not add to tokens_in)
     cost_usd: float | None = None
     cost_unknown: bool = False
     seconds: float = 0.0
@@ -2194,8 +2195,9 @@ class Runner:
             if api_engine.is_api(model):
                 r = api_engine.call(model, prompt, self.stop_event)
                 cached = r.cached_in or r.cached_tokens
-                reply = Reply(text=r.text, tokens_in=r.tokens_in, tokens_out=r.tokens_out,
-                              cached_tokens=cached, cached_in=cached,
+                cache_write = max(0, int(getattr(r, "cache_write_in", 0) or 0))
+                reply = Reply(text=r.text, tokens_in=r.tokens_in + cache_write, tokens_out=r.tokens_out,
+                              cached_tokens=cached, cached_in=cached, cache_write_in=cache_write,
                               cost_usd=r.cost_usd, cost_unknown=r.cost_unknown, seconds=r.seconds,
                               failure=r.failure, message=r.message, wait=r.wait)
                 engine = "api"

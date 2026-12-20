@@ -1231,3 +1231,193 @@ def test_unpriced_api_call_without_usd_cap_tracks_unpriced_tokens_and_flags_unkn
     assert status_capped["has_unknown_cost"] is True
     assert "cannot be verified" in status_capped["reason"]
 
+
+def test_anthropic_cache_write_tokens_counted_in_usage_budgets_and_exact_usd(project, monkeypatch):
+    model = "api:anthropic:claude-sonnet-4-5"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": model,
+        "budget_tokens_project": 5000,
+    })
+
+    provider, model_name = runner_mod.api_engine.parse(model)
+    expected_cost = runner_mod.api_engine.calculate_cost(
+        provider, model_name, tokens_in=200, tokens_out=300, cached_in=100, cache_write_in=5000
+    )
+    assert expected_cost is not None
+
+    calls: list[str] = []
+
+    def fake_call(m, prompt, stop=None, timeout=600.0):
+        calls.append(m)
+        return ApiReply(
+            text="1| Γειά\n",
+            tokens_in=200,
+            cached_in=100,
+            cache_write_in=5000,
+            tokens_out=300,
+            cost_usd=expected_cost,
+            cost_unknown=False,
+            seconds=0.01,
+        )
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", fake_call)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=model, fallback_models=[])
+
+    rep = r._call(0, "antigravity", FAKE, model, "prompt", project.folder)
+    assert rep.failure == ""
+    assert rep.tokens_in == 5200
+    assert rep.cache_write_in == 5000
+    assert rep.cached_in == 100
+    assert rep.tokens_out == 300
+    assert rep.cost_usd == pytest.approx(expected_cost, abs=1e-9)
+
+    assert r.session["tokens_in"] == 5200
+    assert r.session["cached_in"] == 100
+    assert r.session["tokens_out"] == 300
+    assert r.session["cost_usd"] == pytest.approx(expected_cost, abs=1e-9)
+
+    row = project.conn.execute(
+        "SELECT tokens_in, cached_in, tokens_out, unpriced_tokens, cost_usd FROM usage WHERE engine='api' AND model=?",
+        (model,),
+    ).fetchone()
+    assert row["tokens_in"] == 5200
+    assert row["cached_in"] == 100
+    assert row["tokens_out"] == 300
+    assert row["unpriced_tokens"] == 0
+    assert row["cost_usd"] == pytest.approx(expected_cost, abs=1e-9)
+
+    spend = runner_mod.api_spend(project.conn)
+    assert spend["today_tokens"] == 5600
+    assert spend["project_tokens"] == 5600
+    assert spend["project_unpriced_tokens"] == 0
+    assert spend["project_cost"] == pytest.approx(expected_cost, abs=1e-9)
+
+    status = runner_mod.budget_status(project.conn, project.settings)
+    assert status["blocked"] is True
+    assert status["scope"] == "project"
+    assert "Project API token budget reached" in status["reason"]
+
+    # Subsequent call is blocked by the 5,000-token project cap
+    rep2 = r._call(0, "antigravity", FAKE, model, "prompt", project.folder)
+    assert rep2.failure == "budget"
+    assert len(calls) == 1
+
+
+def test_unpriced_anthropic_cache_write_tokens_tracked_in_unpriced_and_caps(project, monkeypatch):
+    unpriced = "api:anthropic:claude-unlisted-custom"
+    assert runner_mod.api_engine.price_for("anthropic", "claude-unlisted-custom") is None
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": unpriced,
+        "budget_tokens_day": 5000,
+        "budget_cost_project": 0.0,
+    })
+
+    calls: list[str] = []
+
+    def fake_call(m, prompt, stop=None, timeout=600.0):
+        calls.append(m)
+        return ApiReply(
+            text="1| Γειά\n",
+            tokens_in=150,
+            cached_in=50,
+            cache_write_in=5000,
+            tokens_out=200,
+            cost_usd=None,
+            cost_unknown=True,
+            seconds=0.01,
+        )
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", fake_call)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=unpriced, fallback_models=[])
+
+    rep = r._call(0, "antigravity", FAKE, unpriced, "prompt", project.folder)
+    assert rep.failure == ""
+    assert rep.tokens_in == 5150
+    assert rep.cache_write_in == 5000
+    assert r.session["tokens_in"] == 5150
+
+    row = project.conn.execute(
+        "SELECT tokens_in, cached_in, tokens_out, unpriced_tokens, cost_usd FROM usage WHERE engine='api' AND model=?",
+        (unpriced,),
+    ).fetchone()
+    assert row["tokens_in"] == 5150
+    assert row["cached_in"] == 50
+    assert row["tokens_out"] == 200
+    assert row["unpriced_tokens"] == 5400
+    assert row["cost_usd"] == 0.0
+
+    spend = runner_mod.api_spend(project.conn)
+    assert spend["today_tokens"] == 5400
+    assert spend["project_tokens"] == 5400
+    assert spend["today_unpriced_tokens"] == 5400
+    assert spend["project_unpriced_tokens"] == 5400
+
+    status = runner_mod.budget_status(project.conn, project.settings)
+    assert status["blocked"] is True
+    assert status["scope"] == "day"
+    assert status["has_unknown_cost"] is True
+    assert "Daily API token budget reached" in status["reason"]
+
+    rep2 = r._call(0, "antigravity", FAKE, unpriced, "prompt", project.folder)
+    assert rep2.failure == "budget"
+    assert len(calls) == 1
+
+
+def test_anthropic_blocked_refusal_and_defensive_cache_write_values(project, monkeypatch):
+    from types import SimpleNamespace
+
+    model = "api:anthropic:claude-sonnet-4-5"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": model,
+        "budget_tokens_project": 6000,
+    })
+
+    responses = deque([
+        # Missing cache_write_in attribute on a test double
+        SimpleNamespace(
+            text="1| ΟΚ\n", tokens_in=100, cached_in=0, cached_tokens=0, tokens_out=20,
+            cost_usd=0.001, cost_unknown=False, seconds=0.01, failure="", message="", wait=None,
+        ),
+        # Negative cache_write_in clamped to 0
+        ApiReply(
+            text="1| ΟΚ\n", tokens_in=100, cached_in=0, cache_write_in=-500, tokens_out=20,
+            cost_usd=0.001, cost_unknown=False, seconds=0.01,
+        ),
+        # Blocked Anthropic refusal still bills cache_write_in toward token budgets
+        ApiReply(
+            text="", tokens_in=100, cached_in=0, cache_write_in=5800, tokens_out=10,
+            cost_usd=0.0222, cost_unknown=False, seconds=0.01, failure="blocked", message="refusal",
+        ),
+    ])
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", lambda m, p, stop=None, timeout=600.0: responses.popleft())
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=model, fallback_models=[])
+
+    rep1 = r._call(0, "antigravity", FAKE, model, "prompt", project.folder)
+    assert rep1.tokens_in == 100 and rep1.cache_write_in == 0
+
+    rep2 = r._call(0, "antigravity", FAKE, model, "prompt", project.folder)
+    assert rep2.tokens_in == 100 and rep2.cache_write_in == 0
+
+    rep3 = r._call(0, "antigravity", FAKE, model, "prompt", project.folder)
+    assert rep3.failure == "blocked"
+    assert rep3.tokens_in == 5900
+    assert rep3.cache_write_in == 5800
+
+    spend = runner_mod.api_spend(project.conn)
+    assert spend["project_tokens"] == (100 + 20) + (100 + 20) + (5900 + 10)
+    assert runner_mod.budget_status(project.conn, project.settings)["blocked"] is True
+
+
