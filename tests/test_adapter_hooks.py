@@ -163,6 +163,7 @@ def test_bg3_briefs_context_and_prompts_preserve_bg3_rules(tmp_path, monkeypatch
         assert t_ctx["note_label"] == "stage note"
 
         # Verify stage note in work file & review prompt
+        tasks.release(p, t_info["id"])
         p.conn.execute("UPDATE units SET status='translated', target='Δοκιμαστική μετάφραση.' WHERE uid='h0001'")
         p.conn.commit()
         r_info = tasks.claim(p, kind="review", agent="test", max_units=10)

@@ -278,15 +278,9 @@ def _reference_select(conn, kind: str, unit_kind: str | None, max_units: int, ma
         params.append(unit_kind)
     rows = conn.execute(f"SELECT * FROM units WHERE {where} ORDER BY {order}", params).fetchall()
     picked, hashes, chars = [], set(), 0
-    first_kind = None
     for r in rows:
         if r["source_hash"] in busy or r["source_hash"] in hashes:
             continue
-        lane = "dialog" if r["grp"] else r["kind"]
-        if first_kind is None:
-            first_kind = lane
-        if kind != "review" and lane != first_kind:
-            break
         size = len(r["source"]) + (len(r["target"] or "") if kind == "review" else 0)
         if picked and (len(picked) >= max_units or chars + size > max_chars):
             if not r["grp"] or r["grp"] != picked[-1]["grp"] or len(picked) >= max_units * 1.5:

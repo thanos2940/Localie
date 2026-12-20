@@ -287,16 +287,248 @@ def test_review_packs_across_risk_bands_and_lanes_in_priority_order(tmp_path, mo
     finally:
         p.close()
 
-    # Translate batches remain strictly single-lane on the same multi-lane queue
-    p2 = _make_project(tmp_path, monkeypatch, entries[:24], name="Single Lane Translate")
+    # Translate batches also pack across lanes on the same multi-lane queue
+    p2 = _make_project(tmp_path, monkeypatch, entries[:24], name="Cross Lane Translate")
     try:
         with db.Tx(p2.conn):
             for uid, ukind, grp, order, _, _ in meta[:24]:
                 p2.conn.execute("UPDATE units SET kind=?, grp=?, ord=? WHERE uid=?", (ukind, grp, order, uid))
         t1 = tasks.claim(p2, kind="translate", agent="test", commands=False)
         assert t1 is not None
-        assert t1["unit_count"] == 8
-        assert t1["id"].endswith("-name")
+        assert t1["unit_count"] == 24
+        assert t1["id"].endswith("-mixed")
+        assert tasks.claim(p2, kind="translate", agent="test", commands=False) is None
+    finally:
+        p2.close()
+
+
+def test_translate_packs_all_seven_lanes_in_strict_tier_order(tmp_path, monkeypatch):
+    """35 new strings across all 7 standard lanes claim as 1 mixed translate batch in strict tier order."""
+    lanes = [
+        ("name", None),
+        ("dialogue", "conv_1"),
+        ("rules", None),
+        ("description", None),
+        ("dialogue", None),
+        ("narration", None),
+        ("book", None),
+    ]
+    entries = []
+    meta = []
+    idx = 0
+    for lane_idx, (ukind, grp) in enumerate(lanes):
+        for k in range(5):
+            uid = f"l{idx:03}"
+            entries.append((uid, f"Lane {lane_idx} ({ukind}) line {k}."))
+            meta.append((uid, ukind, grp, k if grp else None))
+            idx += 1
+
+    p = _make_project(tmp_path, monkeypatch, entries, name="Seven Lanes Translate")
+    try:
+        with db.Tx(p.conn):
+            for uid, ukind, grp, order in meta:
+                p.conn.execute("UPDATE units SET kind=?, grp=?, ord=? WHERE uid=?", (ukind, grp, order, uid))
+
+        info = tasks.claim(p, kind="translate", agent="test", commands=False)
+        assert info is not None
+        assert info["unit_count"] == 35
+        assert info["id"].endswith("-mixed")
+        assert tasks.claim(p, kind="translate", agent="test", commands=False) is None
+
+        rows = p.conn.execute(
+            "SELECT u.kind, u.grp FROM task_items t JOIN units u ON u.id=t.ref_id "
+            "WHERE t.task_id=? ORDER BY t.n",
+            (info["id"],),
+        ).fetchall()
+        got_lanes = [("dialog" if r["grp"] else r["kind"]) for r in rows]
+        expected_lanes = (
+            ["name"] * 5
+            + ["dialog"] * 5
+            + ["rules"] * 5
+            + ["description"] * 5
+            + ["dialogue"] * 5
+            + ["narration"] * 5
+            + ["book"] * 5
+        )
+        assert got_lanes == expected_lanes
+
+        # Verify prompt and workspace emit inline kind and conversation headers
+        folder = p.path("work", info["id"])
+        work_text = (folder / tasks.WORK).read_text(encoding="utf-8")
+        assert "# === Conversation: conv_1 ===" in work_text
+        assert "# ===== " in work_text
+        manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
+        ctx = json.loads((folder / tasks.CONTEXT).read_text(encoding="utf-8"))
+        sources = {int(k): v for k, v in manifest["sources"].items()}
+        prompt_text = prompts.translate_prompt(p, ctx, sorted(sources), sources)
+        assert "# === Conversation: conv_1 ===" in prompt_text
+        assert f"# {tasks.KIND_LABEL['name']}" in prompt_text
+        assert f"# {tasks.KIND_LABEL['book']}" in prompt_text
+    finally:
+        p.close()
+
+
+def test_translate_packs_twenty_mixed_custom_and_standard_lanes(tmp_path, monkeypatch):
+    """20 new strings across ui, item, dialogue, and description claim as 1 mixed translate batch."""
+    kinds = ["ui", "item", "dialogue", "description"]
+    entries = []
+    meta = []
+    idx = 0
+    for k in kinds:
+        for i in range(5):
+            uid = f"x{idx:03}"
+            entries.append((uid, f"{k} string {i}."))
+            meta.append((uid, k))
+            idx += 1
+
+    p = _make_project(tmp_path, monkeypatch, entries, name="Four Lanes Translate")
+    try:
+        with db.Tx(p.conn):
+            for uid, k in meta:
+                p.conn.execute("UPDATE units SET kind=?, grp=NULL, ord=NULL WHERE uid=?", (k, uid))
+
+        info = tasks.claim(p, kind="translate", agent="test", commands=False)
+        assert info is not None
+        assert info["unit_count"] == 20
+        assert info["id"].endswith("-mixed")
+        assert tasks.claim(p, kind="translate", agent="test", commands=False) is None
+    finally:
+        p.close()
+
+
+def test_translate_explicit_unit_kind_stays_strict_with_single_kind_suffix(tmp_path, monkeypatch):
+    """Explicit unit_kind claims only matching units and keeps a single-kind task ID suffix."""
+    entries = []
+    meta = []
+    for i in range(4):
+        entries.append((f"n{i}", f"Name {i}"))
+        meta.append((f"n{i}", "name", None, None))
+    for i in range(4):
+        entries.append((f"dg{i}", f"Grouped dialogue {i}."))
+        meta.append((f"dg{i}", "dialogue", "conv_d", i))
+    for i in range(4):
+        entries.append((f"ds{i}", f"Standalone dialogue {i}."))
+        meta.append((f"ds{i}", "dialogue", None, None))
+    for i in range(4):
+        entries.append((f"b{i}", f"Book line {i}."))
+        meta.append((f"b{i}", "book", None, None))
+
+    p = _make_project(tmp_path, monkeypatch, entries, name="Strict Unit Kind")
+    try:
+        with db.Tx(p.conn):
+            for uid, ukind, grp, order in meta:
+                p.conn.execute("UPDATE units SET kind=?, grp=?, ord=? WHERE uid=?", (ukind, grp, order, uid))
+
+        b_book = tasks.claim(p, kind="translate", unit_kind="book", agent="test", commands=False)
+        assert b_book is not None
+        assert b_book["unit_count"] == 4
+        assert b_book["id"].endswith("-book")
+        assert {
+            r[0]
+            for r in p.conn.execute(
+                "SELECT u.kind FROM task_items t JOIN units u ON u.id=t.ref_id WHERE t.task_id=?",
+                (b_book["id"],),
+            ).fetchall()
+        } == {"book"}
+
+        b_dlg = tasks.claim(p, kind="translate", unit_kind="dialogue", agent="test", commands=False)
+        assert b_dlg is not None
+        assert b_dlg["unit_count"] == 8
+        assert b_dlg["id"].endswith("-dialogue")
+        assert {
+            r[0]
+            for r in p.conn.execute(
+                "SELECT u.kind FROM task_items t JOIN units u ON u.id=t.ref_id WHERE t.task_id=?",
+                (b_dlg["id"],),
+            ).fetchall()
+        } == {"dialogue"}
+    finally:
+        p.close()
+
+
+def test_translate_char_cap_small_tail_splits_evenly(tmp_path, monkeypatch):
+    """105 book lines of 200 chars (21,000 chars) under batch_chars=20000 split into two balanced batches."""
+    entries = [(f"b{i:04}", f"B{i:04}:" + "x" * 194) for i in range(105)]
+    assert all(len(text) == 200 for _, text in entries)
+    p = _make_project(tmp_path, monkeypatch, entries, name="Char Balance 105")
+    try:
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET kind='book', grp=NULL")
+        b1 = tasks.claim(p, kind="translate", agent="test", commands=False)
+        b2 = tasks.claim(p, kind="translate", agent="test", commands=False)
+        b3 = tasks.claim(p, kind="translate", agent="test", commands=False)
+        assert b1 is not None and b2 is not None and b3 is None
+        assert b1["id"].endswith("-book") and b2["id"].endswith("-book")
+        assert sorted([b1["unit_count"], b2["unit_count"]]) == [52, 53]
+        for b in (b1, b2):
+            total_c = sum(len(r["source"]) for r in _claimed_rows(p, b))
+            assert total_c <= DEFAULT_SETTINGS["batch_chars"]
+    finally:
+        p.close()
+
+
+def test_translate_char_cap_multi_batch_balances_only_final_tail_and_respects_twenty_percent(tmp_path, monkeypatch):
+    """205 lines (41,000 chars) -> [100, 52, 53]; 120 lines (24,000 chars = 1.2x cap) -> [100, 20]."""
+    entries_205 = [(f"b{i:04}", f"B{i:04}:" + "x" * 194) for i in range(205)]
+    p = _make_project(tmp_path, monkeypatch, entries_205, name="Char Balance Multi")
+    try:
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET kind='book', grp=NULL")
+        counts = []
+        while (info := tasks.claim(p, kind="translate", agent="test", commands=False)) is not None:
+            counts.append(info["unit_count"])
+        assert counts[0] == 100
+        assert sorted(counts[1:]) == [52, 53]
+    finally:
+        p.close()
+
+    entries_120 = [(f"c{i:04}", f"C{i:04}:" + "y" * 194) for i in range(120)]
+    p2 = _make_project(tmp_path, monkeypatch, entries_120, name="Char Balance At 20Pct")
+    try:
+        with db.Tx(p2.conn):
+            p2.conn.execute("UPDATE units SET kind='book', grp=NULL")
+        b1 = tasks.claim(p2, kind="translate", agent="test", commands=False)
+        b2 = tasks.claim(p2, kind="translate", agent="test", commands=False)
+        assert [b1["unit_count"], b2["unit_count"]] == [100, 20]
+    finally:
+        p2.close()
+
+
+def test_translate_char_cap_balancing_preserves_groups_and_absorbs_tiny_trailing_group(tmp_path, monkeypatch):
+    """Grouped dialogue lines stay unbroken across char-balanced splits, and tiny tails after huge groups absorb."""
+    # grp_a: 50 lines (10,000 chars), grp_b: 10 lines (2,000 chars, straddles 10,500), grp_c: 45 lines (9,000 chars)
+    entries = [(f"d{i:04}", f"D{i:04}:" + "z" * 194) for i in range(105)]
+    p = _make_project(tmp_path, monkeypatch, entries, name="Char Balance Groups")
+    try:
+        with db.Tx(p.conn):
+            for i in range(105):
+                if i < 50:
+                    grp, order = "grp_a", i
+                elif i < 60:
+                    grp, order = "grp_b", i - 50
+                else:
+                    grp, order = "grp_c", i - 60
+                p.conn.execute("UPDATE units SET kind='dialogue', grp=?, ord=? WHERE uid=?", (grp, order, f"d{i:04}"))
+        b1 = tasks.claim(p, kind="translate", agent="test", commands=False)
+        b2 = tasks.claim(p, kind="translate", agent="test", commands=False)
+        assert tasks.claim(p, kind="translate", agent="test", commands=False) is None
+        assert {r["grp"] for r in _claimed_rows(p, b1)} == {"grp_a", "grp_b"}
+        assert {r["grp"] for r in _claimed_rows(p, b2)} == {"grp_c"}
+        assert [b1["unit_count"], b2["unit_count"]] == [60, 45]
+    finally:
+        p.close()
+
+    # grp_a: 98 lines (19,600 chars), grp_b: 7 lines (1,400 chars) -> total 21,000 <= 1.1 * 20,000 -> absorbed into 1 batch
+    p2 = _make_project(tmp_path, monkeypatch, entries, name="Char Tail Absorb")
+    try:
+        with db.Tx(p2.conn):
+            for i in range(105):
+                grp, order = ("grp_a", i) if i < 98 else ("grp_b", i - 98)
+                p2.conn.execute("UPDATE units SET kind='dialogue', grp=?, ord=? WHERE uid=?", (grp, order, f"d{i:04}"))
+        b1 = tasks.claim(p2, kind="translate", agent="test", commands=False)
+        b2 = tasks.claim(p2, kind="translate", agent="test", commands=False)
+        assert b1 is not None and b1["unit_count"] == 105
+        assert b2 is None
     finally:
         p2.close()
 

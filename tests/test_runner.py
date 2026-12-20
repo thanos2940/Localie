@@ -202,7 +202,7 @@ def test_batch_limit_counts_started_batches(project):
 def test_graceful_stop_finishes_running_batches(project, monkeypatch):
     monkeypatch.setenv("FAKE_DELAY", "2")
     r = Runner(project.folder, exe_override={"antigravity": FAKE})
-    r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "lanes": 2})
+    r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "lanes": 2, "batch_units": 8})
     time.sleep(1.0)              # both lanes are waiting for the model
     r.stop()
     assert r.status == "stopping"
@@ -1283,7 +1283,7 @@ def test_batch_filters_ctx_on_remaining_only_retry_and_resume(project, monkeypat
         return f"Ξεχωριστή φράση {word} για το Σιγίλλο{n}."
 
     # 1. Remaining-only retry round: round 1 translates all but 2 lines (no errors), round 2 retries only those 2.
-    info = tasks.claim(project, kind="translate", agent="test", max_units=10, commands=False)
+    info = tasks.claim(project, kind="translate", agent="test", max_units=5, commands=False)
     task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
     folder = Path(task["path"])
     manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
@@ -1342,7 +1342,7 @@ def test_batch_filters_ctx_on_remaining_only_retry_and_resume(project, monkeypat
     assert ctx["glossary"] == orig_glossary and ctx["examples"] == orig_examples
 
     # 2. Resumed batch with zero-match remaining line: first call filters ctx and omits empty sections.
-    info2 = tasks.claim(project, kind="translate", agent="test", max_units=10, commands=False)
+    info2 = tasks.claim(project, kind="translate", agent="test", max_units=5, commands=False)
     task2 = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info2["id"],)).fetchone()
     folder2 = Path(task2["path"])
     manifest2 = json.loads((folder2 / tasks.MANIFEST).read_text(encoding="utf-8"))
@@ -1377,7 +1377,7 @@ def test_batch_filters_ctx_on_remaining_only_retry_and_resume(project, monkeypat
     assert ctx2["glossary"] == orig_glossary2 and ctx2["examples"] == orig_examples2
 
     # 3. Empty dict filtered ctx ({}) does not fall back to full ctx in Runner._batch().
-    info3 = tasks.claim(project, kind="translate", agent="test", max_units=10, commands=False)
+    info3 = tasks.claim(project, kind="translate", agent="test", max_units=5, commands=False)
     task3 = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info3["id"],)).fetchone()
     folder3 = Path(task3["path"])
     manifest3 = json.loads((folder3 / tasks.MANIFEST).read_text(encoding="utf-8"))

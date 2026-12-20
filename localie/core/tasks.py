@@ -697,7 +697,6 @@ def _select_candidates(
         tiers.append(("nogrp", unit_kind))
 
     active_page = max(64, min(max_units * 4, 1500))
-    probe_page = 32
     picked: list = []
     hashes: set[str] = set()
     chars = 0
@@ -722,18 +721,12 @@ def _select_candidates(
             base_params = ()
 
         for tier_type, tier_kind in tiers:
-            expected_lane = "dialog" if tier_type == "grp" else tier_kind
-            page_size = (
-                probe_page
-                if (kind != "review" and first_kind is not None and expected_lane != first_kind)
-                else active_page
-            )
             if tier_type == "nogrp":
-                row_iter = _iter_nogrp_rows(conn, base_where, base_params, tier_kind, page_size)
+                row_iter = _iter_nogrp_rows(conn, base_where, base_params, tier_kind, active_page)
             elif tier_type == "grp":
-                row_iter = _iter_grp_rows(conn, base_where, base_params, tier_kind, page_size)
+                row_iter = _iter_grp_rows(conn, base_where, base_params, tier_kind, active_page)
             else:
-                row_iter = _iter_other_nogrp_rows(conn, base_where, base_params, page_size)
+                row_iter = _iter_other_nogrp_rows(conn, base_where, base_params, active_page)
 
             for r in row_iter:
                 if r["source_hash"] in busy or r["source_hash"] in seen_hashes:
@@ -741,9 +734,6 @@ def _select_candidates(
                 lane = "dialog" if r["grp"] else r["kind"]
                 if first_kind is None:
                     first_kind = lane
-                if kind != "review" and lane != first_kind:
-                    done = True
-                    break
                 lane_rows.append(r)
                 seen_hashes.add(r["source_hash"])
                 if len(lane_rows) >= lookahead:
@@ -761,6 +751,11 @@ def _select_candidates(
 
     total = len(lane_rows)
     limit = (total + 1) // 2 if max_units < total < max_units * 1.2 else max_units
+    char_limit = max_chars
+    if kind != "review" and total < lookahead and lane_rows:
+        total_chars = sum(len(r["source"]) for r in lane_rows)
+        if max_chars < total_chars < max_chars * 1.2:
+            char_limit = (total_chars + 1) // 2
     picked, hashes, chars = [], set(), 0
     cur_grp: str | None = None
     picked_ids: set[int] = set()
@@ -774,7 +769,7 @@ def _select_candidates(
             )
         else:
             size, new_nbs = len(r["source"]), []
-        if picked and (len(picked) >= limit or chars + size > max_chars):
+        if picked and (len(picked) >= limit or chars + size > char_limit):
             same_grp = bool(r["grp"] and r["grp"] == picked[-1]["grp"])
             over_review_chars = kind == "review" and chars + size > max_chars
             if over_review_chars or not same_grp or len(picked) >= max_units * 1.5:
@@ -787,7 +782,8 @@ def _select_candidates(
                             picked_ords_by_grp, counted_neighbors, grp_header_chars, grp_neighbors,
                         )
                     else:
-                        tail_fits = chars + sum(len(x["source"]) for x in lane_rows[idx:]) <= max_chars
+                        rem_chars = sum(len(x["source"]) for x in lane_rows[idx:])
+                        tail_fits = rem_chars < max_chars * 0.2 and chars + rem_chars <= max_chars * 1.1
                 if not tail_fits:
                     break
         picked.append(r)
@@ -804,9 +800,12 @@ def _select_candidates(
                 picked_ords_by_grp.setdefault(grp, set()).add(r["ord"])
             cur_grp = grp
 
-    if kind == "review" and picked:
+    if picked:
         picked_lanes = {("dialog" if r["grp"] else r["kind"]) for r in picked}
-        batch_kind = "mixed" if len(picked_lanes) > 1 else first_kind
+        if unit_kind is not None:
+            batch_kind = unit_kind if len(picked_lanes) > 1 else first_kind
+        else:
+            batch_kind = "mixed" if len(picked_lanes) > 1 else first_kind
     else:
         batch_kind = first_kind
     return picked, hashes, batch_kind
