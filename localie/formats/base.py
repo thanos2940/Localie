@@ -339,10 +339,125 @@ def unique_keys(keys: list[str]) -> list[str]:
 
 # ---- markup that must survive translation, shared by several formats -------------------------
 PH_BRACES = r"\{\{[^{}\n]{1,40}\}\}|\{[A-Za-z0-9_.:#$@!?|/\-]{0,40}\}"   # {0} {name} {player.name} {{var}} {i}
-PH_PRINTF = r"%%|%(?:\d+\$)?[-+#0]*(?:\d+|\*)?(?:\.\d+)?(?:hh|h|ll|l|L|z)?[sdifuxXoeEgGcpS@]"   # %s %d %1$s %.2f %%
+_PRINTF_BODY = r"[-+#0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|L|z)?[sdifuxXoeEgGcprS@]"
+PH_PRINTF_NAMED = rf"%%|%\([A-Za-z_][A-Za-z0-9_.-]*\){_PRINTF_BODY}"     # %(name)s %(ratio).2f %%
+PH_PRINTF = rf"%%|%(?:\([A-Za-z_][A-Za-z0-9_.-]*\)|\d+\$)?{_PRINTF_BODY}"  # %s %d %1$s %(name)s %.2f %%
 PH_TAGS = r"</?[A-Za-z][A-Za-z0-9_.:-]*(?:\s*=\s*(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s>]*))?(?:\s+[A-Za-z_:][\w:.-]*(?:\s*=\s*(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s>]*))?)*\s*/?>"
 PH_ESCAPES = r"\\[nrt]"                                                  # literal \n kept as text by the game
 PH_BBCODE = r"\[/?(?:b|i|u|s|url|color|size|img|center|quote|code)(?:=[^\]\n]*)?\]"
+
+_PRINTF_PARSE = re.compile(
+    r"(%%)|%(?:\((?P<name>[A-Za-z_][A-Za-z0-9_.-]*)\)|(?P<pos>\d+)\$)?"
+    r"(?P<flags>[-+#0]*)(?P<width>\d+|\*)?(?:\.(?P<prec>\d+|\*))?"
+    r"(?P<len>hh|h|ll|l|L|z)?(?P<conv>[sdifuxXoeEgGcprS@])"
+)
+_PRINTF_NAMED_PARSE = re.compile(
+    r"(%%)|%\((?P<name>[A-Za-z_][A-Za-z0-9_.-]*)\)"
+    r"(?P<flags>[-+#0]*)(?P<width>\d+|\*)?(?:\.(?P<prec>\d+|\*))?"
+    r"(?P<len>hh|h|ll|l|L|z)?(?P<conv>[sdifuxXoeEgGcprS@])"
+)
+
+
+def _parse_printf_slots(text: str, *, named_only: bool = False):
+    """Parse printf argument slots from ``text``, skipping literal ``%%``.
+
+    Returns ``(slots, tokens, has_positional, has_unindexed, bad_messages)`` where ``slots`` maps
+    slot identity (``int`` 1-based index or ``str`` key name) to ``(type_key, example_token)``.
+    """
+    rx = _PRINTF_NAMED_PARSE if named_only else _PRINTF_PARSE
+    slots: dict[int | str, tuple[tuple[str, str], str]] = {}
+    toks: set[str] = set()
+    has_pos = False
+    has_unindexed = False
+    errors: list[str] = []
+    next_idx = 1
+
+    for m in rx.finditer(text or ""):
+        if m.group(1) == "%%":
+            continue
+        tok = m.group(0)
+        toks.add(tok)
+        name = m.group("name")
+        pos = None if named_only else m.group("pos")
+        type_key = (m.group("len") or "", m.group("conv"))
+        if name is not None:
+            key: int | str = name
+        elif pos is not None:
+            has_pos = True
+            idx = int(pos)
+            if idx < 1:
+                errors.append(f"invalid printf positional index {tok}")
+                continue
+            key = idx
+        else:
+            has_unindexed = True
+            if m.group("width") == "*":
+                slots.setdefault(next_idx, (("", "d"), tok))
+                next_idx += 1
+            if m.group("prec") == "*":
+                slots.setdefault(next_idx, (("", "d"), tok))
+                next_idx += 1
+            key = next_idx
+            next_idx += 1
+
+        prev = slots.get(key)
+        if prev is not None and prev[0] != type_key:
+            errors.append(f"conflicting printf types for slot {key}: {prev[1]} vs {tok}")
+        else:
+            slots[key] = (type_key, tok)
+
+    return slots, toks, has_pos, has_unindexed, errors
+
+
+def validate_printf(source: str, target: str, *, named_only: bool = False) -> tuple[list[dict], set[str]]:
+    """Validate printf placeholders by slot identity and conversion type."""
+    src_slots, src_toks, _, _, _ = _parse_printf_slots(source, named_only=named_only)
+    tgt_slots, tgt_toks, tgt_pos, tgt_unindexed, tgt_errors = _parse_printf_slots(target, named_only=named_only)
+    handled = src_toks | tgt_toks
+    if not src_slots and not tgt_slots and not tgt_errors:
+        return [], handled
+
+    issues: list[dict] = []
+    for msg in tgt_errors:
+        issues.append({"level": "error", "code": "markup", "msg": msg})
+    if tgt_pos and tgt_unindexed:
+        issues.append({
+            "level": "error",
+            "code": "markup",
+            "msg": "cannot mix positional (%1$s) and unindexed (%s) printf placeholders",
+        })
+        return issues, handled
+
+    mismatches: list[str] = []
+    missing: list[str] = []
+    extra: list[str] = []
+    for key, (src_type, src_tok) in src_slots.items():
+        if key not in tgt_slots:
+            missing.append(src_tok)
+        elif tgt_slots[key][0] != src_type:
+            mismatches.append(f"slot {key}: expected {src_tok}, got {tgt_slots[key][1]}")
+    for key, (_, tgt_tok) in tgt_slots.items():
+        if key not in src_slots:
+            extra.append(tgt_tok)
+
+    if mismatches:
+        issues.append({
+            "level": "error",
+            "code": "markup",
+            "msg": "printf placeholder type mismatch (" + "; ".join(mismatches[:6]) + ")",
+        })
+    if missing or extra:
+        parts = []
+        if missing:
+            parts.append("missing " + ", ".join(missing[:6]))
+        if extra:
+            parts.append("unexpected " + ", ".join(extra[:6]))
+        issues.append({
+            "level": "error",
+            "code": "markup",
+            "msg": "placeholders differ from the source: " + "; ".join(parts),
+        })
+    return issues, handled
 
 STYLE_OPENERS = {"<b>": "b", "<i>": "i", "<u>": "u", "<B>": "b", "<I>": "i", "[b]": "bb", "[i]": "bi",
                  "{b}": "rb", "{i}": "ri", "{u}": "ru"}
@@ -405,3 +520,18 @@ class Format:
     def validate(self, data: bytes, opts: dict | None = None) -> None:
         """Raise an exception (e.g. ``FormatError``) if ``data`` fails strict syntax validation."""
         return None
+
+    def validate_markup(self, source: str, target: str) -> tuple[list[dict], set[str]] | None:
+        """Semantic markup/placeholder validation hook for QA.
+
+        Returns ``(issues, handled_tokens)`` where ``handled_tokens`` are protected tokens already
+        validated here (so core skips literal multiset comparison for them), or ``None`` to use
+        core's default literal token checks.
+        """
+        if PH_PRINTF in self.placeholders:
+            return validate_printf(source, target)
+        return None
+
+    def extract_translatable(self, text: str) -> str:
+        """Return ``text`` with any translatable text inside format expressions exposed for QA."""
+        return text

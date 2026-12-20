@@ -258,6 +258,8 @@ class UnrealDataTableFormat(Format):
     install = "patch-iostore"
     placeholders = (*LocresFormat.placeholders, r"<[^<>\n]{1,60}>")
     markup_help = LocresFormat.markup_help + " Keep tags like <var 1> exactly as written."
+    validate_markup = LocresFormat.validate_markup
+    extract_translatable = LocresFormat.extract_translatable
 
     def sniff(self, name: str, head: bytes) -> float:
         if not name.lower().endswith(".uasset") or len(head) < 68:

@@ -113,8 +113,13 @@ def _style_pairs(toks: list[str], adapter) -> int:
     return pairs
 
 
-def strip_markup(text: str, protected: re.Pattern) -> str:
-    return protected.sub(" ", text or "")
+def strip_markup(text: str, protected: re.Pattern, adapter=None) -> str:
+    raw = text or ""
+    if adapter is not None:
+        extract = getattr(adapter, "extract_translatable", None)
+        if extract is not None:
+            raw = extract(raw)
+    return protected.sub(" ", raw)
 
 
 def format_issue(stored: str | None) -> dict:
@@ -146,8 +151,9 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
     tgt_raw = target or ""
     src_all = tokens(_drop_empty_style(src_raw), protected)
     tgt_all = tokens(_drop_empty_style(tgt_raw), protected)
-    src_plain = src_raw if not src_all and "<" not in src_raw else strip_markup(src_raw, protected)
-    tgt_plain = tgt_raw if not tgt_all and "<" not in tgt_raw else strip_markup(tgt_raw, protected)
+    has_extractor = getattr(adapter, "extract_translatable", None) is not None
+    src_plain = src_raw if not src_all and not has_extractor and "<" not in src_raw else strip_markup(src_raw, protected, adapter)
+    tgt_plain = tgt_raw if not tgt_all and not has_extractor and "<" not in tgt_raw else strip_markup(tgt_raw, protected, adapter)
 
     if ctx is not None:
         style = ctx.style
@@ -158,10 +164,20 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
         vocab_use = vocab
         known_set = None
 
+    handled: set[str] = set()
+    validate_hook = getattr(adapter, "validate_markup", None)
+    if validate_hook is not None:
+        hook_res = validate_hook(src_raw, tgt_raw)
+        if hook_res:
+            hook_issues, hook_handled = hook_res
+            out.extend(hook_issues)
+            if hook_handled:
+                handled.update(hook_handled)
+
     if src_all != tgt_all:
         # tooltips, placeholders, variables and line breaks must match exactly
-        src_toks = Counter(x for x in src_all if x not in style)
-        tgt_toks = Counter(x for x in tgt_all if x not in style)
+        src_toks = Counter(x for x in src_all if x not in style and x not in handled)
+        tgt_toks = Counter(x for x in tgt_all if x not in style and x not in handled)
         if src_toks != tgt_toks:
             missing = list((src_toks - tgt_toks).elements())
             extra = list((tgt_toks - src_toks).elements())

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-from .base import Entry, Format, decode, encode, splice
+from .base import PH_PRINTF_NAMED, Entry, Format, decode, encode, splice, validate_printf
 
 _STR = r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\''
 _SAY = re.compile(rf"^(?P<indent>[ \t]*)(?:(?P<who>[A-Za-z_][\w.]*)(?:[ \t]+(?P<attrs>[A-Za-z_@-][\w@ \t-]*?))?[ \t]+)?(?P<what>{_STR})(?P<rest>[ \t]+(?:with|id|nointeract)\b.*|[ \t]*\(.*\))?[ \t]*(?:#.*)?$")
@@ -45,11 +45,14 @@ class RenpyFormat(Format):
     id = "renpy"
     name = "Ren'Py script (.rpy)"
     extensions = (".rpy",)
-    placeholders = (r"\[[A-Za-z_][\w.!:\[\]'\"]*\]", r"\{/?[A-Za-z]+(?:=[^}]*)?\}", r"%%|%\([A-Za-z_]+\)[sd]",
+    placeholders = (r"\[[A-Za-z_][\w.!:\[\]'\"]*\]", r"\{/?[A-Za-z]+(?:=[^}]*)?\}", PH_PRINTF_NAMED,
                     r"\[\[|\{\{")
     markup_help = ("Keep Ren'Py codes exactly as written: interpolations in square brackets like [player_name] or "
                    "[name!t], text tags like {i} … {/i}, {b}, {color=#f00} … {/color}, {w}, {p}, {nw}, {fast}, and "
                    "doubled [[ or {{.")
+
+    def validate_markup(self, source: str, target: str) -> tuple[list[dict], set[str]]:
+        return validate_printf(source, target, named_only=True)
 
     def sniff(self, name: str, head: bytes) -> float:
         return 0.9 if name.lower().endswith(".rpy") else 0.0
