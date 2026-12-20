@@ -346,21 +346,36 @@ def _around(project: Project, units: list, seen_ids: set[int] | None = None) -> 
     by_grp: dict[str, list[tuple[int, int]]] = {}
     batch = {u["id"] for u in units}
     for n, u in enumerate(units, 1):
-        if u["grp"] and u["ord"] is not None:
-            by_grp.setdefault(u["grp"], []).append((u["ord"], n))
+        if u["grp"]:
+            by_grp.setdefault(u["grp"], []).append((u["id"], n))
     out: dict[str, dict] = {}
-    for grp, items in by_grp.items():
-        items.sort()
-        rows = [r for r in project.conn.execute(
-            "SELECT id, ord, speaker, source, target FROM units WHERE grp=? AND target IS NOT NULL "
-            "AND status IN ('translated','checked','reviewed') ORDER BY ord", (grp,)) if r["id"] not in batch]
-        if not rows:
+    for grp, grp_units in by_grp.items():
+        all_rows = project.conn.execute(
+            "SELECT id, ord, speaker, source, target, status FROM units WHERE grp=? ORDER BY ord, id",
+            (grp,),
+        ).fetchall()
+        if not all_rows:
             continue
-        for k, (o, n) in enumerate(items):
-            lo = o - AROUND if k == 0 else max(o - AROUND, items[k - 1][0] + AROUND + 1)
-            hi = o + AROUND if k + 1 == len(items) else min(o + AROUND, items[k + 1][0] - 1)
-            before_rows = [r for r in rows if lo <= r["ord"] <= o - 1]
-            after_rows = [r for r in rows if o + 1 <= r["ord"] <= hi]
+        pos_by_id = {r["id"]: idx for idx, r in enumerate(all_rows)}
+        batch_items = sorted((pos_by_id[uid], n) for uid, n in grp_units if uid in pos_by_id)
+        if not batch_items:
+            continue
+        for k, (idx, n) in enumerate(batch_items):
+            lo = max(0, idx - AROUND) if k == 0 else max(idx - AROUND, batch_items[k - 1][0] + AROUND + 1)
+            hi = (min(len(all_rows) - 1, idx + AROUND) if k + 1 == len(batch_items)
+                  else min(idx + AROUND, batch_items[k + 1][0] - 1))
+            before_rows = [
+                all_rows[i] for i in range(lo, idx)
+                if all_rows[i]["id"] not in batch
+                and all_rows[i]["target"] is not None
+                and all_rows[i]["status"] in ("translated", "checked", "reviewed")
+            ]
+            after_rows = [
+                all_rows[i] for i in range(idx + 1, hi + 1)
+                if all_rows[i]["id"] not in batch
+                and all_rows[i]["target"] is not None
+                and all_rows[i]["status"] in ("translated", "checked", "reviewed")
+            ]
             if before_rows or after_rows:
                 if seen_ids is not None:
                     seen_ids.update(r["id"] for r in before_rows)

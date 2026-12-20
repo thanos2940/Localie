@@ -494,3 +494,270 @@ def test_content_words_and_filtering_reject_stopwords_and_placeholders(project):
     kept = Runner._filter_examples(examples, [1], {1: "The silver blade glows brightly."})
     assert kept == [{"source": related_src, "target": "Ασημένια λεπίδα λάμπει."}]
 
+
+def test_fix_prompt_translate_renders_line_block_metadata_and_omits_examples(project):
+    """fix_prompt_parts for translate renders full _line_block metadata, attaches error notes after N|, and omits examples."""
+    ctx = {
+        "glossary": [
+            _sample_glossary("Absolute", "Απόλυτο"),
+            _sample_glossary("UnrelatedTerm", "ΆσχετοςΌρος"),
+        ],
+        "examples": [
+            {"source": "Old TM example that must stay out of retries.", "target": "Παλιό παράδειγμα."}
+        ],
+        "kinds": ["dialogue", "dialogue", "ui"],
+        "speakers": ["Shadowheart", "Astarion", None],
+        "groups": ["dlg_camp", "dlg_camp", None],
+        "group_label": "Conversation",
+        "group_titles": {"dlg_camp": "Campfire Talk"},
+        "dialogs": {"dlg_camp": {"synopsis": "Companions discuss the Absolute at dusk."}},
+        "genders": {"Shadowheart": "feminine", "Astarion": "masculine"},
+        "notes": ["whispers urgently", "smirks", None],
+        "note_label": "stage note",
+        "refs": ["παλιά αυτόματη μετάφραση", None, None],
+        "around": {
+            "1": {
+                "before": [["Gale", "Careful now.", "Πρόσεχε τώρα."]],
+                "after": [["Lae'zel", "Enough talk.", "Αρκετά λόγια."]],
+            }
+        },
+    }
+    sources = {
+        1: "The Absolute watches us.",
+        2: "Let it watch.",
+        3: "Open inventory",
+    }
+    report = {
+        "remaining": [3],
+        "errors": {1: [{"msg": "missing tag"}]},
+    }
+    current = {1: "Το Απόλυτο μας βλέπει", 2: "Ας κοιτάζει."}
+
+    orig_around = json.dumps(ctx["around"], sort_keys=True)
+    parts = prompts.fix_prompt_parts(project, "translate", ctx, report, sources, current)
+    combined = parts.combined
+
+    # Original ctx must not be mutated
+    assert json.dumps(ctx["around"], sort_keys=True) == orig_around
+
+    # Static prefix preserves conversation and kind notes; batch omits TM examples and unrelated glossary terms
+    assert prompts.CONVERSATION_NOTES in parts.static
+    assert "## Kinds of text\n" in parts.static
+    assert "Old TM example that must stay out of retries." not in combined
+    assert "- Absolute → Απόλυτο" in parts.batch
+    assert "UnrelatedTerm" not in parts.batch
+
+    # _line_block metadata rendered in batch
+    assert "# === Conversation: Campfire Talk ===" in parts.batch
+    assert "# About: Companions discuss the Absolute at dusk." in parts.batch
+    assert "# Shadowheart (f):" in parts.batch
+    assert "#   stage note: whispers urgently" in parts.batch
+    assert "#   old machine translation (often wrong): παλιά αυτόματη μετάφραση" in parts.batch
+    assert "#   (already translated) Gale: Careful now. → Πρόσεχε τώρα." in parts.batch
+    assert "#   (already translated) Lae'zel: Enough talk. → Αρκετά λόγια." in parts.batch
+
+    # Error notes appear immediately after the N| line and before after-context lines
+    batch_lines = parts.batch.splitlines()
+    idx_line1 = batch_lines.index("1| The Absolute watches us.")
+    assert batch_lines[idx_line1 + 1] == "#   your answer: Το Απόλυτο μας βλέπει"
+    assert batch_lines[idx_line1 + 2] == "#   problem: missing tag"
+    idx_after = next(i for i, line in enumerate(batch_lines) if "Enough talk." in line)
+    assert idx_after > idx_line1 + 2
+
+    # Missing ungrouped item renders kind header and not-translated problem note
+    idx_line3 = batch_lines.index("3| Open inventory")
+    assert batch_lines[idx_line3 + 1] == "#   problem: not translated yet"
+
+
+def test_fix_prompt_synthesizes_live_in_batch_neighbors_and_deduplicates(project):
+    """In a 20-line conversation batch, failing line 10 gets valid round-0 lines 8, 9, 11, 12 as context."""
+    n_lines = 20
+    speakers = ["Shadowheart" if i % 2 else "Astarion" for i in range(1, n_lines + 1)]
+    ctx = {
+        "kinds": ["dialogue"] * n_lines,
+        "speakers": speakers,
+        "groups": ["dlg_long"] * n_lines,
+        "group_label": "Conversation",
+        "group_titles": {"dlg_long": "Long Exchange"},
+        "genders": {"Shadowheart": "feminine", "Astarion": "masculine"},
+        "around": {
+            "1": {"before": [["Gale", "Before batch 1.", "Πριν 1."], ["Gale", "Before batch 2.", "Πριν 2."]], "after": []},
+        },
+    }
+    sources = {i: f"Line {i} text." for i in range(1, n_lines + 1)}
+    current = {i: f"Γραμμή {i}." for i in range(1, n_lines + 1)}
+    current[10] = "Σπασμένη 10"
+
+    report = {"remaining": [], "errors": {10: [{"msg": "missing tag"}]}}
+    parts = prompts.fix_prompt_parts(project, "translate", ctx, report, sources, current)
+    batch_lines = parts.batch.splitlines()
+
+    # Lines 8, 9 appear before line 10; lines 11, 12 appear after line 10; lines 7 and 13 are excluded
+    assert any("Line 8 text. → Γραμμή 8." in ln for ln in batch_lines)
+    assert any("Line 9 text. → Γραμμή 9." in ln for ln in batch_lines)
+    assert any("Line 11 text. → Γραμμή 11." in ln for ln in batch_lines)
+    assert any("Line 12 text. → Γραμμή 12." in ln for ln in batch_lines)
+    assert not any("Line 7 text." in ln for ln in batch_lines)
+    assert not any("Line 13 text." in ln for ln in batch_lines)
+
+    idx_8 = next(i for i, ln in enumerate(batch_lines) if "Line 8 text." in ln)
+    idx_9 = next(i for i, ln in enumerate(batch_lines) if "Line 9 text." in ln)
+    idx_10 = batch_lines.index("10| Line 10 text.")
+    idx_ans = batch_lines.index("#   your answer: Σπασμένη 10")
+    idx_prob = batch_lines.index("#   problem: missing tag")
+    idx_11 = next(i for i, ln in enumerate(batch_lines) if "Line 11 text." in ln)
+    idx_12 = next(i for i, ln in enumerate(batch_lines) if "Line 12 text." in ln)
+    assert idx_8 < idx_9 < idx_10 < idx_ans < idx_prob < idx_11 < idx_12
+
+    # Multiple close failing lines (5 and 7) must not duplicate line 6 between them
+    multi_report = {"remaining": [], "errors": {5: [{"msg": "bad 5"}], 7: [{"msg": "bad 7"}]}}
+    multi_parts = prompts.fix_prompt_parts(project, "translate", ctx, multi_report, sources, current)
+    assert multi_parts.batch.count("Line 6 text. → Γραμμή 6.") == 1
+    assert "Line 3 text. → Γραμμή 3." in multi_parts.batch
+    assert "Line 4 text. → Γραμμή 4." in multi_parts.batch
+    assert "Line 8 text. → Γραμμή 8." in multi_parts.batch
+    assert "Line 9 text. → Γραμμή 9." in multi_parts.batch
+
+    # Claim-time around merges with live siblings and stays capped at AROUND (2) per side
+    first_report = {"remaining": [], "errors": {1: [{"msg": "bad 1"}]}}
+    first_parts = prompts.fix_prompt_parts(project, "translate", ctx, first_report, sources, current)
+    assert "Before batch 1. → Πριν 1." in first_parts.batch
+    assert "Before batch 2. → Πριν 2." in first_parts.batch
+    assert "Line 2 text. → Γραμμή 2." in first_parts.batch
+    assert "Line 3 text. → Γραμμή 3." in first_parts.batch
+    assert "Line 4 text." not in first_parts.batch
+
+    # Review fix round also reuses _line_block + live siblings while keeping CONVERSATION_NOTES only in static
+    rev_parts = prompts.fix_prompt_parts(project, "review", ctx, report, sources, current)
+    assert rev_parts.static == prompts._static(project, "review")
+    assert prompts.CONVERSATION_NOTES in rev_parts.static
+    assert prompts.CONVERSATION_NOTES not in rev_parts.batch
+    assert "# === Conversation: Long Exchange ===" in rev_parts.batch
+    assert "Line 9 text. → Γραμμή 9." in rev_parts.batch
+    assert "Line 11 text. → Γραμμή 11." in rev_parts.batch
+
+
+def test_fix_prompt_glossary_omits_line_block_and_conversation_headers(project):
+    """fix_prompt_parts for kind=='glossary' preserves plain glossary retry format with no dialogue metadata."""
+    ctx = {
+        "kinds": ["dialogue"],
+        "speakers": ["Shadowheart"],
+        "groups": ["dlg_should_not_appear"],
+        "group_titles": {"dlg_should_not_appear": "Hidden Scene"},
+        "genders": {"Shadowheart": "feminine"},
+        "notes": ["stage note"],
+        "around": {"1": {"before": [["Gale", "Hi", "Γεια"]], "after": []}},
+    }
+    sources = {1: "Absolute", 2: "Shadowheart"}
+    report = {"remaining": [2], "errors": {1: [{"msg": "bad format"}]}}
+    current = {1: "broken"}
+
+    parts = prompts.fix_prompt_parts(project, "glossary", ctx, report, sources, current)
+    assert parts.static == prompts._static(project, "glossary")
+    assert prompts.CONVERSATION_NOTES not in parts.combined
+    assert prompts.SECTION_NOTES not in parts.combined
+    assert "## Kinds of text" not in parts.combined
+    assert "# === Conversation:" not in parts.batch
+    assert "# Shadowheart" not in parts.batch
+    assert "(already translated)" not in parts.batch
+    assert "1| Absolute\n#   your answer: broken\n#   problem: bad format" in parts.batch
+    assert "2| Shadowheart\n#   problem: not translated yet" in parts.batch
+
+
+def test_around_positional_sparse_and_duplicate_ords(project):
+    """_around uses positional (ord, id) sequence indexing for sparse gaps and duplicate ord siblings."""
+    conn = project.conn
+    stamp = db.now()
+
+    def _insert(rows):
+        with db.Tx(conn):
+            conn.executemany(
+                "INSERT INTO units(uid, version, source, source_hash, kind, grp, ord, speaker, status, target, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (uid, 1, uid, project_mod.text_hash(uid), "dialogue", grp, ord_val, sp, status, tgt, stamp)
+                    for uid, grp, ord_val, sp, status, tgt in rows
+                ],
+            )
+
+    # 1. Ren'Py-style sparse script line numbers: ord 4, 8, 12
+    _insert([
+        ("rp_1", "grp_renpy", 4, "Alice", "translated", "Γραμμή 4."),
+        ("rp_2", "grp_renpy", 8, "Bob", "new", None),
+        ("rp_3", "grp_renpy", 12, "Alice", "translated", "Γραμμή 12."),
+    ])
+    rp_batch = [conn.execute("SELECT * FROM units WHERE uid='rp_2'").fetchone()]
+    seen: set[int] = set()
+    rp_around = tasks._around(project, rp_batch, seen_ids=seen)
+    assert rp_around == {
+        "1": {
+            "before": [["Alice", "rp_1", "Γραμμή 4."]],
+            "after": [["Alice", "rp_3", "Γραμμή 12."]],
+        }
+    }
+    assert len(seen) == 2
+
+    # 2. BG3-style graph node indices with duplicate ord (TagText variants): ord 0, 4, 4, 8
+    _insert([
+        ("bg_1", "grp_bg3", 0, "Shadowheart", "translated", "Μηδέν."),
+        ("bg_2a", "grp_bg3", 4, "Shadowheart", "translated", "Τέσσερα Α."),
+        ("bg_2b", "grp_bg3", 4, "Shadowheart", "new", None),
+        ("bg_3", "grp_bg3", 8, "Astarion", "translated", "Οκτώ."),
+    ])
+    bg_batch = [conn.execute("SELECT * FROM units WHERE uid='bg_2b'").fetchone()]
+    bg_around = tasks._around(project, bg_batch)
+    assert bg_around == {
+        "1": {
+            "before": [
+                ["Shadowheart", "bg_1", "Μηδέν."],
+                ["Shadowheart", "bg_2a", "Τέσσερα Α."],
+            ],
+            "after": [["Astarion", "bg_3", "Οκτώ."]],
+        }
+    }
+
+    # 3. RPG Maker-style command indices with duplicate ord (choices/speaker pairs): ord 0, 5, 5, 9
+    _insert([
+        ("rm_1", "grp_rpgm", 0, "Hero", "translated", "Επιλογή 0."),
+        ("rm_2a", "grp_rpgm", 5, "Hero", "translated", "Επιλογή 5α."),
+        ("rm_2b", "grp_rpgm", 5, "Hero", "new", None),
+        ("rm_3", "grp_rpgm", 9, "NPC", "translated", "Απάντηση 9."),
+    ])
+    rm_batch = [conn.execute("SELECT * FROM units WHERE uid='rm_2b'").fetchone()]
+    rm_around = tasks._around(project, rm_batch)
+    assert rm_around == {
+        "1": {
+            "before": [
+                ["Hero", "rm_1", "Επιλογή 0."],
+                ["Hero", "rm_2a", "Επιλογή 5α."],
+            ],
+            "after": [["NPC", "rm_3", "Απάντηση 9."]],
+        }
+    }
+
+    # 4. Unreal DataTable sparse global row indices + multiple batch units stopping at adjacent batch indices
+    _insert([
+        ("ue_1", "grp_ue", 1, "Guard", "translated", "Ρ1."),
+        ("ue_2", "grp_ue", 7, "Guard", "new", None),
+        ("ue_3", "grp_ue", 15, "Merchant", "translated", "Ρ15."),
+        ("ue_4", "grp_ue", 22, "Guard", "new", None),
+        ("ue_5", "grp_ue", 31, "Merchant", "translated", "Ρ31."),
+    ])
+    ue_batch = [
+        conn.execute("SELECT * FROM units WHERE uid='ue_2'").fetchone(),
+        conn.execute("SELECT * FROM units WHERE uid='ue_4'").fetchone(),
+    ]
+    ue_around = tasks._around(project, ue_batch)
+    # ue_3 (ord 15) appears once as `after` of ue_2 and is NOT duplicated as `before` of ue_4
+    assert ue_around == {
+        "1": {
+            "before": [["Guard", "ue_1", "Ρ1."]],
+            "after": [["Merchant", "ue_3", "Ρ15."]],
+        },
+        "2": {
+            "before": [],
+            "after": [["Merchant", "ue_5", "Ρ31."]],
+        },
+    }
+
+
