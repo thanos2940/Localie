@@ -495,13 +495,13 @@ def _tuv_lang_code(el: ET.Element) -> str:
     return ""
 
 
-def _lang_matches(code: str, wanted: str) -> int:
+def _lang_matches(code: str, wanted: str, allow_base_fallback: bool = True) -> int:
     """Return 2 for exact match, 1 for base-language match, 0 for no match."""
     if not code or not wanted:
         return 0
     if code == wanted:
         return 2
-    if code.split("-")[0] == wanted.split("-")[0]:
+    if allow_base_fallback and code.split("-")[0] == wanted.split("-")[0]:
         return 1
     return 0
 
@@ -510,7 +510,7 @@ def parse_tmx(data: bytes, source_code: str, target_code: str, *, include_invali
     """Parse a TMX 1.4b document into normalized segment dicts."""
     doc = decode(data)
     try:
-        root = ET.fromstring(doc.text)
+        root = _safe_xml_fromstring(doc.text)
     except ET.ParseError as exc:
         raise ValueError(f"malformed TMX XML: {exc}") from None
     if _local_tag(root.tag).lower() != "tmx":
@@ -527,6 +527,8 @@ def parse_tmx(data: bytes, source_code: str, target_code: str, *, include_invali
             break
     if not src_wanted and header_srclang:
         src_wanted = header_srclang
+
+    allow_base_fallback = src_wanted.split("-")[0] != tgt_wanted.split("-")[0]
 
     records: list[dict] = []
     for tu in root.iter():
@@ -549,8 +551,8 @@ def parse_tmx(data: bytes, source_code: str, target_code: str, *, include_invali
                 lang = _tuv_lang_code(child)
                 seg_el = next((c for c in child if _local_tag(c.tag).lower() == "seg"), None)
                 seg_text = "".join(seg_el.itertext()).replace("\r\n", "\n") if seg_el is not None else ""
-                s_score = _lang_matches(lang, src_wanted)
-                t_score = _lang_matches(lang, tgt_wanted)
+                s_score = _lang_matches(lang, src_wanted, allow_base_fallback=allow_base_fallback)
+                t_score = _lang_matches(lang, tgt_wanted, allow_base_fallback=allow_base_fallback)
                 if s_score > src_best[0] and (s_score > t_score or src_wanted == tgt_wanted):
                     src_best = (s_score, seg_text)
                 elif t_score > tgt_best[0]:

@@ -99,9 +99,7 @@ def normalize_source_lang(value: str | None) -> str:
         return "en"
     if raw in _LANG_NAME_TO_CODE:
         return _LANG_NAME_TO_CODE[raw]
-    if re.fullmatch(r"[a-z]{2,3}(?:[-_][a-z0-9]+)?", raw):
-        return raw.split("-")[0].split("_")[0]
-    return raw
+    return raw.replace("_", "-")
 
 
 def normalize_target_code(value: str | None) -> str:
