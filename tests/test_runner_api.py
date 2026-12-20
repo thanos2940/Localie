@@ -596,6 +596,119 @@ def test_project_cost_budget_blocks_api_and_stops_cleanly_when_only_api(project,
     assert project.conn.execute("SELECT count(*) FROM units WHERE kind='rules' AND status='translated'").fetchone()[0] > 0
 
 
+@pytest.mark.parametrize("mode", ["cli_only", "project_budget"])
+def test_multi_phase_waits_for_paused_cli_when_other_phase_has_zero_wait(project, monkeypatch, api, mode):
+    from localie.core import db
+
+    if mode == "cli_only":
+        project.update_settings({"cli_only": True, "antigravity_fallbacks": "", "api_fallbacks": ""})
+    else:
+        project.update_settings({
+            "cli_only": False,
+            "antigravity_fallbacks": "",
+            "api_fallbacks": "",
+            "budget_cost_project": 0.50,
+        })
+        db.add_usage(project.conn, "api", API, calls=2, tokens_in=1000, tokens_out=500, cost_usd=0.55)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(
+        engine="antigravity",
+        model="fake-1",
+        review_model=API,
+        fallback_models=[],
+        phases=["translate", "review"],
+        auto_guides=False,
+        auto_fonts=False,
+    )
+    r._pause("fake-1", 120, "quota test")
+    r.status = "running"
+    r.enabled = True
+    r.stop_event.clear()
+    r.draining.clear()
+
+    sleeps: list[tuple[float, str]] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append((seconds, r.status))
+        r.stop_event.set()
+
+    monkeypatch.setattr(r, "_sleep", fake_sleep)
+    r._lane(0)
+
+    assert len(sleeps) == 1
+    assert 0 < sleeps[0][0] <= 60
+    assert sleeps[0][1] == "waiting"
+    assert r.status != "stopped"
+    assert api == []
+
+
+def test_multi_phase_permanent_stop_uses_accurate_message(project, monkeypatch, api):
+    from localie.core import db
+
+    # 1. Both phases permanently blocked by project cost cap -> reports budget reason
+    project.update_settings({
+        "cli_only": False,
+        "antigravity_fallbacks": "",
+        "api_fallbacks": "",
+        "budget_cost_project": 0.50,
+    })
+    db.add_usage(project.conn, "api", API, calls=2, tokens_in=1000, tokens_out=500, cost_usd=0.55)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(
+        engine="antigravity",
+        model=API,
+        review_model=API,
+        fallback_models=[],
+        phases=["translate", "review"],
+        auto_guides=False,
+        auto_fonts=False,
+    )
+    r.status = "running"
+    r.enabled = True
+    r.stop_event.clear()
+    r.draining.clear()
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(r, "_sleep", lambda s: sleeps.append(s))
+    r._lane(0)
+
+    assert sleeps == []
+    assert r.status == "stopped"
+    assert "Project API cost budget reached" in r.message
+    assert api == []
+
+    # 2. No budget cap active when all phases return (None, 0.0) -> falls back to _no_models_message
+    project.update_settings({"budget_cost_project": 0.0, "cli_only": True})
+    r2 = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r2.config.update(
+        engine="antigravity",
+        model="fake-1",
+        review_model=API,
+        fallback_models=[],
+        phases=["translate", "review"],
+        auto_guides=False,
+        auto_fonts=False,
+    )
+    r2.status = "running"
+    r2.enabled = True
+    r2.stop_event.clear()
+    r2.draining.clear()
+
+    monkeypatch.setattr(r2, "_pick", lambda phase, **kw: (None, 0.0))
+    sleeps2: list[float] = []
+    monkeypatch.setattr(r2, "_sleep", lambda s: sleeps2.append(s))
+    r2._lane(0)
+
+    assert sleeps2 == []
+    assert r2.status == "stopped"
+    assert r2.message == r2._no_models_message(project.settings)
+    assert "CLI only" in r2.message
+    assert "API budget" not in r2.message
+    assert api == []
+
+
 def test_after_block_isolated_risky_routes_to_api_only_within_budget_and_not_cli_only(project, api):
     from localie.core import db
 
