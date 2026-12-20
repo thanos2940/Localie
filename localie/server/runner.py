@@ -2285,7 +2285,9 @@ class Runner:
         producers: dict[int, tuple[str, str]] = {}
         interrupted = False
         first = {"sent": 0, "back": 0, "chars": 0, "plain": True}   # the first answer of a translation batch, for the batch size
-        for round_no in range(1 + int(cfg.get("fix_rounds", 2))):
+        total_rounds = 1 + int(cfg.get("fix_rounds", 2))
+        prev_todo_len: int | None = None
+        for round_no in range(total_rounds):
             if self.stop_event.is_set():
                 break
             report = tasks.check(project, task_id)
@@ -2303,8 +2305,13 @@ class Runner:
             if len(todo) < len(items_all):
                 ch0["ctx"] = self._chunk_ctx(project, ctx, todo, sources)
             chunks = [ch0]
+            round_updates = 0
+            blocked_before = len(blocked)
+            round_split_or_failover = False
             while chunks and not self.stop_event.is_set():
                 ch = chunks.pop(0)
+                if ch["model"] != model:
+                    round_split_or_failover = True
                 ch_ctx = ch["ctx"] if ch.get("ctx") is not None else ctx
                 prompt = self._prompt(project, phase, round_no, ch["items"], ch_ctx, sources, report, manifest, folder)
                 self.lanes[lane].update(state=f"round {round_no + 1}: {len(ch['items'])} lines", model=ch["model"])
@@ -2326,6 +2333,7 @@ class Runner:
                             chunk_engine = "api" if api_engine.is_api(ch["model"]) else engine
                             if updates:
                                 tasks.apply_lines(folder, phase, updates)
+                                round_updates += len(updates)
                                 for n, upd in updates.items():
                                     if "text" in upd:
                                         producers[n] = (chunk_engine, ch["model"])
@@ -2346,6 +2354,7 @@ class Runner:
                                     ch["ctx"] = self._chunk_ctx(project, base_ctx, remaining_items, sources)
                     nxt = self._after_block(ch, self._models(phase), lane, sources, project=project, ctx=ctx, salvaged=salvaged)
                     if nxt:
+                        round_split_or_failover = True
                         chunks[:0] = nxt
                     else:
                         blocked.add(ch["items"][0])
@@ -2370,6 +2379,7 @@ class Runner:
                     self.log(f"Lane {lane + 1}: the model refused in plain text; treating as a safety block.", "warn")
                     nxt = self._after_block(ch, models, lane, sources, project=project, ctx=ctx)
                     if nxt:
+                        round_split_or_failover = True
                         chunks[:0] = nxt
                     else:
                         blocked.add(ch["items"][0])
@@ -2378,6 +2388,7 @@ class Runner:
                     continue
                 if phase == "translate" or (phase == "review" and round_no > 0):
                     updates = self._realign(project, lane, ch["items"], updates, reply.text, sources, manifest)
+                round_updates += len(updates)
                 if phase == "translate" and round_no == 0 and ch["model"] == model:
                     first["sent"] += len(ch["items"])
                     first["back"] += len(updates)
@@ -2401,8 +2412,18 @@ class Runner:
                          f"({_human(reply.seconds)}, {reply.tokens_in:,} in / {reply.tokens_out:,} out).")
                 if not updates and phase != "review":
                     self.log(f"Lane {lane + 1}: the reply had no usable lines: {reply.text[:200]!r}", "warn")
-            if interrupted:
+            if interrupted or self.stop_event.is_set():
                 break
+            if (round_no + 1 < total_rounds
+                    and not (phase == "review" and round_no == 0)
+                    and round_updates == 0
+                    and not round_split_or_failover
+                    and len(blocked) == blocked_before
+                    and (round_no == 0 or len(todo) == prev_todo_len)):
+                self.log(f"Lane {lane + 1}: round {round_no + 1} made no progress; stopping fix rounds for {task_id}.",
+                         "warn")
+                break
+            prev_todo_len = len(todo)
         stopped = interrupted or self.stop_event.is_set()
         res = tasks.submit(project, task_id, partial=True, agent=f"{engine}/{model or 'default'}",
                            count_untranslated=not stopped, blocked=blocked or None)

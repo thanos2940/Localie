@@ -2119,3 +2119,263 @@ def test_runner_pick_and_lane_tick_resolve_models_at_most_once(project, monkeypa
     assert len(calls) == 1
 
 
+def _greek_reply_for_sources(sources: dict[int, str], ids: list[int], *, strip_tags: bool = False) -> str:
+    import re
+    from .fake_agy import greekify
+
+    out = []
+    for n in ids:
+        t = greekify(sources[n])
+        if strip_tags:
+            t = re.sub(r"<[^>]+>|\[\d+\]", "", t)
+        out.append(f"{n}| {t}")
+    return "\n".join(out) + "\n"
+
+
+def test_zero_progress_unparseable_reply_stops_fix_rounds_and_saves_tokens(project, monkeypatch):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fix_rounds=2, phases=["translate"])
+    r.lanes[0] = {"state": "idle"}
+
+    info = tasks.claim(project, kind="translate", agent="runner:antigravity/fake-1",
+                       unit_kind="rules", max_units=25, commands=False)
+    assert info is not None
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    task_id = task["id"]
+
+    calls: list[str] = []
+
+    def fake_call(_lane, _engine, _exe, _model, prompt, _folder):
+        calls.append(prompt.full if hasattr(prompt, "full") else str(prompt))
+        return runner_mod.Reply(
+            text="Here is a brief overview of how I plan to translate these entries.",
+            tokens_in=2395,
+            tokens_out=40,
+            seconds=0.5,
+        )
+
+    monkeypatch.setattr(r, "_call", fake_call)
+    r._batch(project, 0, task, "translate", "fake-1")
+
+    # Stops after round 1 instead of repeating 3 identical prompts (66.7% fewer input tokens).
+    assert len(calls) == 1
+    assert r.session["batches"] == 1
+    assert any(f"round 1 made no progress; stopping fix rounds for {task_id}" in e["text"]
+               and e["level"] == "warn" for e in r.log_lines)
+    assert any("the reply had no usable lines" in e["text"] for e in r.log_lines)
+    assert any("2,395 tokens in" in e["text"] for e in r.log_lines)
+
+    # tasks.submit still ran with count_untranslated=True, incrementing attempts once per unit.
+    rows = project.conn.execute(
+        "SELECT u.status, u.attempts FROM task_items ti JOIN units u ON u.id = ti.ref_id WHERE ti.task_id=?",
+        (task_id,),
+    ).fetchall()
+    assert rows and all(row["status"] == "new" and row["attempts"] == 1 for row in rows)
+
+
+def test_partial_progress_continues_across_fix_rounds(project, monkeypatch):
+    monkeypatch.setattr(runner_mod, "FIX_MIN", 0)
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fix_rounds=2, phases=["translate"])
+    r.lanes[0] = {"state": "idle"}
+
+    info = tasks.claim(project, kind="translate", agent="runner:antigravity/fake-1",
+                       unit_kind="rules", max_units=25, commands=False)
+    assert info is not None
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    sources = {int(k): v for k, v in manifest["sources"].items()}
+    all_ids = sorted(sources)
+    assert len(all_ids) >= 2
+    mid = len(all_ids) // 2
+
+    call_no = 0
+
+    def fake_call(_lane, _engine, _exe, _model, _prompt, _folder):
+        nonlocal call_no
+        call_no += 1
+        chunk = all_ids[:mid] if call_no == 1 else all_ids[mid:]
+        return runner_mod.Reply(text=_greek_reply_for_sources(sources, chunk), tokens_in=500, tokens_out=100)
+
+    monkeypatch.setattr(r, "_call", fake_call)
+    r._batch(project, 0, task, "translate", "fake-1")
+
+    assert call_no == 2
+    assert not any("made no progress" in e["text"] for e in r.log_lines)
+    rows = project.conn.execute(
+        "SELECT u.status FROM task_items ti JOIN units u ON u.id = ti.ref_id WHERE ti.task_id=?",
+        (task["id"],),
+    ).fetchall()
+    assert rows and all(row["status"] == "translated" for row in rows)
+
+
+def test_error_fixing_round_continues_and_stops_if_fix_round_makes_no_progress(project, monkeypatch):
+    monkeypatch.setattr(runner_mod, "FIX_MIN", 0)
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fix_rounds=2, phases=["translate"])
+    r.lanes[0] = {"state": "idle"}
+
+    # Case 1: round 0 returns broken markup (round_updates > 0), round 1 repairs all errors.
+    info = tasks.claim(project, kind="translate", agent="runner:antigravity/fake-1",
+                       unit_kind="rules", max_units=25, commands=False)
+    assert info is not None
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    sources = {int(k): v for k, v in manifest["sources"].items()}
+    all_ids = sorted(sources)
+
+    prompts_seen: list[str] = []
+
+    def fake_call_fix(_lane, _engine, _exe, _model, prompt, _folder):
+        prompts_seen.append(prompt.full if hasattr(prompt, "full") else str(prompt))
+        if len(prompts_seen) == 1:
+            return runner_mod.Reply(text=_greek_reply_for_sources(sources, all_ids, strip_tags=True),
+                                    tokens_in=600, tokens_out=120)
+        return runner_mod.Reply(text=_greek_reply_for_sources(sources, all_ids),
+                                tokens_in=400, tokens_out=120)
+
+    monkeypatch.setattr(r, "_call", fake_call_fix)
+    r._batch(project, 0, task, "translate", "fake-1")
+
+    assert len(prompts_seen) == 2
+    assert "## Lines to fix" in prompts_seen[1]
+    assert not any("made no progress" in e["text"] for e in r.log_lines)
+    rows = project.conn.execute(
+        "SELECT u.status FROM task_items ti JOIN units u ON u.id = ti.ref_id WHERE ti.task_id=?",
+        (task["id"],),
+    ).fetchall()
+    assert rows and all(row["status"] == "translated" for row in rows)
+
+    # Case 2: round 0 returns broken markup for tagged lines (leaving len(todo) == prev_todo_len),
+    # then round 1 returns unparseable prose -> stops before round 2.
+    project.conn.execute("UPDATE units SET target='', status='new', attempts=0 WHERE kind='rules'")
+    project.conn.commit()
+    r.log_lines.clear()
+    info2 = tasks.claim(project, kind="translate", agent="runner:antigravity/fake-1",
+                        unit_kind="rules", max_units=25, commands=False)
+    assert info2 is not None
+    task2 = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info2["id"],)).fetchone()
+    manifest2 = json.loads((Path(task2["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    sources2 = {int(k): v for k, v in manifest2["sources"].items()}
+    tagged_ids = [k for k, v in sorted(sources2.items()) if "<" in v or "[" in v]
+    assert tagged_ids
+
+    calls2 = 0
+
+    def fake_call_stall(_lane, _engine, _exe, _model, _prompt, _folder):
+        nonlocal calls2
+        calls2 += 1
+        if calls2 == 1:
+            # Stripping tags puts tagged_ids into report["errors"] while omitting untagged lines
+            # leaves them in report["remaining"], so round 1 has len(todo) == prev_todo_len.
+            return runner_mod.Reply(text=_greek_reply_for_sources(sources2, tagged_ids, strip_tags=True),
+                                    tokens_in=600, tokens_out=120)
+        return runner_mod.Reply(text="Still thinking about the tags without numbered output.",
+                                tokens_in=400, tokens_out=30)
+
+    monkeypatch.setattr(r, "_call", fake_call_stall)
+    r._batch(project, 0, task2, "translate", "fake-1")
+
+    assert calls2 == 2
+    assert any(f"round 2 made no progress; stopping fix rounds for {task2['id']}" in e["text"]
+               and e["level"] == "warn" for e in r.log_lines)
+
+
+def test_review_round_zero_with_zero_corrections_still_enters_fix_round(project, monkeypatch):
+    import re
+    from .fake_agy import greekify
+
+    monkeypatch.setattr(runner_mod, "FIX_MIN", 0)
+    # Mark all rules units as translated, with broken markup on every tagged unit so tasks.check reports errors.
+    rules_rows = project.conn.execute("SELECT id, source FROM units WHERE kind='rules'").fetchall()
+    assert rules_rows
+    for row in rules_rows:
+        broken = re.sub(r"<[^>]+>|\[\d+\]", "", greekify(row["source"]))
+        project.conn.execute(
+            "UPDATE units SET target=?, status='translated', origin='agent:antigravity/fake-1', risk=90 WHERE id=?",
+            (broken, row["id"]),
+        )
+    project.conn.commit()
+    project.update_settings({"review_share": 100})
+
+    info = tasks.claim(project, kind="review", agent="runner:antigravity/fake-1",
+                       unit_kind="rules", max_units=25, commands=False)
+    assert info is not None
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    sources = {int(k): v for k, v in manifest["sources"].items()}
+    all_ids = sorted(sources)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fix_rounds=2, phases=["review"])
+    r.lanes[0] = {"state": "idle"}
+
+    prompts_seen: list[str] = []
+
+    def fake_call(_lane, _engine, _exe, _model, prompt, _folder):
+        prompts_seen.append(prompt.full if hasattr(prompt, "full") else str(prompt))
+        if len(prompts_seen) == 1:
+            return runner_mod.Reply(text="OK\n", tokens_in=500, tokens_out=10)
+        return runner_mod.Reply(text=_greek_reply_for_sources(sources, all_ids), tokens_in=400, tokens_out=100)
+
+    monkeypatch.setattr(r, "_call", fake_call)
+    r._batch(project, 0, task, "review", "fake-1")
+
+    assert len(prompts_seen) == 2
+    assert "## Items to review" in prompts_seen[0]
+    assert "## Lines to fix" in prompts_seen[1]
+    assert not any("made no progress" in e["text"] for e in r.log_lines)
+    rows = project.conn.execute(
+        "SELECT u.status FROM task_items ti JOIN units u ON u.id = ti.ref_id WHERE ti.task_id=?",
+        (task["id"],),
+    ).fetchall()
+    assert rows and all(row["status"] == "checked" for row in rows)
+
+
+def test_safety_block_failover_does_not_trip_zero_progress_exit(project, monkeypatch):
+    monkeypatch.setattr(runner_mod, "FIX_MIN", 0)
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(
+        engine="antigravity",
+        model="gemini-3.7-flash-low",
+        fallback_models=["claude-sonnet-4-6"],
+        fix_rounds=2,
+        phases=["translate"],
+    )
+    r.lanes[0] = {"state": "idle"}
+
+    info = tasks.claim(project, kind="translate", agent="runner:antigravity/gemini-3.7-flash-low",
+                       unit_kind="rules", max_units=2, commands=False)
+    assert info is not None
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    sources = {int(k): v for k, v in manifest["sources"].items()}
+    all_ids = sorted(sources)
+
+    calls: list[tuple[str, int]] = []
+
+    def fake_call(_lane, _engine, _exe, model, _prompt, _folder):
+        calls.append((model, len(calls) + 1))
+        if len(calls) == 1:
+            return runner_mod.Reply(failure="blocked", message="safety filter")
+        if len(calls) == 2:
+            # Fallback model ran on round 0 and returned unparseable prose; because failover occurred,
+            # round 0 must not trip the zero-progress break and round 1 should still run.
+            return runner_mod.Reply(text="Unformatted response without numbered lines.", tokens_in=300, tokens_out=20)
+        return runner_mod.Reply(text=_greek_reply_for_sources(sources, all_ids), tokens_in=300, tokens_out=80)
+
+    monkeypatch.setattr(r, "_call", fake_call)
+    r._batch(project, 0, task, "translate", "gemini-3.7-flash-low")
+
+    assert len(calls) == 3
+    assert calls[0][0] == "gemini-3.7-flash-low"
+    assert calls[1][0] == "claude-sonnet-4-6"
+    assert not any("round 1 made no progress" in e["text"] for e in r.log_lines)
+    rows = project.conn.execute(
+        "SELECT u.status FROM task_items ti JOIN units u ON u.id = ti.ref_id WHERE ti.task_id=?",
+        (task["id"],),
+    ).fetchall()
+    assert rows and all(row["status"] == "translated" for row in rows)
+
+
+
