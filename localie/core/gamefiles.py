@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from . import db
-from .build import collect_texts, verify_entries
+from .build import ExportBlockedError, collect_texts, hard_qa_error_counts, verify_entries
 from .project import Project
 
 _LOCKS: dict[str, threading.Lock] = {}
@@ -138,7 +138,11 @@ def status(project: Project) -> dict:
     p = paths(project)
     out = {"game_dir": s.get("game_dir", ""), "detected": detected, "configured": bool(p),
            "export_mode": s.get("export_mode"), "export_min_gap": s.get("export_min_gap"),
-           "export_interval": s.get("export_interval"), "project_source": project.config.get("source_path", ""),
+           "export_interval": s.get("export_interval"),
+           "export_min_status": s.get("export_min_status", "translated"),
+           "export_qa_gate": s.get("export_qa_gate", "off"),
+           "qa_hard_errors": hard_qa_error_counts(project),
+           "project_source": project.config.get("source_path", ""),
            "last_export": db.get_meta(project.conn, "last_export"), "context": db.get_meta(project.conn, "context_mined")}
     if not p:
         return out
@@ -177,12 +181,13 @@ def ensure_original(project: Project, candidate: str | None = None) -> dict:
 
 
 def export_to_game(project: Project, fallback: str | None = None, reason: str = "manual",
-                   progress: Callable[[str], None] = lambda m: None) -> dict:
+                   progress: Callable[[str], None] = lambda m: None,
+                   min_status: str | None = None, qa_gate: str | None = None) -> dict:
     """Build the translated file and put it in the game's place (atomic replace on the game's disk)."""
     with _acquire_lock(project, blocking=False, action="export"):
         if _generic(project):
             from . import gamefolder
-            return gamefolder.export(project, fallback, reason, progress)
+            return gamefolder.export(project, fallback, reason, progress, min_status=min_status, qa_gate=qa_gate)
         p = paths(project)
         if not p:
             raise ValueError("set the game folder first")
@@ -201,7 +206,7 @@ def export_to_game(project: Project, fallback: str | None = None, reason: str = 
                 atomic_copy(live, backup)
                 result["game_updated"] = project.import_source(str(backup), progress=progress)
         progress("Collecting translations…")
-        texts, counts = collect_texts(project, fallback)
+        texts, counts = collect_texts(project, fallback, min_status=min_status, qa_gate=qa_gate)
         tmp = live.with_name(live.name + ".localie-tmp")
         progress(f"Writing {live.name} ({counts['translated']:,} translated strings)…")
         report = project.adapter.build(backup, tmp, texts, fast=True)

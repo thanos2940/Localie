@@ -250,6 +250,9 @@ def cmd_auto(args):
         except gamefiles.GameLocked as exc:
             print(f"Not exported: {exc}", file=sys.stderr)
             sys.exit(3)
+        except gamefiles.ExportBlockedError as exc:
+            print(f"Not exported: {exc}", file=sys.stderr)
+            sys.exit(4)
 
     print(f"Project: {p.name}")
     print("Open the GUI with: localie gui")
@@ -306,11 +309,21 @@ def cmd_context(args):
 def cmd_export(args):
     from .core import gamefiles
     try:
-        r = gamefiles.export_to_game(_p(args), fallback=args.fallback, progress=print)
+        r = gamefiles.export_to_game(
+            _p(args),
+            fallback=args.fallback,
+            progress=print,
+            min_status=getattr(args, "min_status", None),
+            qa_gate=getattr(args, "qa_gate", None),
+        )
     except gamefiles.GameLocked as exc:
         print(f"Not exported: {exc}", file=sys.stderr)
         sys.exit(3)
-    print(f"Exported {r['counts']['translated']:,} translated strings to {r['path']}.")
+    except gamefiles.ExportBlockedError as exc:
+        print(f"Not exported: {exc}", file=sys.stderr)
+        sys.exit(4)
+    dest = r.get("path") or ", ".join((r.get("files") or {}).keys())
+    print(f"Exported {r['counts']['translated']:,} translated strings to {dest}.")
 
 
 def _rewrite_moved_source_path(orig_proj: Path, dest_proj: Path) -> None:
@@ -669,6 +682,10 @@ def main(argv=None):
     sub.add_parser("context", parents=[common], help="read conversations from the game's data (in place)").set_defaults(fn=cmd_context)
     ex = sub.add_parser("export", parents=[common], help="write the translation into the game's own file")
     ex.add_argument("--fallback", choices=["reference", "source"])
+    ex.add_argument("--min-status", choices=["translated", "checked", "reviewed"],
+                    help="minimum approval status to export (default: project setting)")
+    ex.add_argument("--qa-gate", choices=["off", "skip", "block"],
+                    help="how to handle strings with hard QA errors (default: project setting)")
     ex.set_defaults(fn=cmd_export)
     sc = sub.add_parser("scan", help="find a game's localization files (read-only)")
     sc.add_argument("folder")

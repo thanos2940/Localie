@@ -37,6 +37,8 @@ from ..core import context, db, estimate, gamefiles, glossary, interchange, lang
 from ..formats.base import FormatError
 from ..core.project import (
     DEFAULT_SETTINGS,
+    EXPORT_MIN_STATUSES,
+    EXPORT_QA_GATES,
     LEGACY_ANTIGRAVITY_MODELS,
     STUCK_AFTER,
     TRANSLATED,
@@ -156,6 +158,7 @@ USER_ERRORS = (
     FormatError,
     gamefiles.GameBusy,
     gamefiles.GameLocked,
+    builder.ExportBlockedError,
 )
 
 
@@ -3232,7 +3235,7 @@ def runner_action(slug: str, action: str, body: dict = Body(default={})):
 
 # ---- the game's own files -------------------------------------------------------------------
 GAME_SETTINGS = ("game_dir", "game_source_file", "game_context_files", "work_dir", "export_mode", "export_min_gap",
-                 "export_interval", "build_fallback")
+                 "export_interval", "build_fallback", "export_min_status", "export_qa_gate")
 
 
 @app.get("/api/p/{slug}/game")
@@ -3248,6 +3251,10 @@ def game_settings(slug: str, body: dict = Body(...)):
         raise FileNotFoundError(f"folder not found: {changes['game_dir']}")
     if changes.get("export_mode") not in (None, "manual", "batch", "interval"):
         raise ValueError("export mode must be manual, batch or interval")
+    if changes.get("export_min_status") not in (None, *EXPORT_MIN_STATUSES):
+        raise ValueError(f"export_min_status must be one of {', '.join(EXPORT_MIN_STATUSES)}")
+    if changes.get("export_qa_gate") not in (None, *EXPORT_QA_GATES):
+        raise ValueError(f"export_qa_gate must be one of {', '.join(EXPORT_QA_GATES)}")
     with opened(slug) as p:
         p.update_settings(changes)
         return gamefiles.status(p)
@@ -3262,10 +3269,19 @@ def game_action(slug: str, action: str, body: dict = Body(default={})):
             return {**res, "status": gamefiles.status(p)}
     if action == "export":
         fallback = body.get("fallback") or None
+        min_status = body.get("min_status") or None
+        qa_gate = body.get("qa_gate") or None
+        if min_status is not None and min_status not in EXPORT_MIN_STATUSES:
+            raise ValueError(f"min_status must be one of {', '.join(EXPORT_MIN_STATUSES)}")
+        if qa_gate is not None and qa_gate not in EXPORT_QA_GATES:
+            raise ValueError(f"qa_gate must be one of {', '.join(EXPORT_QA_GATES)}")
 
         def work(progress):
             with opened(slug) as p:
-                res = gamefiles.export_to_game(p, fallback=fallback, reason="manual", progress=progress)
+                res = gamefiles.export_to_game(
+                    p, fallback=fallback, reason="manual", progress=progress,
+                    min_status=min_status, qa_gate=qa_gate,
+                )
             runner.get(proj(slug).folder).unexported = 0
             return res
         return {"job": jobs.start("export", work, project=slug)}
@@ -3565,10 +3581,16 @@ def build_download(slug: str, build_name: str):
 def build_run(slug: str, body: dict = Body(default={})):
     _require_project_dir(slug)
     fallback = body.get("fallback") or None
+    min_status = body.get("min_status") or None
+    qa_gate = body.get("qa_gate") or None
+    if min_status is not None and min_status not in EXPORT_MIN_STATUSES:
+        raise ValueError(f"min_status must be one of {', '.join(EXPORT_MIN_STATUSES)}")
+    if qa_gate is not None and qa_gate not in EXPORT_QA_GATES:
+        raise ValueError(f"qa_gate must be one of {', '.join(EXPORT_QA_GATES)}")
 
     def work(progress):
         with opened(slug) as p:
-            return builder.build(p, fallback=fallback, progress=progress)
+            return builder.build(p, fallback=fallback, progress=progress, min_status=min_status, qa_gate=qa_gate)
     return {"job": jobs.start("build", work, project=slug)}
 
 
