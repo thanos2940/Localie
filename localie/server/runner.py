@@ -627,6 +627,8 @@ class Reply:
     message: str = ""
     wait: float | None = None
     tools_used: list = field(default_factory=list)
+    truncated: bool = False
+    finish_reason: str = ""
 
 
 def _probe_cli_flags(engine: str, exe: list[str]) -> tuple[str, ...]:
@@ -1819,7 +1821,7 @@ class Runner:
         return max(1, min(ceiling, int(rec["size"]))) if rec else ceiling
 
     def _adapt_batch_size(self, model: str | None, sent: int, back: int, slipped: bool,
-                          char_capped: bool = False) -> None:
+                          char_capped: bool = False, truncated: bool = False) -> None:
         """After a translation batch's first answer: ``sent`` lines asked, ``back`` answered, ``slipped`` when
         the answers had to be moved back to their lines, ``char_capped`` when the batch saturated ``batch_chars``.
         Halve the size immediately after a slip or severe shortfall (< 80%); for minor shortfalls (80%–95%) shrink
@@ -1839,6 +1841,8 @@ class Runner:
                 strikes += 1
                 if strikes >= 2:
                     new, strikes = max(min(BATCH_MIN, size), size * 3 // 4), 0
+            elif truncated:
+                clean = 0
             elif sent >= 0.8 * size or (char_capped and sent >= 20):      # a short non-capped tail says nothing
                 strikes = 0
                 clean += 1
@@ -2197,7 +2201,8 @@ class Runner:
                 reply = Reply(text=r.text, tokens_in=r.tokens_in, tokens_out=r.tokens_out,
                               cached_tokens=cached, cached_in=cached,
                               cost_usd=r.cost_usd, cost_unknown=r.cost_unknown, seconds=r.seconds,
-                              failure=r.failure, message=r.message, wait=r.wait)
+                              failure=r.failure, message=r.message, wait=r.wait,
+                              truncated=r.truncated, finish_reason=r.finish_reason)
                 engine = "api"
             else:
                 def _on_proc(proc: subprocess.Popen) -> None:
@@ -2284,7 +2289,7 @@ class Runner:
         blocked: set[int] = set()
         producers: dict[int, tuple[str, str]] = {}
         interrupted = False
-        first = {"sent": 0, "back": 0, "chars": 0, "plain": True}   # the first answer of a translation batch, for the batch size
+        first = {"sent": 0, "back": 0, "chars": 0, "plain": True, "truncated": False}   # the first answer of a translation batch, for the batch size
         for round_no in range(1 + int(cfg.get("fix_rounds", 2))):
             if self.stop_event.is_set():
                 break
@@ -2364,7 +2369,14 @@ class Runner:
                     return  # the batch stays open and resumes later with only its missing lines
                 self.consecutive_errors = 0
                 self._recovered(ch["model"])
-                updates, terms = tasks.parse_reply(reply.text, allowed=set(ch["items"]))
+                updates, terms = tasks.parse_reply(reply.text, allowed=set(ch["items"]), truncated=reply.truncated)
+                if reply.truncated:
+                    reason = f" ({reply.finish_reason})" if reply.finish_reason else ""
+                    self.log(
+                        f"Lane {lane + 1}: reply was truncated{reason}; dropped the trailing line "
+                        f"so it is not saved cut off (remaining lines will be re-queued).",
+                        "warn",
+                    )
                 if not updates and phase != "review" and _is_prose_refusal(reply.text):
                     first["plain"] = False
                     self.log(f"Lane {lane + 1}: the model refused in plain text; treating as a safety block.", "warn")
@@ -2382,6 +2394,8 @@ class Runner:
                     first["sent"] += len(ch["items"])
                     first["back"] += len(updates)
                     first["chars"] += sum(len(sources[n]) for n in ch["items"])
+                    if reply.truncated:
+                        first["truncated"] = True
                 if phase != "glossary":
                     tasks.mark_kept(updates, sources, project.adapter, project.vocab())
                 chunk_engine = "api" if api_engine.is_api(ch["model"]) else engine
@@ -2423,7 +2437,7 @@ class Runner:
             batch_chars = int(self._settings().get("batch_chars") or 20000)
             char_capped = first["sent"] >= 20 and batch_chars > 0 and first["chars"] >= 0.8 * batch_chars
             self._adapt_batch_size(model, first["sent"], first["back"], bool(self.lanes[lane].get("slipped")),
-                                   char_capped=char_capped)
+                                   char_capped=char_capped, truncated=first["truncated"])
         with self.lock:
             self.session["batches"] += 1
             self.session["saved"] += res["saved"]

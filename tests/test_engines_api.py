@@ -774,3 +774,87 @@ def test_call_rejects_oversized_2xx_response_without_reading_full_stream(clean_e
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_parse_truncation_flags():
+    gem = api._parse_gemini({
+        "candidates": [{"content": {"parts": [{"text": "1| Γειά\n2| Ο ιππότης τραβάει το σπα"}]}, "finishReason": "MAX_TOKENS"}],
+        "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 16000},
+    })
+    assert gem.failure == ""
+    assert gem.truncated is True
+    assert gem.finish_reason == "MAX_TOKENS"
+    assert "2| Ο ιππότης" in gem.text
+
+    ant = api._parse_anthropic({
+        "content": [{"type": "text", "text": "1| Γειά\n2| Κομμέν"}],
+        "stop_reason": "max_tokens",
+        "usage": {"input_tokens": 50, "output_tokens": 16000},
+    })
+    assert ant.failure == ""
+    assert ant.truncated is True
+    assert ant.finish_reason == "max_tokens"
+
+    oai = api._parse_openai({
+        "choices": [{"message": {"content": "1| Γειά\n2| Κομμέν"}, "finish_reason": "length"}],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 16000},
+    })
+    assert oai.failure == ""
+    assert oai.truncated is True
+    assert oai.finish_reason == "length"
+
+    normal = api._parse_openai({
+        "choices": [{"message": {"content": "1| Γειά"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+    })
+    assert normal.truncated is False
+    assert normal.finish_reason == "stop"
+
+
+@pytest.mark.parametrize("reason", sorted(api._GEMINI_BLOCK_REASONS))
+def test_parse_gemini_partial_text_block_reasons(reason):
+    reply = api._parse_gemini({
+        "candidates": [
+            {
+                "content": {"parts": [{"text": "1| Πρώτη γραμμή\n2| Κομμέν"}]},
+                "finishReason": reason,
+            }
+        ],
+        "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 12},
+    })
+    assert reply.failure == "blocked"
+    assert reply.message == reason
+    assert reply.finish_reason == reason
+    assert reply.text == ""
+    assert reply.truncated is False
+
+
+def test_parse_openai_message_refusal():
+    reply = api._parse_openai({
+        "choices": [
+            {
+                "message": {"content": None, "refusal": "I cannot assist with that request."},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 40, "completion_tokens": 9},
+    })
+    assert reply.failure == "blocked"
+    assert reply.message == "I cannot assist with that request."
+    assert reply.finish_reason == "stop"
+    assert reply.text == ""
+    assert reply.truncated is False
+
+    # Empty or whitespace-only refusal is ignored
+    ok = api._parse_openai({
+        "choices": [
+            {
+                "message": {"content": "1| Γειά", "refusal": "   "},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 40, "completion_tokens": 5},
+    })
+    assert ok.failure == ""
+    assert ok.text == "1| Γειά"
+

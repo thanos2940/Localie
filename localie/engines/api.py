@@ -447,6 +447,8 @@ class ApiReply:
     failure: str = ""        # "", "quota", "rate", "auth", "blocked", "error", "stopped"
     message: str = ""
     wait: float | None = None
+    truncated: bool = False
+    finish_reason: str = ""
 
     def __post_init__(self) -> None:
         if self.cached_in and not self.cached_tokens:
@@ -733,10 +735,11 @@ def _parse_gemini(data: dict) -> ApiReply:
     parts = (cand.get("content") or {}).get("parts") or []
     text = "".join(p.get("text") or "" for p in parts if isinstance(p, dict))
     finish = str(cand.get("finishReason") or "")
-    if finish in _GEMINI_BLOCK_REASONS and not text:
+    if finish in _GEMINI_BLOCK_REASONS:
         return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
-                        failure="blocked", message=finish)
-    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in)
+                        failure="blocked", message=finish, finish_reason=finish)
+    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
+                    truncated=(finish == "MAX_TOKENS"), finish_reason=finish)
 
 
 def _parse_anthropic(data: dict) -> ApiReply:
@@ -747,34 +750,48 @@ def _parse_anthropic(data: dict) -> ApiReply:
     cache_write_in = int(usage.get("cache_creation_input_tokens") or 0)
     tokens_in = int(usage.get("input_tokens") or 0)
     tokens_out = int(usage.get("output_tokens") or 0)
-    if str(data.get("stop_reason") or "") == "refusal":
+    stop_reason = str(data.get("stop_reason") or "")
+    if stop_reason == "refusal":
         return ApiReply(
             text=text, tokens_in=tokens_in, tokens_out=tokens_out,
             cached_in=cached_in, cache_write_in=cache_write_in,
-            failure="blocked", message="refusal",
+            failure="blocked", message="refusal", finish_reason=stop_reason,
         )
     return ApiReply(
         text=text, tokens_in=tokens_in, tokens_out=tokens_out,
         cached_in=cached_in, cache_write_in=cache_write_in,
+        truncated=(stop_reason == "max_tokens"), finish_reason=stop_reason,
     )
 
 
 def _parse_openai(data: dict) -> ApiReply:
     choice = data["choices"][0]
-    content = (choice.get("message") or {}).get("content")
+    msg = choice.get("message") or {}
+    content = msg.get("content")
     text = "" if content is None else str(content)
+    refusal = msg.get("refusal")
+    refusal_text = str(refusal).strip() if refusal is not None else ""
     usage = data.get("usage") or {}
     details = usage.get("prompt_tokens_details") or {}
     cached_in = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     tokens_in = max(0, prompt_tokens - cached_in)
     tokens_out = int(usage.get("completion_tokens") or 0)
-    if str(choice.get("finish_reason") or "") == "content_filter":
+    finish_reason = str(choice.get("finish_reason") or "")
+    if finish_reason == "content_filter":
         return ApiReply(
             text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
-            failure="blocked", message="content_filter"
+            failure="blocked", message="content_filter", finish_reason=finish_reason,
         )
-    return ApiReply(text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in)
+    if refusal_text:
+        return ApiReply(
+            tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
+            failure="blocked", message=refusal_text, finish_reason=finish_reason,
+        )
+    return ApiReply(
+        text=text, tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
+        truncated=(finish_reason == "length"), finish_reason=finish_reason,
+    )
 
 
 def _parse_response(provider: str, data: object) -> ApiReply:
