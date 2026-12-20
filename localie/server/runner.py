@@ -2355,12 +2355,11 @@ class Runner:
                 if reply.failure:
                     self._failure(reply, ch["model"], lane, task_id)
                     self._release_probe(ch["model"], lane)
-                    if reply.failure == "budget" and tokens == [0, 0]:
-                        with self.lock:
-                            self.started = max(0, self.started - 1)
                     if self.stop_event.is_set():
                         interrupted = True
                         break
+                    with self.lock:
+                        self.started = max(0, self.started - 1)
                     return  # the batch stays open and resumes later with only its missing lines
                 self.consecutive_errors = 0
                 self._recovered(ch["model"])
