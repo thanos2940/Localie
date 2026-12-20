@@ -153,7 +153,12 @@
     "!",
     "?"
   ],
-  "punctuation_checks": [],
+  "punctuation_checks": [
+    [
+      "^(?!.*¿)[^?]*[áéíóúüñÁÉÍÓÚÜÑ][^?]*\\?",
+      "Spanish questions should open with '¿'"
+    ]
+  ],
   "cased": true,
   "expansion": 1.2
 }

@@ -82,7 +82,16 @@
     "！",
     "？"
   ],
-  "punctuation_checks": [],
+  "punctuation_checks": [
+    [
+      "[\\u4e00-\\u9fff]\\s*\\?",
+      "uses ASCII '?'; Chinese uses fullwidth '？'"
+    ],
+    [
+      "[\\u4e00-\\u9fff]\\s*,",
+      "uses ASCII ','; Chinese uses fullwidth '，'"
+    ]
+  ],
   "cased": false,
   "expansion": 0.45
 }

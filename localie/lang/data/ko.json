@@ -103,5 +103,6 @@
   ],
   "punctuation_checks": [],
   "cased": false,
-  "expansion": 0.65
+  "expansion": 0.65,
+  "allow_latin_suffixes": true
 }

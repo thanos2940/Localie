@@ -354,3 +354,161 @@ def test_mixed_script_words_preserves_combining_marks():
     th_script = [i["msg"] for i in th_issues if i["code"] == "script"]
     assert th_script and "ผู้กล้าtest" in th_script[0]
 
+
+def test_profile_suffixes_folded_and_punctuation_checks_valid():
+    import json
+    import re
+    from pathlib import Path
+
+    data_dir = Path(__file__).resolve().parents[1] / "localie" / "lang" / "data"
+    profiles = langs.all_profiles()
+    assert len(profiles) == 30
+
+    for path in sorted(data_dir.glob("*.json")):
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        prof = profiles[raw["code"].lower()]
+        for raw_suf in raw.get("suffixes", ()):
+            assert langs.fold(raw_suf) in prof.suffixes, (prof.code, raw_suf)
+        for suf in prof.suffixes:
+            assert suf == langs.fold(suf), f"{prof.code}: suffix {suf!r} is not folded"
+        for pat, msg in prof.punctuation_checks:
+            assert isinstance(pat, re.Pattern), (prof.code, pat)
+            assert isinstance(msg, str) and msg.strip(), (prof.code, msg)
+
+    assert langs.GREEK_SUFFIXES == langs.get("el").suffixes
+    assert "punctuation" not in qa.RETRANSLATE
+
+    # Script-anchored punctuation checks must never match ASCII-only UI strings or numeric commas
+    ascii_samples = ("OK?", "What?", "1,000", "Continue", "Save, Load")
+    for code in ("ar", "ja", "zh-hans", "zh-hant", "es", "fr"):
+        prof = langs.get(code)
+        assert prof.punctuation_checks, f"{code} should define punctuation_checks"
+        for sample in ascii_samples:
+            for pat, _ in prof.punctuation_checks:
+                assert not pat.search(sample), (code, sample, pat.pattern)
+
+
+def test_stem_and_glossary_handle_folded_and_manual_suffixes():
+    # Folded suffixes strip cleanly across Portuguese, Korean, Czech, Hungarian, and Polish
+    assert langs.stem("curação", langs.get("pt")) == "cur"
+    assert langs.stem("curações", langs.get("pt")) == "cur"
+    assert langs.stem("마법사에게", langs.get("ko")) == langs.fold("마법사")
+    assert langs.stem("hrdinách", langs.get("cs")) == "hrdin"
+    assert langs.stem("városnál", langs.get("hu")) == "varos"
+    assert langs.stem("magów", langs.get("pl")) == "mag"
+
+    cases = [
+        ("pt", "Healing", "Curação", "Ele precisa de curações agora.", "Ele precisa de poções agora."),
+        ("ko", "Wizard", "마법사는", "마법사에게 말을 걸어라.", "전사에게 말을 걸어라."),
+        ("cs", "Great", "Velkého", "Viděli jsme velkými očima.", "Viděli jsme malými očima."),
+        ("hu", "City", "Városból", "A városnál találkozunk.", "A falunál találkozunk."),
+        ("pl", "Magic", "Magią", "Znamy wielu magów.", "Znamy wielu rycerzy."),
+    ]
+    for code, term, tr, good, bad in cases:
+        lang = langs.get(code)
+        rows = [{"term": term, "translation": tr}]
+        assert not glossary.check_terms(good, rows, lang), (code, tr, good)
+        assert glossary.check_terms(bad, rows, lang), (code, tr, bad)
+
+    # Manually constructed Language with NFC suffixes still stems and matches glossary terms
+    manual = langs.Language("zz", "Zed", None, suffixes=("ação", "ações", "에게", "는"))
+    assert langs.stem("curação", manual) == "cur"
+    assert langs.stem("curações", manual) == "cur"
+    assert langs.stem("마법사에게", manual) == langs.fold("마법사")
+    assert not glossary.check_terms("curações", [{"term": "Healing", "translation": "Curação"}], manual)
+    assert glossary.check_terms("poções", [{"term": "Healing", "translation": "Curação"}], manual)
+
+
+def test_korean_mixed_script_latin_suffix_exemption_and_guardrails():
+    ko = langs.get("ko")
+    el = langs.get("el")
+    assert ko.allow_latin_suffixes is True
+    assert el.allow_latin_suffixes is False
+
+    ctx_ko = markup.context(bg3, ko)
+    ctx_ko_allow = markup.context(bg3, ko, allow_latin={"iOS"})
+    ctx_el = markup.context(bg3, el)
+
+    # Valid Korean Latin-plus-particle tokens pass both direct and ValidationContext paths
+    for src, tgt in (
+        ("HP is low.", "HP가 부족합니다."),
+        ("Restored MP.", "MP를 회복했다."),
+        ("Talk to the NPC.", "NPC에게 말을 걸어라."),
+        ("Talk to Gale.", "Gale에게 말을 걸어라."),
+    ):
+        assert langs.mixed_script_words(tgt, ko) == []
+        direct = markup.validate(src, tgt, bg3, ko)
+        with_ctx = markup.validate(src, tgt, bg3, ko, ctx=ctx_ko)
+        assert not any(i["code"] == "script" for i in direct), (tgt, direct)
+        assert not any(i["code"] == "script" for i in with_ctx), (tgt, with_ctx)
+
+    # allow_latin term + Korean particle passes both direct and ValidationContext paths
+    assert langs.mixed_script_words("iOS에서 실행된다.", ko, allow_latin={"iOS"}) == []
+    assert langs.mixed_script_words("iOS에서 실행된다.", ko) == ["iOS에서"]
+    direct_ios = markup.validate("Runs on iOS.", "iOS에서 실행된다.", bg3, ko, allow_latin={"iOS"})
+    ctx_ios = markup.validate("Runs on iOS.", "iOS에서 실행된다.", bg3, ko, ctx=ctx_ko_allow)
+    assert not any(i["code"] == "script" for i in direct_ios)
+    assert not any(i["code"] == "script" for i in ctx_ios)
+
+    # True mixed-script defects remain blocking errors in Korean and Greek
+    for bad_tgt in ("길드HP가 부족합니다.", "HP회복이 필요하다.", "test가 부족합니다.", "HP가A 부족합니다."):
+        assert langs.mixed_script_words(bad_tgt, ko), bad_tgt
+        direct = {(i["level"], i["code"]) for i in markup.validate("HP is low.", bad_tgt, bg3, ko)}
+        with_ctx = {(i["level"], i["code"]) for i in markup.validate("HP is low.", bad_tgt, bg3, ko, ctx=ctx_ko)}
+        assert ("error", "script") in direct, (bad_tgt, direct)
+        assert ("error", "script") in with_ctx, (bad_tgt, with_ctx)
+
+    el_direct = {(i["level"], i["code"]) for i in markup.validate("Creche", "κρεèche", bg3, el)}
+    el_ctx = {(i["level"], i["code"]) for i in markup.validate("Creche", "κρεèche", bg3, el, ctx=ctx_el)}
+    assert ("error", "script") in el_direct
+    assert ("error", "script") in el_ctx
+
+
+def test_punctuation_checks_multiscript_latin_and_kept_as_is():
+    # Wrong-script ASCII punctuation triggers warning (never error)
+    warn_cases = [
+        ("ar", "Who are you?", "هل أنت هنا?"),
+        ("ar", "Open the door, take the key.", "افتح الباب, وخذ المفتاح."),
+        ("ja", "Who are you?", "誰ですか?"),
+        ("ja", "Open the door, take the key.", "ドアを開けて, 鍵を取って。"),
+        ("zh-hans", "Who are you?", "你是谁?"),
+        ("zh-hans", "Open the door, take the key.", "打开门, 拿走钥匙。"),
+        ("zh-hant", "Who are you?", "你是誰?"),
+        ("zh-hant", "Open the door, take the key.", "打開門, 拿走鑰匙。"),
+        ("es", "Who are you?", "Quién eres?"),
+        ("fr", "Where are you going?", "Où allez-vous?"),
+        ("fr", "Stop!", "Arrêtez!"),
+    ]
+    for code, src, tgt in warn_cases:
+        codes = issue_codes(src, tgt, code)
+        assert ("warning", "punctuation") in codes, (code, tgt, codes)
+        assert ("error", "punctuation") not in codes
+
+    # Proper target-script punctuation and numeric commas do not trigger punctuation warnings
+    clean_cases = [
+        ("ar", "Who are you?", "هل أنت هنا؟"),
+        ("ar", "Open the door, take the key.", "افتح الباب، وخذ المفتاح."),
+        ("ar", "1,000 gold.", "1,000 قطعة ذهبية."),
+        ("ja", "Who are you?", "誰ですか？"),
+        ("ja", "Open the door, take the key.", "ドアを開けて、鍵を取って。"),
+        ("ja", "1,000 gold.", "1,000ゴールド。"),
+        ("zh-hans", "Who are you?", "你是谁？"),
+        ("zh-hans", "Open the door, take the key.", "打开门，拿走钥匙。"),
+        ("zh-hans", "1,000 gold.", "1,000金币。"),
+        ("zh-hant", "Who are you?", "你是誰？"),
+        ("zh-hant", "1,000 gold.", "1,000金幣。"),
+        ("es", "Who are you?", "¿Quién eres?"),
+        ("fr", "Where are you going?", "Où allez-vous ?"),
+        ("fr", "Stop!", "Arrêtez !"),
+    ]
+    for code, src, tgt in clean_cases:
+        codes = issue_codes(src, tgt, code)
+        assert not any(c == "punctuation" for _, c in codes), (code, tgt, codes)
+
+    # kept_as_is strings skip punctuation_checks even in Greek / Arabic / CJK
+    for code in ("el", "ar", "ja", "zh-hans", "zh-hant", "es", "fr"):
+        for kept in ("OK?", "1,000", "CTRL+?"):
+            codes = issue_codes(kept, kept, code, kind="ui")
+            assert not any(c == "punctuation" for _, c in codes), (code, kept, codes)
+
+
