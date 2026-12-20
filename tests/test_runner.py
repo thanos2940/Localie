@@ -1763,10 +1763,20 @@ def test_after_block_keeps_chunk_model_when_all_models_paused(project):
 
     sources = {1: "Plain line 1.", 2: "Plain line 2.", 3: "Plain line 3.", 4: "Plain line 4."}
     ch = {"items": [1, 2, 3, 4], "model": "claude-sonnet-4-6", "tries": 1, "isolated": True}
-    halves = r._after_block(ch, models, 0, sources)
-    assert [h["items"] for h in halves] == [[1, 2], [3, 4]]
-    assert all(h["model"] == "claude-sonnet-4-6" for h in halves)
-    assert all("claude-sonnet-4-6" not in h["tried"] for h in halves)
+    outcome = r._after_block(ch, models, 0, sources)
+    assert outcome.action == "deferred"
+    assert outcome.deferred is True
+    assert outcome.blocked is False
+    assert outcome.chunks == []
+    assert "paused" in outcome.reason
+    assert outcome != []
+
+    # Single-line refusal must also defer rather than permanently block when all models are paused
+    single = {"items": [1], "model": "claude-sonnet-4-6", "tries": 1, "isolated": True}
+    single_outcome = r._after_block(single, models, 0, sources)
+    assert single_outcome.action == "deferred"
+    assert single_outcome.deferred is True
+    assert single_outcome.chunks == []
 def test_resume_now_invalidates_quota_cache_and_probes_immediately(project, monkeypatch):
     from datetime import timezone
 
@@ -2117,5 +2127,81 @@ def test_runner_pick_and_lane_tick_resolve_models_at_most_once(project, monkeypa
     r.draining.clear()
     r._lane(0)
     assert len(calls) == 1
+
+
+def test_run_batch_defers_when_all_models_paused_preserving_salvaged_lines_and_probe(project, monkeypatch):
+    from .fake_agy import greekify
+
+    info = tasks.claim(project, kind="translate", agent="test", max_units=4, commands=False)
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    folder = Path(task["path"])
+    manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
+    sources = {int(k): v for k, v in manifest["sources"].items()}
+    items = sorted(sources)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.lanes[0] = {}
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    r.recovering["gemini-3.7-flash-low"] = 0
+    calls: list[str] = []
+
+    def fake_call(lane, engine, exe, model, prompt, cwd):
+        calls.append(model)
+        # Pause all models mid-batch before returning a partial blocked reply
+        r.pauses["gemini-3.7-flash-low"] = time.time() + 3600
+        r.pauses["claude-sonnet-4-6"] = time.time() + 3600
+        partial = f"{items[0]}| {tasks.escape(greekify(sources[items[0]]))}\n{items[1]}| Κομ"
+        return runner_mod.Reply(text=partial, failure="blocked", message="PROHIBITED_CONTENT",
+                                tokens_in=120, tokens_out=30, seconds=0.1)
+
+    monkeypatch.setattr(r, "_call", fake_call)
+    r._batch(project, 0, task, "translate", "gemini-3.7-flash-low")
+
+    assert calls == ["gemini-3.7-flash-low"]
+    assert r.consecutive_errors == 0
+    assert r.recovering.get("gemini-3.7-flash-low") is None
+    # Batch stays open on disk with salvaged line preserved and zero blocked flags
+    row = project.conn.execute("SELECT status FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    assert row["status"] == "open"
+    work_entries, _ = tasks.parse_work((folder / tasks.WORK).read_text(encoding="utf-8"))
+    assert work_entries[items[0]]["text"] == greekify(sources[items[0]])
+    blocked_units = project.conn.execute("SELECT count(*) FROM units WHERE flags LIKE '%blocked%'").fetchone()[0]
+    assert blocked_units == 0
+    assert any("deferring" in e["text"] and "paused" in e["text"] for e in r.log_lines)
+
+
+def test_prose_refusal_refreshes_models_mid_batch(project, monkeypatch):
+    info = tasks.claim(project, kind="translate", agent="test", max_units=3, commands=False)
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    items = sorted(int(k) for k in manifest["sources"])
+
+    project.update_settings({"antigravity_fallbacks": "claude-sonnet-4-6", "api_fallbacks": ""})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.lanes[0] = {}
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=[])
+    models_seen: list[str] = []
+
+    def fake_call(lane, engine, exe, model, prompt, cwd):
+        models_seen.append(model)
+        if len(models_seen) == 1:
+            # Update fallback model in settings mid-batch before returning a prose refusal
+            project.update_settings({"antigravity_fallbacks": "claude-opus-4-6"})
+            r._settings_cache = None
+            return runner_mod.Reply(
+                text="I'm sorry, I cannot fulfill this request due to safety policies.",
+                failure="",
+                tokens_in=90,
+                tokens_out=20,
+            )
+        body = "\n".join(f"{n}| Μετάφραση {n}" for n in items) + "\n"
+        return runner_mod.Reply(text=body, failure="", tokens_in=90, tokens_out=30)
+
+    monkeypatch.setattr(r, "_call", fake_call)
+    r._batch(project, 0, task, "translate", "gemini-3.7-flash-low")
+
+    assert models_seen == ["gemini-3.7-flash-low", "claude-opus-4-6"]
+    assert r.consecutive_errors == 0
+
 
 
