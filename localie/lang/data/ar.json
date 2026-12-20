@@ -100,5 +100,22 @@
   ],
   "punctuation_checks": [],
   "cased": false,
-  "expansion": 1.0
+  "expansion": 1.0,
+  "plural_categories": [
+    "zero",
+    "one",
+    "two",
+    "few",
+    "many",
+    "other"
+  ],
+  "plural_examples": {
+    "zero": "0",
+    "one": "1",
+    "two": "2",
+    "few": "3–10",
+    "many": "11–99",
+    "other": "100+"
+  },
+  "plural_forms_header": "nplurals=6; plural=(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 && n%100<=99 ? 4 : 5);"
 }

@@ -160,5 +160,14 @@
   ],
   "punctuation_checks": [],
   "cased": true,
-  "expansion": 1.2
+  "expansion": 1.2,
+  "plural_categories": [
+    "one",
+    "other"
+  ],
+  "plural_examples": {
+    "one": "0, 1",
+    "other": "2+"
+  },
+  "plural_forms_header": "nplurals=2; plural=(n > 1);"
 }

@@ -9,6 +9,53 @@ from pathlib import Path
 DATA_DIR = Path(__file__).with_name("data")
 
 
+CLDR_PLURAL_ORDER: tuple[str, ...] = ("zero", "one", "two", "few", "many", "other")
+
+DEFAULT_PLURAL_CATEGORIES: tuple[str, ...] = ("one", "other")
+DEFAULT_PLURAL_EXAMPLES: dict[str, str] = {"one": "1", "other": "0, 2+"}
+DEFAULT_PLURAL_FORMS_HEADER: str = "nplurals=2; plural=(n != 1);"
+
+
+def primary_plural_text(
+    forms: dict[str, str] | None,
+    categories: tuple[str, ...] = DEFAULT_PLURAL_CATEGORIES,
+) -> str:
+    """Pick the primary display/search text from a CLDR plural forms map (`one` if present, else `other`)."""
+    if not isinstance(forms, dict) or not forms:
+        return ""
+    if "one" in categories and forms.get("one"):
+        return str(forms["one"])
+    if "other" in categories and forms.get("other"):
+        return str(forms["other"])
+    for cat in categories:
+        if forms.get(cat):
+            return str(forms[cat])
+    for val in forms.values():
+        if val:
+            return str(val)
+    return ""
+
+
+def categories_for_nplurals(n: int) -> tuple[str, ...]:
+    """Fallback CLDR category order when only gettext `nplurals=N` is known."""
+    mapping: dict[int, tuple[str, ...]] = {
+        1: ("other",),
+        2: ("one", "other"),
+        3: ("one", "few", "other"),
+        4: ("one", "few", "many", "other"),
+        5: ("one", "two", "few", "many", "other"),
+        6: ("zero", "one", "two", "few", "many", "other"),
+    }
+    if n in mapping:
+        return mapping[n]
+    if n <= 0:
+        return DEFAULT_PLURAL_CATEGORIES
+    base = list(CLDR_PLURAL_ORDER)
+    while len(base) < n:
+        base.append(f"form{len(base)}")
+    return tuple(base[:n])
+
+
 @dataclass
 class Language:
     code: str
@@ -22,6 +69,23 @@ class Language:
     sentence_stops: tuple[str, ...] = (".", "!", "?")
     cased: bool = True
     expansion: float = 1.0
+    plural_categories: tuple[str, ...] = DEFAULT_PLURAL_CATEGORIES
+    plural_examples: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_PLURAL_EXAMPLES))
+    plural_forms_header: str = DEFAULT_PLURAL_FORMS_HEADER
+
+    @property
+    def primary_plural_category(self) -> str:
+        if "one" in self.plural_categories:
+            return "one"
+        if "other" in self.plural_categories:
+            return "other"
+        return self.plural_categories[0] if self.plural_categories else "other"
+
+    def plural_defs(self) -> list[dict[str, str]]:
+        return [
+            {"category": cat, "example": self.plural_examples.get(cat, "")}
+            for cat in self.plural_categories
+        ]
 
 
 def _load_profile(path: Path) -> Language:
@@ -34,6 +98,14 @@ def _load_profile(path: Path) -> Language:
     stopwords = frozenset(w.lower() for w in raw.get("stopwords", ()))
     question_marks = tuple(raw.get("question_marks") or ("?",))
     sentence_stops = tuple(raw.get("sentence_stops") or (".", "!", "?"))
+    plural_categories = tuple(raw.get("plural_categories") or DEFAULT_PLURAL_CATEGORIES)
+    raw_examples = raw.get("plural_examples")
+    plural_examples = (
+        {str(k): str(v) for k, v in raw_examples.items()}
+        if isinstance(raw_examples, dict)
+        else {cat: DEFAULT_PLURAL_EXAMPLES.get(cat, "") for cat in plural_categories}
+    )
+    plural_forms_header = str(raw.get("plural_forms_header") or DEFAULT_PLURAL_FORMS_HEADER)
     return Language(
         code=raw["code"].lower(),
         name=raw["name"],
@@ -46,6 +118,9 @@ def _load_profile(path: Path) -> Language:
         sentence_stops=sentence_stops,
         cased=bool(raw.get("cased", True)),
         expansion=float(raw.get("expansion", 1.0)),
+        plural_categories=plural_categories,
+        plural_examples=plural_examples,
+        plural_forms_header=plural_forms_header,
     )
 
 

@@ -147,5 +147,18 @@
   ],
   "punctuation_checks": [],
   "cased": true,
-  "expansion": 1.15
+  "expansion": 1.15,
+  "plural_categories": [
+    "one",
+    "few",
+    "many",
+    "other"
+  ],
+  "plural_examples": {
+    "one": "1",
+    "few": "2–4",
+    "many": "5+",
+    "other": ""
+  },
+  "plural_forms_header": "nplurals=4; plural=(n==1 ? 0 : (n%10>=2 && n%10<=4) && (n%100<12 || n%100>14) ? 1 : n!=1 && (n%10>=0 && n%10<=1) || (n%10>=5 && n%10<=9) || (n%100>=12 && n%100<=14) ? 2 : 3);"
 }

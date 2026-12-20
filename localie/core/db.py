@@ -650,6 +650,14 @@ def _source_diff_columns(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS ix_units_source_changed ON units(id) WHERE previous_source IS NOT NULL"
     )
+
+
+def _plural_columns(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "units", "source_plural", "TEXT")
+    _add_column(conn, "units", "plural_forms", "TEXT")
+    _add_column(conn, "history", "plural_forms", "TEXT")
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -670,6 +678,7 @@ MIGRATIONS = [
     _facets_and_saved_filters,
     _export_file_state,
     _source_diff_columns,
+    _plural_columns,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

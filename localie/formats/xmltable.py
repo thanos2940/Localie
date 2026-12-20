@@ -14,6 +14,7 @@ import re
 import xml.etree.ElementTree as ET
 from collections import Counter
 
+from .. import lang as lang_mod
 from . import language, xmlspan
 from .base import (PH_BRACES, PH_ESCAPES, PH_PRINTF, PH_TAGS, Entry, Format, FormatError, decode, encode,
                    informative_key, newline_of, splice, unique_keys, with_newlines)
@@ -148,10 +149,12 @@ class XmlTableFormat(Format):
             for node in _iter(root):
                 if node.local == "string" and node.attr("name") and node.attr("translatable") != "false":
                     out.append((node.attr("name"), "node", node, None, ""))
-                elif node.local in ("string-array", "plurals") and node.attr("name"):
+                elif node.local == "string-array" and node.attr("name"):
                     for i, item in enumerate(c for c in node.children if c.local == "item"):
                         sub = item.attr("quantity") or str(i)
                         out.append((f"{node.attr('name')}[{sub}]", "node", item, None, ""))
+                elif node.local == "plurals" and node.attr("name") and node.attr("translatable") != "false":
+                    out.append((node.attr("name"), "android_plural", node, None, ""))
         elif layout == "resx":
             for node in _iter(root):
                 if node.local == "data" and node.attr("name") and not node.attr("type", "mimetype"):
@@ -205,14 +208,93 @@ class XmlTableFormat(Format):
             return raw, node.cstart, node.cend, True
         return xmlspan.unescape(raw), node.cstart, node.cend, False
 
+    @staticmethod
+    def _android_plural_map(text: str, node: xmlspan.Node) -> dict[str, str]:
+        forms: dict[str, str] = {}
+        for item in node.children:
+            if item.local != "item":
+                continue
+            qty = (item.attr("quantity") or "").strip()
+            if not qty:
+                continue
+            raw = xmlspan.inner(text, item)
+            val = (raw if item.children else xmlspan.unescape(raw)).replace("\r\n", "\n")
+            if val.strip():
+                forms[qty] = val
+        return forms
+
+    @staticmethod
+    def _android_plural_edit(
+        text: str,
+        node: xmlspan.Node,
+        forms: dict[str, str],
+        opts: dict,
+        newline: str,
+    ) -> tuple[int, int, str] | None:
+        target_code = (opts.get("target_code") or "").strip()
+        if target_code:
+            ordered_cats = list(lang_mod.get(target_code).plural_categories)
+        else:
+            ordered_cats = [c for c in lang_mod.CLDR_PLURAL_ORDER if c in forms]
+        for cat in forms:
+            if cat not in ordered_cats:
+                ordered_cats.append(cat)
+        entries = [(cat, str(forms[cat])) for cat in ordered_cats if str(forms.get(cat, "")).strip()]
+        if not entries:
+            return None
+
+        # Preserve indentation from existing <item> children or parent <plurals> line.
+        first_item = next((c for c in node.children if c.local == "item"), None)
+        line_start = text.rfind("\n", 0, node.start) + 1
+        parent_indent = re.match(r"[ \t]*", text[line_start:node.start]).group(0)
+        if first_item is not None:
+            item_ls = text.rfind("\n", 0, first_item.start) + 1
+            item_indent = re.match(r"[ \t]*", text[item_ls:first_item.start]).group(0)
+            if not item_indent and "\n" not in text[node.cstart:node.cend]:
+                # Inline <plurals><item ...>...</item></plurals>
+                inner = "".join(
+                    f'<item quantity="{xmlspan.escape(cat, quote=True)}">'
+                    f"{xmlspan.escape(with_newlines(val, newline))}</item>"
+                    for cat, val in entries
+                )
+                return _content_edit(text, node, inner)
+        else:
+            item_indent = parent_indent + "    "
+
+        lines = [
+            f'{item_indent}<item quantity="{xmlspan.escape(cat, quote=True)}">'
+            f"{xmlspan.escape(with_newlines(val, newline))}</item>"
+            for cat, val in entries
+        ]
+        body = newline + newline.join(lines) + newline + parent_indent
+        return _content_edit(text, node, body)
+
     def read(self, data: bytes, opts: dict | None = None) -> list[Entry]:
         opts = opts or {}
         doc, root = self._parse(data, opts)
         items = self._items(doc.text, root, opts)
         keys = unique_keys([i[0] for i in items])
+        written = opts.get("view") == "written"
         out = []
         for key, item in zip(keys, items):
-            value = self._text_of(doc.text, item, opts.get("view") == "written")[0].replace("\r\n", "\n")
+            if item[1] == "android_plural":
+                qty_map = self._android_plural_map(doc.text, item[2])
+                if not qty_map:
+                    continue
+                vals = list(qty_map.values())
+                singular = qty_map.get("one") or vals[0]
+                plural = qty_map.get("other") or vals[-1]
+                if singular.startswith("@"):
+                    continue
+                out.append(Entry(
+                    key=key,
+                    text=singular,
+                    note=item[4] or informative_key(key),
+                    plural=plural,
+                    plural_forms=qty_map if written else None,
+                ))
+                continue
+            value = self._text_of(doc.text, item, written)[0].replace("\r\n", "\n")
             if not value.strip() or (opts.get("layout") == "elements" and not texty(value)):
                 continue
             if opts.get("layout") == "android" and value.startswith("@"):
@@ -220,7 +302,7 @@ class XmlTableFormat(Format):
             out.append(Entry(key=key, text=value, note=item[4] or informative_key(key)))
         return out
 
-    def write(self, data: bytes, texts: dict[str, str], opts: dict | None = None) -> bytes:
+    def write(self, data: bytes, texts: dict[str, str | dict[str, str]], opts: dict | None = None) -> bytes:
         opts = {k: v for k, v in (opts or {}).items() if k != "view"}
         doc, root = self._parse(data, opts)
         items = self._items(doc.text, root, opts)
@@ -230,9 +312,24 @@ class XmlTableFormat(Format):
         for key, item in zip(keys, items):
             if key not in texts:
                 continue
-            value, start, end, raw = self._text_of(doc.text, item)
-            new = texts[key]
             kind, node = item[1], item[2]
+            if kind == "android_plural":
+                val = texts[key]
+                if isinstance(val, dict):
+                    edit = self._android_plural_edit(doc.text, node, val, opts, newline)
+                    if edit is not None:
+                        edits.append(edit)
+                else:
+                    # Single-string fallback: update the 'one' (or first) item in place
+                    target_item = next((c for c in node.children if c.local == "item" and c.attr("quantity") == "one"), None)
+                    if target_item is None:
+                        target_item = next((c for c in node.children if c.local == "item"), None)
+                    if target_item is not None:
+                        body = xmlspan.escape(with_newlines(str(val), newline))
+                        edits.append(_content_edit(doc.text, target_item, body))
+                continue
+            value, start, end, raw = self._text_of(doc.text, item)
+            new = str(texts[key])
             if kind != "row" and new == value.replace("\r\n", "\n"):
                 continue
             if kind == "xliff":

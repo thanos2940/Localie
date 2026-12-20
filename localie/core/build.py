@@ -1,6 +1,7 @@
 """Write translations back into the game's file format."""
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import zipfile
@@ -12,14 +13,24 @@ from . import db
 from .project import TRANSLATED, Project
 
 
-def collect_texts(project: Project, fallback: str | None = None) -> tuple[dict[str, str], dict]:
-    """uid -> text for a build: translations, else the reference (if chosen), else the original."""
+def collect_texts(project: Project, fallback: str | None = None) -> tuple[dict[str, str | dict[str, str]], dict]:
+    """uid -> text (or plural forms dict) for a build: translations, else reference, else original."""
     fallback = fallback or project.settings["build_fallback"]
-    texts: dict[str, str] = {}
+    texts: dict[str, str | dict[str, str]] = {}
     counts = {"translated": 0, "reference": 0, "source": 0, "feminine_variants": 0, "fallback": fallback}
-    for r in project.conn.execute("SELECT uid, status, target, target_f, ref FROM units WHERE status != 'obsolete'"):
-        if r["status"] in TRANSLATED and r["target"]:
-            texts[r["uid"]] = r["target"]
+    for r in project.conn.execute(
+        "SELECT uid, status, target, target_f, plural_forms, ref FROM units WHERE status != 'obsolete'"
+    ):
+        if r["status"] in TRANSLATED and (r["target"] or r["plural_forms"]):
+            pf = None
+            if r["plural_forms"]:
+                try:
+                    parsed = json.loads(r["plural_forms"])
+                    if isinstance(parsed, dict) and any(str(v) for v in parsed.values()):
+                        pf = {str(k): str(v) for k, v in parsed.items() if str(v)}
+                except ValueError:
+                    pf = None
+            texts[r["uid"]] = pf if pf is not None else r["target"]
             counts["translated"] += 1
             if r["target_f"]:
                 counts["feminine_variants"] += 1
@@ -31,18 +42,31 @@ def collect_texts(project: Project, fallback: str | None = None) -> tuple[dict[s
     return texts, counts
 
 
-def _norm_nl(text: str) -> str:
+def _norm_nl(text: str | dict[str, str]):
+    if isinstance(text, dict):
+        return {k: v.replace("\r\n", "\n") for k, v in text.items() if v}
     return text.replace("\r\n", "\n")
 
 
-def verify_entries(orig_entries, back_entries, texts: dict[str, str]) -> int:
+def _entry_actual(e, want):
+    if isinstance(want, dict):
+        pf = getattr(e, "plural_forms", None)
+        if isinstance(pf, dict):
+            return _norm_nl(pf)
+        if isinstance(e.text, dict):
+            return _norm_nl(e.text)
+        return {}
+    return _norm_nl(e.text)
+
+
+def verify_entries(orig_entries, back_entries, texts: dict[str, str | dict[str, str]]) -> int:
     """Count mismatches between ``back_entries`` and ``orig_entries`` with ``texts`` applied.
 
     Verifies total entry count, entry order/keys, duplicate keys, translated entries, and
     untranslated entries using CRLF-normalized text comparison.
     """
     expected = [(e.uid, _norm_nl(texts[e.uid] if e.uid in texts else e.text)) for e in orig_entries]
-    actual = [(e.uid, _norm_nl(e.text)) for e in back_entries]
+    actual = [(e.uid, _entry_actual(e, texts.get(e.uid))) for e in back_entries]
     if actual == expected:
         exp_keys = {k for k, _ in expected}
         return sum(1 for uid in texts if uid not in exp_keys)

@@ -85,5 +85,18 @@
   ],
   "punctuation_checks": [],
   "cased": false,
-  "expansion": 0.9
+  "expansion": 0.9,
+  "plural_categories": [
+    "one",
+    "two",
+    "many",
+    "other"
+  ],
+  "plural_examples": {
+    "one": "1",
+    "two": "2",
+    "many": "20, 30",
+    "other": "0, 3–19"
+  },
+  "plural_forms_header": "nplurals=4; plural=(n==1 ? 0 : n==2 ? 1 : (n>10 && n%10==0) ? 2 : 3);"
 }

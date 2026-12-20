@@ -150,5 +150,16 @@
   ],
   "punctuation_checks": [],
   "cased": true,
-  "expansion": 1.1
+  "expansion": 1.1,
+  "plural_categories": [
+    "one",
+    "few",
+    "other"
+  ],
+  "plural_examples": {
+    "one": "1",
+    "few": "2–4",
+    "other": "0, 5+"
+  },
+  "plural_forms_header": "nplurals=3; plural=(n==1) ? 0 : (n>=2 && n<=4) ? 1 : 2;"
 }

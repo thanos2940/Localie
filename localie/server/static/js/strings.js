@@ -3,6 +3,37 @@ import {
 } from './core.js';
 import { openAddTermModal } from './glossary.js';
 
+function svgIcon(d, size = 14) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', d);
+  svg.appendChild(path);
+  return svg;
+}
+
+function formatHistoryTime(at) {
+  if (!at) return { label: 'just now', title: '' };
+  const d = new Date(at);
+  if (Number.isNaN(d.getTime())) return { label: String(at), title: String(at) };
+  const diffSec = Math.max(0, Math.round((Date.now() - d.getTime()) / 1000));
+  let label;
+  if (diffSec < 60) label = 'just now';
+  else if (diffSec < 3600) label = `${Math.floor(diffSec / 60)}m ago`;
+  else if (diffSec < 86400) label = `${Math.floor(diffSec / 3600)}h ago`;
+  else label = d.toLocaleDateString();
+  return { label, title: d.toLocaleString() };
+}
+
 export async function strings(params = {}) {
   const i = state.info;
   const parsedOffset = Math.max(0, Number.parseInt(params.offset, 10) || 0);
@@ -1071,7 +1102,12 @@ export async function strings(params = {}) {
         onclick: () => open(u.id),
       },
       h('td', { class: 'col-check', onclick: (e) => e.stopPropagation() }, cb),
-      h('td', {}, h('div', { class: 'cell-text' }, rich(u.source))),
+      h('td', {},
+        u.source_plural
+          ? h('div', {},
+              h('div', { class: 'cell-text' }, rich(u.source), ' / ', rich(u.source_plural)),
+              h('div', { class: 'small muted plural-row-meta' }, 'plural'))
+          : h('div', { class: 'cell-text' }, rich(u.source))),
       h('td', {}, u.target
         ? h('div', { class: 'cell-text' }, rich(u.target))
         : h('span', { class: 'muted small' }, u.ref ? 'ref: ' + u.ref.slice(0, 80) : '—')),
@@ -1128,16 +1164,105 @@ export async function strings(params = {}) {
     cleanupSourceSelection = null;
     const renderSeq = ++editorRenderSeq;
 
+    const isPlural = Boolean(u.source_plural);
+    const pluralCats = isPlural
+      ? ((u.plural_categories && u.plural_categories.length)
+          ? u.plural_categories
+          : [{ category: 'one', example: '1' }, { category: 'other', example: '0, 2+' }])
+      : [];
+    const primaryPluralCategory = isPlural
+      ? (pluralCats.some((c) => c.category === 'one')
+          ? 'one'
+          : (pluralCats.some((c) => c.category === 'other') ? 'other' : pluralCats[0].category))
+      : null;
+    const draftForms = {};
+    if (isPlural) {
+      const existing = (u.plural_forms && typeof u.plural_forms === 'object') ? u.plural_forms : null;
+      for (const c of pluralCats) {
+        draftForms[c.category] = (existing && typeof existing[c.category] === 'string') ? existing[c.category] : '';
+      }
+      if (!existing && u.target) {
+        draftForms[primaryPluralCategory] = u.target;
+      }
+    }
+    let activeCat = isPlural ? pluralCats[0].category : null;
+
+    function primaryDraftText() {
+      if (!isPlural) return ta.value;
+      if (draftForms[primaryPluralCategory] && draftForms[primaryPluralCategory].trim()) {
+        return draftForms[primaryPluralCategory];
+      }
+      if (draftForms.other && draftForms.other.trim()) return draftForms.other;
+      for (const c of pluralCats) {
+        if (draftForms[c.category] && draftForms[c.category].trim()) return draftForms[c.category];
+      }
+      return '';
+    }
+
+    function hasAnyPluralDraft() {
+      return isPlural && pluralCats.some((c) => (draftForms[c.category] || '').trim().length > 0);
+    }
+
+    function pluralPlaceholder(cat) {
+      const def = pluralCats.find((c) => c.category === cat);
+      const ex = def && def.example ? ` (${def.example})` : '';
+      return `Translation for "${cat}"${ex} in ${i.target_lang}…`;
+    }
+
     const ta = h('textarea', {
       class: 'target',
-      value: u.target || '',
-      placeholder: u.ref ? 'Reference: ' + u.ref : `Translation in ${i.target_lang}…`,
+      value: isPlural ? (draftForms[activeCat] || '') : (u.target || ''),
+      placeholder: isPlural
+        ? pluralPlaceholder(activeCat)
+        : (u.ref ? 'Reference: ' + u.ref : `Translation in ${i.target_lang}…`),
     });
     const taF = h('textarea', {
       value: u.target_f || '',
       placeholder: 'Feminine form (only when the line must change for a female player character)',
       rows: 2,
     });
+    const pluralTabButtons = new Map();
+    const pluralTabsEl = isPlural
+      ? h('div', { class: 'plural-tabs', role: 'tablist', 'aria-label': 'CLDR plural forms' },
+          pluralCats.map((c) => {
+            const label = c.example ? `${c.category} (${c.example})` : c.category;
+            const statusDot = h('span', { class: 'plural-tab-status', 'aria-hidden': 'true' });
+            const btn = h('button', {
+              type: 'button',
+              role: 'tab',
+              class: 'plural-tab',
+              'data-plural': c.category,
+              'aria-selected': String(c.category === activeCat),
+              onclick: () => {
+                draftForms[activeCat] = ta.value;
+                activeCat = c.category;
+                ta.value = draftForms[activeCat] || '';
+                ta.placeholder = pluralPlaceholder(activeCat);
+                syncPluralTabs();
+                ta.focus();
+              },
+            },
+            h('span', { class: 'plural-tab-label' }, label),
+            statusDot);
+            pluralTabButtons.set(c.category, { btn, statusDot });
+            return btn;
+          }))
+      : null;
+
+    function syncPluralTabs() {
+      if (!isPlural) return;
+      for (const c of pluralCats) {
+        const entry = pluralTabButtons.get(c.category);
+        if (!entry) continue;
+        const filled = (draftForms[c.category] || '').trim().length > 0;
+        const selectedTab = c.category === activeCat;
+        entry.btn.classList.toggle('active', selectedTab);
+        entry.btn.setAttribute('aria-selected', String(selectedTab));
+        entry.statusDot.classList.toggle('filled', filled);
+        entry.statusDot.textContent = filled ? '✓' : '';
+      }
+    }
+    syncPluralTabs();
     const aiSuggestWrap = h('div', { class: 'ai-suggest-slot' });
     const issuesEl = h('div', { class: 'issues' });
     const note = h('input', { value: u.note || '', placeholder: 'Note for yourself / reviewers' });
@@ -1206,7 +1331,7 @@ export async function strings(params = {}) {
               h('span', { class: 'issue-msg' }, x.msg)),
             ignoreBtn));
         }
-      } else if (ta.value) {
+      } else if (isPlural ? hasAnyPluralDraft() : ta.value) {
         children.push(h('div', { class: 'issue ok' }, 'No problems found.'));
       }
 
@@ -1246,6 +1371,18 @@ export async function strings(params = {}) {
     const validate = () => {
       clearTimeout(t);
       t = setTimeout(async () => {
+        if (isPlural) {
+          draftForms[activeCat] = ta.value;
+          if (!hasAnyPluralDraft()) return showIssues([], []);
+          try {
+            const res = await api(`/p/${state.slug}/units/${u.id}/validate`, {
+              method: 'POST',
+              body: { target: primaryDraftText(), plural_forms: { ...draftForms }, target_f: taF.value },
+            });
+            showIssues(res.issues || [], res.dismissed_issues || []);
+          } catch (e) { fail(e); }
+          return;
+        }
         if (!ta.value.trim()) return showIssues([], []);
         try {
           const res = await api(`/p/${state.slug}/units/${u.id}/validate`, {
@@ -1256,10 +1393,16 @@ export async function strings(params = {}) {
         } catch (e) { fail(e); }
       }, 350);
     };
-    ta.addEventListener('input', validate);
+    ta.addEventListener('input', () => {
+      if (isPlural) {
+        draftForms[activeCat] = ta.value;
+        syncPluralTabs();
+      }
+      validate();
+    });
     taF.addEventListener('input', validate);
 
-    const sourceBlock = h('div', { class: 'text-block' }, rich(u.source));
+    const sourceBlock = h('div', { class: isPlural ? 'plural-source-card' : 'text-block' });
     let lastSelectedPhrase = '';
 
     function getSelectedSourcePhrase() {
@@ -1336,6 +1479,10 @@ export async function strings(params = {}) {
             class: 'primary small',
             onclick: () => {
               ta.value = res.suggestion;
+              if (isPlural) {
+                draftForms[activeCat] = res.suggestion;
+                syncPluralTabs();
+              }
               if (res.suggestion_f && !taF.value) taF.value = res.suggestion_f;
               fill(aiSuggestWrap);
               showIssues(resIssues);
@@ -1381,9 +1528,13 @@ export async function strings(params = {}) {
 
     async function save(approve, force = false) {
       try {
+        if (isPlural) draftForms[activeCat] = ta.value;
+        const payload = isPlural
+          ? { target: primaryDraftText(), plural_forms: { ...draftForms }, target_f: taF.value, approve, note: note.value, force }
+          : { target: ta.value, target_f: taF.value, approve, note: note.value, force };
         const r = await api(`/p/${state.slug}/units/${u.id}`, {
           method: 'PUT',
-          body: { target: ta.value, target_f: taF.value, approve, note: note.value, force },
+          body: payload,
         });
         if (!r.ok) {
           showIssues(r.issues);
@@ -1509,7 +1660,10 @@ export async function strings(params = {}) {
               type: 'button',
               class: 'small history-restore',
               onclick: async () => {
-                const isDirty = ta.value !== (u.target || '') || taF.value !== (u.target_f || '');
+                const isDirty = isPlural
+                  ? (pluralCats.some((c) => (draftForms[c.category] || '') !== ((u.plural_forms && u.plural_forms[c.category]) || ''))
+                      || taF.value !== (u.target_f || ''))
+                  : (ta.value !== (u.target || '') || taF.value !== (u.target_f || ''));
                 if (isDirty) {
                   const ok = await confirmDialog({
                     title: 'Discard unsaved edits?',
@@ -1590,9 +1744,21 @@ export async function strings(params = {}) {
     }
 
     let showSourceDiff = Boolean(u.previous_source);
-    const sourceBlock = h('div', { class: 'text-block' });
     const renderSourceBlock = () => {
-      fill(sourceBlock, showSourceDiff && u.previous_source ? renderDiff(u.previous_source, u.source) : rich(u.source));
+      const singularContent = showSourceDiff && u.previous_source
+        ? renderDiff(u.previous_source, u.source)
+        : rich(u.source);
+      if (isPlural) {
+        fill(sourceBlock,
+          h('div', { class: 'plural-source-row' },
+            h('span', { class: 'plural-source-label' }, 'Singular'),
+            h('div', { class: 'plural-source-text' }, singularContent)),
+          h('div', { class: 'plural-source-row' },
+            h('span', { class: 'plural-source-label' }, 'Plural'),
+            h('div', { class: 'plural-source-text' }, rich(u.source_plural))));
+      } else {
+        fill(sourceBlock, singularContent);
+      }
     };
     renderSourceBlock();
 
@@ -1639,7 +1805,12 @@ export async function strings(params = {}) {
       u.ref ? h('details', {},
         h('summary', { class: 'small muted', style: { cursor: 'pointer', marginTop: '8px' } }, 'Reference translation'),
         h('div', { class: 'text-block small' }, rich(u.ref))) : null,
-      h('h3', {}, `Translation (${i.target_lang})`),
+      isPlural
+        ? h('div', { class: 'plural-head' },
+            h('h3', { style: { margin: 0 } }, `Translation (${i.target_lang})`),
+            h('span', { class: 'plural-pill' }, 'CLDR Plural'))
+        : h('h3', {}, `Translation (${i.target_lang})`),
+      pluralTabsEl,
       ta,
       aiSuggestWrap,
       h('details', { open: !!u.target_f },
@@ -1653,7 +1824,7 @@ export async function strings(params = {}) {
         u.status === 'skip'
           ? h('button', { onclick: () => act('unskip') }, 'Un-skip')
           : h('button', { onclick: () => act('skip') }, 'Skip'),
-        u.target
+        (u.target || (u.plural_forms && Object.values(u.plural_forms).some(Boolean)))
           ? h('button', {
               class: 'danger',
               onclick: async () => {

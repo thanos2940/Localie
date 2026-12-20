@@ -138,5 +138,16 @@
   ],
   "punctuation_checks": [],
   "cased": true,
-  "expansion": 1.15
+  "expansion": 1.15,
+  "plural_categories": [
+    "one",
+    "few",
+    "other"
+  ],
+  "plural_examples": {
+    "one": "1",
+    "few": "0, 2–19",
+    "other": "20+"
+  },
+  "plural_forms_header": "nplurals=3; plural=(n==1 ? 0 : (n==0 || (n%100>0 && n%100<20)) ? 1 : 2);"
 }

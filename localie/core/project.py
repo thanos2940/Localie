@@ -511,7 +511,7 @@ class Project:
         existing = {
             r["uid"]: r
             for r in conn.execute(
-                "SELECT id, uid, version, source, source_hash, target, target_f, status, kind, context, grp, ord, speaker FROM units"
+                "SELECT id, uid, version, source, source_hash, source_plural, target, target_f, status, kind, context, grp, ord, speaker FROM units"
             )
         }
         seen = set()
@@ -533,11 +533,32 @@ class Project:
             grp = (e.group or None) if has_extra else None
             ord_val = e.order if has_extra else None
             speaker = (e.speaker or None) if has_extra else None
-            if row is None:
-                inserts.append((e.uid, e.version, e.text, h, kind, status, stamp, ctx, grp, ord_val, speaker))
+            source_plural = (getattr(e, "plural", None) or None)
+            raw_plurals = getattr(e, "plural_forms", None)
+            if isinstance(raw_plurals, dict):
+                cleaned_plurals = {str(k): str(v) for k, v in raw_plurals.items() if str(v)}
             else:
-                if has_extra and (row["context"], row["grp"], row["ord"], row["speaker"]) != (ctx, grp, ord_val, speaker):
-                    extras.append((ctx, grp, ord_val, speaker, row["id"]))
+                cleaned_plurals = {}
+            if row is None:
+                init_target = None
+                init_plurals = None
+                init_origin = None
+                init_status = status
+                if source_plural and cleaned_plurals and status != "skip":
+                    init_plurals = json.dumps(cleaned_plurals, ensure_ascii=False)
+                    init_target = langs.primary_plural_text(cleaned_plurals, self.lang.plural_categories) or None
+                    if init_target:
+                        init_status = "translated"
+                        init_origin = "import"
+                inserts.append((
+                    e.uid, e.version, e.text, h, source_plural, init_target, init_plurals,
+                    kind, init_status, init_origin, stamp, ctx, grp, ord_val, speaker,
+                ))
+            else:
+                if (has_extra and (row["context"], row["grp"], row["ord"], row["speaker"]) != (ctx, grp, ord_val, speaker)) or (
+                    row["source_plural"] != source_plural
+                ):
+                    extras.append((ctx, grp, ord_val, speaker, source_plural, row["id"]))
                 if row["source_hash"] != h:
                     changed_diffs.append({
                         "id": row["id"],
@@ -562,7 +583,7 @@ class Project:
                     else:
                         new_status = status
                     changes.append((
-                        e.version, e.text, h, kind, new_status,
+                        e.version, e.text, h, source_plural, kind, new_status,
                         row["source"], stamp, stamp[:10], stamp, row["id"],
                     ))
                 else:
@@ -598,21 +619,22 @@ class Project:
             if bulk:  # indexing row by row is slow; rebuild the search index once instead
                 conn.execute("DROP TRIGGER IF EXISTS units_ai")
             conn.executemany(
-                "INSERT INTO units(uid, version, source, source_hash, kind, status, updated_at, context, grp, ord, speaker) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO units(uid, version, source, source_hash, source_plural, target, plural_forms, "
+                "kind, status, origin, updated_at, context, grp, ord, speaker) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 inserts)
             if bulk:
                 progress("Building the search index…")
                 db.rebuild_units_fts(conn)
             conn.executemany(
-                "UPDATE units SET version=?, source=?, source_hash=?, kind=?, status=?, task_id=NULL, "
+                "UPDATE units SET version=?, source=?, source_hash=?, source_plural=?, kind=?, status=?, task_id=NULL, "
                 "previous_source=?, source_changed_at=?, "
                 "note=trim(coalesce(note,'') || ' [source changed ' || ? || ']'), updated_at=? WHERE id=?", changes)
             conn.executemany("UPDATE units SET version=? WHERE id=?", versions)
             conn.executemany("UPDATE units SET kind=?, status=? WHERE id=? AND task_id IS NULL", reclass)
             conn.executemany("UPDATE units SET status='obsolete' WHERE id=?", [(i,) for i in gone])
             if extras:
-                conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=? WHERE id=?", extras)
+                conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=?, source_plural=? WHERE id=?", extras)
         if bulk:
             db.create_units_fts_triggers(conn)  # restores the insert trigger
         added, changed = len(inserts), len(changes)
