@@ -1703,43 +1703,6 @@ def restore_unit_warning(slug: str, uid: int, code: str = "", body: dict | None 
         }
 
 
-def _pick_suggest_model(rn: runner.Runner, settings: dict) -> tuple[str, str, list[str] | None]:
-    """Pick the first available model for single-unit AI suggestions, enforcing cli_only and budget caps."""
-    cli_only = bool(settings.get("cli_only"))
-    engine = rn.config.get("engine") or "antigravity"
-    exe = rn.exe_override.get(engine) or runner.engine_command(engine)
-    candidates = [m.strip() for m in rn._models("translate", settings) if m and m.strip()]
-    budget = None
-    blocked_budget_reason = ""
-    for m in candidates:
-        if api_engine.is_api(m):
-            if cli_only:
-                continue
-            if budget is None:
-                budget = rn._check_budget(settings)
-            if budget["blocked"]:
-                blocked_budget_reason = budget["reason"]
-                continue
-            if not api_engine.available(m):
-                continue
-            return m, "api", None
-        if exe:
-            return m, engine, exe
-    if blocked_budget_reason:
-        raise HTTPException(400, blocked_budget_reason)
-    if cli_only:
-        raise HTTPException(
-            400,
-            "No usable CLI model is available because 'CLI only' is enabled. "
-            "Configure a CLI agent (Antigravity, Claude Code, or Gemini CLI) or turn off 'CLI only' in Settings.",
-        )
-    raise HTTPException(
-        400,
-        "No AI model is available. Configure a CLI agent (Antigravity, Claude Code, or Gemini CLI) "
-        "or add an API key and API fallback model in Settings.",
-    )
-
-
 def _extract_suggestion(reply_text: str, source: str) -> tuple[str, str | None]:
     """Parse a single-unit translation from a model reply without mutating the database."""
     updates, _ = tasks.parse_reply(reply_text, allowed={1})
@@ -1796,25 +1759,10 @@ def suggest_unit(slug: str, uid: int):
         unit_uid = r["uid"]
 
     rn = runner.get(folder)
-    model, engine, exe = _pick_suggest_model(rn, settings)
-    stop_ev = threading.Event()
-    if engine == "api":
-        reply = api_engine.call(model, prompt, stop_ev, timeout=45.0)
-        if reply.failure:
-            raise HTTPException(400, reply.message or f"AI suggestion failed ({reply.failure}).")
-        reply_text = reply.text
-    else:
-        timer = threading.Timer(45.0, stop_ev.set)
-        timer.start()
-        try:
-            reply = runner.call_model(engine, exe, model, prompt, folder, stop_ev)
-        finally:
-            timer.cancel()
-        if stop_ev.is_set() and (reply.failure == "stopped" or not (reply.text or "").strip()):
-            raise HTTPException(400, "AI suggestion timed out after 45 seconds.")
-        if reply.failure:
-            raise HTTPException(400, reply.message or f"AI suggestion failed ({reply.failure}).")
-        reply_text = reply.text
+    reply, model = rn.call_single(prompt, phase="translate", settings=settings, timeout=45.0, cwd=folder)
+    if reply.failure:
+        raise HTTPException(400, reply.message or f"AI suggestion failed ({reply.failure}).")
+    reply_text = reply.text
 
     suggestion, suggestion_f = _extract_suggestion(reply_text, source)
     with opened(slug) as p:
@@ -1825,7 +1773,7 @@ def suggest_unit(slug: str, uid: int):
                 for i in markup.validate(source, suggestion_f, p.adapter, p.lang, kind)
                 if i["level"] == "error"
             ]
-    out = {"suggestion": suggestion, "model": model, "issues": issues}
+    out = {"suggestion": suggestion, "model": model or "default", "issues": issues}
     if suggestion_f:
         out["suggestion_f"] = suggestion_f
     return out

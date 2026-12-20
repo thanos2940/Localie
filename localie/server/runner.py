@@ -1669,6 +1669,108 @@ class Runner:
         self._wake()
         return status
 
+    def _select_candidates(
+        self,
+        phase: str,
+        settings: dict,
+        *,
+        live_models: list[str] | None = None,
+        lane: int | None = None,
+        require_available: bool = False,
+        exclude: set[str] | None = None,
+    ) -> dict:
+        """Evaluate candidate models for ``phase`` with shared budget, pricing, reservation, and pause guardrails.
+
+        When ``lane`` is provided (batch picking), enforces and claims ``self.recovering`` probe ownership.
+        When ``require_available`` is True (interactive single-call picking), checks CLI executable and API key
+        availability without mutating ``self.recovering``.
+        """
+        if live_models is None:
+            live_models = self._live_antigravity_models()
+        budget = self._check_budget(settings, live_models=live_models)
+        models = self._models(phase, settings, live_models=live_models)
+        lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
+        engine = self.config.get("engine") or "antigravity"
+        exe = (self.exe_override.get(engine) or engine_command(engine)) if require_available else None
+        api_avail: dict[str, bool] = {}
+        if require_available:
+            for m in models:
+                if api_engine.is_api(m) and m not in api_avail:
+                    api_avail[m] = bool(api_engine.available(m))
+        now = time.time()
+        unpriced_log = ""
+        unpriced_skipped = False
+        unpriced_reason = ""
+        blocked_reason = ""
+        reservation_saturated = False
+        paused_waits: list[tuple[str, float]] = []
+        waits: list[float] = []
+        selected: tuple[str, str, list[str] | None] | None = None
+
+        with self.lock:
+            for m in models:
+                key = m or "default"
+                if exclude and key in exclude:
+                    continue
+                if api_engine.is_api(m):
+                    if budget["blocked"]:
+                        if not blocked_reason:
+                            blocked_reason = str(budget.get("reason") or "")
+                        if budget.get("scope") == "day":
+                            waits.append(_seconds_until_midnight())
+                        continue
+                    if lim_proj_cost > 0 and not _is_priced_api_model(m):
+                        unpriced_skipped = True
+                        self._budget_paused.add(m)
+                        msg = _unpriced_cap_message(m, lim_proj_cost)
+                        if not unpriced_reason:
+                            unpriced_reason = msg
+                        if self._budget_logged != msg:
+                            self._budget_logged = msg
+                            unpriced_log = msg
+                        continue
+                    if self._is_reservation_saturated(budget, model=m):
+                        reservation_saturated = True
+                        waits.append(API_RESERVATION_WAIT)
+                        continue
+                    if require_available and not api_avail.get(m, False):
+                        continue
+                    call_engine = "api"
+                    call_exe = None
+                else:
+                    if require_available and not exe:
+                        continue
+                    call_engine = engine
+                    call_exe = exe
+                until = self.pauses.get(key, 0)
+                if until > now:
+                    wait_s = until - now
+                    paused_waits.append((key, wait_s))
+                    waits.append(wait_s)
+                    continue
+                if lane is not None and key in self.recovering:
+                    owner = self.recovering[key]
+                    if owner not in (None, lane):
+                        waits.append(5.0)  # another lane is testing whether the quota is back
+                        continue
+                    self.recovering[key] = lane
+                selected = (m, call_engine, call_exe)
+                break
+
+        if unpriced_log:
+            self.log(f"{unpriced_log}.", "warn")
+        return {
+            "selected": selected,
+            "models": models,
+            "budget": budget,
+            "waits": waits,
+            "paused_waits": paused_waits,
+            "unpriced_skipped": unpriced_skipped,
+            "unpriced_reason": unpriced_reason,
+            "blocked_reason": blocked_reason,
+            "reservation_saturated": reservation_saturated,
+        }
+
     def _pick(self, phase: str, lane: int | None = None, settings: dict | None = None,
               check_quota: bool = True, live_models: list[str] | None = None) -> tuple[str | None, float]:
         """The first usable model for ``phase``. With ``lane`` (about to start a batch): after a pause,
@@ -1678,55 +1780,20 @@ class Runner:
             live_models = self._live_antigravity_models()
         if lane is not None and check_quota:
             self._check_quota(phase, settings=s, live_models=live_models)
-        budget = self._check_budget(s, live_models=live_models)
-        models = self._models(phase, s, live_models=live_models)
-        lim_proj_cost = max(0.0, float(s.get("budget_cost_project") or 0.0))
-        now = time.time()
-        unpriced_log = ""
-        unpriced_skipped = False
-        with self.lock:
-            if not models:
-                return None, 0.0
-            waits = []
-            for m in models:
-                if api_engine.is_api(m):
-                    if budget["blocked"]:
-                        if budget["scope"] == "day":
-                            waits.append(_seconds_until_midnight())
-                        continue
-                    if lim_proj_cost > 0 and not _is_priced_api_model(m):
-                        unpriced_skipped = True
-                        self._budget_paused.add(m)
-                        msg = _unpriced_cap_message(m, lim_proj_cost)
-                        if self._budget_logged != msg:
-                            self._budget_logged = msg
-                            unpriced_log = msg
-                        continue
-                    if self._is_reservation_saturated(budget, model=m):
-                        waits.append(API_RESERVATION_WAIT)
-                        continue
-                key = m or "default"
-                until = self.pauses.get(key, 0)
-                if until > now:
-                    waits.append(until - now)
-                    continue
-                if key in self.recovering:
-                    owner = self.recovering[key]
-                    if lane is not None and owner not in (None, lane):
-                        waits.append(5.0)  # another lane is testing whether the quota is back
-                        continue
-                    if lane is not None:
-                        self.recovering[key] = lane
-                return m, 0.0
-        if unpriced_log:
-            self.log(f"{unpriced_log}.", "warn")
-        if waits:
-            return None, min(waits)
-        if (budget["blocked"] and budget["scope"] == "project") or unpriced_skipped:
+        res = self._select_candidates(phase, s, live_models=live_models, lane=lane, require_available=False)
+        if res["selected"] is not None:
+            return res["selected"][0], 0.0
+        if not res["models"]:
+            return None, 0.0
+        if res["waits"]:
+            return None, min(res["waits"])
+        budget = res["budget"]
+        if (budget["blocked"] and budget["scope"] == "project") or res["unpriced_skipped"]:
             return None, 0.0
         return None, 60.0
 
-    def _pause(self, model: str, seconds: float, why: str, group: list[str] | None = None) -> None:
+    def _pause(self, model: str, seconds: float, why: str, group: list[str] | None = None,
+               touch_recovering: bool = True) -> None:
         """Pause ``model`` (and the other models of its quota ``group``). Several lanes reporting the
         same quota stop count once."""
         until_ts = time.time() + seconds
@@ -1735,7 +1802,8 @@ class Runner:
             fresh = [k for k in keys if self.pauses.get(k, 0) < until_ts - 60]
             for k in keys:
                 self.pauses[k] = max(self.pauses.get(k, 0), until_ts)
-                self.recovering[k] = None
+                if touch_recovering:
+                    self.recovering[k] = None
         if not fresh:
             return
         self._save()
@@ -2170,6 +2238,218 @@ class Runner:
                          f"line(s) but kept counting) — {slip['dropped']} answers are asked again.", "warn")
         return fixed
 
+    def _record_call_usage(self, engine: str, model: str, reply: Reply) -> None:
+        """Update in-memory session counters and persist token/cost usage to SQLite."""
+        cost = float(reply.cost_usd or 0.0)
+        cached_val = reply.cached_in or reply.cached_tokens
+        unpriced = (reply.tokens_in + reply.tokens_out + cached_val) if (engine == "api" and reply.cost_unknown) else 0
+        with self.lock:
+            self.session["calls"] += 1
+            self.session["tokens_in"] += reply.tokens_in
+            self.session["cached_in"] += cached_val
+            self.session["tokens_out"] += reply.tokens_out
+            self.session["cost_usd"] += cost
+            if engine == "api" and reply.tokens_out > 0:
+                self._api_recent_out.append(int(reply.tokens_out))
+        self._usage(
+            engine,
+            model,
+            calls=1,
+            tokens_in=reply.tokens_in,
+            tokens_out=reply.tokens_out,
+            cached_in=cached_val,
+            cost_usd=cost,
+            unpriced_tokens=unpriced,
+            seconds=reply.seconds,
+            failures=int(bool(reply.failure) and reply.failure not in ("stopped", "blocked")),
+            quota_hits=int(reply.failure == "quota"),
+        )
+
+    def _pause_from_single_failure(self, reply: Reply, model: str) -> None:
+        """Record a quota or auth pause from an interactive single call without mutating ``self.recovering``."""
+        key = model or "default"
+        if reply.failure == "auth":
+            self._pause(
+                model,
+                24 * 3600,
+                f"{key} cannot be used ({reply.message[:160]})",
+                touch_recovering=False,
+            )
+            return
+        if reply.failure == "quota":
+            with self.lock:
+                if self.pauses.get(key, 0) > time.time():
+                    return
+                self.session["quota_hits"] += 1
+                streak = self.quota_streak.get(key, 0) + 1
+                self.quota_streak[key] = streak
+            members = [model]
+            if self.config.get("engine") == "antigravity" and not api_engine.is_api(model):
+                group, members = self._quota_group(model)
+                until = (exhausted_until(group) or exhausted_until(group, 0.10)) if group else None
+                if until and until > time.time():
+                    self._pause(
+                        model,
+                        until - time.time() + QUOTA_MARGIN,
+                        f"Quota reached — {group['name']} refills at the time Antigravity reports",
+                        group=members,
+                        touch_recovering=False,
+                    )
+                    return
+            wait = reply.wait + QUOTA_MARGIN if reply.wait is not None else min(3600, 600 * 2 ** (streak - 1))
+            how = "reset time from the error" if reply.wait is not None else "no reset time given; backing off"
+            self._pause(
+                model,
+                wait,
+                f"Quota reached ({how}): {reply.message[:160]}",
+                group=members,
+                touch_recovering=False,
+            )
+
+    def call_single(
+        self,
+        prompt: str | prompts.PromptParts,
+        *,
+        phase: str = "translate",
+        settings: dict | None = None,
+        timeout: float = 45.0,
+        cwd: Path | None = None,
+    ) -> tuple[Reply, str]:
+        """Select an eligible model and execute a single interactive prompt with full runner guardrails.
+
+        Uses a per-request ``threading.Event`` and timeout so interactive calls never mutate ``self.stop_event``,
+        ``self.procs``, or batch-lane probe ownership in ``self.recovering``.
+        """
+        s = self._settings() if settings is None else settings
+        cli_only = bool(s.get("cli_only"))
+        lim_proj_cost = max(0.0, float(s.get("budget_cost_project") or 0.0))
+        work_cwd = Path(cwd) if cwd is not None else self.folder
+        req_timeout = max(0.1, float(timeout))
+        deadline = time.monotonic() + req_timeout
+        live_models = self._live_antigravity_models()
+        tried: set[str] = set()
+        last_reply: Reply | None = None
+        last_model = ""
+        attempt = 0
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if attempt > 0 and remaining <= 0:
+                return Reply(
+                    failure="stopped",
+                    message=f"AI suggestion timed out after {int(round(req_timeout))} seconds.",
+                ), last_model
+
+            sel = self._select_candidates(
+                phase,
+                s,
+                live_models=live_models,
+                lane=None,
+                require_available=True,
+                exclude=tried,
+            )
+            if sel["selected"] is None:
+                if sel["blocked_reason"]:
+                    return Reply(failure="budget", message=sel["blocked_reason"]), last_model
+                if sel["unpriced_reason"]:
+                    return Reply(failure="budget", message=sel["unpriced_reason"]), last_model
+                if sel["reservation_saturated"]:
+                    return Reply(
+                        failure="budget",
+                        message="API budget headroom is currently reserved by in-flight requests. Wait a moment and try again.",
+                    ), last_model
+                if last_reply is not None:
+                    return last_reply, last_model
+                if sel["paused_waits"]:
+                    soonest = min(w for _, w in sel["paused_waits"])
+                    return Reply(
+                        failure="quota",
+                        message=f"All configured AI models are currently paused (next available in {_human(soonest)}).",
+                    ), ""
+                if cli_only:
+                    return Reply(
+                        failure="error",
+                        message=(
+                            "No usable CLI model is available because 'CLI only' is enabled. "
+                            "Configure a CLI agent (Antigravity, Claude Code, or Gemini CLI) or turn off 'CLI only' in Settings."
+                        ),
+                    ), ""
+                return Reply(
+                    failure="error",
+                    message=(
+                        "No AI model is available. Configure a CLI agent (Antigravity, Claude Code, or Gemini CLI) "
+                        "or add an API key and API fallback model in Settings."
+                    ),
+                ), ""
+
+            model, call_engine, call_exe = sel["selected"]
+            model = (model or "").strip()
+            call_timeout = req_timeout if attempt == 0 else max(0.1, deadline - time.monotonic())
+            attempt += 1
+            stop_ev = threading.Event()
+            reservation_id: int | None = None
+
+            if call_engine == "api":
+                if cli_only:
+                    return Reply(
+                        failure="error",
+                        message=f"Blocked API model {model} because 'CLI only' is enabled.",
+                    ), model
+                if lim_proj_cost > 0 and not _is_priced_api_model(model):
+                    msg = _unpriced_cap_message(model, lim_proj_cost)
+                    with self.lock:
+                        self._budget_paused.add(model)
+                    self.log(f"{msg}.", "warn")
+                    return Reply(failure="budget", message=msg), model
+                reservation_id, reason, _saturated = self._reserve_api_budget(model, prompt, settings=s)
+                if reservation_id is None:
+                    return Reply(failure="budget", message=reason), model
+                try:
+                    r = api_engine.call(model, prompt, stop_ev, timeout=call_timeout)
+                    cached = r.cached_in or r.cached_tokens
+                    reply = Reply(
+                        text=r.text,
+                        tokens_in=r.tokens_in,
+                        tokens_out=r.tokens_out,
+                        cached_tokens=cached,
+                        cached_in=cached,
+                        cost_usd=r.cost_usd,
+                        cost_unknown=r.cost_unknown,
+                        seconds=r.seconds,
+                        failure=r.failure,
+                        message=r.message,
+                        wait=r.wait,
+                    )
+                    self._record_call_usage("api", model, reply)
+                finally:
+                    if reservation_id is not None:
+                        self._release_api_reservation(reservation_id)
+                self._check_budget(s, live_models=live_models)
+            else:
+                timer = threading.Timer(call_timeout, stop_ev.set)
+                timer.daemon = True
+                timer.start()
+                try:
+                    reply = call_model(call_engine, call_exe, model, prompt, work_cwd, stop_ev)
+                finally:
+                    timer.cancel()
+                self._record_call_usage(call_engine, model, reply)
+                if stop_ev.is_set() and (reply.failure == "stopped" or not (reply.text or "").strip()):
+                    return Reply(
+                        failure="stopped",
+                        message=f"AI suggestion timed out after {int(round(req_timeout))} seconds.",
+                    ), model
+
+            if not reply.failure:
+                return reply, model
+            if reply.failure in ("quota", "auth"):
+                self._pause_from_single_failure(reply, model)
+                tried.add(model or "default")
+                last_reply = reply
+                last_model = model
+                continue
+            return reply, model
+
     def _call(self, lane: int, engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts,
               folder: Path) -> Reply:
         model = (model or "").strip()
@@ -2215,21 +2495,7 @@ class Runner:
                 finally:
                     with self.lock:
                         self.procs.pop(lane, None)
-            cost = float(reply.cost_usd or 0.0)
-            cached_val = reply.cached_in or reply.cached_tokens
-            unpriced = (reply.tokens_in + reply.tokens_out + cached_val) if (engine == "api" and reply.cost_unknown) else 0
-            with self.lock:
-                self.session["calls"] += 1
-                self.session["tokens_in"] += reply.tokens_in
-                self.session["cached_in"] += cached_val
-                self.session["tokens_out"] += reply.tokens_out
-                self.session["cost_usd"] += cost
-                if engine == "api" and reply.tokens_out > 0:
-                    self._api_recent_out.append(int(reply.tokens_out))
-            self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
-                        cached_in=cached_val, cost_usd=cost, unpriced_tokens=unpriced, seconds=reply.seconds,
-                        failures=int(bool(reply.failure) and reply.failure not in ("stopped", "blocked")),
-                        quota_hits=int(reply.failure == "quota"))
+            self._record_call_usage(engine, model, reply)
         finally:
             if reservation_id is not None:
                 self._release_api_reservation(reservation_id)

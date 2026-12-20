@@ -1231,3 +1231,148 @@ def test_unpriced_api_call_without_usd_cap_tracks_unpriced_tokens_and_flags_unkn
     assert status_capped["has_unknown_cost"] is True
     assert "cannot be verified" in status_capped["reason"]
 
+
+def test_call_single_releases_reservation_on_error_and_exception(project, monkeypatch):
+    priced = "api:gemini:gemini-2.5-flash"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": priced,
+        "budget_cost_project": 1.0,
+    })
+    monkeypatch.setattr(runner_mod, "engine_command", lambda eng: None)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    r = Runner(project.folder)
+    r.config.update(engine="antigravity", model="", fallback_models=[])
+
+    # 1. API error reply releases reservation cleanly and logs failure
+    monkeypatch.setattr(
+        runner_mod.api_engine,
+        "call",
+        lambda m, p, stop=None, timeout=45.0: ApiReply(failure="error", message="upstream 500", seconds=0.02),
+    )
+    rep, model = r.call_single("Translate hello", settings=project.settings)
+    assert rep.failure == "error"
+    assert model == priced
+    assert r._reserved_spend()["in_flight"] == 0
+
+    # 2. Raised exception still releases reservation in finally block
+    def explode(m, p, stop=None, timeout=45.0):
+        assert r._reserved_spend()["in_flight"] == 1
+        raise RuntimeError("socket reset")
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", explode)
+    with pytest.raises(RuntimeError, match="socket reset"):
+        r.call_single("Translate hello", settings=project.settings)
+    assert r._reserved_spend()["in_flight"] == 0
+
+
+def test_call_single_unpriced_without_cap_logs_unpriced_tokens(project, monkeypatch):
+    unpriced = "api:openai:deepseek-chat"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": unpriced,
+        "budget_cost_project": 0.0,
+    })
+    monkeypatch.setattr(runner_mod, "engine_command", lambda eng: None)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+    monkeypatch.setattr(
+        runner_mod.api_engine,
+        "call",
+        lambda m, p, stop=None, timeout=45.0: ApiReply(
+            text="1| Γεια",
+            tokens_in=50,
+            tokens_out=25,
+            cached_in=10,
+            cost_usd=None,
+            cost_unknown=True,
+            seconds=0.05,
+        ),
+    )
+
+    r = Runner(project.folder)
+    r.config.update(engine="antigravity", model="", fallback_models=[])
+    rep, model = r.call_single("Translate hello", settings=project.settings)
+    assert rep.failure == ""
+    assert model == unpriced
+    row = project.conn.execute(
+        "SELECT tokens_in, tokens_out, cached_in, cost_usd, unpriced_tokens FROM usage WHERE engine='api' AND model=?",
+        (unpriced,),
+    ).fetchone()
+    assert row is not None
+    assert (row["tokens_in"], row["tokens_out"], row["cached_in"], row["unpriced_tokens"]) == (50, 25, 10, 85)
+    assert row["cost_usd"] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_call_single_quota_and_auth_failover_and_batch_lane_isolation(project, monkeypatch):
+    priced = "api:gemini:gemini-2.5-flash"
+    project.update_settings({
+        "antigravity_fallbacks": "cli-fallback",
+        "api_fallbacks": priced,
+        "budget_cost_project": 1.0,
+    })
+    monkeypatch.setattr(runner_mod, "engine_command", lambda eng: FAKE if eng == "antigravity" else None)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="cli-primary", fallback_models=["cli-fallback"])
+    # Simulate an active batch lane holding probe ownership and a process entry
+    sentinel_proc = object()
+    r.procs[0] = sentinel_proc
+    r.recovering["cli-primary"] = 0
+    r.recovering["cli-fallback"] = 0
+
+    cli_seen: list[str] = []
+
+    def fake_cli_call(engine, exe, model, prompt, cwd, stop, **kw):
+        cli_seen.append(model)
+        if model == "cli-primary":
+            return Reply(failure="quota", message="Quota exceeded", wait=120.0, seconds=0.01)
+        if model == "cli-fallback":
+            return Reply(failure="auth", message="CLI auth expired", seconds=0.01)
+        return Reply(text="1| Unexpected")
+
+    api_seen: list[str] = []
+
+    def fake_api_call(model, prompt, stop=None, timeout=45.0):
+        api_seen.append(model)
+        assert timeout <= 45.0
+        return ApiReply(text="1| Επιτυχής εναλλακτική", tokens_in=30, tokens_out=15, cost_usd=0.001, seconds=0.02)
+
+    monkeypatch.setattr(runner_mod, "call_model", fake_cli_call)
+    monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+
+    rep, model = r.call_single("Translate line", settings=project.settings, timeout=45.0)
+    assert rep.failure == ""
+    assert rep.text == "1| Επιτυχής εναλλακτική"
+    assert model == priced
+    assert cli_seen == ["cli-primary", "cli-fallback"]
+    assert api_seen == [priced]
+
+    # Both failed CLI models were paused in self.pauses
+    assert r.pauses.get("cli-primary", 0) > time.time()
+    assert r.pauses.get("cli-fallback", 0) > time.time()
+
+    # Batch-lane isolation: stop_event, procs, and recovering probe ownership were never mutated
+    assert not r.stop_event.is_set()
+    assert r.procs.get(0) is sentinel_proc
+    assert r.recovering["cli-primary"] == 0
+    assert r.recovering["cli-fallback"] == 0
+
+    # Interactive CLI timeout must not set self.stop_event or touch self.procs
+    r2 = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r2.config.update(engine="antigravity", model="slow-cli", fallback_models=[])
+    r2.procs[0] = sentinel_proc
+
+    def slow_cli_call(engine, exe, model, prompt, cwd, stop, **kw):
+        stop.wait(timeout=2.0)
+        return Reply(failure="stopped", message="timed out")
+
+    monkeypatch.setattr(runner_mod, "call_model", slow_cli_call)
+    rep_to, _ = r2.call_single("Translate slow", settings={"cli_only": True}, timeout=0.1)
+    assert rep_to.failure == "stopped"
+    assert "timed out" in rep_to.message.lower()
+    assert not r2.stop_event.is_set()
+    assert r2.procs.get(0) is sentinel_proc
+
+
