@@ -1,6 +1,6 @@
 // Localie GUI — zero-build ES module entry point (API & SSE requests authenticate via X-Localie-Token in ./js/core.js).
 import {
-  $, api, connectEvents, fill, fmt, h, initTheme, isBrokenProject, main, renderThemeSwitcher, select, showSessionExpiredBanner, state,
+  $, api, clearDirtyGuard, confirmDiscardChanges, connectEvents, fill, fmt, h, hasUnsavedChanges, initTheme, isBrokenProject, main, renderThemeSwitcher, select, showSessionExpiredBanner, state,
 } from './js/core.js';
 import { ensureDoctor, renderEnvironmentPill } from './js/doctor.js';
 import { home } from './js/home.js';
@@ -80,7 +80,22 @@ async function renderSidebar(page) {
 
   const sw = $('#project-switch');
   sw.replaceChildren(select([['', 'All projects…'], ...healthy.map((p) => [p.slug, p.name])], state.slug || '', {
-    onchange: (e) => { location.hash = e.target.value ? `#/p/${e.target.value}/overview` : '#/'; },
+    onchange: async (e) => {
+      const nextSlug = e.target.value;
+      const prevSlug = state.slug || '';
+      if (nextSlug === prevSlug) return;
+      if (hasUnsavedChanges()) {
+        const ok = await confirmDiscardChanges({
+          message: 'You have unsaved changes. Switching projects will discard them.',
+        });
+        if (!ok) {
+          e.target.value = prevSlug;
+          return;
+        }
+        clearDirtyGuard();
+      }
+      location.hash = nextSlug ? `#/p/${nextSlug}/overview` : '#/';
+    },
   }));
 
   const nav = $('#nav');
@@ -142,12 +157,59 @@ if (sidebarToggle) {
   });
 }
 
+let lastCommittedHash = location.hash || '#/';
+
+function syncProjectSwitch() {
+  const sel = $('#project-switch select');
+  if (sel) sel.value = state.slug || '';
+}
+
+function hashFromUrl(url) {
+  if (!url) return '';
+  try {
+    return new URL(url, location.href).hash || '#/';
+  } catch {
+    const idx = url.indexOf('#');
+    return idx >= 0 ? url.slice(idx) : '#/';
+  }
+}
+
+function restoreHash(prevHash) {
+  const target = prevHash || '#/';
+  if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+    history.replaceState(null, '', target);
+  } else {
+    location.hash = target;
+  }
+  syncProjectSwitch();
+}
+
+async function guardSidebarLinkClick(e) {
+  const link = e.target?.closest?.('a[href^="#"]');
+  if (!link) return;
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+  const href = link.getAttribute('href');
+  if (!href || href === (location.hash || '#/')) return;
+  if (!hasUnsavedChanges()) return;
+  e.preventDefault();
+  const ok = await confirmDiscardChanges();
+  if (!ok) return;
+  clearDirtyGuard();
+  location.hash = href;
+}
+
+if (sidebar) {
+  sidebar.addEventListener('click', guardSidebarLinkClick);
+}
+
 async function route() {
   setSidebarOpen(false);
   if (state.sessionExpired) {
     showSessionExpiredBanner();
     return;
   }
+  clearDirtyGuard();
+  lastCommittedHash = location.hash || '#/';
   state.timers.forEach(clearInterval);
   state.timers = [];
   state.onStateChange = null;
@@ -221,5 +283,20 @@ async function route() {
   }
 }
 
-window.addEventListener('hashchange', route);
+async function onHashChange(e) {
+  const prevHash = hashFromUrl(e?.oldURL) || lastCommittedHash;
+  const nextHash = location.hash || '#/';
+  if (nextHash === prevHash) return;
+  if (hasUnsavedChanges()) {
+    const ok = await confirmDiscardChanges();
+    if (!ok) {
+      restoreHash(prevHash);
+      return;
+    }
+    clearDirtyGuard();
+  }
+  await route();
+}
+
+window.addEventListener('hashchange', onHashChange);
 route();
