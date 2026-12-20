@@ -129,35 +129,43 @@ def test_codec_wrappers_raise_archive_error_subclasses(monkeypatch):
 # 2. GodotPack
 # ================================================================================================
 
-def _build_godot_pck(fmt: int, files: dict[str, bytes], files_base_extra: int = 0) -> bytes:
+def _build_godot_pck(
+    fmt: int,
+    files: dict[str, bytes] | list[tuple[str, bytes, int]],
+    files_base_extra: int = 0,
+    *,
+    flags: int = 0,
+    files_base_offset: int = 0,
+) -> bytes:
+    items = [(name, data, 0) for name, data in files.items()] if isinstance(files, dict) else list(files)
     header = bytearray(b"GDPC" + struct.pack("<4I", fmt, 4, 2, 0))
     if fmt == 2:
-        header += struct.pack("<IQ", 0, 0)  # flags, files_base placeholder
+        header += struct.pack("<IQ", flags, 0)  # flags, files_base placeholder
     header += b"\0" * 64
-    header += struct.pack("<I", len(files))
+    header += struct.pack("<I", len(items))
 
     # Compute directory size first
     entries_meta = []
     dir_size = 0
-    for name, data in files.items():
+    for name, data, fflags in items:
         raw_name = ("res://" + name).encode("utf-8")
         padded = raw_name + b"\0" * ((4 - len(raw_name) % 4) % 4)
         dir_size += 4 + len(padded) + 16 + 16 + (4 if fmt == 2 else 0)
-        entries_meta.append((padded, data))
+        entries_meta.append((padded, data, fflags))
 
     data_start = len(header) + dir_size + files_base_extra
     if fmt == 2:
-        struct.pack_into("<Q", header, 24, data_start)
+        struct.pack_into("<Q", header, 24, data_start + files_base_offset)
 
     directory = bytearray()
     payload = bytearray(b"\0" * files_base_extra)
     cur = 0 if fmt == 2 else data_start
-    for padded, data in entries_meta:
+    for padded, data, fflags in entries_meta:
         directory += struct.pack("<I", len(padded)) + padded
         directory += struct.pack("<QQ", cur, len(data))
         directory += hashlib.md5(data).digest()
         if fmt == 2:
-            directory += struct.pack("<I", 0)
+            directory += struct.pack("<I", fflags)
         payload += data
         cur += len(data)
     return bytes(header + directory + payload)
@@ -192,6 +200,46 @@ def test_godot_tiny_file_and_truncated_payload(tmp_path: Path):
     with GodotPack(trunc) as ar:
         with pytest.raises(ArchiveCorruptError, match="truncated"):
             ar.read("a.txt")
+
+
+def test_godot_embedded_format_2_pack_rel_filebase(tmp_path: Path):
+    exe_stub = b"MZ" + b"\x90" * 126  # 128-byte executable prefix
+    payload = b"id,en\nhi,Hello from v2\n"
+
+    # flags=0: files_base is an absolute file offset (already includes len(exe_stub))
+    pck_abs = _build_godot_pck(2, {"locale/en.csv": payload}, flags=0, files_base_offset=len(exe_stub))
+    p_abs = tmp_path / "game_abs.exe"
+    p_abs.write_bytes(exe_stub + pck_abs + struct.pack("<Q", len(pck_abs)) + b"GDPC")
+    with GodotPack(p_abs) as ar:
+        assert ar.read("locale/en.csv") == payload
+
+    # flags=2 (PACK_REL_FILEBASE): files_base is relative to the embedded PCK start
+    pck_rel = _build_godot_pck(2, {"locale/en.csv": payload}, flags=2, files_base_offset=0)
+    p_rel = tmp_path / "game_rel.exe"
+    p_rel.write_bytes(exe_stub + pck_rel + struct.pack("<Q", len(pck_rel)) + b"GDPC")
+    with GodotPack(p_rel) as ar:
+        assert ar.read("locale/en.csv") == payload
+
+
+def test_godot_format_2_skips_pack_file_removal_tombstones(tmp_path: Path):
+    pck = _build_godot_pck(
+        2,
+        [
+            ("locale/keep.csv", b"keep", 0),
+            ("locale/deleted.csv", b"old-content", 0),
+            ("locale/deleted.csv", b"", 2),      # PACK_FILE_REMOVAL removes prior entry
+            ("locale/never_existed.csv", b"", 2),  # standalone tombstone
+        ],
+    )
+    p = tmp_path / "patch.pck"
+    p.write_bytes(pck)
+    with GodotPack(p) as ar:
+        assert [m.name for m in ar.members()] == ["locale/keep.csv"]
+        assert ar.read("locale/keep.csv") == b"keep"
+        with pytest.raises(ArchiveError, match="not in"):
+            ar.read("locale/deleted.csv")
+        with pytest.raises(ArchiveError, match="not in"):
+            ar.read("locale/never_existed.csv")
 
 
 # ================================================================================================
@@ -414,7 +462,13 @@ def test_uepak_truncated_index_and_payload_and_lz4_why(tmp_path: Path, monkeypat
 # 5. Bethesda BSA & BA2
 # ================================================================================================
 
-def _build_bsa(version: int, aflags: int, files: list[tuple[str, str, bytes]]) -> bytes:
+def _build_bsa(
+    version: int,
+    aflags: int,
+    files: list[tuple[str, str, bytes]],
+    *,
+    file_names_override: bytes | None = None,
+) -> bytes:
     # Single folder per entry for simplicity
     folder_rec_size = 24 if version == 105 else 16
     folders_count = len(files)
@@ -426,6 +480,8 @@ def _build_bsa(version: int, aflags: int, files: list[tuple[str, str, bytes]]) -
             folder_names_size += 1 + len(folder.encode("cp1252")) + 1
         file_records_size += 16
         file_names_blob += fname.encode("cp1252") + b"\0"
+    if file_names_override is not None:
+        file_names_blob = bytearray(file_names_override)
 
     folder_off = 36
     data_start = folder_off + folders_count * folder_rec_size + folder_names_size + file_records_size + (
@@ -525,6 +581,42 @@ def test_bsa_embedded_empty_filename_and_v105_lz4_check(tmp_path: Path, monkeypa
         assert m.why == LZ4_INSTALL_HINT
         with pytest.raises(ArchiveMissingCodecError):
             ar.read("strings/en.txt")
+
+
+def test_bsa_corrupt_file_name_table_and_nameless_fallback(tmp_path: Path):
+    two_files = [("data", "a.txt", b"AAA"), ("data", "b.txt", b"BBB")]
+
+    # Truncated file-name table (fewer names than entries) raises ArchiveCorruptError
+    p_short = tmp_path / "short_names.bsa"
+    p_short.write_bytes(_build_bsa(104, 0x1 | 0x2, two_files, file_names_override=b"a.txt\0"))
+    with pytest.raises(ArchiveCorruptError, match="unterminated"):
+        BsaArchive(p_short)
+
+    # Unterminated file-name table (missing trailing NUL) raises ArchiveCorruptError
+    p_unterm = tmp_path / "unterm_names.bsa"
+    p_unterm.write_bytes(_build_bsa(104, 0x1 | 0x2, [("data", "a.txt", b"AAA")], file_names_override=b"a.txt"))
+    with pytest.raises(ArchiveCorruptError, match="unterminated"):
+        BsaArchive(p_unterm)
+
+    # Empty filename entry in file-name table raises ArchiveCorruptError
+    p_empty_entry = tmp_path / "empty_name.bsa"
+    p_empty_entry.write_bytes(_build_bsa(104, 0x1 | 0x2, two_files, file_names_override=b"a.txt\0\0"))
+    with pytest.raises(ArchiveCorruptError, match="empty file name"):
+        BsaArchive(p_empty_entry)
+
+    # Nameless BSA (flag 0x2 unset) preserves file{i} fallback
+    p_nameless = tmp_path / "nameless.bsa"
+    p_nameless.write_bytes(_build_bsa(104, 0x1, two_files))
+    with BsaArchive(p_nameless) as ar:
+        assert [m.name for m in ar.members()] == ["data/file0", "data/file1"]
+        assert ar.read("data/file0") == b"AAA"
+        assert ar.read("data/file1") == b"BBB"
+
+    # Empty BSA with flag 0x2 set succeeds with no members
+    p_zero = tmp_path / "empty.bsa"
+    p_zero.write_bytes(_build_bsa(104, 0x1 | 0x2, []))
+    with BsaArchive(p_zero) as ar:
+        assert ar.members() == []
 
 
 def test_ba2_v3_starfield_lz4_and_nameless_and_v2(tmp_path: Path, monkeypatch):

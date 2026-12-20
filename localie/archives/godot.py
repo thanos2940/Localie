@@ -44,7 +44,7 @@ class GodotPack(Archive):
             base = start
             if fmt == 2:
                 flags, files_base = r.unpack("<IQ", "format 2 header")
-                base = start + files_base
+                base = start + files_base if (flags & 2) else files_base
                 if flags & 1:
                     raise ArchiveError(f"{self.path.name}: encrypted package")
             r.skip(64, "reserved header")
@@ -56,7 +56,11 @@ class GodotPack(Archive):
                 off, size = r.unpack("<QQ", "entry offset/size")
                 r.skip(16, "entry md5")
                 fflags = r.unpack("<I", "entry flags")[0] if fmt == 2 else 0
-                self.files[norm(name.replace("res://", ""))] = (base + off, size, fflags)
+                key = norm(name.replace("res://", ""))
+                if fflags & 2:
+                    self.files.pop(key, None)
+                    continue
+                self.files[key] = (base + off, size, fflags)
 
     def members(self) -> list[Member]:
         return [Member(n, s, s, not (fl & 1), "encrypted" if fl & 1 else "") for n, (_, s, fl) in self.files.items()]
