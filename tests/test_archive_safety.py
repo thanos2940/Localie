@@ -204,6 +204,7 @@ def _build_utoc(
     chunks: list[tuple[bytes, int, int]] | None = None,
     blocks: list[tuple[int, int, int, int]] | None = None,
     methods: list[str] | None = None,
+    signature: bytes = b"",
     dir_bytes: bytes = b"",
     block_size: int = 65536,
     flags: int = 8,  # _INDEXED
@@ -248,6 +249,7 @@ def _build_utoc(
     for m in methods:
         raw = m.encode("ascii")[:method_len]
         body += raw + b"\0" * (method_len - len(raw))
+    body += signature
     body += dir_bytes
     return bytes(hdr + body)
 
@@ -285,6 +287,74 @@ def test_iostore_unknown_version_and_corrupt_directory(tmp_path: Path):
     trunc.write_bytes(valid[:150])
     with pytest.raises(ArchiveCorruptError):
         IoStoreArchive(trunc)
+
+
+def test_iostore_signed_toc_skips_signatures(tmp_path: Path):
+    payload = b"hello signed iostore"
+    dir_blob = _build_iostore_dir("../../../", [("msg.uasset", 0)])
+    hash_size = 32
+    sig_blob = (
+        struct.pack("<i", hash_size)
+        + b"\xaa" * hash_size
+        + b"\xbb" * hash_size
+        + b"\xcc" * 20  # 1 compression block -> 20-byte SHA1 hash
+    )
+    utoc = tmp_path / "Signed.utoc"
+    utoc.with_suffix(".ucas").write_bytes(payload)
+    utoc.write_bytes(
+        _build_utoc(
+            chunks=[(b"\x01" * 11 + b"\x01", 0, len(payload))],
+            blocks=[(0, len(payload), len(payload), 0)],
+            signature=sig_blob,
+            dir_bytes=dir_blob,
+            flags=4 | 8,  # _SIGNED | _INDEXED
+        )
+    )
+    with IoStoreArchive(utoc) as ar:
+        assert ar.io.signed is True
+        assert ar.mount == "../../../"
+        assert ar.io.names == {0: "msg.uasset"}
+        assert ar.read("msg.uasset") == payload
+
+
+def test_iostore_signed_toc_rejects_truncated_and_negative_hash_size(tmp_path: Path):
+    # Truncated before 4-byte hash_size
+    trunc_hdr = tmp_path / "trunc_sig_hdr.utoc"
+    trunc_hdr.write_bytes(_build_utoc(signature=b"\x20\x00", flags=4))
+    with pytest.raises(ArchiveCorruptError):
+        IoStoreArchive(trunc_hdr)
+
+    # Truncated inside TocSignature / BlockSignature / SHA1 block hashes
+    trunc_sig = tmp_path / "trunc_sig_body.utoc"
+    trunc_sig.write_bytes(
+        _build_utoc(
+            chunks=[(b"\x01" * 12, 0, 10)],
+            blocks=[(0, 10, 10, 0)],
+            signature=struct.pack("<i", 32) + b"\xaa" * (2 * 32 + 19),
+            flags=4,
+        )
+    )
+    with pytest.raises(ArchiveCorruptError):
+        IoStoreArchive(trunc_sig)
+
+    # Negative hash_size with 0 blocks
+    neg_zero = tmp_path / "neg_hash_zero_blocks.utoc"
+    neg_zero.write_bytes(_build_utoc(signature=struct.pack("<i", -1), flags=4))
+    with pytest.raises(ArchiveCorruptError, match="negative TOC signature hash size"):
+        IoStoreArchive(neg_zero)
+
+    # Negative hash_size that would cancel out 20 * blocks (2 * -10 + 20 * 1 == 0)
+    neg_cancel = tmp_path / "neg_hash_cancel.utoc"
+    neg_cancel.write_bytes(
+        _build_utoc(
+            chunks=[(b"\x01" * 12, 0, 10)],
+            blocks=[(0, 10, 10, 0)],
+            signature=struct.pack("<i", -10),
+            flags=4,
+        )
+    )
+    with pytest.raises(ArchiveCorruptError, match="negative TOC signature hash size"):
+        IoStoreArchive(neg_cancel)
 
 
 def test_iostore_missing_ucas_and_codec_readability(tmp_path: Path, monkeypatch):
