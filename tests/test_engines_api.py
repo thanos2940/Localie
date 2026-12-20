@@ -222,6 +222,86 @@ def test_openai_success_filter_and_no_key(fake_server, monkeypatch):
     assert "authorization" not in recorded[2][1]
 
 
+def _request_payload(provider: str, model_name: str) -> dict:
+    req = api._build_request(provider, model_name, "Translate", "test-key")
+    assert req.data is not None
+    return json.loads(req.data.decode("utf-8"))
+
+
+def test_build_request_model_matrix_for_priced_models():
+    providers = api.price_table()["providers"]
+
+    expected_openai_completion = {"gpt-5", "gpt-5-mini", "gpt-5-nano", "o4-mini", "o3-mini"}
+    for model_name in providers["openai"]:
+        payload = _request_payload("openai", model_name)
+        if model_name in expected_openai_completion:
+            assert payload["max_completion_tokens"] == api.MAX_OUTPUT_TOKENS
+            assert "max_tokens" not in payload
+        else:
+            assert payload["max_tokens"] == api.MAX_OUTPUT_TOKENS
+            assert "max_completion_tokens" not in payload
+
+    expected_anthropic_8192 = {"claude-3-5-sonnet", "claude-3-5-haiku"}
+    for model_name in providers["anthropic"]:
+        payload = _request_payload("anthropic", model_name)
+        expected_cap = min(api.MAX_OUTPUT_TOKENS, 8192) if model_name in expected_anthropic_8192 else api.MAX_OUTPUT_TOKENS
+        assert payload["max_tokens"] == expected_cap
+        assert "max_completion_tokens" not in payload
+
+
+def test_build_request_snapshots_reasoning_models_and_unlisted():
+    # Dated snapshots, uppercase, and vendor prefixes
+    for model_name in (
+        "claude-3-5-sonnet-20241022",
+        "CLAUDE-3-5-HAIKU-20241022",
+        "anthropic/claude-3-5-sonnet-20241022",
+    ):
+        payload = _request_payload("anthropic", model_name)
+        assert payload["max_tokens"] == min(api.MAX_OUTPUT_TOKENS, 8192)
+
+    for model_name in (
+        "gpt-5-2025-08-07",
+        "GPT-5-MINI-2025-08-07",
+        "openai/gpt-5-nano-2025-08-07",
+        "o1",
+        "o1-mini",
+        "o1-preview",
+        "o3",
+        "o3-mini-2025-01-31",
+        "O4-MINI",
+    ):
+        payload = _request_payload("openai", model_name)
+        assert payload["max_completion_tokens"] == api.MAX_OUTPUT_TOKENS
+        assert "max_tokens" not in payload
+
+    # Unlisted OpenAI-compatible models and non-matching prefixes keep max_tokens
+    for model_name in ("gpt-oss-120b", "local-model", "meta/llama-3:free", "gpt-50", "o10"):
+        payload = _request_payload("openai", model_name)
+        assert payload["max_tokens"] == api.MAX_OUTPUT_TOKENS
+        assert "max_completion_tokens" not in payload
+
+    # price_for still returns only rate keys for Claude 3.5 models
+    rates = api.price_for("anthropic", "claude-3-5-sonnet")
+    assert rates == {"in": 3.0, "out": 15.0, "cached_in": 0.30}
+
+
+def test_build_request_lower_max_output_tokens_and_price_table_fallback(monkeypatch):
+    monkeypatch.setattr(api, "MAX_OUTPUT_TOKENS", 4096)
+    assert _request_payload("anthropic", "claude-3-5-sonnet")["max_tokens"] == 4096
+    assert _request_payload("anthropic", "claude-sonnet-4-5")["max_tokens"] == 4096
+    oai_gpt5 = _request_payload("openai", "gpt-5")
+    assert oai_gpt5["max_completion_tokens"] == 4096
+    assert "max_tokens" not in oai_gpt5
+    assert _request_payload("openai", "gpt-4o")["max_tokens"] == 4096
+
+    # Fallback when price table cannot load
+    monkeypatch.setattr(api, "MAX_OUTPUT_TOKENS", 16000)
+    monkeypatch.setattr(api, "_PRICES_CACHE", {"updated": "", "providers": {}})
+    assert _request_payload("anthropic", "claude-3-5-sonnet")["max_tokens"] == 8192
+    assert _request_payload("anthropic", "CLAUDE-3-5-HAIKU-20241022")["max_tokens"] == 8192
+    assert _request_payload("anthropic", "claude-sonnet-4-5")["max_tokens"] == 16000
+
+
 def test_http_errors(fake_server):
     _, _, queue = fake_server
     cases = [

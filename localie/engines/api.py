@@ -492,8 +492,8 @@ def _normalize_model_name(model_name: str, provider: str = "") -> str:
     return target
 
 
-def price_for(provider: str, model_name: str) -> dict[str, float] | None:
-    """Look up per-million token rates (``in``, ``out``, ``cached_in``) for a provider/model, or None."""
+def _price_entry(provider: str, model_name: str) -> dict | None:
+    """Look up a bundled model entry by case-insensitive exact match then longest hyphen-delimited prefix."""
     providers = price_table().get("providers") or {}
     models = providers.get((provider or "").lower())
     if not isinstance(models, dict):
@@ -502,28 +502,56 @@ def price_for(provider: str, model_name: str) -> dict[str, float] | None:
     if not target:
         return None
     # Exact match first (case-insensitive)
-    for k, rates in models.items():
-        if k.lower() == target and isinstance(rates, dict):
-            return {
-                "in": float(rates.get("in", 0.0)),
-                "out": float(rates.get("out", 0.0)),
-                "cached_in": float(rates.get("cached_in", rates.get("in", 0.0))),
-            }
+    for k, entry in models.items():
+        if k.lower() == target and isinstance(entry, dict):
+            return entry
     # Longest hyphen-delimited prefix match (e.g. "claude-sonnet-4-5-20250929" -> "claude-sonnet-4-5")
     best_key = ""
-    best_rates = None
-    for k, rates in models.items():
+    best_entry = None
+    for k, entry in models.items():
         kl = k.lower()
-        if target.startswith(kl + "-") and len(kl) > len(best_key) and isinstance(rates, dict):
+        if target.startswith(kl + "-") and len(kl) > len(best_key) and isinstance(entry, dict):
             best_key = kl
-            best_rates = rates
-    if best_rates is not None:
-        return {
-            "in": float(best_rates.get("in", 0.0)),
-            "out": float(best_rates.get("out", 0.0)),
-            "cached_in": float(best_rates.get("cached_in", best_rates.get("in", 0.0))),
-        }
-    return None
+            best_entry = entry
+    return best_entry
+
+
+def price_for(provider: str, model_name: str) -> dict[str, float] | None:
+    """Look up per-million token rates (``in``, ``out``, ``cached_in``) for a provider/model, or None."""
+    entry = _price_entry(provider, model_name)
+    if entry is None:
+        return None
+    return {
+        "in": float(entry.get("in", 0.0)),
+        "out": float(entry.get("out", 0.0)),
+        "cached_in": float(entry.get("cached_in", entry.get("in", 0.0))),
+    }
+
+
+_OPENAI_COMPLETION_TOKEN_PREFIXES = ("o1", "o3", "o4", "gpt-5")
+
+
+def _openai_token_param(model_name: str) -> str:
+    """Return the OpenAI chat-completions output token parameter name for ``model_name``."""
+    target = _normalize_model_name(model_name, "openai")
+    for prefix in _OPENAI_COMPLETION_TOKEN_PREFIXES:
+        if target == prefix or target.startswith(prefix + "-"):
+            return "max_completion_tokens"
+    return "max_tokens"
+
+
+def _output_token_limit(provider: str, model_name: str) -> int:
+    """Return the effective output token cap for ``provider``/``model_name``."""
+    cap: int | None = None
+    entry = _price_entry(provider, model_name)
+    if entry is not None:
+        raw_cap = entry.get("max_output_tokens")
+        if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0:
+            cap = raw_cap
+    if cap is None and (provider or "").strip().lower() == "anthropic":
+        if _normalize_model_name(model_name, provider).startswith("claude-3-5-"):
+            cap = 8192
+    return min(MAX_OUTPUT_TOKENS, cap) if cap is not None else MAX_OUTPUT_TOKENS
 
 
 def calculate_cost(
@@ -693,7 +721,7 @@ def _build_request(provider: str, model_name: str, prompt: str | PromptParts, ke
         headers["anthropic-version"] = "2023-06-01"
         payload = {
             "model": model_name,
-            "max_tokens": MAX_OUTPUT_TOKENS,
+            "max_tokens": _output_token_limit("anthropic", model_name),
         }
         if static:
             payload["system"] = [{"type": "text", "text": static, "cache_control": {"type": "ephemeral"}}]
@@ -709,7 +737,7 @@ def _build_request(provider: str, model_name: str, prompt: str | PromptParts, ke
         payload = {
             "model": model_name,
             "messages": messages,
-            "max_tokens": MAX_OUTPUT_TOKENS,
+            _openai_token_param(model_name): _output_token_limit("openai", model_name),
         }
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     return urllib.request.Request(url, data=body, headers=headers, method="POST")
