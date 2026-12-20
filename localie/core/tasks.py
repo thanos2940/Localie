@@ -293,7 +293,7 @@ def _brief(project: Project, task_id: str, kind: str, units: list, matches: list
                    f"the sentence needs. Where the word means something else (an everyday word, a verb, an idiom), "
                    f"translate it by its meaning in the sentence; a term marked \"only as …\" applies only in that sense. "
                    f"`[proposed]` terms are not reviewed yet but must still be used consistently.\n")
-        out.extend(glossary.brief_lines(matches))
+        out.extend(glossary.brief_lines(matches, include_status=True))
         out.append("")
     else:
         out.append("_No glossary terms found in this batch._\n")
@@ -1079,8 +1079,9 @@ def _write_glossary_workspace(project: Project, task_id: str, rows: list, comman
         info = [f"seen in {r['freq']} strings"]
         if r["translation"]:
             info.append(f"currently {r['translation']}" + (f" (used as {r['sense']})" if r["sense"] else ""))
-        if r["note"]:
-            info.append(glossary.clean_note(r["note"]))
+        cleaned_note = glossary.clean_note(r["note"])
+        if cleaned_note:
+            info.append(cleaned_note)
         lines.append(f"#   {' · '.join(info)}")
         for ex in json.loads(r["examples"] or "[]")[:3]:
             lines.append(f"#   e.g. {ex}")
@@ -1371,7 +1372,8 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
             if propose_updates:
                 conn.executemany(
                     "UPDATE glossary SET translation=?, type=coalesce(nullif(?,''), type), gender=nullif(?,''), "
-                    "note=CASE WHEN ?='' THEN note ELSE ? END, sense=CASE WHEN ?='' THEN sense ELSE ? END, "
+                    "note=CASE WHEN ?='' THEN CASE WHEN note LIKE 'game keyword (tooltip %' THEN '' ELSE note END ELSE ? END, "
+                    "sense=CASE WHEN ?='' THEN sense ELSE ? END, "
                     "status='proposed', case_sensitive=?, origin=?, updated_at=? WHERE id=?",
                     propose_updates,
                 )

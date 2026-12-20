@@ -339,22 +339,25 @@ def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[
 
 
 def clean_note(note: str | None) -> str:
-    """The note without the other renderings agents suggested later (kept for people, not for prompts)."""
+    """The note without internal bootstrap tooltip metadata or other agents' suggestions (kept for people, not for prompts)."""
     parts = [x.strip() for x in re.split(r"\s*\|\s*", note or "")]
-    return " | ".join(x for x in parts if x and "suggested:" not in x)
+    return " | ".join(
+        x for x in parts
+        if x and "suggested:" not in x and not x.startswith("game keyword (tooltip ")
+    )
 
 
 def sense_of(m: dict) -> str:
     return (m.get("sense") or "").strip() or SENSE_BY_TYPE.get(m.get("type") or "", "the game term")
 
 
-def brief_lines(matches: list[dict]) -> list[str]:
+def brief_lines(matches: list[dict], include_status: bool = False) -> list[str]:
     lines = []
     for m in sorted(matches, key=lambda r: r["term"].lower()):
         meta = ", ".join(x for x in (m.get("type"), m.get("gender")) if x)
         tr = m["term"] if m.get("keep_original") else m.get("translation")
         tail = f"  ({meta})" if meta else ""
-        if m.get("status") == "proposed":
+        if include_status and m.get("status") == "proposed":
             tail += "  [proposed]"
         note = clean_note(m.get("note"))
         if note:
