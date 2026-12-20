@@ -1,7 +1,8 @@
 import {
-  api, bar, fail, field, fill, fmt, h, head, isBrokenProject, langName, main, openDeleteProjectModal, pathInput, runJob, select, state, toast,
+  api, bar, fail, field, fill, fmt, h, head, isBrokenProject, langName, main, modal, openDeleteProjectModal, pathInput, runJob, select, state, toast,
 } from './core.js';
 import { createAgentSetupDrawer, createReadinessChecklist, ensureDoctor, refreshEnvironment } from './doctor.js';
+import { runGroupSyncPatch } from './patch.js';
 
 const ERROR_LABELS = {
   schema_version: 'Update required',
@@ -38,58 +39,115 @@ export async function home(params = {}) {
     const sections = [];
 
     if (healthy.length) {
-      const grid = h('div', { class: 'grid g3' });
+      const groupsMap = new Map();
       for (const p of healthy) {
-        const bs = p.by_status || {};
-        const reviewed = bs.reviewed || 0;
-        const translated = (bs.translated || 0) + (bs.checked || 0);
-        const remaining = Math.max(0, (p.active || 0) - (p.done || 0));
-        const isRunning = Boolean(p.runner?.running);
-        const modelId = p.antigravity_model || state.meta?.models?.default_antigravity || '';
+        const gid = p.game_group || p.slug;
+        if (!groupsMap.has(gid)) {
+          groupsMap.set(gid, {
+            groupId: gid,
+            title: p.game_title || p.game_name || p.name,
+            gameName: p.game_name || p.game_title || p.name,
+            sourceLang: p.source_lang || 'English',
+            projects: [],
+          });
+        }
+        groupsMap.get(gid).projects.push(p);
+      }
 
-        const liveBadge = isRunning
-          ? h('a', {
-              class: 'live-badge compact',
-              href: `#/p/${p.slug}/agents`,
-              title: `Runner status: ${p.runner?.status || 'running'}`,
-            },
-            h('span', { class: 'pulse-dot' }),
-            p.runner?.lanes_active ? `Running (${p.runner.lanes_active}/${p.runner.lanes_total || p.runner.lanes_active})` : 'Running')
+      const grid = h('div', { class: 'game-group-grid' });
+      for (const group of groupsMap.values()) {
+        const count = group.projects.length;
+        const langCountLabel = `${count} ${count === 1 ? 'language' : 'languages'}`;
+        const subLabel = `${group.gameName} · Source: ${group.sourceLang} · ${langCountLabel}`;
+
+        const syncBtn = count > 1
+          ? h('button', {
+              class: 'small',
+              type: 'button',
+              title: 'Sync game patch across all languages in this game group',
+              onclick: async (e) => {
+                const btn = e.currentTarget;
+                const origLabel = btn.textContent;
+                btn.disabled = true;
+                btn.textContent = 'Syncing…';
+                try {
+                  await runGroupSyncPatch({
+                    groupId: group.groupId,
+                    title: group.title,
+                    onDone: refreshProjects,
+                  });
+                } catch (err) {
+                  fail(err);
+                } finally {
+                  btn.disabled = false;
+                  btn.textContent = origLabel;
+                }
+              },
+            }, 'Sync patch')
           : null;
 
-        const miniSummary = p.by_status
-          ? h('div', { class: 'project-stats-mini' },
-              h('span', { title: 'Approved by you' }, h('span', { class: 'swatch-dot', style: { background: 'var(--ok)' } }), `${fmt(reviewed)} reviewed`),
-              h('span', { title: 'Translated or checked by agents' }, h('span', { class: 'swatch-dot', style: { background: 'var(--warn)' } }), `${fmt(translated)} translated`),
-              h('span', { title: 'Strings still waiting' }, h('span', { class: 'swatch-dot', style: { background: 'var(--muted)' } }), `${fmt(remaining)} remaining`))
-          : h('div', { class: 'small muted' }, `${fmt(p.done)} / ${fmt(p.active)} strings · ${p.percent}%`);
-
-        const delBtn = h('button', {
-          class: 'small danger ghost',
+        const addLangBtn = h('button', {
+          class: 'small add-lang-btn',
           type: 'button',
-          title: 'Delete project',
-          onclick: (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            openDeleteProjectModal(p, refreshProjects);
-          },
-        }, 'Delete');
+          title: 'Add another target language by cloning source strings from this game',
+          onclick: () => openAddLanguageModal(group, refreshProjects),
+        }, '+ Add language');
 
-        grid.append(h('div', { class: 'card project-card' },
-          h('div', { class: 'stack', style: { gap: '8px' } },
-            h('div', { class: 'project-card-head' },
-              h('div', {},
-                h('a', { class: 'project-card-title', href: `#/p/${p.slug}/overview` }, p.name),
-                h('div', { class: 'muted small' }, `${p.game_name} · ${p.source_lang} → ${p.target_lang}`)),
-              liveBadge),
-            h('div', { class: 'row', style: { gap: '6px' } },
-              modelId ? h('span', { class: 'pill', title: 'Configured Antigravity model' }, modelId) : null,
-              h('span', { class: 'small muted' }, `${p.percent}% · ${fmt(p.done)}/${fmt(p.active)}`)),
+        const rows = group.projects.map((p) => {
+          const bs = p.by_status || {};
+          const reviewed = bs.reviewed || 0;
+          const translated = (bs.translated || 0) + (bs.checked || 0);
+          const remaining = Math.max(0, (p.active || 0) - (p.done || 0));
+          const isRunning = Boolean(p.runner?.running);
+
+          const liveBadge = isRunning
+            ? h('a', {
+                class: 'live-badge compact',
+                href: `#/p/${p.slug}/agents`,
+                title: `Runner status: ${p.runner?.status || 'running'}`,
+              },
+              h('span', { class: 'pulse-dot' }),
+              p.runner?.lanes_active ? `Running (${p.runner.lanes_active}/${p.runner.lanes_total || p.runner.lanes_active})` : 'Running')
+            : null;
+
+          const miniSummary = p.by_status
+            ? h('div', { class: 'project-stats-mini' },
+                h('span', { title: 'Approved by you' }, h('span', { class: 'swatch-dot', style: { background: 'var(--ok)' } }), `${fmt(reviewed)} reviewed`),
+                h('span', { title: 'Translated or checked by agents' }, h('span', { class: 'swatch-dot', style: { background: 'var(--warn)' } }), `${fmt(translated)} translated`),
+                h('span', { title: 'Strings still waiting' }, h('span', { class: 'swatch-dot', style: { background: 'var(--muted)' } }), `${fmt(remaining)} remaining`))
+            : h('div', { class: 'small muted' }, `${fmt(p.done)} / ${fmt(p.active)} strings · ${p.percent}%`);
+
+          const delBtn = h('button', {
+            class: 'small danger ghost',
+            type: 'button',
+            title: 'Delete language project',
+            onclick: (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              openDeleteProjectModal(p, refreshProjects);
+            },
+          }, 'Delete');
+
+          return h('div', { class: 'game-lang-row', 'data-slug': p.slug },
+            h('div', { class: 'game-lang-head' },
+              h('div', { class: 'game-lang-title-wrap' },
+                h('a', { class: 'game-lang-name', href: `#/p/${p.slug}/overview` }, `${p.target_lang} (${p.target_code})`),
+                liveBadge),
+              h('span', { class: 'game-lang-pct' }, `${p.percent}% · ${fmt(p.done)}/${fmt(p.active)}`)),
             bar(p.percent, false, p.percent >= 100 ? 'ok' : ''),
-            miniSummary),
-          h('div', { class: 'row between', style: { paddingTop: '6px', borderTop: '1px solid var(--border)' } },
-            h('a', { class: 'btn small primary', href: `#/p/${p.slug}/overview` }, 'Open'),
-            delBtn)));
+            miniSummary,
+            h('div', { class: 'game-lang-actions' },
+              h('a', { class: 'btn small primary', href: `#/p/${p.slug}/overview` }, 'Open'),
+              delBtn));
+        });
+
+        grid.append(h('article', { class: 'card game-group-card', 'data-game-group': group.groupId },
+          h('div', { class: 'game-group-head' },
+            h('div', { class: 'game-group-head-info' },
+              h('h2', { class: 'game-group-title' }, group.title),
+              h('div', { class: 'game-group-sub' }, subLabel)),
+            h('div', { class: 'game-group-actions' }, syncBtn, addLangBtn)),
+          h('div', { class: 'game-group-rows' }, rows)));
       }
       sections.push(grid);
     }
@@ -224,17 +282,19 @@ function saveLastTargetLang(code) {
   } catch { /* ignore storage errors */ }
 }
 
-function langPicker(value = '') {
+function langPicker(value = '', opts = {}) {
   const m = state.meta;
+  const exclude = opts.excludeCodes || new Set();
   const clean = (value || '').trim();
-  const known = Boolean(clean) && m.languages.some((l) => l.code === clean);
+  const available = m.languages.filter((l) => !exclude.has(l.code.toLowerCase()));
+  const known = Boolean(clean) && available.some((l) => l.code === clean);
   const initial = !clean ? '' : (known ? clean : 'other');
-  const opts = [
+  const selectOpts = [
     ['', 'Select target language…'],
-    ...m.languages.map((l) => [l.code, `${l.name} (${l.code})`]),
+    ...available.map((l) => [l.code, `${l.name} (${l.code})`]),
     ['other', 'Other…'],
   ];
-  const sel = select(opts, initial);
+  const sel = select(selectOpts, initial);
   const code = h('input', {
     placeholder: 'code, e.g. pt',
     value: !clean || known ? '' : clean,
@@ -255,9 +315,66 @@ function langPicker(value = '') {
   });
   return {
     el: h('div', { class: 'row' }, field('Target language', sel), code, name),
+    sel,
     code: () => (sel.value === 'other' ? code.value.trim() : sel.value),
     name: () => (sel.value === 'other' ? name.value.trim() : m.languages.find((l) => l.code === sel.value)?.name),
   };
+}
+
+function openAddLanguageModal(group, onAdded) {
+  const sourceProj = group.projects[0];
+  const existingCodes = new Set(group.projects.map((p) => (p.target_code || '').toLowerCase()));
+  const picker = langPicker('', { excludeCodes: existingCodes });
+  const copyContextCb = h('input', { type: 'checkbox', checked: true });
+  const copyGlossaryCb = h('input', { type: 'checkbox', checked: true });
+  let close = () => {};
+
+  const submitBtn = h('button', {
+    type: 'button',
+    class: 'primary',
+    onclick: async () => {
+      const targetCode = picker.code().trim().toLowerCase();
+      if (!targetCode) {
+        toast('Please choose a target language.', 'error');
+        return;
+      }
+      if (existingCodes.has(targetCode)) {
+        toast(`This game already has a ${targetCode} project.`, 'error');
+        return;
+      }
+      const targetLang = picker.name() || langName(targetCode) || targetCode;
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Adding…';
+      try {
+        const created = await api(`/p/${encodeURIComponent(sourceProj.slug)}/add-language`, {
+          method: 'POST',
+          body: {
+            target_code: targetCode,
+            target_lang: targetLang,
+            copy_context_guide: copyContextCb.checked,
+            copy_glossary: copyGlossaryCb.checked,
+          },
+        });
+        close();
+        toast(`Added ${created.target_lang} (${created.target_code}) — ${fmt(created.active)} strings cloned without rescanning.`, 'ok');
+        if (onAdded) await onAdded();
+      } catch (e) {
+        fail(e);
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Add language';
+      }
+    },
+  }, 'Add language');
+
+  const body = h('div', { class: 'stack', style: { gap: '12px' } },
+    h('p', { class: 'small muted', style: { margin: 0 } },
+      `Clone extracted source strings, dialogs, and manifest from ${sourceProj.target_lang} (${sourceProj.target_code}) into a new isolated language project — no folder rescan needed.`),
+    picker.el,
+    h('div', { class: 'stack', style: { gap: '6px' } },
+      h('label', { class: 'check small' }, copyContextCb, h('span', {}, 'Copy context guide (context_guide.md)')),
+      h('label', { class: 'check small' }, copyGlossaryCb, h('span', {}, 'Copy glossary source terms (untranslated candidates)'))));
+
+  close = modal(`Add language — ${group.title}`, body, [submitBtn]);
 }
 
 function newProjectCard(open, prefill = {}) {

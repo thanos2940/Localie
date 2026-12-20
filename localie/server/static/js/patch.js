@@ -21,6 +21,40 @@ function summaryToast(isGeneric, res) {
   return `Re-imported: ${fmt(res.added)} new, ${fmt(res.changed)} changed${keptPart}, ${fmt(res.obsolete)} removed.`;
 }
 
+export function formatGroupSyncSummary(res) {
+  const projs = res?.projects || [];
+  const errs = res?.errors || [];
+  const changedFiles = res?.changed_files || res?.changed || [];
+  if (!changedFiles.length && !errs.length) {
+    return 'The game\'s text has not changed.';
+  }
+  const parts = projs.map((p) => `${p.target_lang || p.target_code}: +${fmt(p.added)} new, ${fmt(p.changed)} changed, ${fmt(p.obsolete)} obsolete`);
+  const headText = `${changedFiles.length} file(s) synced across ${projs.length} language${projs.length === 1 ? '' : 's'}`;
+  const errNote = errs.length ? ` (${errs.length} failed)` : '';
+  return parts.length ? `${headText}${errNote} — ${parts.join(' · ')}` : `${headText}${errNote}.`;
+}
+
+export async function runGroupSyncPatch({ groupId, title = 'Game', statusEl = null, onDone = null }) {
+  const jobResp = await api(`/game-groups/${encodeURIComponent(groupId)}/rescan`, {
+    method: 'POST',
+    body: {},
+  });
+  const res = await runJob(jobResp.job, statusEl);
+  if (statusEl) statusEl.textContent = '';
+
+  const changedFiles = res?.changed_files || res?.changed || [];
+  const errs = res?.errors || [];
+  if (!changedFiles.length && !errs.length) {
+    toast('The game\'s text has not changed.', 'ok');
+    if (onDone) await onDone(res);
+    return res;
+  }
+
+  toast(formatGroupSyncSummary(res), errs.length ? 'warn' : 'ok', { duration: 7500 });
+  if (onDone) await onDone(res);
+  return res;
+}
+
 export async function runPatchFlow({
   slug,
   isGeneric,

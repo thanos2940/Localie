@@ -1,7 +1,7 @@
 import {
   INSTALL_LABEL, api, apiDownload, apiUpload, confirmDialog, fail, field, fill, fmt, h, head, langName, main, mb, modal, pathInput, runJob, select, state, toast,
 } from './core.js';
-import { runPatchFlow } from './patch.js';
+import { runGroupSyncPatch, runPatchFlow } from './patch.js';
 
 function formatBuildDate(iso) {
   if (!iso) return '—';
@@ -649,6 +649,22 @@ export async function buildPage() {
       h('td', { class: 'small muted' }, f?.modified ? f.modified.replace('T', ' ') : ''),
       h('td', {}, extra || ''));
     const needOriginal = !(bak.exists && bak.language === 'source');
+    const bg3Siblings = (state.projects || []).filter((p) => p && !p.error && p.game_group && p.game_group === i.game_group);
+    const bg3SyncStatus = h('span', { class: 'progress-msgs' });
+    const bg3SyncAllBtn = bg3Siblings.length > 1
+      ? h('button', {
+          type: 'button',
+          onclick: (e) => runAction(e.target, async () => {
+            await runGroupSyncPatch({
+              groupId: i.game_group,
+              title: i.game_title || i.game_name || i.name,
+              statusEl: bg3SyncStatus,
+              onDone: refreshInfo,
+            });
+          }),
+        }, `Sync patch (all ${bg3Siblings.length} languages)`)
+      : null;
+
     const filesCard = h('div', { class: 'card' },
       h('h2', {}, 'Files'),
       h('table', {}, h('tbody', {},
@@ -670,6 +686,8 @@ export async function buildPage() {
             render();
           }),
         }, needOriginal ? 'Back up the original' : 'Use the backup as the source') : null,
+        bg3SyncAllBtn,
+        bg3SyncStatus,
         bak.exists ? h('button', {
           class: 'danger',
           onclick: async (e) => {
@@ -783,6 +801,24 @@ function genericGamePage(g, body) {
   function render() {
     const status = h('span', { class: 'progress-msgs' });
     const engine = g.engine || {};
+    const siblings = (state.projects || []).filter((p) => p && !p.error && p.game_group && p.game_group === i.game_group);
+    const syncAllBtn = siblings.length > 1
+      ? h('button', {
+          type: 'button',
+          onclick: (e) => runAction(e.target, async () => {
+            await runGroupSyncPatch({
+              groupId: i.game_group,
+              title: i.game_title || i.game_name || i.name,
+              statusEl: status,
+              onDone: async () => {
+                state.info = await api(`/p/${slug}`);
+                await reload();
+              },
+            });
+          }),
+        }, `Sync patch (all ${siblings.length} languages)`)
+      : null;
+
     const folderCard = h('div', { class: 'card' },
       h('h2', {}, 'Game folder'),
       h('div', { class: 'mono small' }, g.game_dir || '—'),
@@ -803,6 +839,7 @@ function genericGamePage(g, body) {
             });
           }),
         }, 'Re-read the game (after a patch)'),
+        syncAllBtn,
         status));
 
     const rows = g.files.map((f) => h('tr', {},

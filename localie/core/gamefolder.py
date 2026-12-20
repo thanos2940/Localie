@@ -48,7 +48,7 @@ def create_project(name: str, target_lang: str, target_code: str, game_dir: str,
     if not resources:
         raise ValueError("choose at least one file to translate")
     p = Project.create(name, "generic", target_lang, target_code, source_lang=language.name(source_lang),
-                       extra_config={"engine": engine, "game_title": title})
+                       extra_config={"engine": engine, "game_title": title, "settings": {"game_dir": str(game_dir)}})
     try:
         manifest = generic.create_manifest(p.folder, game_dir, resources, title, engine, source_lang, progress)
         try:
@@ -954,6 +954,35 @@ def refresh(
         )
 
 
+def _write_original_atomic(dst: Path, data: bytes) -> None:
+    """Write ``data`` to ``dst`` via temp file + atomic replace so hardlinked siblings are never mutated in place."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".orig-", dir=str(dst.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dst)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _link_or_write_original_atomic(src_file: Path | None, dst: Path, data: bytes) -> None:
+    """Atomically replace ``dst`` with a hardlink to ``src_file`` when supported, else write ``data``."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src_file is not None and src_file.is_file():
+        tmp = dst.parent / f".orig-link-{os.getpid()}-{hashlib.sha1(str(dst).encode()).hexdigest()[:8]}"
+        tmp.unlink(missing_ok=True)
+        try:
+            os.link(src_file, tmp)
+            os.replace(tmp, dst)
+            return
+        except (OSError, NotImplementedError, AttributeError):
+            tmp.unlink(missing_ok=True)
+    _write_original_atomic(dst, data)
+
+
 def _refresh_locked(
     p: Project,
     progress: Callable[[str], None] = lambda m: None,
@@ -1009,7 +1038,7 @@ def _refresh_locked(
             if dry_run:
                 overrides[r["id"]] = data
             else:
-                (base / r["original"]).write_bytes(data)
+                _write_original_atomic(base / r["original"], data)
                 r["sha1"] = digest
                 if r.get("member"):
                     r["archive"] = generic._archive_facts(game_dir, {**r, "path": r["path"]})
@@ -1065,6 +1094,172 @@ def _refresh_locked(
             keep_approvals=keep_approvals,
         )
     return result
+
+
+def refresh_group(
+    projects: list[Project],
+    progress: Callable[[str], None] = lambda m: None,
+    *,
+    keep_uids: list[str] | set[str] | tuple[str, ...] | None = None,
+    keep_all: bool = False,
+    exclude_uids: list[str] | set[str] | tuple[str, ...] | None = None,
+    keep_approvals: bool = False,
+) -> dict:
+    """Sync a game patch across all healthy sibling generic projects by reading ``game_dir`` once.
+
+    Reads every resource's current bytes from ``game_dir`` in a single pass, updates changed
+    ``source/originals/`` atomically (hardlinking from the leader when possible so hardlinked
+    inodes are never mutated in place), and runs ``import_source()`` on each sibling.
+    """
+    if not projects:
+        raise ValueError("no projects in game group")
+
+    leader = next((p for p in projects if Path(p.settings.get("game_dir") or "").is_dir()), projects[0])
+    game_dir = Path(leader.settings.get("game_dir") or "")
+    if not game_dir.is_dir():
+        raise ValueError("set the game folder first")
+
+    group_id = leader.game_group
+
+    # Aggregate export hashes from all siblings so any sibling's live export is recognised as ours.
+    known_ours_by_path: dict[str, set[str]] = {}
+    any_in_progress = False
+    for p in projects:
+        last_meta = db.get_meta(p.conn, "game_export") or {}
+        if last_meta.get("in_progress"):
+            any_in_progress = True
+        for mapping in (last_meta.get("files") or {}, last_meta.get("pending") or {}):
+            for rel_path, sha in mapping.items():
+                if sha:
+                    known_ours_by_path.setdefault(rel_path, set()).add(sha)
+
+    # Collect unique resource descriptors across the group (preserving order, keyed by (path, member)).
+    unique_resources: dict[tuple[str, str], dict] = {}
+    for p in projects:
+        for r in p.adapter.manifest.get("resources") or []:
+            rk = (r["path"], r.get("member") or "")
+            if rk not in unique_resources:
+                unique_resources[rk] = r
+
+    # Single pass over game_dir: read each unique resource once.
+    fetched: dict[tuple[str, str], tuple[bytes, str, dict | None]] = {}
+    for rk, r in unique_resources.items():
+        live = game_dir / r["path"]
+        source = live
+        if r.get("install") in ("replace", "archive"):
+            backup = live.with_name(live.name + BACKUP)
+            if backup.is_file() and live.is_file():
+                live_sha1 = _sha1_file(live)
+                known_ours = known_ours_by_path.get(r["path"], set())
+                orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
+                if live_sha1 in known_ours:
+                    source = backup
+                elif any_in_progress:
+                    if live_sha1 == orig_sha1:
+                        atomic_copy(live, backup)
+                    else:
+                        source = backup
+                else:
+                    atomic_copy(live, backup)
+        progress(f"Reading {r.get('member') or r['path']}…")
+        if r.get("member"):
+            with archives.open_archive(
+                source,
+                r.get("container") or None,
+                **({"game_dir": game_dir} if r.get("container") == "ue_pak" else {}),
+            ) as ar:
+                data = ar.read(r["member"])
+            arch_facts = generic._archive_facts(game_dir, {**r, "path": r["path"]})
+        else:
+            data = source.read_bytes()
+            arch_facts = None
+        fetched[rk] = (data, hashlib.sha1(data).hexdigest(), arch_facts)
+
+    # Propagate updated originals and re-import into every healthy sibling.
+    written_canonical: dict[tuple[str, str], Path] = {}
+    cached_entries: dict[tuple, list] = {}
+    all_changed_files: list[str] = []
+    seen_changed_files: set[str] = set()
+    per_project: list[dict] = []
+    errors: list[dict] = []
+
+    for p in projects:
+        try:
+            with _acquire_lock(p, blocking=False, action="rescan"):
+                man = p.adapter.manifest
+                base = p.adapter.manifest_path.parent
+                changed_files: list[str] = []
+                for r in man.get("resources") or []:
+                    rk = (r["path"], r.get("member") or "")
+                    if rk not in fetched:
+                        continue
+                    data, digest, arch_facts = fetched[rk]
+                    if digest != r.get("sha1"):
+                        dst_orig = base / r["original"]
+                        canon = written_canonical.get(rk)
+                        if canon is None:
+                            _write_original_atomic(dst_orig, data)
+                            written_canonical[rk] = dst_orig
+                        else:
+                            _link_or_write_original_atomic(canon, dst_orig, data)
+                        r["sha1"] = digest
+                        if r.get("member") and arch_facts is not None:
+                            r["archive"] = arch_facts
+                        label = r.get("member") or r["path"]
+                        changed_files.append(label)
+                        if label not in seen_changed_files:
+                            seen_changed_files.add(label)
+                            all_changed_files.append(label)
+
+                if changed_files:
+                    p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
+                    # Reuse extracted entries across siblings sharing the same resource IDs & hashes.
+                    sig = tuple((r["id"], r["sha1"], r["format"]) for r in man.get("resources") or [])
+                    entries = cached_entries.get(sig)
+                    if entries is None:
+                        progress(f"Extracting updated strings for {p.name}…")
+                        entries = p.adapter.extract(p.adapter.manifest_path)
+                        cached_entries[sig] = entries
+                    progress(f"Updating {p.config['target_lang']} ({p.slug})…")
+                    imp = p.import_source(
+                        progress=progress,
+                        keep_uids=keep_uids,
+                        keep_all=keep_all,
+                        exclude_uids=exclude_uids,
+                        keep_approvals=keep_approvals,
+                        entries_override=entries,
+                    )
+                else:
+                    imp = {"total": 0, "added": 0, "changed": 0, "kept": 0, "obsolete": 0}
+
+                per_project.append({
+                    "slug": p.slug,
+                    "name": p.name,
+                    "target_code": p.config["target_code"],
+                    "target_lang": p.config["target_lang"],
+                    "changed_files": changed_files,
+                    "added": imp.get("added", 0),
+                    "changed": imp.get("changed", 0),
+                    "kept": imp.get("kept", 0),
+                    "obsolete": imp.get("obsolete", 0),
+                    "total": imp.get("total", 0),
+                })
+        except Exception as exc:
+            errors.append({
+                "slug": p.slug,
+                "name": p.name,
+                "target_code": p.config.get("target_code", ""),
+                "target_lang": p.config.get("target_lang", ""),
+                "error": str(exc),
+            })
+
+    return {
+        "group_id": group_id,
+        "changed": all_changed_files,
+        "changed_files": all_changed_files,
+        "projects": per_project,
+        "errors": errors,
+    }
 
 
 def manifest_json(p: Project) -> str:

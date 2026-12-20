@@ -1,0 +1,386 @@
+"""Tests for linked game groups, fast target-language cloning, and group patch sync."""
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from localie.core import db, gamefolder, project as proj_mod
+from localie.paths import DEFAULTS_DIR
+from localie.server import app as server
+from localie.server import jobs, runner
+from tests.test_gui_backend import AUTH, _call
+
+
+def _setup_workspace(tmp_path: Path, monkeypatch):
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(proj_mod, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(server, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(runner, "PROJECTS_DIR", projects_dir)
+    return projects_dir
+
+
+def _create_sample_game(tmp_path: Path, monkeypatch, name: str = "Hades II — Greek", title: str = "Hades II"):
+    projects_dir = _setup_workspace(tmp_path, monkeypatch)
+    game_dir = tmp_path / "game"
+    game_dir.mkdir(parents=True, exist_ok=True)
+    loc_file = game_dir / "strings.json"
+    loc_file.write_text(
+        json.dumps({
+            "keep_me": "Welcome to the Underworld.",
+            "change_me": "Defeat Chronos.",
+            "remove_me": "Old placeholder line.",
+        }, indent=2),
+        encoding="utf-8",
+    )
+    resources = [{
+        "path": "strings.json",
+        "format": "json",
+        "language": "en",
+        "install": "replace",
+        "strings": 3,
+    }]
+    res = gamefolder.create_project(
+        name=name,
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=resources,
+        title=title,
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    return res["slug"], projects_dir, game_dir, loc_file
+
+
+def _poll_job(job_id: str, timeout: float = 10.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        status, body = _call("GET", f"/api/jobs/{job_id}", headers=AUTH)
+        assert status == 200
+        data = json.loads(body)
+        if data["status"] in ("done", "error", "cancelled"):
+            return data
+        time.sleep(0.05)
+    raise AssertionError(f"job {job_id} did not finish within {timeout}s")
+
+
+def test_compute_game_group_normalization_and_legacy_backfill(tmp_path, monkeypatch):
+    assert proj_mod.normalize_game_dir(r"D:\Games\Baldur's Gate 3\\") == "d:/games/baldur's gate 3"
+    assert proj_mod.normalize_game_dir("d:/games/baldur's gate 3/") == "d:/games/baldur's gate 3"
+
+    g1 = proj_mod.compute_game_group({"game": "generic", "game_title": "Hades II", "settings": {"game_dir": r"D:\Games\Hades II"}})
+    g2 = proj_mod.compute_game_group({"game": "generic", "game_title": "Hades II", "settings": {"game_dir": "d:/games/hades ii/"}})
+    assert g1 == g2
+
+    slug, projects_dir, _game_dir, _loc_file = _create_sample_game(tmp_path, monkeypatch)
+    cfg_path = projects_dir / slug / "project.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    original_group = cfg.pop("game_group")
+    assert original_group
+    # Simulate a legacy project without game_group in project.json
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    status, body = _call("GET", "/api/projects", headers=AUTH)
+    assert status == 200
+    items = json.loads(body)
+    assert len(items) == 1
+    assert items[0]["slug"] == slug
+    assert items[0]["game_group"] == original_group
+    assert items[0]["game_title"] == "Hades II"
+
+    # Legacy project.json was not mutated on disk during dynamic backfill
+    disk_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert "game_group" not in disk_cfg
+
+
+def test_add_language_clones_source_only_with_hardlinks(tmp_path, monkeypatch):
+    slug, projects_dir, _game_dir, _loc_file = _create_sample_game(tmp_path, monkeypatch)
+
+    with server.opened(slug) as p:
+        p.write_text("context_guide.md", "Custom Underworld context guide.")
+        p.write_text("style_rules.md", "Custom Greek style rules that must NOT be copied.")
+        with db.Tx(p.conn):
+            # Mark one unit translated, one skip, one obsolete
+            rows = list(p.conn.execute("SELECT id, uid FROM units ORDER BY id"))
+            p.conn.execute(
+                "UPDATE units SET target='Καλώς ήρθες.', target_f='Καλώς ήρθες.', ref='Ref', "
+                "status='reviewed', origin='human', flags='[{\"code\":\"len\"}]', note='n', attempts=2, risk=40 "
+                "WHERE id=?",
+                (rows[0]["id"],),
+            )
+            p.conn.execute("UPDATE units SET status='skip' WHERE id=?", (rows[1]["id"],))
+            p.conn.execute("INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                           (rows[0]["id"], "Old", "human", db.now()))
+            p.conn.execute(
+                "INSERT INTO dialogs(grp, path, synopsis, trigger, category, lines) VALUES (?,?,?,?,?,?)",
+                ("dlg_intro", "intro.json", "Opening scene", "on_start", "story", 3),
+            )
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, gender, note, status, freq, origin, updated_at) "
+                "VALUES ('Chronos', 'Κρόνος', 'character', 'masculine', 'Titan of Time', 'approved', 12, 'human', ?)",
+                (db.now(),),
+            )
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, status, freq, origin, updated_at) "
+                "VALUES ('RejectedTerm', 'ΟΧΙ', 'other', 'rejected', 1, 'human', ?)",
+                (db.now(),),
+            )
+            p.conn.execute(
+                "INSERT INTO tasks(id, kind, status, agent, unit_count, path, created_at) "
+                "VALUES ('t1', 'translate', 'submitted', 'claude', 1, 'work/t1', ?)",
+                (db.now(),),
+            )
+            db.add_usage(p.conn, "claude", "claude-sonnet", calls=1, tokens_in=100, tokens_out=50)
+        src_stats = p.stats()
+        src_group = p.game_group
+
+    status, body = _call(
+        "POST",
+        f"/api/p/{slug}/add-language",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=json.dumps({
+            "target_code": "fr",
+            "target_lang": "French",
+            "copy_context_guide": True,
+            "copy_glossary": True,
+        }).encode(),
+    )
+    assert status == 200, body.decode()
+    created = json.loads(body)
+    fr_slug = created["slug"]
+    assert created["game_group"] == src_group
+    assert created["target_code"] == "fr"
+    assert created["target_lang"] == "French"
+    assert created["active"] == src_stats["active"]
+    assert created["done"] == 0
+    assert created["cloned"]["hardlinked"] >= 1
+
+    # Verify hardlinked source/originals/ file shares the same inode, while manifest.json is copied (not hardlinked)
+    src_orig = next((projects_dir / slug / "source" / "originals").iterdir())
+    fr_orig = projects_dir / fr_slug / "source" / "originals" / src_orig.name
+    assert fr_orig.is_file()
+    assert os.stat(src_orig).st_ino == os.stat(fr_orig).st_ino
+
+    src_man = projects_dir / slug / "source" / "manifest.json"
+    fr_man = projects_dir / fr_slug / "source" / "manifest.json"
+    assert fr_man.read_text(encoding="utf-8") == src_man.read_text(encoding="utf-8")
+    assert os.stat(src_man).st_ino != os.stat(fr_man).st_ino
+
+    with server.opened(fr_slug) as fp:
+        # Context guide copied; style_rules.md comes from DEFAULTS_DIR, NOT source sibling
+        assert fp.read_text("context_guide.md") == "Custom Underworld context guide."
+        assert fp.read_text("style_rules.md") == (DEFAULTS_DIR / "style_default.md").read_text(encoding="utf-8")
+        assert "Custom Greek style rules" not in fp.read_text("style_rules.md")
+
+        # Units: exact active count, zero target/ref/origin/flags, statuses reset to new/skip
+        units = list(fp.conn.execute("SELECT * FROM units ORDER BY id"))
+        assert len(units) == 3
+        assert sum(1 for u in units if u["status"] == "new") == 2
+        assert sum(1 for u in units if u["status"] == "skip") == 1
+        for u in units:
+            assert u["target"] is None
+            assert u["target_f"] is None
+            assert u["ref"] is None
+            assert u["origin"] is None
+            assert u["flags"] is None
+            assert u["attempts"] == 0
+            assert u["risk"] == 0
+
+        # Dialogs cloned
+        dialogs = list(fp.conn.execute("SELECT * FROM dialogs"))
+        assert len(dialogs) == 1
+        assert dialogs[0]["grp"] == "dlg_intro"
+        assert dialogs[0]["synopsis"] == "Opening scene"
+
+        # Glossary: only non-rejected terms, with translation & gender cleared and status='candidate'
+        gloss = list(fp.conn.execute("SELECT * FROM glossary"))
+        assert len(gloss) == 1
+        assert gloss[0]["term"] == "Chronos"
+        assert gloss[0]["translation"] is None
+        assert gloss[0]["gender"] is None
+        assert gloss[0]["status"] == "candidate"
+        assert gloss[0]["note"] == "Titan of Time"
+
+        # History, tasks, usage never copied
+        assert fp.conn.execute("SELECT count(*) FROM history").fetchone()[0] == 0
+        assert fp.conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == 0
+        assert fp.conn.execute("SELECT count(*) FROM usage").fetchone()[0] == 0
+
+
+def test_add_language_hardlink_fallback_and_optional_flags(tmp_path, monkeypatch):
+    slug, projects_dir, _game_dir, _loc_file = _create_sample_game(tmp_path, monkeypatch)
+
+    with server.opened(slug) as p:
+        p.write_text("context_guide.md", "Source context guide.")
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, status, updated_at) VALUES ('Hades', 'Άδης', 'approved', ?)",
+                (db.now(),),
+            )
+
+    def _fail_link(_src, _dst):
+        raise OSError(18, "Invalid cross-device link")
+
+    monkeypatch.setattr(os, "link", _fail_link)
+
+    status, body = _call(
+        "POST",
+        f"/api/p/{slug}/add-language",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=json.dumps({
+            "target_code": "de",
+            "target_lang": "German",
+            "copy_context_guide": False,
+            "copy_glossary": False,
+        }).encode(),
+    )
+    assert status == 200, body.decode()
+    created = json.loads(body)
+    de_slug = created["slug"]
+    assert created["cloned"]["hardlinked"] == 0
+    assert created["cloned"]["copied"] >= 1
+
+    src_orig = next((projects_dir / slug / "source" / "originals").iterdir())
+    de_orig = projects_dir / de_slug / "source" / "originals" / src_orig.name
+    assert de_orig.read_bytes() == src_orig.read_bytes()
+
+    with server.opened(de_slug) as dp:
+        assert dp.read_text("context_guide.md") == ""
+        assert dp.conn.execute("SELECT count(*) FROM glossary").fetchone()[0] == 0
+
+
+def test_add_language_rejects_duplicate_target_code_in_group(tmp_path, monkeypatch):
+    slug, _projects_dir, _game_dir, _loc_file = _create_sample_game(tmp_path, monkeypatch)
+
+    status, body = _call(
+        "POST",
+        f"/api/p/{slug}/add-language",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=json.dumps({"target_code": "el", "target_lang": "Greek"}).encode(),
+    )
+    assert status == 409, body.decode()
+
+
+def test_delete_sibling_leaves_other_languages_intact(tmp_path, monkeypatch):
+    slug, projects_dir, _game_dir, _loc_file = _create_sample_game(tmp_path, monkeypatch)
+
+    status, body = _call(
+        "POST",
+        f"/api/p/{slug}/add-language",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=json.dumps({"target_code": "fr", "target_lang": "French"}).encode(),
+    )
+    assert status == 200
+    fr_slug = json.loads(body)["slug"]
+
+    del_status, _ = _call("DELETE", f"/api/p/{fr_slug}", headers=AUTH)
+    assert del_status == 200
+    assert not (projects_dir / fr_slug).exists()
+    assert (projects_dir / slug).is_dir()
+
+    # Original sibling and its source/originals remain intact
+    with server.opened(slug) as p:
+        assert p.stats()["active"] == 3
+        orig = next((p.folder / "source" / "originals").iterdir())
+        assert orig.is_file()
+        assert "Welcome to the Underworld." in orig.read_text(encoding="utf-8")
+
+
+def test_group_rescan_reads_game_dir_once_and_propagates_to_all_siblings(tmp_path, monkeypatch):
+    slug, projects_dir, game_dir, loc_file = _create_sample_game(tmp_path, monkeypatch)
+
+    # Clone French and German siblings
+    for code, lang in (("fr", "French"), ("de", "German")):
+        st, b = _call(
+            "POST",
+            f"/api/p/{slug}/add-language",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"target_code": code, "target_lang": lang}).encode(),
+        )
+        assert st == 200, b.decode()
+
+    status, body = _call("GET", "/api/projects", headers=AUTH)
+    assert status == 200
+    all_projs = json.loads(body)
+    assert len(all_projs) == 3
+    group_id = all_projs[0]["game_group"]
+    assert {p["game_group"] for p in all_projs} == {group_id}
+
+    slugs_by_code = {p["target_code"]: p["slug"] for p in all_projs}
+
+    # Add translations to unchanged + changed lines in Greek and French
+    for code, kept_tr, changed_tr in (
+        ("el", "Καλώς ήρθες στον Κάτω Κόσμο.", "Νίκησε τον Κρόνο."),
+        ("fr", "Bienvenue aux Enfers.", "Vaincs Chronos."),
+    ):
+        with server.opened(slugs_by_code[code]) as p:
+            with db.Tx(p.conn):
+                p.conn.execute(
+                    "UPDATE units SET target=?, status='reviewed', origin='human' WHERE uid LIKE '%:keep_me'",
+                    (kept_tr,),
+                )
+                p.conn.execute(
+                    "UPDATE units SET target=?, status='translated', origin='human' WHERE uid LIKE '%:change_me'",
+                    (changed_tr,),
+                )
+
+    # Simulate a game patch in game_dir
+    loc_file.write_text(
+        json.dumps({
+            "keep_me": "Welcome to the Underworld.",
+            "change_me": "Defeat Chronos before dawn!",
+            "added_me": "A new boon awaits.",
+        }, indent=2),
+        encoding="utf-8",
+    )
+
+    # Count how many times the live game file is read from game_dir
+    read_calls = 0
+    orig_read_bytes = Path.read_bytes
+
+    def counting_read_bytes(self):
+        nonlocal read_calls
+        if self.resolve() == loc_file.resolve():
+            read_calls += 1
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+
+    res_status, res_body = _call(
+        "POST",
+        f"/api/game-groups/{group_id}/rescan",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=b"{}",
+    )
+    assert res_status == 200, res_body.decode()
+    job_info = json.loads(res_body)
+    done = _poll_job(job_info["job"])
+    assert done["status"] == "done", done
+    result = done["result"]
+
+    # Game file was read ONCE for all 3 sibling languages
+    assert read_calls == 1
+    assert result["changed_files"] == ["strings.json"]
+    assert result["errors"] == []
+    assert len(result["projects"]) == 3
+    for row in result["projects"]:
+        assert row["added"] == 1
+        assert row["changed"] == 1
+        assert row["obsolete"] == 1
+
+    # Verify unchanged translations preserved and changed/added/obsolete applied in every sibling
+    for code, expected_kept in (("el", "Καλώς ήρθες στον Κάτω Κόσμο."), ("fr", "Bienvenue aux Enfers."), ("de", None)):
+        with server.opened(slugs_by_code[code]) as p:
+            by_key = {r["uid"].split(":", 1)[1]: r for r in p.conn.execute("SELECT uid, source, target, status FROM units")}
+            assert by_key["keep_me"]["target"] == expected_kept
+            if expected_kept is not None:
+                assert by_key["keep_me"]["status"] == "reviewed"
+            assert by_key["change_me"]["source"] == "Defeat Chronos before dawn!"
+            assert by_key["change_me"]["status"] == "new"
+            assert by_key["added_me"]["source"] == "A new boon awaits."
+            assert by_key["added_me"]["status"] == "new"
+            assert by_key["remove_me"]["status"] == "obsolete"
