@@ -7,7 +7,7 @@ import sqlite3
 from pathlib import Path
 from typing import Iterable
 
-from . import db, glossary, langs, markup
+from . import db, glossary, langs, markup, risk
 from . import project as project_mod
 
 TM_SCHEMA_VERSION = 1
@@ -56,32 +56,18 @@ WHEN old.source IS NOT new.source OR old.target IS NOT new.target BEGIN
 END;
 """
 
-_LANG_NAME_TO_CODE = {
-    "english": "en",
-    "greek": "el",
-    "french": "fr",
-    "german": "de",
-    "spanish": "es",
-    "italian": "it",
-    "portuguese": "pt",
-    "russian": "ru",
-    "ukrainian": "uk",
-    "polish": "pl",
-    "czech": "cs",
-    "turkish": "tr",
-    "japanese": "ja",
-    "korean": "ko",
-    "chinese": "zh",
-    "arabic": "ar",
-    "dutch": "nl",
-    "swedish": "sv",
-    "norwegian": "no",
-    "danish": "da",
-    "finnish": "fi",
-    "hungarian": "hu",
-    "romanian": "ro",
-    "bulgarian": "bg",
-}
+def _build_lang_lookup() -> dict[str, str]:
+    lookup: dict[str, str] = {}
+    for code, prof in langs.LANGUAGES.items():
+        lookup[code.strip().lower().replace("_", "-")] = prof.code
+        lookup[prof.name.strip().lower()] = prof.code
+    for alias, code in langs.ALIASES.items():
+        lookup.setdefault(alias.strip().lower().replace("_", "-"), code)
+    lookup.setdefault("chinese", langs.ALIASES.get("zh", "zh"))
+    return lookup
+
+
+_LANG_LOOKUP = _build_lang_lookup()
 
 _PLAIN_WORD = re.compile(r"[A-Za-z]{3,}")
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -97,10 +83,18 @@ def normalize_source_lang(value: str | None) -> str:
     raw = (value or "en").strip().lower()
     if not raw:
         return "en"
-    if raw in _LANG_NAME_TO_CODE:
-        return _LANG_NAME_TO_CODE[raw]
-    if re.fullmatch(r"[a-z]{2,3}(?:[-_][a-z0-9]+)?", raw):
-        return raw.split("-")[0].split("_")[0]
+    norm = raw.replace("_", "-")
+    if norm in _LANG_LOOKUP:
+        return _LANG_LOOKUP[norm]
+    if raw in _LANG_LOOKUP:
+        return _LANG_LOOKUP[raw]
+    if re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]+)*", norm):
+        parts = norm.split("-")
+        for i in range(len(parts) - 1, 0, -1):
+            prefix = "-".join(parts[:i])
+            if prefix in _LANG_LOOKUP:
+                return _LANG_LOOKUP[prefix]
+        return parts[0]
     return raw
 
 
@@ -401,23 +395,43 @@ def _validate_tm_candidate(
     source: str,
     target: str,
     kind: str,
-    keep_original: set[str],
-    vocab: set[str],
+    keep_original: set[str] | None = None,
+    vocab: set[str] | None = None,
+    *,
+    val_ctx: markup.ValidationContext | None = None,
+    matcher: glossary.Matcher | None = None,
 ) -> list[dict]:
     free = getattr(project.adapter, "free_line_breaks", None)
-    issues = markup.validate(
-        source,
-        target,
-        project.adapter,
-        project.lang,
-        kind,
-        allow_latin=keep_original,
-        vocab=vocab,
-        strict_breaks=not (free and free(uid)),
-    )
-    stored_as = getattr(project.adapter, "stored_as", None)
-    if stored_as and target.strip() and target.strip() != source.strip():
-        issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
+    if val_ctx is None:
+        issues = markup.validate(
+            source,
+            target,
+            project.adapter,
+            project.lang,
+            kind,
+            allow_latin=keep_original,
+            vocab=vocab,
+            strict_breaks=not (free and free(uid)),
+        )
+    else:
+        issues = markup.validate(
+            source,
+            target,
+            project.adapter,
+            project.lang,
+            kind,
+            strict_breaks=not (free and free(uid)),
+            ctx=val_ctx,
+        )
+    tgt_stripped = target.strip()
+    if tgt_stripped and tgt_stripped != source.strip():
+        stored_as = getattr(project.adapter, "stored_as", None)
+        if stored_as:
+            issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
+        active_matcher = matcher if matcher is not None else glossary.matcher(project.conn, vocab)
+        hits = active_matcher.find(source)
+        if hits:
+            issues += glossary.check_terms(target, hits, project.lang)
     return issues
 
 
@@ -479,8 +493,11 @@ def pretranslate_units(
     tm_by_hash = lookup_exact(project, hashes, exclude_project=exclude_project)
 
     conn = project.conn
-    keep_original = {g["term"] for g in glossary.usable_rows(conn) if g["keep_original"]}
+    usable = glossary.usable_rows(conn)
+    keep_original = {g["term"] for g in usable if g["keep_original"]}
     vocab = project.vocab()
+    val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep_original, vocab=vocab)
+    matcher = glossary.Matcher(usable, vocab)
 
     matched = 0
     invalid = 0
@@ -503,7 +520,15 @@ def pretranslate_units(
 
         matched += 1
         origin = f"tm:{best['project_slug']}"
-        issues = _validate_tm_candidate(project, r["uid"], r["source"], new_target, r["kind"], keep_original, vocab)
+        issues = _validate_tm_candidate(
+            project,
+            r["uid"],
+            r["source"],
+            new_target,
+            r["kind"],
+            val_ctx=val_ctx,
+            matcher=matcher,
+        )
         has_err = markup.has_errors(issues)
         if has_err:
             invalid += 1
@@ -527,19 +552,25 @@ def pretranslate_units(
     updated = len(to_apply)
     if not dry_run and to_apply:
         stamp = db.now()
+        updated_ids: list[int] = []
         with db.Tx(conn):
             for r, new_target, origin, warns in to_apply:
                 flags_json = json.dumps(warns, ensure_ascii=False) if warns else None
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE units SET target=?, status='translated', origin=?, flags=?, "
-                    "updated_at=?, attempts=0, risk=0 WHERE id=? AND task_id IS NULL AND status != 'reviewed'",
+                    "updated_at=?, attempts=0 WHERE id=? AND task_id IS NULL AND status != 'reviewed'",
                     (new_target, origin, flags_json, stamp, r["id"]),
                 )
-                conn.execute(
-                    "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                    (r["id"], new_target, origin, stamp),
-                )
+                if cur.rowcount:
+                    updated_ids.append(r["id"])
+                    conn.execute(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        (r["id"], new_target, origin, stamp),
+                    )
+            if updated_ids:
+                risk.rescore(conn, ids=updated_ids)
         project_mod.clear_caches(project.folder)
+        updated = len(updated_ids)
 
     return {
         "ok": True,
