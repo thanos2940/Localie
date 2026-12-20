@@ -132,6 +132,7 @@ code, .mono { font-family: var(--mono); font-size: 12.5px; }
 .cmd-row code { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fix-instruction-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .fix-instruction { font-size: 12px; color: var(--muted); line-height: 1.45; }
+.verify-actions { display: inline-flex; align-items: center; gap: 10px; flex: none; }
 .verify-link { font-size: 12px; font-weight: 500; color: var(--accent); white-space: nowrap; }
 .verify-link:hover { text-decoration: underline; }
 .verify-link-btn { border: none; background: transparent; padding: 0; font-size: 12px; font-weight: 500;

@@ -271,3 +271,153 @@ def test_project_settings_shows_readonly_summary_and_saves_only_project_settings
     reloaded = project_mod.Project.find(proj.slug)
     assert reloaded.settings["api_fallbacks"] == "api:gemini:gemini-2.5-flash"
     assert paths.load_config()["keys"]["gemini_api_key"] == "AIzaStoredKey4321"
+
+
+def test_inline_verify_and_providers_link_across_readiness_surfaces(live_server, browser_page, monkeypatch):
+    base_url, projects_dir, _ = live_server
+    monkeypatch.setattr(runner, "engine_command", lambda eng: {
+        "claude": ["/usr/local/bin/claude"],
+        "gemini": None,
+        "antigravity": None,
+    }.get(eng))
+
+    # Create a healthy project so state.projects is non-empty (previously triggered Settings detour)
+    src_file = projects_dir.parent / "en.json"
+    src_file.write_text('{"greeting": "Hello", "farewell": "Goodbye"}', encoding="utf-8")
+    project_mod.Project.create(
+        name="Existing Game",
+        game="generic",
+        source_path=str(src_file),
+        target_code="el",
+        target_lang="Greek",
+    )
+
+    game_dir = projects_dir.parent / "sample_game"
+    loc_dir = game_dir / "localization"
+    loc_dir.mkdir(parents=True)
+    (loc_dir / "en.json").write_text(
+        '{"greeting": "Welcome back, traveler!", "quest_start": "Speak with the elder in the village square.", '
+        '"quest_done": "You have completed the ancient trial.", "shop_buy": "Would you like to purchase supplies?", '
+        '"farewell": "Safe travels on the road ahead."}',
+        encoding="utf-8",
+    )
+
+    probe_state = {"ok": False}
+    probe_calls: list[str] = []
+
+    def fake_probe(prov: str, timeout: float = 8.0) -> dict:
+        probe_calls.append(prov)
+        if probe_state["ok"]:
+            return {
+                "id": prov,
+                "name": "Claude Code",
+                "installed": True,
+                "path": "/usr/local/bin/claude",
+                "status": "ok",
+                "ok": True,
+                "message": "Ready",
+            }
+        return {
+            "id": prov,
+            "name": "Claude Code",
+            "installed": True,
+            "path": "/usr/local/bin/claude",
+            "status": "auth_error",
+            "ok": False,
+            "message": "Not logged in",
+        }
+
+    monkeypatch.setattr(runner, "probe_cli_auth", fake_probe)
+
+    page = browser_page
+    test_requests: list[dict] = []
+
+    def on_request(req):
+        if req.method == "POST" and req.url.endswith("/api/providers/test"):
+            test_requests.append(req.post_data_json)
+
+    page.on("request", on_request)
+
+    # 1. Home readiness checklist: unverified CLI shows inline Verify now + Providers & Keys
+    page.goto(f"{base_url}/#/")
+    checklist_row = page.locator('[data-testid="readiness-checklist"] [data-agent="claude"]')
+    checklist_row.wait_for(state="visible")
+    assert checklist_row.locator('.verify-actions button.verify-link-btn').inner_text().strip() == "Verify now"
+    checklist_link = checklist_row.locator('.verify-actions a.verify-link')
+    assert checklist_link.inner_text().strip() == "Providers & Keys"
+    assert checklist_link.get_attribute("href") == "#/providers"
+    assert "Verify in Settings" not in page.locator('[data-testid="readiness-checklist"]').inner_text()
+
+    # 2. Environment modal: shows inline Verify now + Providers & Keys, and clicking link closes dialog
+    page.locator('[data-testid="env-status-pill"]').click()
+    modal_row = page.locator('dialog[open] [data-agent="claude"]')
+    modal_row.wait_for(state="visible")
+    assert modal_row.locator('.verify-actions button.verify-link-btn').inner_text().strip() == "Verify now"
+    modal_link = modal_row.locator('.verify-actions a.verify-link')
+    assert modal_link.inner_text().strip() == "Providers & Keys"
+    assert modal_link.get_attribute("href") == "#/providers"
+    assert "Verify in Settings" not in page.locator('dialog[open]').inner_text()
+
+    modal_link.click()
+    page.wait_for_selector('[data-testid="cli-agents-card"]')
+    assert page.locator('dialog[open]').count() == 0
+    assert page.evaluate("() => location.hash") == "#/providers"
+
+    # 3. Agent Setup drawer: auth_error state shows Verify now + Providers & Keys and updated toast copy
+    with server._PROVIDER_CACHE_LOCK:
+        server._PROVIDER_TEST_CACHE[("cli", "claude")] = {
+            "id": "claude",
+            "name": "Claude Code",
+            "installed": True,
+            "path": "/usr/local/bin/claude",
+            "status": "auth_error",
+            "ok": False,
+            "message": "Not logged in",
+        }
+
+    page.goto(f"{base_url}/#/")
+    page.reload()
+    page.wait_for_selector('[data-testid="readiness-checklist"] [data-agent="claude"][data-auth-status="auth_error"]')
+    new_proj_summary = page.locator('details > summary:has-text("New project")')
+    new_proj_summary.click()
+    new_proj_details = new_proj_summary.locator("xpath=..")
+    new_proj_details.locator('input[placeholder*="game\'s install folder"]').fill(str(game_dir))
+    new_proj_details.locator("select").first.select_option("el")
+    new_proj_details.locator('button:has-text("Find the localization files")').click()
+
+    create_start_btn = new_proj_details.locator('button:has-text("Create & start translating")')
+    create_start_btn.wait_for(state="visible")
+    create_start_btn.click()
+
+    drawer = page.locator('[data-testid="agent-setup-drawer"]')
+    drawer.wait_for(state="visible")
+    drawer_row = drawer.locator('[data-agent="claude"]')
+    assert drawer_row.locator('.verify-actions button.verify-link-btn').inner_text().strip() == "Verify now"
+    drawer_link = drawer_row.locator('.verify-actions a.verify-link')
+    assert drawer_link.inner_text().strip() == "Providers & Keys"
+    assert drawer_link.get_attribute("href") == "#/providers"
+    assert "Verify in Settings" not in drawer.inner_text()
+
+    # Clicking Re-check while auth_error persists shows updated toast copy (no Settings mention)
+    drawer.locator('button:has-text("Re-check")').click()
+    toast_warn = page.locator('.toast.warn').last
+    toast_warn.wait_for(state="visible")
+    toast_text = toast_warn.inner_text()
+    assert "Verify now" in toast_text
+    assert "Providers & Keys" in toast_text
+    assert "Settings" not in toast_text
+
+    # Clicking Verify now posts to /api/providers/test and transitions readiness to Ready
+    probe_state["ok"] = True
+    test_requests.clear()
+    probe_calls.clear()
+    drawer_row.locator('.verify-actions button.verify-link-btn').click()
+
+    page.wait_for_function(
+        "() => document.querySelector('[data-testid=\"readiness-status-badge\"]')?.textContent === 'Ready'",
+        timeout=5000,
+    )
+    assert {"provider": "claude", "kind": "cli"} in test_requests
+    assert "claude" in probe_calls
+    assert not drawer.is_visible()
+
