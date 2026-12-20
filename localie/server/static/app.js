@@ -10,6 +10,7 @@ import { glossaryPage } from './js/glossary.js';
 import { context } from './js/context.js';
 import { agentsPage } from './js/agents.js';
 import { qaPage } from './js/qa.js';
+import { tmPage } from './js/tm.js';
 import { buildPage } from './js/build.js';
 import { settings } from './js/settings.js';
 import { providersPage } from './js/providers.js';
@@ -24,6 +25,7 @@ const PAGES = {
   context,
   agents: agentsPage,
   qa: qaPage,
+  tm: tmPage,
   build: buildPage,
   settings,
 };
@@ -35,6 +37,7 @@ const NAV = [
   ['context', 'Context & style'],
   ['agents', 'Agents & tasks'],
   ['qa', 'Quality checks'],
+  ['tm', 'TM & interchange'],
   ['build', 'Game files & export'],
   ['settings', 'Settings'],
 ];

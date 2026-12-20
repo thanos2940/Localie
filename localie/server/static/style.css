@@ -688,9 +688,15 @@ button.link-btn:hover { border-color: transparent; text-decoration: underline; }
 .shortcut-row:last-child { border-bottom: none; }
 .shortcut-keys { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 .shortcut-desc { font-size: 13px; color: var(--text); text-align: right; }
-/* shared translation memory card */
-.tm-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+/* shared translation memory & project string interchange */
+.tm-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .tm-card-head h2 { margin: 0; }
+.tm-scope-note { display: flex; align-items: flex-start; gap: 8px; padding: 9px 12px; border-radius: 8px;
+  background: var(--panel-2); border: 1px solid var(--border); color: var(--muted); font-size: 13px; line-height: 1.45; margin-bottom: 16px; }
+.tm-scope-icon { width: 16px; height: 16px; color: var(--accent); flex: none; margin-top: 2px; }
+.interchange-scope-note { margin: 0 0 14px; font-size: 13px; color: var(--muted); line-height: 1.45; }
+.interchange-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px;
+  padding-top: 12px; margin-top: 2px; border-top: 1px solid var(--border); }
 .tm-grid { display: grid; grid-template-columns: minmax(0, 7fr) minmax(260px, 5fr); gap: 20px; align-items: start; }
 @media (max-width: 960px) {
   .tm-grid { grid-template-columns: 1fr; }
@@ -706,7 +712,7 @@ button.link-btn:hover { border-color: transparent; text-decoration: underline; }
 .tm-actions-box > button.primary { width: 100%; padding: 9px 14px; }
 .tm-actions-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .tm-actions-row > button { width: 100%; white-space: normal; line-height: 1.25; min-height: 36px; }
-.tm-sync-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 2px; }
+.tm-sync-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 10px; margin-top: 2px; border-top: 1px solid var(--border); }
 /* patch diff preview modal & editor source diff */
 .patch-summary-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .patch-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-top: 2px; }
