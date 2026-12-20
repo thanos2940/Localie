@@ -342,8 +342,9 @@ def _rewrite_moved_source_path(orig_proj: Path, dest_proj: Path) -> None:
         except ValueError:
             rel = None
     if rel is not None:
-        cfg["source_path"] = rel
-        cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        from .core.project import update_project_config
+
+        update_project_config(dest_proj, {"source_path": rel})
 
 
 def cmd_move_data(args):

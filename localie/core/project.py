@@ -1,21 +1,24 @@
 """A localization project: one game source file, one target language, one folder."""
 from __future__ import annotations
 
+import copy
 import difflib
 import gc
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import sqlite3
 import struct
+import tempfile
 import threading
 import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from .. import adapters
 from ..paths import DEFAULTS_DIR, PROJECTS_DIR
@@ -29,6 +32,99 @@ _VOCAB_META_KEY = "source_vocab"
 _STATS: dict[str, tuple[float, object, dict]] = {}   # project folder -> (when counted, db version, the counts)
 _STATS_LOCK = threading.Lock()
 _STATS_LOCKS: dict[str, threading.Lock] = {}
+_CONFIG_LOCK = threading.Lock()
+_CONFIG_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _config_lock(folder: Path) -> threading.RLock:
+    """Return the per-project reentrant lock keyed by resolved project folder path."""
+    key = str(Path(folder).resolve())
+    with _CONFIG_LOCK:
+        lock = _CONFIG_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _CONFIG_LOCKS[key] = lock
+        return lock
+
+
+def _write_project_config_atomic(config_path: Path, config: dict) -> None:
+    """Write ``project.json`` via a sibling temp file, fsync, and atomic ``os.replace``."""
+    payload = json.dumps(config, indent=2, ensure_ascii=False)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(config_path.parent), prefix=".project.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    fd_closed = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd_closed = True
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, config_path)
+    except BaseException:
+        if not fd_closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def update_project_config(
+    folder: Path,
+    changes: dict | None = None,
+    *,
+    settings: dict | None = None,
+    remove_keys: Iterable[str] = (),
+    remove_settings: Iterable[str] = (),
+    fallback_config: dict | None = None,
+) -> dict:
+    """Atomically reload ``project.json``, apply only the requested deltas, and replace it on disk."""
+    folder = Path(folder)
+    config_path = folder / "project.json"
+    with _config_lock(folder):
+        if config_path.is_file():
+            base = json.loads(config_path.read_text(encoding="utf-8"))
+            if not isinstance(base, dict):
+                base = {}
+        elif fallback_config is not None:
+            base = copy.deepcopy(fallback_config)
+        else:
+            base = {}
+
+        disk_settings = base.get("settings")
+        merged_settings = dict(DEFAULT_SETTINGS)
+        if isinstance(disk_settings, dict):
+            merged_settings.update(copy.deepcopy(disk_settings))
+
+        top_changes = dict(changes) if changes else {}
+        nested_settings = top_changes.pop("settings", None)
+
+        for key in remove_keys:
+            if key != "settings":
+                base.pop(key, None)
+        for key, value in top_changes.items():
+            base[key] = copy.deepcopy(value)
+
+        for key in remove_settings:
+            merged_settings.pop(key, None)
+        if isinstance(nested_settings, dict):
+            for key, value in nested_settings.items():
+                merged_settings[key] = copy.deepcopy(value)
+        if settings:
+            for key, value in settings.items():
+                merged_settings[key] = copy.deepcopy(value)
+
+        base["settings"] = merged_settings
+        _write_project_config_atomic(config_path, base)
+        return base
 
 
 def _db_version(db_path: Path) -> tuple | None:
@@ -134,6 +230,7 @@ def delete_project(folder: Path) -> None:
     intact if removal ultimately fails so the project is never stranded on disk.
     """
     folder = Path(folder)
+    resolved_key = str(folder.resolve())
     clear_caches(folder, include_vocab=True)
     key = str(folder)
     with _STATS_LOCK:
@@ -143,6 +240,8 @@ def delete_project(folder: Path) -> None:
     db_path = folder / "localie.db"
     if not folder.exists():
         db.close_pool(db_path)
+        with _CONFIG_LOCK:
+            _CONFIG_LOCKS.pop(resolved_key, None)
         return
     cfg_path = folder / "project.json"
     cfg_bytes: bytes | None = None
@@ -156,6 +255,8 @@ def delete_project(folder: Path) -> None:
         gc.collect()
         try:
             shutil.rmtree(folder)
+            with _CONFIG_LOCK:
+                _CONFIG_LOCKS.pop(resolved_key, None)
             return
         except PermissionError:
             db.close_pool(db_path)
@@ -300,6 +401,7 @@ class Project:
             raise FileNotFoundError(f"no project at {self.folder}")
         self.config = json.loads(self.config_path.read_text(encoding="utf-8"))
         self.config["settings"] = {**DEFAULT_SETTINGS, **self.config.get("settings", {})}
+        self._config_snapshot = copy.deepcopy(self.config)
         self.adapter = adapters.for_project(self.config, self.folder)
         self.lang = langs.get(self.config["target_code"], self.config["target_lang"])
         self._conn: sqlite3.Connection | None = None
@@ -337,10 +439,60 @@ class Project:
     def delete(folder: Path) -> None:
         delete_project(folder)
 
+    def _sync_config(self, merged: dict) -> None:
+        merged_settings = {**DEFAULT_SETTINGS, **(merged.get("settings") or {})}
+        existing_settings = self.config.get("settings")
+        if isinstance(existing_settings, dict):
+            existing_settings.clear()
+            existing_settings.update(merged_settings)
+            settings_dict = existing_settings
+        else:
+            settings_dict = dict(merged_settings)
+        self.config.clear()
+        self.config.update(merged)
+        self.config["settings"] = settings_dict
+        self._config_snapshot = copy.deepcopy(self.config)
+
+    def update_config(self, changes: dict | None = None, *, settings: dict | None = None) -> dict:
+        merged = update_project_config(
+            self.folder,
+            changes,
+            settings=settings,
+            fallback_config=self._config_snapshot,
+        )
+        self._sync_config(merged)
+        return self.config
+
     def save_config(self) -> None:
-        self.config_path.write_text(json.dumps(self.config, indent=2, ensure_ascii=False), encoding="utf-8")
+        snap = self._config_snapshot
+        top_changes = {
+            k: v
+            for k, v in self.config.items()
+            if k != "settings" and (k not in snap or snap[k] != v)
+        }
+        removed_keys = [k for k in snap if k != "settings" and k not in self.config]
+
+        snap_settings = snap.get("settings") if isinstance(snap.get("settings"), dict) else {}
+        cur_settings = self.config.get("settings") if isinstance(self.config.get("settings"), dict) else {}
+        settings_changes = {
+            k: v
+            for k, v in cur_settings.items()
+            if k not in snap_settings or snap_settings[k] != v
+        }
+        removed_settings = [k for k in snap_settings if k not in cur_settings]
+
+        merged = update_project_config(
+            self.folder,
+            top_changes,
+            settings=settings_changes,
+            remove_keys=removed_keys,
+            remove_settings=removed_settings,
+            fallback_config=snap,
+        )
+        self._sync_config(merged)
 
     def update_settings(self, changes: dict) -> dict:
+        validated: dict = {}
         for k, v in changes.items():
             if k not in DEFAULT_SETTINGS:
                 continue
@@ -361,8 +513,8 @@ class Project:
                     raise ValueError(f"{k} must be a non-negative number")
             else:
                 v = str(v)
-            self.settings[k] = v
-        self.save_config()
+            validated[k] = v
+        self.update_config(settings=validated)
         return self.settings
 
     def path(self, *parts: str) -> Path:
@@ -407,10 +559,10 @@ class Project:
         config = {"name": name, "game": game, "source_lang": source_lang, "target_lang": target_lang,
                   "target_code": target_code, "source_path": source_path, "reference_path": reference_path,
                   "created_at": db.now(), "settings": dict(DEFAULT_SETTINGS)}
-        (folder / "project.json").write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
         if extra_config:
             config.update(extra_config)
-            (folder / "project.json").write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
+        with _config_lock(folder):
+            _write_project_config_atomic(folder / "project.json", config)
         style = next((s for s in (f"style_{target_code}_{game}.md", f"style_{target_code}.md")
                       if (DEFAULTS_DIR / s).is_file()), "style_default.md")
         for src, dst in ((f"context_{game}.md", "context_guide.md"), (style, "style_rules.md")):
@@ -616,10 +768,10 @@ class Project:
         if bulk:
             db.create_units_fts_triggers(conn)  # restores the insert trigger
         added, changed = len(inserts), len(changes)
+        updates: dict = {"imported_at": db.now()}
         if path:
-            self.config["source_path"] = str(path)
-        self.config["imported_at"] = db.now()
-        self.save_config()
+            updates["source_path"] = str(path)
+        self.update_config(updates)
         pretranslated = 0
         tm_invalid = 0
         if self.settings.get("auto_pretranslate_tm", True):
@@ -677,8 +829,7 @@ class Project:
         matched, editable_imported = interchange.apply_editable_reference(
             self, ref, rows, as_editable=as_editable
         )
-        self.config["reference_path"] = str(path)
-        self.save_config()
+        self.update_config({"reference_path": str(path)})
         return {
             "matched": matched,
             "reference_total": len(ref),

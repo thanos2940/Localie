@@ -1340,16 +1340,18 @@ class Runner:
     # ---- models & pauses -------------------------------------------------------------------------
     def _settings(self) -> dict:
         """The project's settings. Lanes ask constantly, so project.json is parsed again only when the file
-        has changed (its modification time); a setting saved in the GUI applies at the next question."""
+        has changed (modification time, size, or inode); a setting saved in the GUI applies at the next question."""
         path = self.folder / "project.json"
         cached = self._settings_cache
         try:
-            stamp = path.stat().st_mtime_ns
+            st = path.stat()
+            stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
             if cached is None or cached[0] != stamp:
+                data = json.loads(path.read_text(encoding="utf-8")).get("settings", {})
                 if cached is not None:
                     with self.lock:
                         self._model_warnings.clear()
-                cached = self._settings_cache = (stamp, json.loads(path.read_text(encoding="utf-8")).get("settings", {}))
+                cached = self._settings_cache = (stamp, data)
         except (OSError, ValueError):
             return cached[1] if cached else {}
         return cached[1]
