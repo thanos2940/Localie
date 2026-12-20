@@ -23,6 +23,10 @@ TEXT_FIELDS = ("text", "Text", "value", "Value", "message", "Message", "string",
                "Translation", "localized", "Localized", "content", "Content", "str", "label", "Label")
 NOTE_FIELDS = ("description", "Description", "comment", "Comment", "context", "Context", "note", "Note", "notes")
 
+_ID_FIELD_SET = frozenset(ID_FIELDS)
+_TEXT_FIELD_SET = frozenset(TEXT_FIELDS)
+_NOTE_FIELD_SET = frozenset(NOTE_FIELDS)
+
 _NOT_TEXT = re.compile(
     r"^(?:https?://|www\.)|"                          # URLs
     r"^#?[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$|"         # colours
@@ -114,7 +118,7 @@ class JsonFormat(Format):
         lang_field = opts.get("lang_field")
         id_field = opts.get("id_field")
         langs = set(opts.get("languages") or [])
-        note_cache: dict[int, str] = {}
+        note_cache: dict[int, str | None] = {}
         out = []
         for path, node, parent in _walk_strings_with_parent(root):
             if not path:
@@ -125,7 +129,7 @@ class JsonFormat(Format):
                     continue
                 key_path = path[:-1]
             else:
-                if isinstance(last, str) and (last in ID_FIELDS or language.from_header(last) in langs and langs):
+                if isinstance(last, str) and (last in _ID_FIELD_SET or language.from_header(last) in langs and langs):
                     continue
                 key_path = path
             if not texty(node.value):
@@ -133,18 +137,24 @@ class JsonFormat(Format):
             key = jsonspan.path_key(key_path) if key_path else str(last)
             note = ""
             if parent is not None and parent.kind == "object":
-                if isinstance(last, str) and last in NOTE_FIELDS:
-                    continue  # a description of another field, not a text of its own
                 pid = id(parent)
-                note = note_cache.get(pid)
-                if note is None:
-                    note = ""
-                    for f in NOTE_FIELDS:
-                        nv = parent.get(f)
-                        if nv is not None and nv.kind == "string" and nv.value.strip():
-                            note = nv.value.strip()
-                            break
-                    note_cache[pid] = note
+                if pid in note_cache:
+                    cached_note = note_cache[pid]
+                else:
+                    if _is_message_wrapper(parent, mode, langs):
+                        cached_note = ""
+                        for f in NOTE_FIELDS:
+                            nv = parent.get(f)
+                            if nv is not None and nv.kind == "string" and nv.value.strip():
+                                cached_note = nv.value.strip()
+                                break
+                    else:
+                        cached_note = None
+                    note_cache[pid] = cached_note
+                if cached_note is not None:
+                    if isinstance(last, str) and last in _NOTE_FIELD_SET:
+                        continue  # a description of another field, not a text of its own
+                    note = cached_note
                 if id_field and mode == "records":
                     idv = parent.get(id_field)
                     if idv is not None and idv is not node and idv.kind in ("string", "number"):
@@ -172,6 +182,27 @@ class JsonFormat(Format):
             if key in texts and texts[key] != node.value:
                 edits.append((node.start, node.end, jsonspan.quote(texts[key], ascii_only)))
         return encode(doc, splice(doc.text, edits))[0]
+
+
+def _is_message_wrapper(parent: jsonspan.Value, mode: str, langs: set[str]) -> bool:
+    """True when ``parent`` wraps a single translatable message with optional metadata."""
+    if mode == "langfield":
+        return True
+    text_keys = 0
+    for k, _, v in parent.items:
+        if v.kind != "string":
+            continue
+        if k in _ID_FIELD_SET or k in _NOTE_FIELD_SET or (langs and language.from_header(k) in langs):
+            continue
+        if not texty(v.value):
+            continue
+        if k in _TEXT_FIELD_SET:
+            text_keys += 1
+            if text_keys > 1:
+                return False
+        else:
+            return False
+    return text_keys == 1
 
 
 def _unique(keys: list[str]) -> list[str]:
