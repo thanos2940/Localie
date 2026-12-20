@@ -680,26 +680,24 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             utoc_sha1 = _sha1_file(stage_utoc)
             _promote_if_live_matches(ucas_key, ucas_out)
             _promote_if_live_matches(utoc_key, utoc_out)
-            pending[ucas_key] = ucas_sha1
-            pending[utoc_key] = utoc_sha1
-            _save_checkpoint(in_progress=True)
+            with db.Tx(p.conn):
+                _checkpoint_pending(ucas_key, ucas_sha1)
+                _checkpoint_pending(utoc_key, utoc_sha1)
             try:
                 archives.replace_iostore_pair(stage_ucas, stage_utoc, ucas_out, utoc_out)
             except PermissionError:
-                pending.pop(ucas_key, None)
-                pending.pop(utoc_key, None)
-                _save_checkpoint(in_progress=True)
+                with db.Tx(p.conn):
+                    _clear_pending(ucas_key)
+                    _clear_pending(utoc_key)
                 raise GameLocked(f"{utoc_out.name} is in use — is the game running?") from None
             except (GameLocked, OSError):
-                pending.pop(ucas_key, None)
-                pending.pop(utoc_key, None)
-                _save_checkpoint(in_progress=True)
+                with db.Tx(p.conn):
+                    _clear_pending(ucas_key)
+                    _clear_pending(utoc_key)
                 raise
-            written[ucas_key] = ucas_sha1
-            written[utoc_key] = utoc_sha1
-            pending.pop(ucas_key, None)
-            pending.pop(utoc_key, None)
-            _save_checkpoint(in_progress=True)
+            with db.Tx(p.conn):
+                _checkpoint_commit(ucas_key, ucas_sha1)
+                _checkpoint_commit(utoc_key, utoc_sha1)
         if pak_out not in wrote_patch_pak and pak_out not in patch_pak_batches:
             pak_key = str(pak_out.relative_to(game_dir)).replace("\\", "/")
             extra_fonts, n_fonts = _patch_pak_fonts(font_map, batch["rels"][0], problems)
@@ -972,36 +970,55 @@ def _refresh_locked(
     man = p.adapter.manifest
     base = p.adapter.manifest_path.parent
     last_meta = db.get_meta(p.conn, "game_export") or {}
-    last_files = last_meta.get("files") or {}
-    last_pending = last_meta.get("pending") or {}
+    last_files = dict(last_meta.get("files") or {})
+    last_pending = dict(last_meta.get("pending") or {})
     in_progress = bool(last_meta.get("in_progress"))
+    meta_dirty = False
+    backup_decisions: dict[str, tuple[Path, bool]] = {}
+    live_archive_facts: dict[str, dict] = {}
     changed: list[str] = []
     overrides: dict[str, bytes] = {}
     for r in man["resources"]:
-        live = game_dir / r["path"]
+        rel = r["path"]
+        live = game_dir / rel
         source = live
+        backup_replaced = False
         if r.get("install") in ("replace", "archive"):
-            backup = live.with_name(live.name + BACKUP)
-            if backup.is_file() and live.is_file():
-                live_sha1 = _sha1_file(live)
-                known_ours = {s for s in (last_files.get(r["path"]), last_pending.get(r["path"])) if s}
-                orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
-                if live_sha1 in known_ours:
-                    source = backup                      # the game still has our export
-                elif in_progress:
-                    if live_sha1 == orig_sha1:
-                        if not dry_run:
-                            atomic_copy(live, backup)    # live matches recorded original; non-destructive
+            if rel in backup_decisions:
+                source, backup_replaced = backup_decisions[rel]
+            else:
+                backup = live.with_name(live.name + BACKUP)
+                if backup.is_file() and live.is_file():
+                    live_sha1 = _sha1_file(live)
+                    known_ours = {s for s in (last_files.get(rel), last_pending.get(rel)) if s}
+                    orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
+                    if live_sha1 in known_ours:
+                        source = backup                      # the game still has our export
+                    elif in_progress:
+                        if live_sha1 == orig_sha1:
+                            if not dry_run:
+                                atomic_copy(live, backup)    # live matches recorded original; non-destructive
+                        else:
+                            source = backup                  # incomplete export: block destructive backup overwrite
                     else:
-                        source = backup                  # incomplete export: block destructive backup overwrite
-                else:
-                    if not dry_run:
-                        atomic_copy(live, backup)        # the game put a new original in place
-        progress(f"Reading {r.get('member') or r['path']}…")
+                        if not dry_run:
+                            atomic_copy(live, backup)        # the game put a new original in place
+                            backup_replaced = True
+                            if rel in last_files or rel in last_pending:
+                                last_files.pop(rel, None)
+                                last_pending.pop(rel, None)
+                                meta_dirty = True
+                backup_decisions[rel] = (source, backup_replaced)
+        progress(f"Reading {r.get('member') or rel}…")
+        container = r.get("container") or None
         if r.get("member"):
-            with archives.open_archive(source, r.get("container") or None,
-                                       **({"game_dir": game_dir} if r.get("container") == "ue_pak" else {})) as ar:
+            open_kw = {"game_dir": game_dir} if container in ("ue_pak", "ue_iostore") else {}
+            with archives.open_archive(source, container, **open_kw) as ar:
                 data = ar.read(r["member"])
+                if not dry_run and container == "ue_iostore" and source == live:
+                    new_cid = ar.chunk_id_hex(r["member"])
+                    if new_cid:
+                        r.setdefault("options", {})["chunk_id"] = new_cid
         else:
             data = source.read_bytes()
         digest = hashlib.sha1(data).hexdigest()
@@ -1011,9 +1028,13 @@ def _refresh_locked(
             else:
                 (base / r["original"]).write_bytes(data)
                 r["sha1"] = digest
-                if r.get("member"):
-                    r["archive"] = generic._archive_facts(game_dir, {**r, "path": r["path"]})
-            changed.append(r.get("member") or r["path"])
+            changed.append(r.get("member") or rel)
+        if not dry_run and r.get("member") and source == live:
+            if rel not in live_archive_facts:
+                live_archive_facts[rel] = generic._archive_facts(game_dir, {**r, "path": rel})
+            facts = live_archive_facts[rel]
+            if backup_replaced or r.get("archive") != facts:
+                r["archive"] = dict(facts)
     if dry_run:
         if changed:
             entries = p.adapter.extract(p.adapter.manifest_path, overrides=overrides)
@@ -1054,6 +1075,12 @@ def _refresh_locked(
             "diff_total": imp["diff_total"],
             "has_more_diffs": imp["has_more_diffs"],
         }
+    if meta_dirty and last_meta:
+        updated_meta = dict(last_meta)
+        updated_meta["files"] = last_files
+        if "pending" in updated_meta or last_pending:
+            updated_meta["pending"] = last_pending
+        db.set_meta(p.conn, "game_export", updated_meta)
     p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
     result = {"changed": changed, "changed_files": changed}
     if changed:

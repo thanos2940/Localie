@@ -1228,3 +1228,199 @@ def test_refresh_ue_iostore_passes_game_dir_and_updates_archive_and_chunk_id(tmp
     finally:
         p.close()
 
+
+def test_refresh_ue_iostore_dry_run_passes_game_dir_without_mutating_manifest(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    paks = game_dir / "MyGame" / "Content" / "Paks"
+    paks.mkdir(parents=True)
+    orig_utoc = paks / "pakchunk0-Windows.utoc"
+    orig_utoc.write_bytes(b"IOSTORE_UTOC_V1")
+    (paks / "pakchunk0-Windows.ucas").write_bytes(b"IOSTORE_UCAS_V1")
+
+    state = {
+        "payload": json.dumps({"k": "Hello UE5"}).encode("utf-8"),
+        "chunk_id": "111111111111111111111111",
+        "toc_version": "PerfectHash",
+        "seen_game_dirs": [],
+    }
+
+    class FakeIoStore:
+        mount = "../../../"
+
+        def __init__(self, path: Path, game_dir=None):
+            self.path = Path(path)
+            self.toc_version = state["toc_version"]
+            state["seen_game_dirs"].append(game_dir)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, member: str) -> bytes:
+            return state["payload"]
+
+        def chunk_id_hex(self, member: str) -> str:
+            return state["chunk_id"]
+
+    real_open_archive = archives.open_archive
+
+    def fake_open_archive(path, kind=None, **kw):
+        if kind == "ue_iostore" or Path(path).suffix == ".utoc":
+            return FakeIoStore(Path(path), game_dir=kw.get("game_dir"))
+        return real_open_archive(path, kind=kind, **kw)
+
+    monkeypatch.setattr(archives, "open_archive", fake_open_archive)
+
+    resources = [
+        {
+            "id": "r_io",
+            "path": "MyGame/Content/Paks/pakchunk0-Windows.utoc",
+            "member": "MyGame/Content/Data/DT_Test.uasset",
+            "container": "ue_iostore",
+            "format": "json",
+            "install": "patch-iostore",
+            "options": {},
+            "strings": 1,
+        }
+    ]
+    res = gamefolder.create_project("IoStoreDryRun", "Greek", "el", str(game_dir), resources, "IoStoreDryRun", {"id": "unreal5"})
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        manifest_before = p.adapter.manifest_path.read_text(encoding="utf-8")
+        orig_file = p.adapter.manifest_path.parent / p.adapter.manifest["resources"][0]["original"]
+        orig_bytes_before = orig_file.read_bytes()
+
+        # Update container metadata AND localization payload, then run dry_run=True
+        orig_utoc.write_bytes(b"IOSTORE_UTOC_V2_PATCHED")
+        state["payload"] = json.dumps({"k": "Hello UE5 Updated"}).encode("utf-8")
+        state["chunk_id"] = "222222222222222222222222"
+        state["toc_version"] = "PerfectHashWithOverflow"
+        state["seen_game_dirs"].clear()
+
+        preview = gamefolder.refresh(p, dry_run=True)
+        assert preview["dry_run"] is True
+        assert preview["changed"] == ["MyGame/Content/Data/DT_Test.uasset"]
+        assert state["seen_game_dirs"] and all(gd == game_dir for gd in state["seen_game_dirs"])
+
+        # manifest.json, cached original, and in-memory manifest metadata must remain untouched
+        assert p.adapter.manifest_path.read_text(encoding="utf-8") == manifest_before
+        assert orig_file.read_bytes() == orig_bytes_before
+        assert p.adapter.manifest["resources"][0]["options"]["chunk_id"] == "111111111111111111111111"
+        assert p.adapter.manifest["resources"][0]["archive"]["toc_version"] == "PerfectHash"
+    finally:
+        p.close()
+
+
+def test_patch_iostore_rollback_error_persists_pending_in_export_file_state_on_reload(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    paks = game_dir / "MyGame" / "Content" / "Paks"
+    paks.mkdir(parents=True)
+    orig_utoc = paks / "pakchunk0-Windows.utoc"
+    orig_utoc.write_bytes(b"ORIG_UTOC")
+    (paks / "pakchunk0-Windows.ucas").write_bytes(b"ORIG_UCAS")
+
+    chunk_id = "abcdef0123456789abcdef01"
+    orig_payload = json.dumps({"k": "Hello UE5"}).encode("utf-8")
+
+    class FakeIoStore:
+        mount = "../../../"
+        toc_version = "PerfectHashWithOverflow"
+
+        def __init__(self, path: Path):
+            self.path = Path(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, member: str) -> bytes:
+            raw = self.path.read_bytes()
+            if raw.startswith(b"FAKE_UTOC:"):
+                return raw[len(b"FAKE_UTOC:"):]
+            return orig_payload
+
+        def chunk_id_hex(self, member: str) -> str:
+            return chunk_id
+
+    def fake_write_patch_iostore(out_utoc, chunks, mount="../../../", toc_version="PerfectHashWithOverflow"):
+        out_utoc = Path(out_utoc)
+        _, data = next(iter(chunks.values()))
+        out_utoc.with_suffix(".ucas").write_bytes(b"FAKE_UCAS:" + data)
+        out_utoc.write_bytes(b"FAKE_UTOC:" + data)
+
+    real_open_archive = archives.open_archive
+
+    def fake_open_archive(path, kind=None, **kw):
+        if kind == "ue_iostore" or Path(path).suffix == ".utoc":
+            return FakeIoStore(Path(path))
+        return real_open_archive(path, kind=kind, **kw)
+
+    monkeypatch.setattr(archives, "open_archive", fake_open_archive)
+    monkeypatch.setattr(archives, "write_patch_iostore", fake_write_patch_iostore)
+
+    resources = [
+        {
+            "id": "r_io",
+            "path": "MyGame/Content/Paks/pakchunk0-Windows.utoc",
+            "member": "MyGame/Content/Data/DT_Test.uasset",
+            "container": "ue_iostore",
+            "format": "json",
+            "install": "patch-iostore",
+            "options": {"chunk_id": chunk_id},
+            "strings": 1,
+        }
+    ]
+    res = gamefolder.create_project("IoStoreReload", "Greek", "el", str(game_dir), resources, "IoStoreReload", {"id": "unreal5"})
+    project_dir = tmp_path / "projects" / res["slug"]
+    p = Project(project_dir)
+    try:
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET target='Γεια v1', status='translated' WHERE source='Hello UE5'")
+        gamefolder.export(p)
+
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET target='Γεια v2', status='translated' WHERE source='Hello UE5'")
+
+        ucas_out = paks / "~mods" / "Localie_el_P.ucas"
+        utoc_out = paks / "~mods" / "Localie_el_P.utoc"
+        ucas_key = "MyGame/Content/Paks/~mods/Localie_el_P.ucas"
+        utoc_key = "MyGame/Content/Paks/~mods/Localie_el_P.utoc"
+
+        real_replace = os.replace
+
+        def lock_utoc_and_rollback(src, dst, *a, **k):
+            dst_p = Path(dst)
+            if dst_p == utoc_out:
+                raise PermissionError("utoc locked")
+            if dst_p == ucas_out and str(src).endswith(".localie-prev"):
+                raise PermissionError("ucas rollback locked")
+            return real_replace(src, dst, *a, **k)
+
+        monkeypatch.setattr(os, "replace", lock_utoc_and_rollback)
+        with pytest.raises(archives.IoStoreRollbackError):
+            gamefolder.export(p)
+        monkeypatch.setattr(os, "replace", real_replace)
+    finally:
+        p.close()
+
+    # Close pooled connections and reload from SQLite on a fresh connection
+    db.close_pool(project_dir / "localie.db")
+    p2 = Project(project_dir)
+    try:
+        files_state, pending_state = db.get_export_file_state(p2.conn)
+        assert set(pending_state) == {ucas_key, utoc_key}
+        assert set(files_state) >= {ucas_key, utoc_key}
+        reloaded = db.get_meta(p2.conn, "game_export")
+        assert reloaded["in_progress"] is True
+        assert set(reloaded["pending"]) == {ucas_key, utoc_key}
+    finally:
+        p2.close()
+        db.close_pool(project_dir / "localie.db")
+
+
