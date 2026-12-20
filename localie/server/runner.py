@@ -1977,7 +1977,7 @@ class Runner:
             if lane == 0:
                 self._prepare(project)
             else:
-                while not (self.ready.is_set() or self.stop_event.is_set()):
+                while not (self.ready.is_set() or self.stop_event.is_set() or self.draining.is_set()):
                     self.ready.wait(1)
             while not self.stop_event.is_set():
                 settings = self._settings()
@@ -2058,26 +2058,26 @@ class Runner:
         the game's text) and the style rules for the target language when the project has none. Every batch
         prompt starts with both, so this is paid once and used by every later request."""
         try:
-            todo = guides.missing(project) if self.config.get("auto_guides", True) else []
-            if todo and project.conn.execute("SELECT 1 FROM units LIMIT 1").fetchone():
-                engine = self.config["engine"]
-                exe = self.exe_override.get(engine) or engine_command(engine)
-                for what in todo:
-                    model, _ = self._pick("translate")
-                    if not model or self.stop_event.is_set() or self.draining.is_set():
-                        return
-                    label = guides.LABEL[what]
-                    self.lanes[0].update(state=f"writing the {label}", model=model)
-                    self.log(f"Writing the {label} for this project (once, with {model})…")
-                    reply = self._call(0, engine, exe, model, guides.prompt(project, what), self.folder)
-                    if not reply.failure and guides.save(project, what, reply.text):
-                        self.log(f"The {label} is written: read and edit it on the Context & style page.", "ok")
-                    else:
-                        self.log(f"The {label} could not be written ({reply.failure or 'no usable answer'}); "
-                                 f"translating without it.", "warn")
-        except Exception as exc:
-            self.log(f"Preparing the guides failed: {exc!r}; translating without them.", "warn")
-        try:
+            try:
+                todo = guides.missing(project) if self.config.get("auto_guides", True) else []
+                if todo and project.conn.execute("SELECT 1 FROM units LIMIT 1").fetchone():
+                    engine = self.config["engine"]
+                    exe = self.exe_override.get(engine) or engine_command(engine)
+                    for what in todo:
+                        model, _ = self._pick("translate")
+                        if model is None or self.stop_event.is_set() or self.draining.is_set():
+                            break
+                        label = guides.LABEL[what]
+                        self.lanes[0].update(state=f"writing the {label}", model=model)
+                        self.log(f"Writing the {label} for this project (once, with {model or 'default model'})…")
+                        reply = self._call(0, engine, exe, model, guides.prompt(project, what), self.folder)
+                        if not reply.failure and guides.save(project, what, reply.text):
+                            self.log(f"The {label} is written: read and edit it on the Context & style page.", "ok")
+                        else:
+                            self.log(f"The {label} could not be written ({reply.failure or 'no usable answer'}); "
+                                     f"translating without it.", "warn")
+            except Exception as exc:
+                self.log(f"Preparing the guides failed: {exc!r}; translating without them.", "warn")
             self._prepare_fonts(project)
         finally:
             self.ready.set()

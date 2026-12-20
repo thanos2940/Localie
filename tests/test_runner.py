@@ -2119,3 +2119,203 @@ def test_runner_pick_and_lane_tick_resolve_models_at_most_once(project, monkeypa
     assert len(calls) == 1
 
 
+def _fake_cli_reply(prompt_text: str) -> str:
+    """Build a valid guide or translation reply for in-process call_model tests."""
+    import re
+    from .fake_agy import greekify
+
+    if "Write the context guide" in prompt_text or "Write the style rules" in prompt_text:
+        return (
+            "## Setting and tone\n"
+            + ("Fantasy RPG world with varied dialogue, narration, and UI strings. " * 6)
+            + "\n## Characters\nHeroes and companions speak naturally.\n"
+        )
+    out = []
+    section = None
+    for raw in prompt_text.splitlines():
+        if raw.startswith("## "):
+            section = raw
+            continue
+        if not section or raw.startswith("#"):
+            continue
+        m = re.match(r"^(\d+)\| (.*)$", raw)
+        if section.startswith(("## Lines to translate", "## Lines to fix")) and m:
+            out.append(f"{m.group(1)}| {greekify(m.group(2))}")
+    return "\n".join(out) + "\n"
+
+
+@pytest.mark.parametrize("engine", ["gemini", "claude"])
+def test_prepare_default_cli_model_runs_guides_fonts_and_activates_all_lanes(project, monkeypatch, engine):
+    from localie.core import guides
+
+    # Ensure the project lacks a context guide so _prepare runs guide generation.
+    (project.folder / guides.FILES["context"]).write_text(guides.TEMPLATE_MARK + "\n", encoding="utf-8")
+    assert "context" in guides.missing(project)
+
+    guide_calls: list[tuple[str, str]] = []
+    active_lanes: set[int] = set()
+    fonts_prepared = 0
+
+    def fake_call_model(eng, exe, model, prompt, folder, stop_event, on_proc=None):
+        text = prompt.combined if isinstance(prompt, prompts.PromptParts) else str(prompt)
+        if "Write the context guide" in text or "Write the style rules" in text:
+            guide_calls.append((eng, model))
+        else:
+            time.sleep(0.05)  # give both lanes time to claim work concurrently
+        return runner_mod.Reply(text=_fake_cli_reply(text), tokens_in=20, tokens_out=20)
+
+    monkeypatch.setattr(runner_mod, "call_model", fake_call_model)
+
+    r = Runner(project.folder, exe_override={engine: ["fake-cli"]})
+    orig_prepare_fonts = r._prepare_fonts
+    orig_batch = r._batch
+
+    def spy_prepare_fonts(proj):
+        nonlocal fonts_prepared
+        fonts_prepared += 1
+        return orig_prepare_fonts(proj)
+
+    def spy_batch(proj, lane, task, phase, model, live_models=None):
+        active_lanes.add(lane)
+        return orig_batch(proj, lane, task, phase, model, live_models=live_models)
+
+    monkeypatch.setattr(r, "_prepare_fonts", spy_prepare_fonts)
+    monkeypatch.setattr(r, "_batch", spy_batch)
+
+    r.start({"engine": engine, "model": "", "phases": ["translate"], "lanes": 2})
+    wait_done(r, timeout=30)
+
+    assert r.status == "done", r.message
+    assert r.ready.is_set()
+    assert guide_calls == [(engine, "")]
+    assert "context" not in guides.missing(project)
+    assert any("with default model" in e["text"] for e in r.log_lines)
+    assert fonts_prepared == 1
+    assert counts(project).get("new", 0) == 0
+    assert {0, 1} <= active_lanes
+
+
+def test_prepare_with_paused_models_sets_ready_and_both_lanes_resume(project, monkeypatch):
+    from localie.core import guides
+
+    (project.folder / guides.FILES["context"]).write_text(guides.TEMPLATE_MARK + "\n", encoding="utf-8")
+    assert "context" in guides.missing(project)
+    project.update_settings({"antigravity_fallbacks": ""})
+
+    guide_calls: list[str] = []
+    active_lanes: set[int] = set()
+    fonts_prepared = 0
+
+    def fake_call_model(eng, exe, model, prompt, folder, stop_event, on_proc=None):
+        text = prompt.combined if isinstance(prompt, prompts.PromptParts) else str(prompt)
+        if "Write the context guide" in text or "Write the style rules" in text:
+            guide_calls.append(model)
+        else:
+            time.sleep(0.05)
+        return runner_mod.Reply(text=_fake_cli_reply(text), tokens_in=20, tokens_out=20)
+
+    monkeypatch.setattr(runner_mod, "call_model", fake_call_model)
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False, exe=None: [])
+
+    r = Runner(project.folder, exe_override={"antigravity": ["fake-cli"]})
+    monkeypatch.setattr(r, "quota_status", lambda force=False: None)
+    r.pauses["fake-1"] = time.time() + 60
+
+    orig_prepare_fonts = r._prepare_fonts
+    orig_batch = r._batch
+
+    def spy_prepare_fonts(proj):
+        nonlocal fonts_prepared
+        fonts_prepared += 1
+        return orig_prepare_fonts(proj)
+
+    def spy_batch(proj, lane, task, phase, model, live_models=None):
+        active_lanes.add(lane)
+        return orig_batch(proj, lane, task, phase, model, live_models=live_models)
+
+    monkeypatch.setattr(r, "_prepare_fonts", spy_prepare_fonts)
+    monkeypatch.setattr(r, "_batch", spy_batch)
+
+    r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "lanes": 2})
+
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        if (
+            r.ready.is_set()
+            and r.lanes.get(0, {}).get("state") == "waiting"
+            and r.lanes.get(1, {}).get("state") == "waiting"
+        ):
+            break
+        time.sleep(0.05)
+
+    assert r.ready.is_set(), "Runner._prepare did not set ready when models were paused"
+    assert r.lanes.get(0, {}).get("state") == "waiting", r.lanes
+    assert r.lanes.get(1, {}).get("state") == "waiting", r.lanes
+    assert fonts_prepared == 1
+    assert guide_calls == []
+
+    r.resume_now()
+    wait_done(r, timeout=30)
+
+    assert r.status == "done", r.message
+    assert counts(project).get("new", 0) == 0
+    assert {0, 1} <= active_lanes
+
+
+def test_graceful_stop_during_prepare_exits_all_lanes_and_wraps_up(project, monkeypatch):
+    import threading
+    from localie.core import guides
+
+    (project.folder / guides.FILES["context"]).write_text(guides.TEMPLATE_MARK + "\n", encoding="utf-8")
+    assert "context" in guides.missing(project)
+
+    in_prepare = threading.Event()
+    release_prepare = threading.Event()
+    wrap_up_calls = 0
+
+    def fake_call_model(eng, exe, model, prompt, folder, stop_event, on_proc=None):
+        text = prompt.combined if isinstance(prompt, prompts.PromptParts) else str(prompt)
+        if "Write the context guide" in text:
+            in_prepare.set()
+            release_prepare.wait(timeout=5.0)
+        return runner_mod.Reply(text=_fake_cli_reply(text), tokens_in=20, tokens_out=20)
+
+    monkeypatch.setattr(runner_mod, "call_model", fake_call_model)
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False, exe=None: [])
+
+    r = Runner(project.folder, exe_override={"antigravity": ["fake-cli"]})
+    monkeypatch.setattr(r, "quota_status", lambda force=False: None)
+    orig_wrap_up = r._wrap_up
+
+    def spy_wrap_up():
+        nonlocal wrap_up_calls
+        wrap_up_calls += 1
+        return orig_wrap_up()
+
+    monkeypatch.setattr(r, "_wrap_up", spy_wrap_up)
+
+    r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "lanes": 2})
+    assert in_prepare.wait(timeout=5.0), "Lane 0 did not enter guide generation in _prepare"
+
+    r.stop(now=False)
+    assert r.draining.is_set()
+    assert not r.stop_event.is_set()
+    assert r.status == "stopping"
+
+    # Secondary lane must exit on self.draining without waiting for lane 0 to set self.ready.
+    r.threads[1].join(timeout=3.0)
+    assert not r.threads[1].is_alive(), "Secondary lane stayed blocked waiting for ready during draining"
+    assert not r.ready.is_set()
+    assert r.lanes[1]["state"] == "stopped"
+
+    release_prepare.set()
+    wait_done(r, timeout=10)
+
+    assert r.ready.is_set()
+    assert r.status == "stopped", r.message
+    assert wrap_up_calls == 1
+    assert not any(t.is_alive() for t in r.threads)
+    assert project.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+
+
+
