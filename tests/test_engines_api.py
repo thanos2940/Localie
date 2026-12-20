@@ -23,6 +23,8 @@ _ENV_VARS = (
     "GEMINI_BASE_URL",
     "ANTHROPIC_BASE_URL",
     "OPENAI_BASE_URL",
+    "LOCALIE_API_THINKING_BUDGET",
+    "LOCALIE_API_REASONING_EFFORT",
 )
 
 
@@ -774,3 +776,144 @@ def test_call_rejects_oversized_2xx_response_without_reading_full_stream(clean_e
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def _ok_gemini_resp() -> tuple[int, dict, dict]:
+    return (
+        200,
+        {},
+        {
+            "candidates": [{"content": {"parts": [{"text": "1| Γειά"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 10},
+        },
+    )
+
+
+def _ok_openai_resp() -> tuple[int, dict, dict]:
+    return (
+        200,
+        {},
+        {
+            "choices": [{"message": {"content": "1| Γειά"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+        },
+    )
+
+
+def test_gemini_thinking_budget_payloads(fake_server, monkeypatch):
+    _, recorded, queue = fake_server
+    static_text = "## Game context\nExact static prefix — do not mutate.\n"
+    parts = PromptParts(static=static_text, dynamic="1| Hello\n")
+
+    # gemini-2.5-flash translate -> thinkingBudget: 0
+    queue.append(_ok_gemini_resp())
+    r = call("api:gemini:gemini-2.5-flash", parts, phase="translate")
+    assert r.failure == ""
+    body = recorded[-1][2]
+    assert body["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+    assert body["systemInstruction"] == {"parts": [{"text": static_text}]}
+
+    # gemini-2.5-flash-lite translate -> thinkingBudget: 0
+    queue.append(_ok_gemini_resp())
+    call("api:gemini:gemini-2.5-flash-lite", parts, phase="translate")
+    assert recorded[-1][2]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+
+    # gemini-2.5-flash review -> low positive default (128)
+    queue.append(_ok_gemini_resp())
+    call("api:gemini:gemini-2.5-flash", parts, phase="review")
+    assert recorded[-1][2]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 128}
+
+    # gemini-2.5-pro translate & review -> clamped >= 128
+    queue.append(_ok_gemini_resp())
+    call("api:gemini:gemini-2.5-pro", parts, phase="translate")
+    assert recorded[-1][2]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 128}
+
+    # gemini-2.5-pro rejects 0 -> clamp explicit 0 up to 128, but honor higher explicit budget
+    queue.append(_ok_gemini_resp())
+    call("api:gemini:gemini-2.5-pro", parts, phase="translate", thinking_budget=0)
+    assert recorded[-1][2]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 128}
+
+    queue.append(_ok_gemini_resp())
+    call("api:gemini:gemini-2.5-pro", parts, phase="translate", thinking_budget=512)
+    assert recorded[-1][2]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 512}
+
+    # gemini-2.0 models omit thinkingConfig even with override
+    for legacy in ("api:gemini:gemini-2.0-flash", "api:gemini:gemini-2.0-flash-lite"):
+        queue.append(_ok_gemini_resp())
+        call(legacy, parts, phase="translate", thinking_budget=256)
+        assert "thinkingConfig" not in recorded[-1][2]["generationConfig"]
+
+    # Env var override and caller precedence over env var
+    monkeypatch.setenv("LOCALIE_API_THINKING_BUDGET", "64")
+    queue.append(_ok_gemini_resp())
+    call("api:gemini:gemini-2.5-flash", parts, phase="translate")
+    assert recorded[-1][2]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 64}
+
+    queue.append(_ok_gemini_resp())
+    call("api:gemini:gemini-2.5-flash", parts, phase="translate", thinking_budget="0")
+    assert recorded[-1][2]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+
+    # Static prefix remains byte-identical across all calls
+    assert recorded[-1][2]["systemInstruction"]["parts"][0]["text"] == static_text
+
+
+def test_openai_reasoning_effort_and_prompt_cache_key_payloads(fake_server, monkeypatch):
+    _, recorded, queue = fake_server
+    static_text = "## Game context\nExact static prefix — do not mutate.\n"
+    parts = PromptParts(static=static_text, dynamic="1| Hello\n")
+
+    # Reasoning models (gpt-5, o4-mini, o3-mini) get reasoning_effort="low" and deterministic prompt_cache_key
+    keys_seen: list[str] = []
+    for model in ("api:openai:gpt-5", "api:openai:o4-mini", "api:openai:o3-mini"):
+        queue.append(_ok_openai_resp())
+        r = call(model, parts, phase="translate")
+        assert r.failure == ""
+        body = recorded[-1][2]
+        assert body["reasoning_effort"] == "low"
+        assert "prompt_cache_key" in body
+        assert len(body["prompt_cache_key"]) <= 64
+        assert body["messages"][0] == {"role": "system", "content": static_text}
+        keys_seen.append(body["prompt_cache_key"])
+    assert len(set(keys_seen)) == 1
+
+    # Different phase or different static produces a different deterministic key
+    queue.append(_ok_openai_resp())
+    call("api:openai:gpt-5", parts, phase="review")
+    review_key = recorded[-1][2]["prompt_cache_key"]
+    assert review_key != keys_seen[0]
+
+    queue.append(_ok_openai_resp())
+    call("api:openai:gpt-5", PromptParts(static=static_text + " ", dynamic="1| Hello\n"), phase="translate")
+    assert recorded[-1][2]["prompt_cache_key"] != keys_seen[0]
+
+    # Empty static omits prompt_cache_key but keeps reasoning_effort on reasoning models
+    queue.append(_ok_openai_resp())
+    call("api:openai:gpt-5", "Plain user prompt", phase="translate")
+    plain_body = recorded[-1][2]
+    assert plain_body["reasoning_effort"] == "low"
+    assert "prompt_cache_key" not in plain_body
+
+    # Non-reasoning official OpenAI model (gpt-4o) omits reasoning_effort but includes prompt_cache_key
+    queue.append(_ok_openai_resp())
+    call("api:openai:gpt-4o", parts, phase="translate")
+    gpt4o_body = recorded[-1][2]
+    assert "reasoning_effort" not in gpt4o_body
+    assert gpt4o_body["prompt_cache_key"] == keys_seen[0]
+
+    # Unrecognized custom local models omit both reasoning_effort and prompt_cache_key
+    for custom in ("api:openai:local-model", "api:openai:gpt-oss-120b", "api:openai:my-custom-local-llm"):
+        queue.append(_ok_openai_resp())
+        call(custom, parts, phase="translate", reasoning_effort="high")
+        custom_body = recorded[-1][2]
+        assert "reasoning_effort" not in custom_body
+        assert "prompt_cache_key" not in custom_body
+
+    # Env var override and caller precedence over env var
+    monkeypatch.setenv("LOCALIE_API_REASONING_EFFORT", "medium")
+    queue.append(_ok_openai_resp())
+    call("api:openai:gpt-5", parts, phase="translate")
+    assert recorded[-1][2]["reasoning_effort"] == "medium"
+
+    queue.append(_ok_openai_resp())
+    call("api:openai:o4-mini", parts, phase="translate", reasoning_effort="high")
+    assert recorded[-1][2]["reasoning_effort"] == "high"

@@ -1231,3 +1231,68 @@ def test_unpriced_api_call_without_usd_cap_tracks_unpriced_tokens_and_flags_unkn
     assert status_capped["has_unknown_cost"] is True
     assert "cannot be verified" in status_capped["reason"]
 
+
+def test_runner_forwards_phase_and_api_reasoning_settings(project, monkeypatch):
+    assert project.settings["api_thinking_budget"] == ""
+    assert project.settings["api_reasoning_effort"] == ""
+
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": "api:gemini:gemini-2.5-flash",
+        "api_thinking_budget": "256",
+        "api_reasoning_effort": "medium",
+    })
+    assert project.settings["api_thinking_budget"] == "256"
+    assert project.settings["api_reasoning_effort"] == "medium"
+
+    seen: list[dict] = []
+
+    def fake_api_call(model, prompt, stop=None, timeout=600.0, *, phase="", thinking_budget=None, reasoning_effort=None):
+        seen.append({
+            "model": model,
+            "phase": phase,
+            "thinking_budget": thinking_budget,
+            "reasoning_effort": reasoning_effort,
+        })
+        lines = [int(m.group(1)) for m in re.finditer(r"^(\d+)\| ", str(prompt).split("## Lines to", 1)[-1], re.M)]
+        body = "\n".join(f"{n}| Μετάφραση {n}" for n in lines) + "\n"
+        return ApiReply(text=body or "1| Γειά\n", tokens_in=50, tokens_out=20, seconds=0.01)
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda model: True)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="api:gemini:gemini-2.5-flash", fallback_models=[])
+    r.lanes[0] = {}
+
+    # _batch forwards phase="translate" into _call and api_engine.call
+    task = runner_mod.tasks.claim(project, "translate", max_units=2)
+    assert task is not None
+    r._batch(project, 0, task, "translate", "api:gemini:gemini-2.5-flash")
+    assert seen and seen[-1] == {
+        "model": "api:gemini:gemini-2.5-flash",
+        "phase": "translate",
+        "thinking_budget": "256",
+        "reasoning_effort": "medium",
+    }
+
+    # Direct _call forwards review phase and project settings
+    rep = r._call(0, "antigravity", FAKE, "api:gemini:gemini-2.5-flash", "prompt", project.folder, phase="review")
+    assert rep.failure == ""
+    assert seen[-1] == {
+        "model": "api:gemini:gemini-2.5-flash",
+        "phase": "review",
+        "thinking_budget": "256",
+        "reasoning_effort": "medium",
+    }
+
+    # Empty settings reset cleanly and forward None overrides
+    project.update_settings({"api_thinking_budget": "", "api_reasoning_effort": ""})
+    r._call(0, "antigravity", FAKE, "api:openai:gpt-5", "prompt", project.folder, phase="translate")
+    assert seen[-1] == {
+        "model": "api:openai:gpt-5",
+        "phase": "translate",
+        "thinking_budget": None,
+        "reasoning_effort": None,
+    }
+

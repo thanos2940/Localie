@@ -102,6 +102,8 @@ DEFAULT_SETTINGS = {
     "antigravity_fallbacks": "",  # used while the main model's quota group is used up
     "api_fallbacks": "",         # api:<provider>:<model>, comma-separated: used when the CLI models are out of
                                  # quota or their safety filter refuses lines (keys: environment or localie.json)
+    "api_thinking_budget": "",   # optional Gemini 2.5+ thinkingBudget override (empty = model/phase default)
+    "api_reasoning_effort": "",  # optional OpenAI reasoning_effort override (empty = default "low")
     "cli_only": False,           # never use an API model, even if one is listed
     "budget_tokens_day": 0,      # max API tokens per day (0 = no limit)
     "budget_tokens_project": 0,  # max API tokens for the whole project (0 = no limit)
