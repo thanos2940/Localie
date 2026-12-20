@@ -171,3 +171,95 @@ def test_generic_french_review_static_exceeds_cache_floor_and_excludes_notes_fro
         assert len(r_parts.static) / 4.0 > 1024
     finally:
         p.close()
+
+
+def test_prompt_parts_shared_prefix_in_combined_and_joined():
+    parts = PromptParts(static="STATIC", batch="BATCH", shared="SHARED")
+    assert parts.static == "STATIC"
+    assert parts.shared == "SHARED"
+    assert parts.batch == "BATCH"
+    assert parts.dynamic == "BATCH\n"
+    assert parts.combined == "STATIC\n\nSHARED\n\nBATCH\n"
+    assert parts.joined() == "STATIC\n\nSHARED\n\nBATCH\n"
+    assert str(parts) == parts.joined()
+
+
+def test_glossary_prompt_parts_places_decided_terms_in_shared_and_supports_snapshot(project):
+    project.conn.execute(
+        "INSERT OR REPLACE INTO glossary(term, translation, type, gender, status, freq) VALUES (?, ?, ?, ?, ?, ?)",
+        ("Shadowheart", "Σκιόκαρδη", "name", "feminine", "approved", 40),
+    )
+    project.conn.commit()
+    rows = project.conn.execute("SELECT * FROM glossary ORDER BY id LIMIT 2").fetchall()
+    assert rows
+    items = list(range(1, len(rows) + 1))
+
+    gl = prompts.glossary_prompt_parts(project, rows, items)
+    assert gl.static == prompts._static(project, "glossary")
+    assert "## Terms already decided (keep the same style)" in gl.shared
+    assert "Shadowheart" in gl.shared
+    assert "## Terms already decided (keep the same style)" not in gl.static
+    assert "## Terms already decided (keep the same style)" not in gl.batch
+    assert "## Terms already decided (keep the same style)" not in gl.dynamic
+    assert "## Candidate terms" in gl.batch
+    assert prompts.glossary_prompt(project, rows, items) == gl.combined == gl.joined()
+
+    # Explicit empty snapshot does not re-query DB
+    gl_empty = prompts.glossary_prompt_parts(project, rows, items, decided_terms="")
+    assert gl_empty.shared == ""
+    assert "## Terms already decided (keep the same style)" not in gl_empty.combined
+    assert "Σκιόκαρδη" not in gl_empty.combined
+
+
+def test_runner_snapshots_glossary_shared_prefix_across_chunks(project):
+    from localie.engines import api as api_engine
+    from localie.server import runner as runner_mod
+
+    project.conn.execute(
+        "INSERT INTO glossary(term, translation, type, gender, status, freq) VALUES (?, ?, ?, ?, ?, ?)",
+        ("BaldursGate", "Πύλη του Μπάλντουρ", "place", "feminine", "approved", 50),
+    )
+    project.conn.commit()
+
+    rows = project.conn.execute("SELECT * FROM glossary WHERE status='candidate' ORDER BY id LIMIT 2").fetchall()
+    if len(rows) < 2:
+        for term in ("CandAlpha", "CandBeta"):
+            project.conn.execute(
+                "INSERT OR IGNORE INTO glossary(term, status, freq) VALUES (?, 'candidate', 5)",
+                (term,),
+            )
+        project.conn.commit()
+        rows = project.conn.execute("SELECT * FROM glossary WHERE status='candidate' ORDER BY id LIMIT 2").fetchall()
+
+    manifest = {"items": {str(i + 1): r["id"] for i, r in enumerate(rows)}}
+    report = {"remaining": [1, 2], "errors": {}, "lines": {}}
+    r = runner_mod.Runner(project.folder)
+
+    p1 = r._prompt(project, "glossary", 0, [1], {}, {}, report, manifest, project.folder)
+    assert "## Terms already decided (keep the same style)" in p1.shared
+    assert "BaldursGate" in p1.shared
+
+    # Simulate batch 1 saving a newly proposed term into DB before chunk 2 runs
+    project.conn.execute(
+        "INSERT INTO glossary(term, translation, type, gender, status, freq) VALUES (?, ?, ?, ?, ?, ?)",
+        ("NewlyProposedTerm", "ΝέοςΌρος", "term", "masculine", "proposed", 99),
+    )
+    project.conn.commit()
+
+    p2 = r._prompt(project, "glossary", 0, [2], {}, {}, report, manifest, project.folder)
+    assert p2.shared == p1.shared
+    assert "NewlyProposedTerm" not in p2.shared
+
+    # Anthropic system blocks stay byte-identical across sequential chunks
+    req1 = json.loads(api_engine._build_request("anthropic", "claude-sonnet-4-5", p1, "k").data.decode("utf-8"))
+    req2 = json.loads(api_engine._build_request("anthropic", "claude-sonnet-4-5", p2, "k").data.decode("utf-8"))
+    assert req1["system"] == req2["system"]
+
+    # CLI engines keep --system-prompt strictly equal to static (< 24,000 chars) and keep shared in stdin
+    cmd, stdin, _ = runner_mod.build_command("claude", ["claude"], "claude-sonnet-4-5", p1)
+    sys_idx = cmd.index("--system-prompt") + 1
+    assert cmd[sys_idx] == p1.static
+    assert len(cmd[sys_idx]) < runner_mod.CLAUDE_SYSTEM_PROMPT_MAX_CHARS
+    assert "## Terms already decided (keep the same style)" in stdin
+    assert "## Candidate terms" in stdin
+

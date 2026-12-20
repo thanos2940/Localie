@@ -20,11 +20,12 @@ ROLES = {"translate": "translating", "review": "reviewing the translation of", "
 
 @dataclass(frozen=True)
 class PromptParts:
-    """Split prompt: byte-identical project-level static prefix and batch-specific dynamic content."""
+    """Split prompt: byte-identical project-level static prefix, optional run-level shared prefix, and dynamic content."""
 
     static: str
     batch: str = ""
     dynamic: str = ""
+    shared: str = ""
 
     def __post_init__(self) -> None:
         if self.batch and not self.dynamic:
@@ -34,13 +35,12 @@ class PromptParts:
 
     @property
     def combined(self) -> str:
-        parts = [p for p in (self.static, self.batch) if p]
+        parts = [p for p in (self.static, self.shared, self.batch) if p]
         return "\n\n".join(parts) + "\n"
 
     def joined(self) -> str:
-        if self.static and self.dynamic:
-            return f"{self.static}\n\n{self.dynamic}"
-        return self.static or self.dynamic
+        parts = [p for p in (self.static, self.shared, self.dynamic) if p]
+        return "\n\n".join(parts)
 
     def __str__(self) -> str:
         return self.joined()
@@ -323,13 +323,23 @@ def review_prompt(project: Project, ctx: dict, items: list[int], sources: dict[i
     return review_prompt_parts(project, ctx, items, sources, current, flags).combined
 
 
-def glossary_prompt_parts(project: Project, rows: list, items: list[int]) -> PromptParts:
-    batch_parts: list[str] = []
+def glossary_decided_section(project: Project) -> str:
+    """Render the shared prefix block of up to 150 already-decided glossary terms."""
     known = project.conn.execute(
         "SELECT term, translation, type, gender, status, keep_original, note, sense FROM glossary "
         "WHERE status IN ('approved','proposed') ORDER BY status='approved' DESC, freq DESC LIMIT 150").fetchall()
-    if known:
-        batch_parts.append("## Terms already decided (keep the same style)\n" + "\n".join(glossary.brief_lines([dict(k) for k in known])))
+    if not known:
+        return ""
+    return "## Terms already decided (keep the same style)\n" + "\n".join(glossary.brief_lines([dict(k) for k in known]))
+
+
+def glossary_prompt_parts(
+    project: Project,
+    rows: list,
+    items: list[int],
+    decided_terms: str | None = None,
+) -> PromptParts:
+    shared = glossary_decided_section(project) if decided_terms is None else decided_terms
     by_n = dict(zip(range(1, len(rows) + 1), rows))
     lines = [f"## Candidate terms ({len(items)})"]
     for n in items:
@@ -343,9 +353,13 @@ def glossary_prompt_parts(project: Project, rows: list, items: list[int]) -> Pro
         lines.append(f"#   {' · '.join(info)}")
         for ex in json.loads(r["examples"] or "[]")[:2]:
             lines.append(f"#   e.g. {ex}")
-    batch_parts.append("\n".join(lines))
-    return PromptParts(static=_static(project, "glossary"), batch="\n\n".join(batch_parts))
+    return PromptParts(static=_static(project, "glossary"), batch="\n".join(lines), shared=shared)
 
 
-def glossary_prompt(project: Project, rows: list, items: list[int]) -> str:
-    return glossary_prompt_parts(project, rows, items).combined
+def glossary_prompt(
+    project: Project,
+    rows: list,
+    items: list[int],
+    decided_terms: str | None = None,
+) -> str:
+    return glossary_prompt_parts(project, rows, items, decided_terms=decided_terms).combined

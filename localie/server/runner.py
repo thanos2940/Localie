@@ -679,7 +679,7 @@ def _split_prompt(prompt: str | prompts.PromptParts, system_prompt: str = "") ->
     """Return ``(static, batch, combined)`` from either a plain string or ``PromptParts``."""
     if isinstance(prompt, prompts.PromptParts):
         static = prompt.static
-        batch = prompt.batch
+        batch = "\n\n".join(p for p in (prompt.shared, prompt.batch) if p)
         combined = prompt.combined
     else:
         static = system_prompt or ""
@@ -1080,6 +1080,7 @@ class Runner:
         self._api_reservations: dict[int, dict] = {}
         self._api_reservation_seq: int = 0
         self._api_recent_out: deque[int] = deque(maxlen=16)
+        self._glossary_shared_prefix: str | None = None
         self.consecutive_errors = 0
         state = self._load()
         self.enabled = bool(state.get("enabled"))
@@ -1213,6 +1214,7 @@ class Runner:
                     self._api_reservations.clear()
                     self._api_reservation_seq = 0
                     self._api_recent_out.clear()
+                    self._glossary_shared_prefix = None
                     self.started = 0
                     self.consecutive_errors = 0
                     self.held = set()
@@ -1491,7 +1493,7 @@ class Runner:
     def _estimate_api_call(self, model: str, prompt: str | prompts.PromptParts) -> dict:
         """Conservative pre-call token and USD estimate for an API request."""
         if isinstance(prompt, prompts.PromptParts):
-            total_chars = len(prompt.static) + len(prompt.dynamic)
+            total_chars = len(prompt.static) + len(prompt.shared) + len(prompt.dynamic)
             dynamic_chars = len(prompt.dynamic)
         else:
             text = str(prompt or "")
@@ -2133,6 +2135,17 @@ class Runner:
         except Exception as exc:
             self.log(f"Font check failed: {exc!r}; translating without automatic font repair.", "warn")
 
+    def _glossary_decided_snapshot(self, project: Project) -> str:
+        """Capture the decided-terms shared prefix once per run so sequential glossary chunks stay byte-identical."""
+        with self.lock:
+            if self._glossary_shared_prefix is not None:
+                return self._glossary_shared_prefix
+        snapshot = prompts.glossary_decided_section(project)
+        with self.lock:
+            if self._glossary_shared_prefix is None:
+                self._glossary_shared_prefix = snapshot
+            return self._glossary_shared_prefix
+
     def _prompt(self, project: Project, phase: str, round_no: int, chunk: list[int], ctx: dict, sources: dict,
                 report: dict, manifest: dict, folder: Path) -> prompts.PromptParts:
         sub = {"remaining": [n for n in report["remaining"] if n in chunk],
@@ -2149,7 +2162,12 @@ class Runner:
                 return prompts.review_prompt_parts(project, ctx, chunk, sources, self._current_targets(folder), flags)
             return prompts.fix_prompt_parts(project, "review", ctx, sub, sources, current)
         if all(n in report["remaining"] for n in chunk):
-            return prompts.glossary_prompt_parts(project, self._glossary_rows(project, manifest), chunk)
+            return prompts.glossary_prompt_parts(
+                project,
+                self._glossary_rows(project, manifest),
+                chunk,
+                decided_terms=self._glossary_decided_snapshot(project),
+            )
         return prompts.fix_prompt_parts(project, "glossary", ctx, sub, sources, {})
 
     def _realign(self, project: Project, lane: int, order: list[int], updates: dict, text: str, sources: dict,

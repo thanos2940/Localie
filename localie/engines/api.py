@@ -492,8 +492,12 @@ def _normalize_model_name(model_name: str, provider: str = "") -> str:
     return target
 
 
-def price_for(provider: str, model_name: str) -> dict[str, float] | None:
-    """Look up per-million token rates (``in``, ``out``, ``cached_in``) for a provider/model, or None."""
+CHARS_PER_TOKEN_IN = 4.0
+DEFAULT_ANTHROPIC_CACHE_MIN_TOKENS = 1024
+
+
+def _model_entry(provider: str, model_name: str) -> dict | None:
+    """Look up the raw price-table entry for a provider/model, resolving prefixes and dated suffixes."""
     providers = price_table().get("providers") or {}
     models = providers.get((provider or "").lower())
     if not isinstance(models, dict):
@@ -504,11 +508,7 @@ def price_for(provider: str, model_name: str) -> dict[str, float] | None:
     # Exact match first (case-insensitive)
     for k, rates in models.items():
         if k.lower() == target and isinstance(rates, dict):
-            return {
-                "in": float(rates.get("in", 0.0)),
-                "out": float(rates.get("out", 0.0)),
-                "cached_in": float(rates.get("cached_in", rates.get("in", 0.0))),
-            }
+            return rates
     # Longest hyphen-delimited prefix match (e.g. "claude-sonnet-4-5-20250929" -> "claude-sonnet-4-5")
     best_key = ""
     best_rates = None
@@ -517,13 +517,31 @@ def price_for(provider: str, model_name: str) -> dict[str, float] | None:
         if target.startswith(kl + "-") and len(kl) > len(best_key) and isinstance(rates, dict):
             best_key = kl
             best_rates = rates
-    if best_rates is not None:
-        return {
-            "in": float(best_rates.get("in", 0.0)),
-            "out": float(best_rates.get("out", 0.0)),
-            "cached_in": float(best_rates.get("cached_in", best_rates.get("in", 0.0))),
-        }
-    return None
+    return best_rates
+
+
+def price_for(provider: str, model_name: str) -> dict[str, float] | None:
+    """Look up per-million token rates (``in``, ``out``, ``cached_in``) for a provider/model, or None."""
+    entry = _model_entry(provider, model_name)
+    if entry is None:
+        return None
+    return {
+        "in": float(entry.get("in", 0.0)),
+        "out": float(entry.get("out", 0.0)),
+        "cached_in": float(entry.get("cached_in", entry.get("in", 0.0))),
+    }
+
+
+def cache_min_tokens(provider: str, model_name: str) -> int | None:
+    """Return the minimum cacheable prefix length in tokens for a provider/model, or None if unlisted."""
+    entry = _model_entry(provider, model_name)
+    if entry is None or entry.get("cache_min_tokens") is None:
+        return None
+    try:
+        val = int(entry["cache_min_tokens"])
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
 
 
 def calculate_cost(
@@ -673,17 +691,20 @@ def _build_request(provider: str, model_name: str, prompt: str | PromptParts, ke
     headers = {"Content-Type": "application/json"}
     if isinstance(prompt, PromptParts):
         static = prompt.static if prompt.static and prompt.static.strip() else ""
+        shared = prompt.shared if prompt.shared and prompt.shared.strip() else ""
         dynamic = prompt.dynamic
     else:
         static = ""
+        shared = ""
         dynamic = prompt
+    prefix_blocks = [p for p in (static, shared) if p]
     if provider == "gemini":
         encoded_model = urllib.parse.quote(model_name, safe="")
         url = f"{base}/v1beta/models/{encoded_model}:generateContent"
         headers["x-goog-api-key"] = key
         payload: dict = {}
-        if static:
-            payload["systemInstruction"] = {"parts": [{"text": static}]}
+        if prefix_blocks:
+            payload["systemInstruction"] = {"parts": [{"text": p} for p in prefix_blocks]}
         payload["contents"] = [{"role": "user", "parts": [{"text": dynamic}]}]
         payload["safetySettings"] = [{"category": c, "threshold": "BLOCK_NONE"} for c in _SAFETY_CATEGORIES]
         payload["generationConfig"] = {"maxOutputTokens": MAX_OUTPUT_TOKENS}
@@ -695,16 +716,25 @@ def _build_request(provider: str, model_name: str, prompt: str | PromptParts, ke
             "model": model_name,
             "max_tokens": MAX_OUTPUT_TOKENS,
         }
-        if static:
-            payload["system"] = [{"type": "text", "text": static, "cache_control": {"type": "ephemeral"}}]
+        if prefix_blocks:
+            threshold = cache_min_tokens("anthropic", model_name) or DEFAULT_ANTHROPIC_CACHE_MIN_TOKENS
+            system_blocks: list[dict] = []
+            cum_chars = 0
+            for text in prefix_blocks:
+                cum_chars += len(text)
+                block: dict = {"type": "text", "text": text}
+                if round(cum_chars / CHARS_PER_TOKEN_IN) >= threshold:
+                    block["cache_control"] = {"type": "ephemeral"}
+                system_blocks.append(block)
+            payload["system"] = system_blocks
         payload["messages"] = [{"role": "user", "content": dynamic}]
     else:
         url = f"{base}/chat/completions"
         if key:
             headers["Authorization"] = f"Bearer {key}"
         messages: list[dict] = []
-        if static:
-            messages.append({"role": "system", "content": static})
+        if prefix_blocks:
+            messages.append({"role": "system", "content": "\n\n".join(prefix_blocks)})
         messages.append({"role": "user", "content": dynamic})
         payload = {
             "model": model_name,

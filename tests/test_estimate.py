@@ -121,3 +121,79 @@ def test_estimate_canonicalizes_prefixed_api_models(project):
     assert by_model["api:openai:openai/gpt-4o-mini"]["known"] is True
     assert by_model["api:openai:openai/gpt-4o-mini"]["cost_usd"] == by_model["api:openai:gpt-4o-mini"]["cost_usd"]
 
+
+def test_heuristic_estimate_threshold_aware_anthropic_caching(project):
+    # Ensure static_tokens sits between 1024 (Sonnet) and 4096 (Opus / Haiku 4.5)
+    project.write_text("context_guide.md", "Game lore context. " * 260)
+    project.update_settings({
+        "batch_units": 2,
+        "api_fallbacks": (
+            "api:anthropic:claude-sonnet-4-5, "
+            "api:anthropic:claude-opus-4-6, "
+            "api:anthropic:claude-haiku-4-5"
+        ),
+    })
+    est = estimate.estimate_project(project)
+    assert est["basis"] == "heuristic"
+    assert est["requests"] > 1
+    assert 1024 <= est["static_tokens"] < 4096
+
+    dynamic_in = (
+        est["requests"] * estimate.DYNAMIC_BATCH_OVERHEAD_TOKENS
+        + round(est["chars_left"] / estimate.CHARS_PER_TOKEN_IN)
+        + est["unique_left"] * estimate.LINE_OVERHEAD_TOKENS
+    )
+    by_name = {m["name"]: m for m in est["models"]}
+
+    # Sonnet 4.5 (1024 threshold): eligible -> 1.25x cache write on first request + cached reads on remaining
+    sonnet = by_name["claude-sonnet-4-5"]
+    assert sonnet["cache_min_tokens"] == 1024
+    assert sonnet["cache_eligible"] is True
+    assert sonnet["cache_write_in"] == est["static_tokens"]
+    assert sonnet["cached_in"] == (est["requests"] - 1) * est["static_tokens"]
+    assert sonnet["tokens_in"] == dynamic_in
+    expected_sonnet = api_engine.calculate_cost(
+        "anthropic",
+        "claude-sonnet-4-5",
+        dynamic_in,
+        est["tokens_out"],
+        cached_in=(est["requests"] - 1) * est["static_tokens"],
+        cache_write_in=est["static_tokens"],
+    )
+    assert sonnet["cost_usd"] == round(expected_sonnet, 4)
+
+    # Opus 4.6 & Haiku 4.5 (4096 threshold): ineligible -> full uncached input cost, zero cached/write tokens
+    for name in ("claude-opus-4-6", "claude-haiku-4-5"):
+        m = by_name[name]
+        assert m["cache_min_tokens"] == 4096
+        assert m["cache_eligible"] is False
+        assert m["cached_in"] == 0
+        assert m["cache_write_in"] == 0
+        assert m["tokens_in"] == est["requests"] * est["static_tokens"] + dynamic_in
+        expected_uncached = api_engine.calculate_cost(
+            "anthropic",
+            name,
+            est["requests"] * est["static_tokens"] + dynamic_in,
+            est["tokens_out"],
+            cached_in=0,
+            cache_write_in=0,
+        )
+        assert m["cost_usd"] == round(expected_uncached, 4)
+
+
+def test_heuristic_estimate_single_request_has_no_cache_write_surcharge(project):
+    project.conn.execute("UPDATE units SET status='done' WHERE kind != 'rules'")
+    project.conn.commit()
+    project.write_text("context_guide.md", "Game lore context. " * 260)
+    project.update_settings({
+        "batch_units": 500,
+        "api_fallbacks": "api:anthropic:claude-sonnet-4-5",
+    })
+    est = estimate.estimate_project(project)
+    assert est["requests"] == 1
+    sonnet = est["models"][0]
+    assert sonnet["cache_eligible"] is True
+    assert sonnet["cached_in"] == 0
+    assert sonnet["cache_write_in"] == 0
+
+

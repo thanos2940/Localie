@@ -71,6 +71,12 @@ def estimate_project(project: Project, models: list[str] | str | None = None) ->
     static_chars = len(prompts._static(project, "translate"))
     static_tokens = round(static_chars / CHARS_PER_TOKEN_IN)
 
+    dynamic_in = (
+        requests * DYNAMIC_BATCH_OVERHEAD_TOKENS
+        + round(chars_left / CHARS_PER_TOKEN_IN)
+        + unique_left * LINE_OVERHEAD_TOKENS
+    )
+
     if unique_left == 0:
         tokens_in = 0
         cached_in = 0
@@ -88,12 +94,7 @@ def estimate_project(project: Project, models: list[str] | str | None = None) ->
         else:
             cached_in = max(0, requests - 1) * static_tokens
             uncached_static = static_tokens if requests > 0 else 0
-            tokens_in = (
-                uncached_static
-                + requests * DYNAMIC_BATCH_OVERHEAD_TOKENS
-                + round(chars_left / CHARS_PER_TOKEN_IN)
-                + unique_left * LINE_OVERHEAD_TOKENS
-            )
+            tokens_in = uncached_static + dynamic_in
             tokens_out = round(chars_left / CHARS_PER_TOKEN_OUT) + unique_left * LINE_OVERHEAD_TOKENS
             basis = "heuristic"
 
@@ -107,7 +108,33 @@ def estimate_project(project: Project, models: list[str] | str | None = None) ->
         except ValueError:
             continue
         rates = api_engine.price_for(provider, model_name)
-        cost = api_engine.calculate_cost(provider, model_name, tokens_in, tokens_out, cached_in)
+        min_cache = api_engine.cache_min_tokens(provider, model_name)
+        cache_eligible = (static_tokens >= min_cache) if min_cache is not None else (static_tokens > 0)
+        if basis == "heuristic" and unique_left > 0:
+            if cache_eligible and requests > 1:
+                model_cached_in = (requests - 1) * static_tokens
+                if provider == "anthropic":
+                    model_cache_write_in = static_tokens
+                    model_tokens_in = dynamic_in
+                else:
+                    model_cache_write_in = 0
+                    model_tokens_in = static_tokens + dynamic_in
+            else:
+                model_cached_in = 0
+                model_cache_write_in = 0
+                model_tokens_in = requests * static_tokens + dynamic_in
+        else:
+            model_tokens_in = tokens_in
+            model_cached_in = cached_in
+            model_cache_write_in = 0
+        cost = api_engine.calculate_cost(
+            provider,
+            model_name,
+            model_tokens_in,
+            tokens_out,
+            cached_in=model_cached_in,
+            cache_write_in=model_cache_write_in,
+        )
         model_estimates.append({
             "model": full_model,
             "provider": provider,
@@ -115,6 +142,11 @@ def estimate_project(project: Project, models: list[str] | str | None = None) ->
             "known": rates is not None,
             "cost_usd": round(cost, 4) if cost is not None else None,
             "rates": rates,
+            "cache_min_tokens": min_cache,
+            "cache_eligible": cache_eligible,
+            "tokens_in": model_tokens_in,
+            "cached_in": model_cached_in,
+            "cache_write_in": model_cache_write_in,
         })
 
     return {
