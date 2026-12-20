@@ -16,11 +16,13 @@ import struct
 import tempfile
 from pathlib import Path
 
-from .base import (Archive, ArchiveCorruptError, ArchiveError, ArchiveUnsupportedVersionError,
-                   BoundedReader, Member, has_zstd, lz4_frame_decompress, lzma1_decompress, norm,
-                   zstd_decompress)
+from .base import (LZ4_INSTALL_HINT, ZSTD_INSTALL_HINT, Archive, ArchiveCorruptError, ArchiveError,
+                   ArchiveUnsupportedVersionError, BoundedReader, Member, has_lz4, has_zstd,
+                   lz4_frame_decompress, lzma1_decompress, norm, zstd_decompress)
 
 F_TIMESTAMPS, F_ENC_INDEX, F_ENC_DATA, F_BIG_HEADER = 0x40, 0x80, 0x10, 0x100
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+_LZ4_MAGIC = b"\x04\x22\x4d\x18"
 
 
 class _Entry:
@@ -70,13 +72,24 @@ class TotalWarPack(Archive):
         self._by = {e.name.lower(): e for e in self.entries}
 
     def members(self) -> list[Member]:
-        zstd = has_zstd()
+        zstd_ok = has_zstd()
+        lz4_ok = has_lz4()
+        need_probe = not (zstd_ok and lz4_ok) and any(e.compressed for e in self.entries)
         out = []
-        for e in self.entries:
-            ok, why = True, ""
-            if e.compressed and not zstd:
-                ok, why = False, "Zstandard compression (pip install zstandard)"
-            out.append(Member(e.name, 0 if e.compressed else e.size, e.size, ok, why))
+        if need_probe:
+            with BoundedReader.open(self.path) as r:
+                for e in self.entries:
+                    ok, why = True, ""
+                    if e.compressed and e.size >= 8 and e.offset + 8 <= r.size:
+                        magic = r.read_at(e.offset + 4, 4, f"member {e.name} codec magic")
+                        if magic == _ZSTD_MAGIC and not zstd_ok:
+                            ok, why = False, ZSTD_INSTALL_HINT
+                        elif magic == _LZ4_MAGIC and not lz4_ok:
+                            ok, why = False, LZ4_INSTALL_HINT
+                    out.append(Member(e.name, 0 if e.compressed else e.size, e.size, ok, why))
+        else:
+            for e in self.entries:
+                out.append(Member(e.name, 0 if e.compressed else e.size, e.size, True, ""))
         return out
 
     def read(self, name: str) -> bytes:
@@ -92,11 +105,11 @@ class TotalWarPack(Archive):
         try:
             (usize,) = struct.unpack_from("<I", data)
             body = data[4:]
-            if body[:4] == b"\x28\xb5\x2f\xfd":
-                return zstd_decompress(body, usize)
-            if body[:4] == b"\x04\x22\x4d\x18":
-                return lz4_frame_decompress(body)
-            return lzma1_decompress(body, usize)
+            if body[:4] == _ZSTD_MAGIC:
+                return zstd_decompress(body, usize, expected_size=usize)
+            if body[:4] == _LZ4_MAGIC:
+                return lz4_frame_decompress(body, expected_size=usize)
+            return lzma1_decompress(body, usize, expected_size=usize)
         except ArchiveError:
             raise
         except (struct.error, ValueError, IndexError, ModuleNotFoundError, OSError, lzma.LZMAError) as exc:

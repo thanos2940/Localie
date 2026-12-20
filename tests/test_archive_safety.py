@@ -2,9 +2,11 @@
 archive readers, and scanner resilience against malformed/unsupported archives."""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
+import lzma
 import pickle
 import struct
 import sys
@@ -14,6 +16,7 @@ from pathlib import Path
 import lz4.block
 import lz4.frame
 import pytest
+import zstandard
 
 from localie.archives import (
     ArchiveCorruptError,
@@ -35,6 +38,7 @@ from localie.archives import (
 from localie.archives.base import (
     LZ4_INSTALL_HINT,
     ZSTD_INSTALL_HINT,
+    gzip_decompress,
     inflate,
     lz4_block_decompress,
     lz4_frame_decompress,
@@ -123,6 +127,45 @@ def test_codec_wrappers_raise_archive_error_subclasses(monkeypatch):
     with pytest.raises(ArchiveMissingCodecError) as exc_zstd:
         zstd_decompress(b"data", 10)
     assert str(exc_zstd.value) == ZSTD_INSTALL_HINT
+
+
+def test_base_decompression_helpers_verify_expected_size():
+    payload = b"verified-payload-bytes"
+    zstd_data = zstandard.ZstdCompressor().compress(payload)
+    lz4f_data = lz4.frame.compress(payload)
+    lz4b_data = lz4.block.compress(payload, store_size=False)
+    alone = lzma.compress(payload, format=lzma.FORMAT_ALONE)
+    lzma1_data = alone[:5] + alone[13:]
+    zlib_data = zlib.compress(payload)
+    gzip_data = gzip.compress(payload)
+
+    # Exact expected_size succeeds
+    assert zstd_decompress(zstd_data, len(payload), expected_size=len(payload)) == payload
+    assert zstd_decompress(zstd_data, expected_size=len(payload)) == payload
+    assert lz4_frame_decompress(lz4f_data, expected_size=len(payload)) == payload
+    assert lz4_block_decompress(lz4b_data, len(payload), expected_size=len(payload)) == payload
+    assert lzma1_decompress(lzma1_data, len(payload), expected_size=len(payload)) == payload
+    assert inflate(zlib_data, expected_size=len(payload)) == payload
+    assert gzip_decompress(gzip_data, expected_size=len(payload)) == payload
+
+    # Corrupt gzip stream raises ArchiveCorruptError
+    with pytest.raises(ArchiveCorruptError):
+        gzip_decompress(b"not-gzip")
+
+    # Short (expected > actual), oversized (expected < actual), and negative expected_size all raise
+    for bad_size in (len(payload) + 10, len(payload) - 5, -1):
+        with pytest.raises(ArchiveCorruptError):
+            zstd_decompress(zstd_data, expected_size=bad_size)
+        with pytest.raises(ArchiveCorruptError):
+            lz4_frame_decompress(lz4f_data, expected_size=bad_size)
+        with pytest.raises(ArchiveCorruptError):
+            lz4_block_decompress(lz4b_data, max(len(payload), bad_size), expected_size=bad_size)
+        with pytest.raises(ArchiveCorruptError):
+            lzma1_decompress(lzma1_data, len(payload), expected_size=bad_size)
+        with pytest.raises(ArchiveCorruptError):
+            inflate(zlib_data, expected_size=bad_size)
+        with pytest.raises(ArchiveCorruptError):
+            gzip_decompress(gzip_data, expected_size=bad_size)
 
 
 # ================================================================================================
@@ -408,6 +451,138 @@ def test_uepak_truncated_index_and_payload_and_lz4_why(tmp_path: Path, monkeypat
     pak.game_dir = None
     entry = PakEntry(offset=0, size=10, usize=10, method="LZ4")
     assert pak._why(entry) == LZ4_INSTALL_HINT
+
+
+def _build_compressed_uepak(
+    path: Path,
+    entries: list[tuple[str, str, int, int, list[bytes]]],
+    *,
+    mount: str = "../../../",
+) -> Path:
+    """Build a synthetic v8 UnrealPak with compressed entries.
+
+    entries: list of (name, method, usize, block_size, block_payloads)
+    """
+    methods = ["Zlib", "Gzip", "LZ4", "Oodle", ""]
+    method_to_idx = {m: i + 1 for i, m in enumerate(methods) if m}
+
+    def serialize_entry(offset: int, size: int, usize: int, m_idx: int, blocks: list[tuple[int, int]], bsize: int) -> bytes:
+        e = struct.pack("<qqqI", offset, size, usize, m_idx)
+        e += b"\0" * 20  # sha1
+        if m_idx:
+            e += struct.pack("<i", len(blocks))
+            for bs, be in blocks:
+                e += struct.pack("<qq", bs, be)
+        e += b"\0" + struct.pack("<I", bsize)
+        return e
+
+    body = bytearray()
+    index_records: list[tuple[str, bytes]] = []
+    for name, method, usize, block_size, block_payloads in entries:
+        m_idx = method_to_idx[method]
+        offset = len(body)
+        # Header size for v8 (uint8_method=False): 24 + 4 + 20 + 4 + 16*nblocks + 1 + 4
+        hdr_size = 24 + 4 + 20 + 4 + 16 * len(block_payloads) + 1 + 4
+        blocks: list[tuple[int, int]] = []
+        pos = hdr_size
+        for bp in block_payloads:
+            blocks.append((pos, pos + len(bp)))
+            pos += len(bp)
+        stored_size = sum(len(bp) for bp in block_payloads)
+        local_hdr = serialize_entry(0, stored_size, usize, m_idx, blocks, block_size)
+        assert len(local_hdr) == hdr_size
+        body += local_hdr
+        for bp in block_payloads:
+            body += bp
+        index_hdr = serialize_entry(offset, stored_size, usize, m_idx, blocks, block_size)
+        index_records.append((name, index_hdr))
+
+    index = bytearray(_pack_fstring(mount) + struct.pack("<i", len(index_records)))
+    for name, index_hdr in index_records:
+        index += _pack_fstring(name) + index_hdr
+
+    index_offset = len(body)
+    footer = b"\0" * 16 + b"\0"  # encryption key guid + encrypted_index=0
+    footer += struct.pack("<IIqq", UE_MAGIC, 8, index_offset, len(index)) + hashlib.sha1(index).digest()
+    for m in methods:
+        raw_m = m.encode("ascii")
+        footer += raw_m + b"\0" * (32 - len(raw_m))
+    assert len(footer) == 221
+    path.write_bytes(bytes(body) + bytes(index) + footer)
+    return path
+
+
+def test_uepak_read_enforces_exact_block_and_total_lengths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pak_path = _build_compressed_uepak(
+        tmp_path / "compressed.pak",
+        [
+            # Valid single-block and multi-block entries
+            ("ok_zlib_single.bin", "Zlib", 10, 64, [zlib.compress(b"A" * 10)]),
+            ("ok_zlib_multi.bin", "Zlib", 50, 32, [zlib.compress(b"B" * 32), zlib.compress(b"C" * 18)]),
+            ("ok_gzip.bin", "Gzip", 12, 64, [gzip.compress(b"G" * 12)]),
+            ("ok_lz4.bin", "LZ4", 16, 64, [lz4.block.compress(b"L" * 16, store_size=False)]),
+            # Single-block oversized and short Zlib / Gzip / LZ4
+            ("over_zlib.bin", "Zlib", 10, 64, [zlib.compress(b"X" * 100)]),
+            ("short_zlib.bin", "Zlib", 50, 64, [zlib.compress(b"X" * 10)]),
+            ("over_gzip.bin", "Gzip", 10, 64, [gzip.compress(b"X" * 100)]),
+            ("short_gzip.bin", "Gzip", 50, 64, [gzip.compress(b"X" * 10)]),
+            ("over_lz4.bin", "LZ4", 10, 64, [lz4.block.compress(b"X" * 100, store_size=False)]),
+            ("short_lz4.bin", "LZ4", 50, 64, [lz4.block.compress(b"X" * 10, store_size=False)]),
+            # Multi-block overflow: block 0 decompresses to 100 bytes when block_size=32, usize=50
+            ("multi_over_zlib.bin", "Zlib", 50, 32, [zlib.compress(b"Y" * 100), zlib.compress(b"Z" * 18)]),
+            # Multi-block final block overflow: block 0 is 32, block 1 is 32 (expected 18)
+            ("multi_tail_over_gzip.bin", "Gzip", 50, 32, [gzip.compress(b"Y" * 32), gzip.compress(b"Z" * 32)]),
+            # Extra block when left == 0
+            (
+                "extra_block_zlib.bin",
+                "Zlib",
+                32,
+                32,
+                [zlib.compress(b"A" * 32), zlib.compress(b"B" * 1)],
+            ),
+            # Missing block (total output < e.usize)
+            ("missing_block_zlib.bin", "Zlib", 50, 32, [zlib.compress(b"A" * 32)]),
+            # Oodle entries (tested with mocked oodle backend below)
+            ("oodle_ok.bin", "Oodle", 16, 16, [b"raw-oodle-ok"]),
+            ("oodle_short.bin", "Oodle", 16, 16, [b"raw-oodle-short"]),
+            ("oodle_over.bin", "Oodle", 16, 16, [b"raw-oodle-over"]),
+        ],
+    )
+
+    monkeypatch.setattr(oodle, "available", lambda _dirs=None: True)
+
+    def fake_oodle(raw: bytes, want: int, _dirs=None) -> bytes:
+        if raw == b"raw-oodle-ok":
+            return b"O" * want
+        if raw == b"raw-oodle-short":
+            return b"O" * (want - 4)
+        return b"O" * (want + 4)
+
+    monkeypatch.setattr(oodle, "decompress", fake_oodle)
+
+    with UnrealPak(pak_path) as ar:
+        assert ar.read("ok_zlib_single.bin") == b"A" * 10
+        assert ar.read("ok_zlib_multi.bin") == b"B" * 32 + b"C" * 18
+        assert ar.read("ok_gzip.bin") == b"G" * 12
+        assert ar.read("ok_lz4.bin") == b"L" * 16
+        assert ar.read("oodle_ok.bin") == b"O" * 16
+
+        for bad_name in (
+            "over_zlib.bin",
+            "short_zlib.bin",
+            "over_gzip.bin",
+            "short_gzip.bin",
+            "over_lz4.bin",
+            "short_lz4.bin",
+            "multi_over_zlib.bin",
+            "multi_tail_over_gzip.bin",
+            "extra_block_zlib.bin",
+            "missing_block_zlib.bin",
+            "oodle_short.bin",
+            "oodle_over.bin",
+        ):
+            with pytest.raises(ArchiveCorruptError):
+                ar.read(bad_name)
 
 
 # ================================================================================================
