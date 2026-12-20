@@ -62,6 +62,17 @@ _COMBINING_MARKS = (
     "\U0001e4ec-\U0001e4ef\U0001e8d0-\U0001e8d6\U0001e944-\U0001e94a\U000e0100-\U000e01ef"
 )
 _WORD_PART = f"(?:[^\\W\\d_][{_COMBINING_MARKS}]*)+"
+_TOKEN_PART = f"(?:[^\\W_][{_COMBINING_MARKS}]*)+"
+
+_UNSEGMENTED_CLASS = (
+    r"\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff\uff66-\uff9f"
+    r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    r"\u0e01-\u0e3a\u0e40-\u0e4e"
+    r"\u0e81-\u0edf"
+    r"\u1780-\u17dd"
+)
+_UNSEGMENTED_CHAR = re.compile(f"[{_UNSEGMENTED_CLASS}]")
+_UNSEGMENTED_RUN = re.compile(f"[{_UNSEGMENTED_CLASS}]+")
 
 LATIN_WORD = re.compile(r"\b[A-Za-z][A-Za-z'’]{2,}\b")
 _ASCII_WORD = re.compile(r"[A-Za-z']+")
@@ -73,8 +84,89 @@ def _word_pattern() -> re.Pattern:
 
 
 @lru_cache(maxsize=1)
+def source_token_pattern() -> re.Pattern:
+    """Shared Unicode word pattern keeping combining marks, digits, and internal apostrophes intact."""
+    return re.compile(f"{_TOKEN_PART}(?:['\u2019]{_TOKEN_PART})*")
+
+
+@lru_cache(maxsize=1)
 def _natural_word_pattern() -> re.Pattern:
     return re.compile(f"^{_WORD_PART}(?:['\u2019-]{_WORD_PART})*$")
+
+
+def has_unsegmented_script(text: str) -> bool:
+    """True when ``text`` contains Han, Hiragana, Katakana, Thai, Khmer, or Lao characters."""
+    return bool(text and _UNSEGMENTED_CHAR.search(text))
+
+
+def source_tokens(text: str) -> list[str]:
+    """Extract whole Unicode word tokens (letters, digits, combining marks, internal apostrophes)."""
+    return source_token_pattern().findall(text or "")
+
+
+def unsegmented_bigrams(text: str) -> list[str]:
+    """Extract overlapping 2-character bigrams from unsegmented-script runs."""
+    out: list[str] = []
+    for run in _UNSEGMENTED_RUN.findall(text or ""):
+        if len(run) >= 2:
+            for i in range(len(run) - 1):
+                out.append(run[i:i + 2])
+    return out
+
+
+def fuzzy_tokens(
+    text: str,
+    *,
+    stopwords: set[str] | frozenset[str] = frozenset(),
+    min_len: int = 3,
+) -> set[str]:
+    """Tokenize source text for fuzzy TM similarity across segmented and unsegmented scripts.
+
+    Segmented scripts yield lowercased Unicode words (with English stopwords applied only to ASCII
+    tokens); unsegmented-script runs (Han, Hiragana, Katakana, Thai, Khmer, Lao) yield overlapping
+    character bigrams.
+    """
+    tokens: set[str] = set()
+    for w in words(text or ""):
+        if _UNSEGMENTED_CHAR.search(w):
+            tokens.update(unsegmented_bigrams(w))
+            rem = _UNSEGMENTED_RUN.sub(" ", w)
+            if rem.strip():
+                for part in words(rem):
+                    lp = part.lower()
+                    if len(lp) >= min_len and not (lp.isascii() and lp in stopwords):
+                        tokens.add(lp)
+        else:
+            lw = w.lower()
+            if len(lw) >= min_len and not (lw.isascii() and lw in stopwords):
+                tokens.add(lw)
+    return tokens
+
+
+def fts_query_terms(
+    tokens: set[str] | list[str],
+    *,
+    ascii_stopwords: set[str] | frozenset[str] = frozenset(),
+    max_terms: int = 10,
+) -> list[str]:
+    """Select and fold segmented-script tokens for FTS5 word-level queries."""
+    folded: list[str] = []
+    seen: set[str] = set()
+    for w in sorted(tokens, key=len, reverse=True):
+        if _UNSEGMENTED_CHAR.search(w):
+            continue
+        if w.isascii():
+            if len(w) < 4 or w in ascii_stopwords:
+                continue
+        elif len(w) < 3:
+            continue
+        fw = fold(w)
+        if fw and fw not in seen:
+            seen.add(fw)
+            folded.append(fw)
+            if len(folded) >= max_terms:
+                break
+    return folded
 
 GREEK_SUFFIXES = get("el").suffixes
 

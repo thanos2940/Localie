@@ -83,12 +83,12 @@ _LANG_NAME_TO_CODE = {
     "bulgarian": "bg",
 }
 
-_PLAIN_WORD = re.compile(r"[A-Za-z]{3,}")
 _TAG_RE = re.compile(r"<[^>]+>")
 _STOP = set(
     "that this with have from they them their there what when where which would could should about "
     "your yours been were will just like into than then only some more very also here want know".split()
 )
+_UNSEGMENTED_TM_LIMIT = 50
 
 PRETRANSLATE_CONFLICT_MODES = ("fill_empty", "overwrite_unapproved")
 
@@ -584,7 +584,15 @@ def pretranslate_project(
 
 
 def _plain_words(text: str) -> set[str]:
-    return {w.lower() for w in _PLAIN_WORD.findall(_TAG_RE.sub(" ", text or ""))}
+    return langs.fuzzy_tokens(_TAG_RE.sub(" ", text or ""))
+
+
+def _sample_bigrams(text: str, limit: int = 6) -> list[str]:
+    grams = list(dict.fromkeys(langs.unsegmented_bigrams(text)))
+    if len(grams) <= limit:
+        return grams
+    step = (len(grams) - 1) / (limit - 1)
+    return [grams[round(i * step)] for i in range(limit)]
 
 
 def query_similar(
@@ -609,28 +617,49 @@ def query_similar(
         with db.pooled(path, initialize=False) as conn:
             init_tm(conn)
             for u in sample_units:
-                words = [w for w in _plain_words(u["source"]) if len(w) >= 4 and w not in _STOP]
-                if len(words) < 2:
-                    continue
-                words = sorted(words, key=len, reverse=True)[:10]
-                query = "source : (" + " OR ".join(f'"{w}"' for w in words) + ")"
-                try:
-                    rows = conn.execute(
-                        "SELECT e.id, e.source, e.target, e.status, e.project_slug "
-                        "FROM tm_entries_fts f JOIN tm_entries e ON e.id = f.rowid "
-                        "WHERE tm_entries_fts MATCH ? AND e.source_lang=? AND e.target_code=? "
-                        "AND e.project_slug != ? ORDER BY f.rank LIMIT 4",
-                        (query, src_lang, tgt_code, project.slug),
-                    ).fetchall()
-                except sqlite3.Error:
-                    continue
                 mine = _plain_words(u["source"])
+                if not mine:
+                    continue
+                fts_words = langs.fts_query_terms(mine, ascii_stopwords=_STOP)
+                has_unseg = any(langs.has_unsegmented_script(w) for w in mine)
+                rows = []
+                if len(fts_words) >= 2 or (has_unseg and len(fts_words) >= 1):
+                    query = "source : (" + " OR ".join(f'"{w}"' for w in fts_words) + ")"
+                    try:
+                        rows = conn.execute(
+                            "SELECT e.id, e.source, e.target, e.status, e.project_slug "
+                            "FROM tm_entries_fts f JOIN tm_entries e ON e.id = f.rowid "
+                            "WHERE tm_entries_fts MATCH ? AND e.source_lang=? AND e.target_code=? "
+                            "AND e.project_slug != ? ORDER BY f.rank LIMIT 4",
+                            (query, src_lang, tgt_code, project.slug),
+                        ).fetchall()
+                    except sqlite3.Error:
+                        rows = []
+                if not rows and has_unseg:
+                    cleaned = _TAG_RE.sub(" ", u["source"] or "")
+                    probes = _sample_bigrams(cleaned, limit=6)
+                    if len(probes) >= 2:
+                        cond = " OR ".join("instr(source, ?) > 0" for _ in probes)
+                        try:
+                            rows = conn.execute(
+                                "SELECT id, source, target, status, project_slug FROM tm_entries "
+                                "WHERE source_lang=? AND target_code=? AND project_slug != ? "
+                                "AND target IS NOT NULL AND target != '' AND length(source) <= 400 "
+                                f"AND ({cond}) LIMIT ?",
+                                (src_lang, tgt_code, project.slug, *probes, _UNSEGMENTED_TM_LIMIT),
+                            ).fetchall()
+                        except sqlite3.Error:
+                            rows = []
+                if not rows:
+                    continue
                 for r in rows:
                     src = r["source"] or ""
                     tgt = r["target"] or ""
                     if not tgt or len(src) > 400 or src in seen_sources:
                         continue
                     theirs = _plain_words(src)
+                    if not theirs:
+                        continue
                     sim = len(mine & theirs) / max(1, len(mine | theirs))
                     if sim < 0.3:
                         continue

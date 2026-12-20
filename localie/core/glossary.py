@@ -20,7 +20,8 @@ GENDERS = ["masculine", "feminine", "neuter", "plural"]
 USABLE = ("approved", "proposed")
 PROPAGATE_FIELDS = ("term", "translation", "status", "keep_original", "case_sensitive", "sense")
 
-_TOKEN = re.compile(r"[A-Za-z0-9À-ÖØ-öø-ÿ]+(?:['’][A-Za-zÀ-ÖØ-öø-ÿ]+)*")  # "Crèche", "Faerûn" stay whole words
+_TOKEN = langs.source_token_pattern()
+_UNSEGMENTED_CANDIDATE_LIMIT = 5000
 _LSTAG = re.compile(r"<LSTag\b([^>]*)>(.*?)</LSTag>")
 _ATTR = re.compile(r'(\w+)="([^"]*)"')
 _STOP_CAPS = set("""I I'm I'll I've I'd A An The This That These Those It It's Its You You're Your We We're Our
@@ -116,14 +117,24 @@ class Matcher:
         self.ordinary = ordinary or set()
         self.ambiguous: dict[int, bool] = {}
         self._compiled: dict[str, list[tuple[dict, tuple[str, ...] | None, bool]]] = defaultdict(list)
+        self._unsegmented: list[tuple[dict, str, bool, bool]] = []
         prefix_lens: dict[str, set[int]] = defaultdict(set)
         for r in rows:
-            toks = _TOKEN.findall(r["term"])
+            term = (r.get("term") or "").strip()
+            if not term:
+                continue
+            amb = is_ambiguous(r, self.ordinary)
+            if langs.has_unsegmented_script(term):
+                cs = bool(r.get("case_sensitive"))
+                needle = term if cs else term.lower()
+                self._unsegmented.append((r, needle, cs, amb))
+                self.ambiguous[r["id"]] = amb
+                continue
+            toks = _TOKEN.findall(term)
             if not toks:
                 continue
             norm = [w.lower().replace("’", "'") for w in toks]
             key = " ".join(norm)
-            amb = is_ambiguous(r, self.ordinary)
             case_firsts = tuple(a[:1] for a in toks) if r.get("case_sensitive") else None
             self.index[key].append(r)
             self._compiled[key].append((r, case_firsts, amb))
@@ -152,113 +163,140 @@ class Matcher:
     def find(self, text: str) -> list[dict]:
         """The terms used in ``text``. Each hit also says whether the term is ``ambiguous`` and whether
         it stood inside a game tag (``in_tag``), where it is the game term for sure."""
-        if not self._compiled:
+        if not self._compiled and not self._unsegmented:
             return []
         plain = _plain(text)
-        ordinary = self.ordinary
-        if ordinary:
-            toks: list[str] = []
-            starts: list[int] = []
-            for m in _TOKEN.finditer(plain):
-                toks.append(m.group(0))
-                starts.append(m.start())
-        else:
-            toks = _TOKEN.findall(plain)
-            starts = []
-        num_toks = len(toks)
-        if not num_toks:
-            return []
-        norm_toks = [t.lower().replace("’", "'") for t in toks]
-        tagged = ({w.lower() for seg in _LSTAG.findall(text) for w in _TOKEN.findall(seg[1])}
-                  if "<LSTag" in text else set())
-        prefix_lens = self._prefix_lens
-        compiled = self._compiled
         found: dict[int, dict] = {}
-        i = 0
-        while i < num_toks:
-            w0 = norm_toks[i]
-            w0_lens = prefix_lens.get(w0)
-            sings0 = _singulars_norm(w0) if w0.endswith("s") else ()
-            if not sings0:
-                if w0_lens is None:
-                    i += 1
-                    continue
-                cand_lens = w0_lens
-                sing_lens = ()
+        if self._compiled:
+            ordinary = self.ordinary
+            if ordinary:
+                toks: list[str] = []
+                starts: list[int] = []
+                for m in _TOKEN.finditer(plain):
+                    toks.append(m.group(0))
+                    starts.append(m.start())
             else:
-                sing_lens = tuple((s, prefix_lens.get(s)) for s in sings0)
-                if w0_lens is None and not any(sl for _, sl in sing_lens):
-                    i += 1
-                    continue
-                # Fast path when only one prefix contributes lengths
-                active = ([w0_lens] if w0_lens is not None else []) + [sl for _, sl in sing_lens if sl is not None]
-                if len(active) == 1:
-                    cand_lens = active[0]
-                else:
-                    merged: set[int] = set()
-                    for al in active:
-                        merged.update(al)
-                    cand_lens = tuple(sorted(merged, reverse=True))
-
-            rem = num_toks - i
-            matched = 0
-            as_term_ok: bool | None = None
-            for n in cand_lens:
-                if n > rem:
-                    continue
-                if n == 1:
-                    keys: list[str] = []
-                    if w0_lens is not None and 1 in w0_lens:
-                        keys.append(w0)
-                    for s, sl in sing_lens:
-                        if sl is not None and 1 in sl:
-                            keys.append(s)
-                else:
-                    keys = []
-                    if w0_lens is not None and n in w0_lens:
-                        if n == 2:
-                            keys.append(w0 + " " + norm_toks[i + 1])
-                            t_end = norm_toks[i + 1]
-                            if t_end.endswith("s"):
-                                for s in _singulars_norm(t_end):
-                                    keys.append(w0 + " " + s)
-                        else:
-                            head = " ".join(norm_toks[i:i + n - 1])
-                            t_end = norm_toks[i + n - 1]
-                            keys.append(head + " " + t_end)
-                            if t_end.endswith("s"):
-                                for s in _singulars_norm(t_end):
-                                    keys.append(head + " " + s)
-                    if sing_lens:
-                        rest: str | None = None
-                        for s, sl in sing_lens:
-                            if sl is not None and n in sl:
-                                if rest is None:
-                                    rest = " " + " ".join(norm_toks[i + 1:i + n])
-                                keys.append(s + rest)
-                for k in keys:
-                    entries = compiled.get(k)
-                    if not entries:
-                        continue
-                    for row, case_firsts, amb in entries:
-                        if case_firsts is not None and not all(a == toks[i + idx][:1] for idx, a in enumerate(case_firsts)):
+                toks = _TOKEN.findall(plain)
+                starts = []
+            num_toks = len(toks)
+            if num_toks:
+                norm_toks = [t.lower().replace("’", "'") for t in toks]
+                tagged = ({w.lower() for seg in _LSTAG.findall(text) for w in _TOKEN.findall(seg[1])}
+                          if "<LSTag" in text else set())
+                prefix_lens = self._prefix_lens
+                compiled = self._compiled
+                i = 0
+                while i < num_toks:
+                    w0 = norm_toks[i]
+                    w0_lens = prefix_lens.get(w0)
+                    sings0 = _singulars_norm(w0) if w0.endswith("s") else ()
+                    if not sings0:
+                        if w0_lens is None:
+                            i += 1
                             continue
-                        if n == 1 and ordinary:
-                            if as_term_ok is None:
-                                as_term_ok = self._as_term(toks[i], starts[i], plain, tagged)
-                            if not as_term_ok:
-                                continue
-                        rid = row["id"]
-                        prev = found.get(rid)
-                        if tagged:
-                            in_tag = all(toks[j].lower() in tagged for j in range(i, i + n)) or bool(prev and prev["in_tag"])
+                        cand_lens = w0_lens
+                        sing_lens = ()
+                    else:
+                        sing_lens = tuple((s, prefix_lens.get(s)) for s in sings0)
+                        if w0_lens is None and not any(sl for _, sl in sing_lens):
+                            i += 1
+                            continue
+                        # Fast path when only one prefix contributes lengths
+                        active = ([w0_lens] if w0_lens is not None else []) + [sl for _, sl in sing_lens if sl is not None]
+                        if len(active) == 1:
+                            cand_lens = active[0]
                         else:
-                            in_tag = bool(prev and prev["in_tag"])
-                        found[rid] = dict(row, in_tag=in_tag, ambiguous=amb)
-                        matched = n
-                if matched:
-                    break
-            i += matched or 1
+                            merged: set[int] = set()
+                            for al in active:
+                                merged.update(al)
+                            cand_lens = tuple(sorted(merged, reverse=True))
+
+                    rem = num_toks - i
+                    matched = 0
+                    as_term_ok: bool | None = None
+                    for n in cand_lens:
+                        if n > rem:
+                            continue
+                        if n == 1:
+                            keys: list[str] = []
+                            if w0_lens is not None and 1 in w0_lens:
+                                keys.append(w0)
+                            for s, sl in sing_lens:
+                                if sl is not None and 1 in sl:
+                                    keys.append(s)
+                        else:
+                            keys = []
+                            if w0_lens is not None and n in w0_lens:
+                                if n == 2:
+                                    keys.append(w0 + " " + norm_toks[i + 1])
+                                    t_end = norm_toks[i + 1]
+                                    if t_end.endswith("s"):
+                                        for s in _singulars_norm(t_end):
+                                            keys.append(w0 + " " + s)
+                                else:
+                                    head = " ".join(norm_toks[i:i + n - 1])
+                                    t_end = norm_toks[i + n - 1]
+                                    keys.append(head + " " + t_end)
+                                    if t_end.endswith("s"):
+                                        for s in _singulars_norm(t_end):
+                                            keys.append(head + " " + s)
+                            if sing_lens:
+                                rest: str | None = None
+                                for s, sl in sing_lens:
+                                    if sl is not None and n in sl:
+                                        if rest is None:
+                                            rest = " " + " ".join(norm_toks[i + 1:i + n])
+                                        keys.append(s + rest)
+                        for k in keys:
+                            entries = compiled.get(k)
+                            if not entries:
+                                continue
+                            for row, case_firsts, amb in entries:
+                                if case_firsts is not None and not all(a == toks[i + idx][:1] for idx, a in enumerate(case_firsts)):
+                                    continue
+                                if n == 1 and ordinary and not row.get("keep_original"):
+                                    if as_term_ok is None:
+                                        as_term_ok = self._as_term(toks[i], starts[i], plain, tagged)
+                                    if not as_term_ok:
+                                        continue
+                                rid = row["id"]
+                                prev = found.get(rid)
+                                if tagged:
+                                    in_tag = all(toks[j].lower() in tagged for j in range(i, i + n)) or bool(prev and prev["in_tag"])
+                                else:
+                                    in_tag = bool(prev and prev["in_tag"])
+                                found[rid] = dict(row, in_tag=in_tag, ambiguous=amb)
+                                matched = n
+                        if matched:
+                            break
+                    i += matched or 1
+        if self._unsegmented and langs.has_unsegmented_script(plain):
+            plain_lower: str | None = None
+            tagged_raw: str | None = None
+            tagged_lower: str | None = None
+            if "<LSTag" in text:
+                tagged_raw = "\n".join(_plain(seg[1]) for seg in _LSTAG.findall(text))
+            for row, needle, cs, amb in self._unsegmented:
+                if cs:
+                    haystack = plain
+                else:
+                    if plain_lower is None:
+                        plain_lower = plain.lower()
+                    haystack = plain_lower
+                if needle not in haystack:
+                    continue
+                if tagged_raw:
+                    if cs:
+                        in_tag = needle in tagged_raw
+                    else:
+                        if tagged_lower is None:
+                            tagged_lower = tagged_raw.lower()
+                        in_tag = needle in tagged_lower
+                else:
+                    in_tag = False
+                rid = row["id"]
+                prev = found.get(rid)
+                found[rid] = dict(row, in_tag=in_tag or bool(prev and prev["in_tag"]), ambiguous=amb)
         return list(found.values())
 
 
@@ -560,14 +598,19 @@ def _snippet(text: str, term: str, width: int = 70) -> str:
 # ---- edits & propagation ---------------------------------------------------------
 def _fts_query(term: str) -> str | None:
     """FTS5 prefix query narrowing units_fts to rows containing all significant words of ``term``."""
-    pieces = [x for w in _TOKEN.findall(term) for x in re.findall(r"\w+", w) if len(x) >= 2]
+    if langs.has_unsegmented_script(term):
+        return None
+    pieces = [x for w in _TOKEN.findall(term) for x in re.findall(r"[^\W_]+", langs.fold(w)) if len(x) >= 2]
     if not pieces:
         return None
-    # the matcher also accepts plurals ("ladies" for "Lady"), so search by each word's beginning
+    # the matcher also accepts English plurals ("ladies" for "Lady"), so search by each ASCII word's beginning
     stems = []
     for x in pieces:
-        s = re.sub(r"(ies|es|s|y)$", "", x.lower()) if len(x) > 3 else x.lower()
-        stems.append(s if len(s) >= 2 else x.lower())
+        if x.isascii() and len(x) > 3:
+            s = re.sub(r"(ies|es|s|y)$", "", x)
+            stems.append(s if len(s) >= 2 else x)
+        else:
+            stems.append(x)
     return "source : (" + " AND ".join(f'"{x}" *' for x in stems) + ")"
 
 
@@ -624,15 +667,30 @@ def term_usage(
     """Every non-obsolete string whose original has this term, with how its translation treats it:
     True (uses the rendering), False (does not), 'context' (an everyday word or kept unchanged),
     None (not translated yet)."""
-    query = _fts_query(row["term"])
-    if not query:
-        return
+    term = (row.get("term") or "").strip()
+    query = _fts_query(term)
     m = Matcher([row], ordinary)
-    try:
-        candidates = conn.execute(
-            "SELECT u.id, u.uid, u.source, u.target, u.status FROM units_fts f JOIN units u ON u.id=f.rowid "
-            "WHERE units_fts MATCH ? AND u.status != 'obsolete' ORDER BY u.id", (query,)).fetchall()
-    except sqlite3.OperationalError:
+    if query:
+        try:
+            candidates = conn.execute(
+                "SELECT u.id, u.uid, u.source, u.target, u.status FROM units_fts f JOIN units u ON u.id=f.rowid "
+                "WHERE units_fts MATCH ? AND u.status != 'obsolete' ORDER BY u.id", (query,)).fetchall()
+        except sqlite3.OperationalError:
+            return
+    elif langs.has_unsegmented_script(term):
+        if row.get("case_sensitive"):
+            candidates = conn.execute(
+                "SELECT id, uid, source, target, status FROM units "
+                "WHERE status != 'obsolete' AND instr(source, ?) > 0 ORDER BY id LIMIT ?",
+                (term, _UNSEGMENTED_CANDIDATE_LIMIT),
+            ).fetchall()
+        else:
+            candidates = conn.execute(
+                "SELECT id, uid, source, target, status FROM units "
+                "WHERE status != 'obsolete' AND instr(lower(source), ?) > 0 ORDER BY id LIMIT ?",
+                (term.lower(), _UNSEGMENTED_CANDIDATE_LIMIT),
+            ).fetchall()
+    else:
         return
     for r in candidates:
         hits = m.find(r["source"])
@@ -703,17 +761,26 @@ def propagate(
     candidates: dict[int, sqlite3.Row] = {}
     for t in term_texts:
         query = _fts_query(t)
-        if not query:
-            continue
-        try:
+        if query:
+            try:
+                rows = conn.execute(
+                    "SELECT u.id, u.source, u.target, u.status, u.flags "
+                    "FROM units_fts f JOIN units u ON u.id = f.rowid "
+                    "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') "
+                    "AND u.target IS NOT NULL",
+                    (query,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                continue
+        elif langs.has_unsegmented_script(t):
             rows = conn.execute(
-                "SELECT u.id, u.source, u.target, u.status, u.flags "
-                "FROM units_fts f JOIN units u ON u.id = f.rowid "
-                "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') "
-                "AND u.target IS NOT NULL",
-                (query,),
+                "SELECT id, source, target, status, flags FROM units "
+                "WHERE status IN ('translated','checked','reviewed') "
+                "AND target IS NOT NULL AND instr(lower(source), ?) > 0 "
+                "ORDER BY id LIMIT ?",
+                (t.lower(), _UNSEGMENTED_CANDIDATE_LIMIT),
             ).fetchall()
-        except sqlite3.OperationalError:
+        else:
             continue
         for r in rows:
             candidates[r["id"]] = r
