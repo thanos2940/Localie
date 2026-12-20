@@ -718,6 +718,10 @@ def propagate(
         for r in rows:
             candidates[r["id"]] = r
 
+    dismissed_by_unit = db.active_dismissed_codes_batch(
+        conn, [(u["id"], u["target"]) for u in candidates.values()]
+    )
+
     flag_updates: list[tuple[str | None, int]] = []
     stale_counts: Counter = Counter()
     flagged = 0
@@ -729,12 +733,16 @@ def propagate(
         old_flags = _parse_flags(u["flags"])
         had_glossary = any(isinstance(f, dict) and f.get("code") == "glossary" for f in old_flags)
         other_flags = [f for f in old_flags if not (isinstance(f, dict) and f.get("code") == "glossary")]
+        dismissed_codes = dismissed_by_unit.get(u["id"], set())
 
-        if (target or "").strip() == (source or "").strip():
+        if (target or "").strip() == (source or "").strip() or "glossary" in dismissed_codes:
             new_glossary: list[dict] = []
         else:
             hits = full_matcher.find(source)
-            new_glossary = check_terms(target, hits, lang)
+            new_glossary = [
+                f for f in check_terms(target, hits, lang)
+                if not (f.get("level") == WARNING and f.get("code") in dismissed_codes)
+            ]
             for h in hits:
                 if h["id"] in active_target_ids and not (h.get("ambiguous") and not h.get("in_tag")):
                     if check_terms(target, [h], lang):

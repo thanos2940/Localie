@@ -1209,11 +1209,18 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
     if has_note:
         where.append("u.note IS NOT NULL AND u.note != ''")
     if ignored:
+        where.append("u.status IN ('translated','checked','reviewed') AND u.target IS NOT NULL")
         if code:
-            where.append("u.id IN (SELECT unit_id FROM dismissed_flags WHERE code = ?)")
+            where.append(
+                "EXISTS (SELECT 1 FROM dismissed_flags df "
+                "WHERE df.unit_id = u.id AND df.code = ? AND df.target_hash = target_hash(u.target))"
+            )
             params.append(code)
         else:
-            where.append("u.id IN (SELECT unit_id FROM dismissed_flags)")
+            where.append(
+                "EXISTS (SELECT 1 FROM dismissed_flags df "
+                "WHERE df.unit_id = u.id AND df.target_hash = target_hash(u.target))"
+            )
     elif code:
         where.append("u.id IN (SELECT unit_id FROM unit_flags WHERE code = ?)")
         params.append(code)

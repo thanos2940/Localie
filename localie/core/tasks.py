@@ -18,7 +18,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from . import align, db, glossary, langs, markup, retention, risk
+from . import align, db, glossary, langs, markup, qa, retention, risk
 from .project import STUCK_AFTER, TRANSLATED, Project, text_hash
 
 _BLOCKED_FLAG = {
@@ -1213,6 +1213,16 @@ def check(project: Project, task_id: str | None = None) -> dict:
     keep = {r["term"] for r in glossary.usable_rows(conn) if r["keep_original"]}
     before = {int(k): v for k, v in manifest.get("before", {}).items()}
     free = getattr(project.adapter, "free_line_breaks", None)
+    unit_targets: list[tuple[int, str | None]] = []
+    for n, uid in items.items():
+        u = units.get(uid)
+        e = entries.get(n)
+        if u is None or not e or "text" not in e:
+            continue
+        text = e["text"]
+        unit_targets.append((uid, u["source"] if text.strip() == "=" else text))
+    dismissed_by_unit = db.active_dismissed_codes_batch(conn, unit_targets)
+    dismissed_warnings: dict[int, list[dict]] = {}
     for n, uid in items.items():
         u = units.get(uid)
         e = entries.get(n)
@@ -1228,8 +1238,13 @@ def check(project: Project, task_id: str | None = None) -> dict:
             report["lines"][n] = {"text": u["source"], "f": None, "changed": True, "kept": True}
             plain = project.adapter.PROTECTED.sub(" ", u["source"])
             if len(plain.split()) >= 3 and langs.looks_like_english(plain, vocab):
-                report["warnings"][n] = [markup.issue(markup.WARNING, "kept",
-                                                      "left unchanged although it looks like English — check it")]
+                kept_warns = [markup.issue(markup.WARNING, "kept",
+                                           "left unchanged although it looks like English — check it")]
+                active_warns, dropped_warns = qa.partition_issues(kept_warns, dismissed_by_unit.get(uid))
+                if active_warns:
+                    report["warnings"][n] = active_warns
+                if dropped_warns:
+                    dismissed_warnings[n] = dropped_warns
             continue
         if kind == "translate" and text.strip() == u["source"].strip() and u["kind"] not in ("empty",):
             report["remaining"].append(n)
@@ -1244,14 +1259,19 @@ def check(project: Project, task_id: str | None = None) -> dict:
                        if i["level"] == markup.ERROR]
         issues += glossary.check_terms(text, m.find(u["source"]), project.lang)
         errs = [i for i in issues if i["level"] == markup.ERROR]
-        warns = [i for i in issues if i["level"] != markup.ERROR]
+        raw_warns = [i for i in issues if i["level"] != markup.ERROR]
+        warns, dropped_warns = qa.partition_issues(raw_warns, dismissed_by_unit.get(uid))
         if errs:
             report["errors"][n] = errs
         if warns:
             report["warnings"][n] = warns
+        if dropped_warns:
+            dismissed_warnings[n] = dropped_warns
         if not errs:
             report["done"] += 1
         report["lines"][n] = {"text": text, "f": e.get("f"), "changed": text != before.get(n, None)}
+    if dismissed_warnings:
+        report["dismissed_warnings"] = dismissed_warnings
     stored_as = getattr(project.adapter, "stored_as", None)
     if stored_as:
         pending = {units[items[n]]["uid"]: n for n, line in report["lines"].items()
@@ -1385,7 +1405,7 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
             blocked_updates: list[tuple] = []
             save_updates: list[tuple] = []
             history_inserts: list[tuple] = []
-            prop_candidates: list[tuple[int, str, str | None, str | None, bool]] = []
+            prop_candidates: list[tuple[int, str, str | None, list[dict], bool]] = []
             existing_flags: dict[int, str | None] = {}
             if blocked_set:
                 blocked_uids = [uid for n, uid in items.items() if n in blocked_set]
@@ -1394,6 +1414,13 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     placeholders = ",".join("?" * len(chunk))
                     for r in conn.execute(f"SELECT id, flags FROM units WHERE id IN ({placeholders})", chunk):
                         existing_flags[r["id"]] = r["flags"]
+            ok_targets: list[tuple[int, str | None]] = []
+            for n, uid in items.items():
+                line = report["lines"].get(n)
+                if (n not in blocked_set) and line is not None and n not in report["errors"]:
+                    ok_targets.append((uid, line["text"]))
+            dismissed_by_unit = db.active_dismissed_codes_batch(conn, ok_targets)
+            dismissed_warnings_map = report.get("dismissed_warnings") or {}
             for n, uid in items.items():
                 is_blocked = n in blocked_set
                 line = report["lines"].get(n)
@@ -1413,13 +1440,14 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                         release_updates.append((back, failed, errs_json, errs_json, uid, task["id"]))
                     released += 1
                     continue
-                warns = report["warnings"].get(n, [])
+                raw_warns = list(report["warnings"].get(n, [])) + list(dismissed_warnings_map.get(n, []))
+                warns, _ = qa.partition_issues(raw_warns, dismissed_by_unit.get(uid))
                 flags = json.dumps(warns, ensure_ascii=False) if warns else None
                 review_origin = (f"review:{agent}" if line["changed"] else None) if task["kind"] == "review" else origin
                 save_updates.append((line["text"], line.get("f"), new_status, review_origin, flags, stamp, uid))
                 if task["kind"] == "translate" or line["changed"]:
                     history_inserts.append((uid, line["text"], review_origin or origin, stamp))
-                prop_candidates.append((uid, line["text"], line.get("f"), flags, bool(line["changed"])))
+                prop_candidates.append((uid, line["text"], line.get("f"), raw_warns, bool(line["changed"])))
                 saved += 1
                 saved_ids.append(uid)
             if release_updates:
@@ -1453,43 +1481,57 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     placeholders = ",".join("?" * len(chunk))
                     for r in conn.execute(f"SELECT id, source_hash FROM units WHERE id IN ({placeholders})", chunk):
                         hashes[r["id"]] = r["source_hash"]
-                twin_by_hash: dict[str, tuple[tuple, bool]] = {}
-                for uid, text, target_f, flags, changed in prop_candidates:
+                twin_by_hash: dict[str, tuple[tuple[int, str, str | None, list[dict]], bool]] = {}
+                for uid, text, target_f, raw_warns, changed in prop_candidates:
                     sh = hashes.get(uid)
                     if sh is None:
                         continue
-                    params = (text, target_f, new_status, flags, stamp, sh, uid)
+                    entry = (uid, text, target_f, raw_warns)
                     # translate only updates 'new' twins (first saved unit wins);
                     # review also updates propagated twins (last changed unit wins; unchanged never overrides changed)
                     if task["kind"] == "review":
                         if changed or sh not in twin_by_hash:
-                            twin_by_hash[sh] = (params, changed)
+                            twin_by_hash[sh] = (entry, changed)
                     elif sh not in twin_by_hash:
-                        twin_by_hash[sh] = (params, False)
+                        twin_by_hash[sh] = (entry, False)
                 if twin_by_hash:
-                    if task["kind"] == "review":
-                        unchanged_rows = [params for params, ch in twin_by_hash.values() if not ch]
-                        changed_rows = [params for params, ch in twin_by_hash.values() if ch]
-                        if unchanged_rows:
-                            conn.executemany(
-                                "UPDATE units SET target=?, target_f=?, status=?, origin='propagated', flags=?, "
-                                "updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
-                                "AND status IN ('new','translated') AND (status='new' OR origin='propagated')",
-                                unchanged_rows,
-                            )
-                        if changed_rows:
-                            conn.executemany(
-                                "UPDATE units SET target=?, target_f=?, status=?, origin='propagated', flags=?, "
-                                "updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
-                                "AND status IN ('new','translated','checked') AND (status='new' OR origin='propagated')",
-                                changed_rows,
-                            )
-                    else:
+                    matched_twins: list[tuple[int, str]] = []
+                    for sh, ((src_uid, _text, _target_f, _raw_warns), changed) in twin_by_hash.items():
+                        if task["kind"] == "review":
+                            if changed:
+                                rows = conn.execute(
+                                    "SELECT id FROM units WHERE source_hash=? AND id != ? AND task_id IS NULL "
+                                    "AND status IN ('new','translated','checked') AND (status='new' OR origin='propagated')",
+                                    (sh, src_uid),
+                                ).fetchall()
+                            else:
+                                rows = conn.execute(
+                                    "SELECT id FROM units WHERE source_hash=? AND id != ? AND task_id IS NULL "
+                                    "AND status IN ('new','translated') AND (status='new' OR origin='propagated')",
+                                    (sh, src_uid),
+                                ).fetchall()
+                        else:
+                            rows = conn.execute(
+                                "SELECT id FROM units WHERE source_hash=? AND id != ? AND task_id IS NULL "
+                                "AND status='new'",
+                                (sh, src_uid),
+                            ).fetchall()
+                        for r in rows:
+                            matched_twins.append((r["id"], sh))
+                    if matched_twins:
+                        twin_dismissed = db.active_dismissed_codes_batch(
+                            conn, [(tid, twin_by_hash[sh][0][1]) for tid, sh in matched_twins]
+                        )
+                        twin_updates: list[tuple] = []
+                        for tid, sh in matched_twins:
+                            _src_uid, text, target_f, raw_warns = twin_by_hash[sh][0]
+                            twin_warns, _ = qa.partition_issues(raw_warns, twin_dismissed.get(tid))
+                            twin_flags = json.dumps(twin_warns, ensure_ascii=False) if twin_warns else None
+                            twin_updates.append((text, target_f, new_status, twin_flags, stamp, tid))
                         conn.executemany(
                             "UPDATE units SET target=?, target_f=?, status=?, origin='propagated', flags=?, "
-                            "updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
-                            "AND status='new'",
-                            [params for params, _ in twin_by_hash.values()],
+                            "updated_at=? WHERE id=?",
+                            twin_updates,
                         )
             risk.rescore_with_copies(conn, saved_ids)
         terms_file = folder / TERMS

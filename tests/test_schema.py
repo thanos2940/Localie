@@ -217,3 +217,85 @@ def test_lowercase_glossary_index_and_fts_update_guard(tmp_path):
     db._indexes_and_fts_guard(conn)
     assert "ix_glossary_term_lower" in {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
     conn.close()
+
+
+def test_dismissed_flags_target_clear_migration_and_trigger(tmp_path):
+    conn = db.connect(tmp_path / "pre_dismiss_clear.db")
+    try:
+        conn.executescript(db.SCHEMA)
+        for step in db.MIGRATIONS[:16]:
+            step(conn)
+        db.set_meta(conn, "schema_version", 16)
+
+        stamp = db.now()
+        with db.Tx(conn):
+            conn.execute(
+                "INSERT INTO units(uid, source, source_hash, kind, target, status) "
+                "VALUES ('u_valid', 'Source 1', 'sh1', 'dialogue', 'Τρέχουσα μετάφραση', 'translated')"
+            )
+            conn.execute(
+                "INSERT INTO units(uid, source, source_hash, kind, target, status) "
+                "VALUES ('u_stale_hash', 'Source 2', 'sh2', 'dialogue', 'Νέα μετάφραση', 'translated')"
+            )
+            conn.execute(
+                "INSERT INTO units(uid, source, source_hash, kind, target, status) "
+                "VALUES ('u_new_status', 'Source 3', 'sh3', 'dialogue', 'Παλιά μετάφραση', 'new')"
+            )
+            u_valid = conn.execute("SELECT id FROM units WHERE uid='u_valid'").fetchone()[0]
+            u_stale = conn.execute("SELECT id FROM units WHERE uid='u_stale_hash'").fetchone()[0]
+            u_new = conn.execute("SELECT id FROM units WHERE uid='u_new_status'").fetchone()[0]
+
+            # Valid dismissal (matches current target hash + translated status)
+            conn.execute(
+                "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                (u_valid, "latin", db.target_hash("Τρέχουσα μετάφραση"), stamp),
+            )
+            # Stale dismissal (different target hash on translated unit)
+            conn.execute(
+                "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                (u_stale, "glossary", db.target_hash("Παλιά μετάφραση"), stamp),
+            )
+            # Stale dismissal on non-translated unit
+            conn.execute(
+                "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                (u_new, "latin", db.target_hash("Παλιά μετάφραση"), stamp),
+            )
+            # Orphan dismissal (missing unit)
+            conn.execute(
+                "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                (999999, "latin", db.target_hash("ghost"), stamp),
+            )
+
+        # Upgrade pre-migration DB
+        db.init(conn)
+        assert db.schema_version(conn) == db.SCHEMA_VERSION
+        db.init(conn)  # idempotent
+
+        # Only the valid hash-matching dismissal survives migration cleanup
+        rows = conn.execute("SELECT unit_id, code FROM dismissed_flags").fetchall()
+        assert [(r["unit_id"], r["code"]) for r in rows] == [(u_valid, "latin")]
+
+        # Trigger SQL includes old.target IS NOT new.target guard
+        trigger_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='dismissed_flags_au_clear'"
+        ).fetchone()["sql"]
+        assert "old.target IS NOT new.target" in trigger_sql
+
+        # No-op target update does not delete valid dismissal
+        conn.execute("UPDATE units SET target='Τρέχουσα μετάφραση' WHERE id=?", (u_valid,))
+        assert conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (u_valid,)).fetchone()[0] == 1
+
+        # Whitespace-only target change preserves identical target_hash dismissal
+        conn.execute("UPDATE units SET target='  Τρέχουσα μετάφραση  ' WHERE id=?", (u_valid,))
+        assert conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (u_valid,)).fetchone()[0] == 1
+
+        # Real non-null target rewrite deletes stale dismissal immediately
+        conn.execute("UPDATE units SET target='Άλλη μετάφραση' WHERE id=?", (u_valid,))
+        assert conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (u_valid,)).fetchone()[0] == 0
+
+        # Reverting back to the previous target does not reactivate the old dismissal
+        conn.execute("UPDATE units SET target='Τρέχουσα μετάφραση' WHERE id=?", (u_valid,))
+        assert conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (u_valid,)).fetchone()[0] == 0
+    finally:
+        conn.close()
+
