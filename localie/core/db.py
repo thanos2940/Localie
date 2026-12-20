@@ -670,6 +670,7 @@ MIGRATIONS = [
     _facets_and_saved_filters,
     _export_file_state,
     _source_diff_columns,
+    lambda conn: _add_column(conn, "glossary", "attempts", "INTEGER NOT NULL DEFAULT 0"),
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
