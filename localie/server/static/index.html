@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to main content</a>
   <aside id="sidebar">
     <div class="sidebar-head">
       <a class="brand" href="#/"><span class="logo">L</span><span>Localie</span></a>
@@ -16,13 +17,13 @@
     <div id="sidebar-body">
       <div id="project-switch"></div>
       <div id="live-pill"></div>
-      <nav id="nav"></nav>
+      <nav id="nav" aria-label="Project navigation"></nav>
       <div id="theme-switch"></div>
       <div id="tools"></div>
     </div>
   </aside>
-  <main id="main"></main>
-  <div id="toasts"></div>
+  <main id="main" tabindex="-1"></main>
+  <div id="toasts" aria-live="polite"></div>
   <script type="module" src="/static/app.js"></script>
 </body>
 </html>

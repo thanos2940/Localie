@@ -351,18 +351,45 @@ export async function settings(params = {}) {
     ['storage', 'Storage'],
     ['danger', 'Danger Zone'],
   ];
+  for (const [tid, el] of Object.entries(panels)) {
+    el.id = `settings-panel-${tid}`;
+    el.setAttribute('role', 'tabpanel');
+    el.setAttribute('aria-labelledby', `settings-tab-${tid}`);
+  }
   let activeTab = panels[params.tab] ? params.tab : 'batches';
-  const tabsBar = h('div', { class: 'tabs' });
-  const showTab = (id) => {
+  const tabsBar = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Settings sections' });
+  const showTab = (id, focusTab = false) => {
     activeTab = id;
-    fill(tabsBar, tabDefs.map(([tid, label]) => h('button', {
-      type: 'button',
-      class: tid === activeTab ? 'active' : '',
-      onclick: () => showTab(tid),
-    }, label)));
+    fill(tabsBar, tabDefs.map(([tid, label], idx) => {
+      const isSelected = tid === activeTab;
+      return h('button', {
+        id: `settings-tab-${tid}`,
+        type: 'button',
+        role: 'tab',
+        'aria-selected': isSelected ? 'true' : 'false',
+        'aria-controls': `settings-panel-${tid}`,
+        tabindex: isSelected ? '0' : '-1',
+        class: isSelected ? 'active' : '',
+        onclick: () => showTab(tid),
+        onkeydown: (e) => {
+          let nextIdx = null;
+          if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabDefs.length;
+          else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabDefs.length) % tabDefs.length;
+          else if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = tabDefs.length - 1;
+          if (nextIdx !== null) {
+            e.preventDefault();
+            showTab(tabDefs[nextIdx][0], true);
+          }
+        },
+      }, label);
+    }));
     for (const [tid, el] of Object.entries(panels)) {
-      el.style.display = tid === activeTab ? '' : 'none';
+      const visible = tid === activeTab;
+      el.style.display = visible ? '' : 'none';
+      el.hidden = !visible;
     }
+    if (focusTab) tabsBar.querySelector(`#settings-tab-${activeTab}`)?.focus();
   };
   showTab(activeTab);
 

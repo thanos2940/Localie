@@ -17,6 +17,14 @@ import { providersPage } from './js/providers.js';
 initTheme();
 renderThemeSwitcher($('#theme-switch'));
 
+const skipLink = $('.skip-link');
+if (skipLink && main) {
+  skipLink.addEventListener('click', (e) => {
+    e.preventDefault();
+    main.focus();
+  });
+}
+
 const PAGES = {
   overview,
   strings,
