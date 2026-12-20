@@ -39,6 +39,7 @@ def _key(ctx: str | None, msgid: str) -> str:
 class _PoEntry:
     def __init__(self):
         self.comments: list[str] = []
+        self.flag_lines: list[tuple[int, int, str]] = []  # (start, end, stripped line) for '#,' flag lines
         self.fields: dict[str, list] = {}   # keyword -> [value, start, end] (span of all its literal lines)
         self.obsolete = False
 
@@ -55,13 +56,17 @@ def _parse_po(text: str) -> list[_PoEntry]:
             cur, last = _PoEntry(), None
             continue
         if s.startswith("#~"):
-            cur.obsolete = True
+            if cur.fields:
+                entries.append(cur)
+            cur, last = _PoEntry(), None
             continue
         if s.startswith("#"):
             if cur.fields:            # comments start a new entry
                 entries.append(cur)
                 cur, last = _PoEntry(), None
             cur.comments.append(s)
+            if s.startswith("#,"):
+                cur.flag_lines.append((start, pos, s))
             continue
         m = _KW.match(s)
         if m:
@@ -98,8 +103,11 @@ class PoFormat(Format):
         opts = {"po_language": m.group(1) if m else ""}
         # Godot-style catalogs: msgid is a key (MENU_START), the source text is in msgstr
         entries = [e for e in _parse_po(text) if e.fields["msgid"][0]]
-        keyed = [e for e in entries if re.fullmatch(r"[A-Za-z0-9_.:-]+", e.fields["msgid"][0])
-                 and e.fields.get("msgstr", [""])[0].strip()]
+        keyed = [
+            e for e in entries
+            if re.fullmatch(r"[A-Za-z0-9_.:-]+", e.fields["msgid"][0])
+            and (e.fields["msgstr"][0] if "msgstr" in e.fields else e.fields.get("msgstr[0]", [""])[0]).strip()
+        ]
         if entries and len(keyed) >= 0.6 * len(entries):
             opts["source"] = "msgstr"
         return opts
@@ -113,24 +121,28 @@ class PoFormat(Format):
             msgid = e.fields["msgid"][0]
             if not msgid:
                 continue  # the header
-            if keyed:
-                text_ = e.fields.get("msgstr", [""])[0]
-                out.append((msgid, text_, f"key: {msgid}", e, False))
-                continue
             ctx = e.fields.get("msgctxt", [None])[0]
             notes = [c[2:].strip() for c in e.comments if c.startswith("#.")]
             refs = [c[2:].strip() for c in e.comments if c.startswith("#:")]
             note = "; ".join(notes + ([f"used in {' '.join(refs)[:120]}"] if refs else []))
             if ctx:
                 note = f"context: {ctx}" + (f"; {note}" if note else "")
+            if keyed:
+                note = f"key: {msgid}" + (f"; {note}" if note else "")
             key = _key(ctx, msgid)
             plural = e.fields.get("msgid_plural", [None])[0]
-            single = msgid
-            if written:
-                single = (e.fields.get("msgstr[0]" if plural is not None else "msgstr", [""])[0]) or msgid
-            out.append((key, single, note, e, False))
-            if plural is not None:
-                out.append((key + "#plural", (e.fields.get("msgstr[1]", [""])[0] if written else "") or plural, note, e, True))
+            if keyed:
+                single = e.fields.get("msgstr[0]" if plural is not None else "msgstr", [""])[0]
+                out.append((key, single, note, e, False))
+                if plural is not None:
+                    out.append((key + "#plural", e.fields.get("msgstr[1]", [""])[0], note, e, True))
+            else:
+                single = msgid
+                if written:
+                    single = (e.fields.get("msgstr[0]" if plural is not None else "msgstr", [""])[0]) or msgid
+                out.append((key, single, note, e, False))
+                if plural is not None:
+                    out.append((key + "#plural", (e.fields.get("msgstr[1]", [""])[0] if written else "") or plural, note, e, True))
         return out
 
     def read(self, data: bytes, opts: dict | None = None) -> list[Entry]:
@@ -140,9 +152,21 @@ class PoFormat(Format):
     def write(self, data: bytes, texts: dict[str, str], opts: dict | None = None) -> bytes:
         doc = decode(data)
         edits = []
+        cleaned_flags: set[int] = set()
         for key, _, _, e, plural in self._items(doc.text, opts):
             if key not in texts:
                 continue
+            if id(e) not in cleaned_flags:
+                cleaned_flags.add(id(e))
+                for fstart, fend, fline in e.flag_lines:
+                    flags = [tok.strip() for tok in fline[2:].split(",") if tok.strip()]
+                    if "fuzzy" in flags:
+                        remaining = [tok for tok in flags if tok != "fuzzy"]
+                        if remaining:
+                            eol = doc.text[fstart + len(fline):fend]
+                            edits.append((fstart, fend, "#, " + ", ".join(remaining) + eol))
+                        else:
+                            edits.append((fstart, fend, ""))
             new = _q(texts[key])
             if "msgid_plural" in e.fields:
                 targets = [k for k in e.fields if k.startswith("msgstr[")]
