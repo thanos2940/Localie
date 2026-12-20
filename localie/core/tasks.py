@@ -337,18 +337,49 @@ def _speaker_genders(project: Project, units: list) -> dict:
 
 
 AROUND = 2  # translated lines shown before/after a line whose conversation is not all in the batch
+AROUND_LINE_MAX = 180  # max characters kept per neighbor source/target string (with ellipsis when trimmed)
+DEFAULT_AROUND_CHARS = 8000
 
 
-def _around(project: Project, units: list, seen_ids: set[int] | None = None) -> dict[str, dict]:
+def _truncate_around(text: str | None, max_chars: int = AROUND_LINE_MAX) -> str:
+    """Cap a surrounding-context source/target string, appending an ellipsis when trimmed."""
+    s = text or ""
+    if max_chars <= 0:
+        return ""
+    if len(s) <= max_chars:
+        return s
+    return s[: max_chars - 1].rstrip() + "…"
+
+
+def _format_around_line(speaker: str | None, source: str, target: str) -> str:
+    sp = f"{speaker}: " if speaker else ""
+    return f"#   (already translated) {sp}{escape(_truncate_around(source))} → {escape(_truncate_around(target))}"
+
+
+def _around(
+    project: Project,
+    units: list,
+    seen_ids: set[int] | None = None,
+    max_chars: int | None = None,
+) -> dict[str, dict]:
     """For a batch that holds only part of a conversation (strings sent back to be translated
     again, leftovers), the already translated lines next to each of its lines, so the model still
-    sees the exchange: {n: {"before": [[speaker, source, translation], ...], "after": [...]}}."""
+    sees the exchange: {n: {"before": [[speaker, source, translation], ...], "after": [...]}}.
+
+    Allocates ``max_chars`` (defaulting to ``around_chars``) in two distance tiers:
+    Pass 1 includes immediate neighbors (``abs(nb_ord - ord) == 1``) across the batch first;
+    Pass 2 fills remaining capacity with second-degree neighbors (``abs(nb_ord - ord) == 2``).
+    """
+    if max_chars is None:
+        max_chars = project.settings.get("around_chars", DEFAULT_AROUND_CHARS)
+    if max_chars <= 0:
+        return {}
     by_grp: dict[str, list[tuple[int, int]]] = {}
     batch = {u["id"] for u in units}
     for n, u in enumerate(units, 1):
         if u["grp"] and u["ord"] is not None:
             by_grp.setdefault(u["grp"], []).append((u["ord"], n))
-    out: dict[str, dict] = {}
+    candidates: list[tuple[int, int, int, int, str, object]] = []
     for grp, items in by_grp.items():
         items.sort()
         rows = [r for r in project.conn.execute(
@@ -359,21 +390,42 @@ def _around(project: Project, units: list, seen_ids: set[int] | None = None) -> 
         for k, (o, n) in enumerate(items):
             lo = o - AROUND if k == 0 else max(o - AROUND, items[k - 1][0] + AROUND + 1)
             hi = o + AROUND if k + 1 == len(items) else min(o + AROUND, items[k + 1][0] - 1)
-            before_rows = [r for r in rows if lo <= r["ord"] <= o - 1]
-            after_rows = [r for r in rows if o + 1 <= r["ord"] <= hi]
-            if before_rows or after_rows:
-                if seen_ids is not None:
-                    seen_ids.update(r["id"] for r in before_rows)
-                    seen_ids.update(r["id"] for r in after_rows)
-                out[str(n)] = {
-                    "before": [[r["speaker"] or "", r["source"], r["target"]] for r in before_rows],
-                    "after": [[r["speaker"] or "", r["source"], r["target"]] for r in after_rows],
-                }
+            for r in rows:
+                nb_ord = r["ord"]
+                if lo <= nb_ord <= o - 1:
+                    candidates.append((o - nb_ord, n, 0, nb_ord, "before", r))
+                elif o + 1 <= nb_ord <= hi:
+                    candidates.append((nb_ord - o, n, 1, nb_ord, "after", r))
+    if not candidates:
+        return {}
+    candidates.sort(key=lambda c: (c[0], c[1], c[2], c[3]))
+    kept: dict[int, dict[str, list]] = {}
+    total_chars = 0
+    for _dist, n, _side_ord, _nb_ord, side, r in candidates:
+        cost = _around_line_chars(r["speaker"], r["source"], r["target"])
+        if total_chars + cost > max_chars:
+            continue
+        total_chars += cost
+        slot = kept.setdefault(n, {"before": [], "after": []})
+        slot[side].append(r)
+        if seen_ids is not None:
+            seen_ids.add(r["id"])
+        if total_chars >= max_chars:
+            break
+    out: dict[str, dict] = {}
+    for n in sorted(kept):
+        before_rows = sorted(kept[n]["before"], key=lambda r: r["ord"])
+        after_rows = sorted(kept[n]["after"], key=lambda r: r["ord"])
+        if before_rows or after_rows:
+            out[str(n)] = {
+                "before": [[r["speaker"] or "", _truncate_around(r["source"]), _truncate_around(r["target"])] for r in before_rows],
+                "after": [[r["speaker"] or "", _truncate_around(r["source"]), _truncate_around(r["target"])] for r in after_rows],
+            }
     return out
 
 
 def around_lines(entries: list) -> list[str]:
-    return [f"#   (already translated) {sp + ': ' if sp else ''}{escape(src)} → {escape(tgt)}" for sp, src, tgt in entries]
+    return [_format_around_line(sp, src, tgt) for sp, src, tgt in entries]
 
 
 def _context_notes(project: Project, u, twins: int) -> list[str]:
@@ -536,11 +588,60 @@ def _review_base_chars(r) -> int:
 
 
 def _around_line_chars(speaker: str | None, source: str, target: str) -> int:
-    sp = f"{speaker}: " if speaker else ""
-    return len(f"#   (already translated) {sp}{escape(source)} → {escape(target)}\n")
+    return len(_format_around_line(speaker, source, target)) + 1
 
 
-def _prefetch_review_context(conn, lane_rows: list) -> tuple[dict[str, int], dict[str, list[tuple[int, int, int]]]]:
+def _prefetch_around_neighbors(
+    conn,
+    lane_rows: list,
+    around_chars: int = DEFAULT_AROUND_CHARS,
+) -> dict[str, list[tuple[int, int, int]]]:
+    """Batch-load nearby translated neighbor sizes (truncated) for grouped rows."""
+    if around_chars <= 0:
+        return {}
+    ord_bounds: dict[str, list[int]] = {}
+    for r in lane_rows:
+        grp, ord_val = r["grp"], r["ord"]
+        if grp and ord_val is not None:
+            bounds = ord_bounds.get(grp)
+            if bounds is None:
+                ord_bounds[grp] = [ord_val, ord_val]
+            else:
+                if ord_val < bounds[0]:
+                    bounds[0] = ord_val
+                if ord_val > bounds[1]:
+                    bounds[1] = ord_val
+    if not ord_bounds:
+        return {}
+
+    grp_neighbors: dict[str, list[tuple[int, int, int]]] = {}
+    range_items = [(grp, lo - AROUND, hi + AROUND) for grp, (lo, hi) in ord_bounds.items()]
+    for start in range(0, len(range_items), 250):
+        chunk = range_items[start:start + 250]
+        values_sql = ",".join("(?,?,?)" for _ in chunk)
+        params: list = []
+        for grp, lo, hi in chunk:
+            params.extend((grp, lo, hi))
+        rows = conn.execute(
+            f"WITH grp_ranges(grp, lo, hi) AS (VALUES {values_sql}) "
+            f"SELECT u.grp, u.id, u.ord, u.speaker, u.source, u.target "
+            f"FROM grp_ranges g "
+            f"JOIN units u ON u.grp = g.grp AND u.ord BETWEEN g.lo AND g.hi "
+            f"WHERE u.target IS NOT NULL AND u.status IN ('translated','checked','reviewed')",
+            params,
+        ).fetchall()
+        for row in rows:
+            grp_neighbors.setdefault(row["grp"], []).append(
+                (row["id"], row["ord"], _around_line_chars(row["speaker"], row["source"], row["target"]))
+            )
+    return grp_neighbors
+
+
+def _prefetch_review_context(
+    conn,
+    lane_rows: list,
+    around_chars: int = DEFAULT_AROUND_CHARS,
+) -> tuple[dict[str, int], dict[str, list[tuple[int, int, int]]]]:
     """Batch-load per-conversation header/synopsis sizes and nearby translated neighbor sizes for review rows."""
     grps = sorted({r["grp"] for r in lane_rows if r["grp"]})
     if not grps:
@@ -565,40 +666,46 @@ def _prefetch_review_context(conn, lane_rows: list) -> tuple[dict[str, int], dic
             total += _REVIEW_SYNOPSIS_PREFIX_LEN + len(escape(syn)[:500])
         grp_header_chars[grp] = total
 
-    ord_bounds: dict[str, list[int]] = {}
-    for r in lane_rows:
-        grp, ord_val = r["grp"], r["ord"]
-        if grp and ord_val is not None:
-            bounds = ord_bounds.get(grp)
-            if bounds is None:
-                ord_bounds[grp] = [ord_val, ord_val]
-            else:
-                if ord_val < bounds[0]:
-                    bounds[0] = ord_val
-                if ord_val > bounds[1]:
-                    bounds[1] = ord_val
-
-    grp_neighbors: dict[str, list[tuple[int, int, int]]] = {}
-    range_items = [(grp, lo - AROUND, hi + AROUND) for grp, (lo, hi) in ord_bounds.items()]
-    for start in range(0, len(range_items), 250):
-        chunk = range_items[start:start + 250]
-        values_sql = ",".join("(?,?,?)" for _ in chunk)
-        params: list = []
-        for grp, lo, hi in chunk:
-            params.extend((grp, lo, hi))
-        rows = conn.execute(
-            f"WITH grp_ranges(grp, lo, hi) AS (VALUES {values_sql}) "
-            f"SELECT u.grp, u.id, u.ord, u.speaker, u.source, u.target "
-            f"FROM grp_ranges g "
-            f"JOIN units u ON u.grp = g.grp AND u.ord BETWEEN g.lo AND g.hi "
-            f"WHERE u.target IS NOT NULL AND u.status IN ('translated','checked','reviewed')",
-            params,
-        ).fetchall()
-        for row in rows:
-            grp_neighbors.setdefault(row["grp"], []).append(
-                (row["id"], row["ord"], _around_line_chars(row["speaker"], row["source"], row["target"]))
-            )
+    grp_neighbors = _prefetch_around_neighbors(conn, lane_rows, around_chars=around_chars)
     return grp_header_chars, grp_neighbors
+
+
+def _around_row_delta(
+    r,
+    picked_ids: set[int],
+    picked_ords_by_grp: dict[str, set[int]],
+    counted_neighbors: dict[int, int],
+    counted_around_total: int,
+    grp_neighbors: dict[str, list[tuple[int, int, int]]],
+    around_chars: int = DEFAULT_AROUND_CHARS,
+) -> tuple[int, list[tuple[int, int]], int]:
+    """Return (capped_around_delta, newly_counted_neighbors, next_counted_around_total) for adding ``r``."""
+    if around_chars <= 0:
+        return 0, [], counted_around_total
+    grp = r["grp"]
+    if not grp:
+        return 0, [], counted_around_total
+    new_neighbors: list[tuple[int, int]] = []
+    next_total = counted_around_total
+    rid = r["id"]
+    if rid in counted_neighbors:
+        next_total -= counted_neighbors[rid]
+    ord_val = r["ord"]
+    if ord_val is not None:
+        picked_ords = picked_ords_by_grp.get(grp)
+        lo, hi = ord_val - AROUND, ord_val + AROUND
+        for nb_id, nb_ord, nb_len in grp_neighbors.get(grp, ()):
+            if nb_ord < lo or nb_ord > hi or nb_ord == ord_val:
+                continue
+            if nb_id == rid or nb_id in picked_ids or nb_id in counted_neighbors:
+                continue
+            if picked_ords and nb_ord in picked_ords:
+                continue
+            next_total += nb_len
+            new_neighbors.append((nb_id, nb_len))
+    prev_charged = min(counted_around_total, around_chars)
+    next_charged = min(next_total, around_chars)
+    return next_charged - prev_charged, new_neighbors, next_total
 
 
 def _review_row_delta(
@@ -609,31 +716,36 @@ def _review_row_delta(
     counted_neighbors: dict[int, int],
     grp_header_chars: dict[str, int],
     grp_neighbors: dict[str, list[tuple[int, int, int]]],
+    counted_around_total: int | None = None,
+    around_chars: int = DEFAULT_AROUND_CHARS,
 ) -> tuple[int, list[tuple[int, int]]]:
     """Return (char_delta, newly_counted_neighbors) for adding review row ``r`` to the batch."""
+    if counted_around_total is None:
+        counted_around_total = sum(counted_neighbors.values())
     delta = _review_base_chars(r)
     grp = r["grp"]
-    new_neighbors: list[tuple[int, int]] = []
-    if grp:
-        if grp != cur_grp:
-            delta += grp_header_chars.get(grp, _REVIEW_GROUP_HEADER_OVERHEAD + len(grp))
-        rid = r["id"]
-        if rid in counted_neighbors:
-            delta -= counted_neighbors[rid]
-        ord_val = r["ord"]
-        if ord_val is not None:
-            picked_ords = picked_ords_by_grp.get(grp)
-            lo, hi = ord_val - AROUND, ord_val + AROUND
-            for nb_id, nb_ord, nb_len in grp_neighbors.get(grp, ()):
-                if nb_ord < lo or nb_ord > hi or nb_ord == ord_val:
-                    continue
-                if nb_id == rid or nb_id in picked_ids or nb_id in counted_neighbors:
-                    continue
-                if picked_ords and nb_ord in picked_ords:
-                    continue
-                delta += nb_len
-                new_neighbors.append((nb_id, nb_len))
-    return delta, new_neighbors
+    if grp and grp != cur_grp:
+        delta += grp_header_chars.get(grp, _REVIEW_GROUP_HEADER_OVERHEAD + len(grp))
+    around_delta, new_neighbors, _ = _around_row_delta(
+        r, picked_ids, picked_ords_by_grp, counted_neighbors, counted_around_total, grp_neighbors, around_chars
+    )
+    return delta + around_delta, new_neighbors
+
+
+def _translate_row_delta(
+    r,
+    picked_ids: set[int],
+    picked_ords_by_grp: dict[str, set[int]],
+    counted_neighbors: dict[int, int],
+    counted_around_total: int,
+    grp_neighbors: dict[str, list[tuple[int, int, int]]],
+    around_chars: int = DEFAULT_AROUND_CHARS,
+) -> tuple[int, list[tuple[int, int]], int]:
+    """Return (char_delta, newly_counted_neighbors, next_counted_around_total) for adding translate row ``r``."""
+    around_delta, new_neighbors, next_total = _around_row_delta(
+        r, picked_ids, picked_ords_by_grp, counted_neighbors, counted_around_total, grp_neighbors, around_chars
+    )
+    return len(r["source"]) + around_delta, new_neighbors, next_total
 
 
 def _review_tail_fits(
@@ -646,15 +758,56 @@ def _review_tail_fits(
     counted_neighbors: dict[int, int],
     grp_header_chars: dict[str, int],
     grp_neighbors: dict[str, list[tuple[int, int, int]]],
+    counted_around_total: int | None = None,
+    around_chars: int = DEFAULT_AROUND_CHARS,
 ) -> bool:
     sim_chars = chars
     sim_grp = cur_grp
     sim_ids = set(picked_ids)
     sim_ords = {g: set(ords) for g, ords in picked_ords_by_grp.items()}
     sim_counted = dict(counted_neighbors)
+    sim_around_total = sum(sim_counted.values()) if counted_around_total is None else counted_around_total
     for x in tail_rows:
         delta, new_nbs = _review_row_delta(
-            x, sim_grp, sim_ids, sim_ords, sim_counted, grp_header_chars, grp_neighbors
+            x, sim_grp, sim_ids, sim_ords, sim_counted, grp_header_chars, grp_neighbors,
+            counted_around_total=sim_around_total, around_chars=around_chars,
+        )
+        sim_chars += delta
+        if sim_chars > max_chars:
+            return False
+        rid = x["id"]
+        sim_ids.add(rid)
+        removed = sim_counted.pop(rid, 0)
+        sim_around_total -= removed
+        for nb_id, nb_len in new_nbs:
+            sim_counted[nb_id] = nb_len
+            sim_around_total += nb_len
+        grp = x["grp"]
+        if grp and x["ord"] is not None:
+            sim_ords.setdefault(grp, set()).add(x["ord"])
+        sim_grp = grp
+    return True
+
+
+def _translate_tail_fits(
+    tail_rows: list,
+    chars: int,
+    max_chars: int,
+    picked_ids: set[int],
+    picked_ords_by_grp: dict[str, set[int]],
+    counted_neighbors: dict[int, int],
+    grp_neighbors: dict[str, list[tuple[int, int, int]]],
+    counted_around_total: int,
+    around_chars: int = DEFAULT_AROUND_CHARS,
+) -> bool:
+    sim_chars = chars
+    sim_ids = set(picked_ids)
+    sim_ords = {g: set(ords) for g, ords in picked_ords_by_grp.items()}
+    sim_counted = dict(counted_neighbors)
+    sim_around_total = counted_around_total
+    for x in tail_rows:
+        delta, new_nbs, next_total = _translate_row_delta(
+            x, sim_ids, sim_ords, sim_counted, sim_around_total, grp_neighbors, around_chars
         )
         sim_chars += delta
         if sim_chars > max_chars:
@@ -664,10 +817,10 @@ def _review_tail_fits(
         sim_counted.pop(rid, None)
         for nb_id, nb_len in new_nbs:
             sim_counted[nb_id] = nb_len
+        sim_around_total = next_total
         grp = x["grp"]
         if grp and x["ord"] is not None:
             sim_ords.setdefault(grp, set()).add(x["ord"])
-        sim_grp = grp
     return True
 
 
@@ -679,6 +832,7 @@ def _select_candidates(
     max_chars: int,
     busy: set[str],
     min_risk: int = 0,
+    around_chars: int = DEFAULT_AROUND_CHARS,
 ) -> tuple[list, set[str], str | None]:
     """Select the next batch using indexed tier queries in exact priority order."""
     if kind == "review":
@@ -756,8 +910,11 @@ def _select_candidates(
 
     grp_header_chars: dict[str, int] = {}
     grp_neighbors: dict[str, list[tuple[int, int, int]]] = {}
-    if kind == "review" and lane_rows:
-        grp_header_chars, grp_neighbors = _prefetch_review_context(conn, lane_rows)
+    if lane_rows:
+        if kind == "review":
+            grp_header_chars, grp_neighbors = _prefetch_review_context(conn, lane_rows, around_chars=around_chars)
+        elif around_chars > 0:
+            grp_neighbors = _prefetch_around_neighbors(conn, lane_rows, around_chars=around_chars)
 
     total = len(lane_rows)
     limit = (total + 1) // 2 if max_units < total < max_units * 1.2 else max_units
@@ -766,14 +923,19 @@ def _select_candidates(
     picked_ids: set[int] = set()
     picked_ords_by_grp: dict[str, set[int]] = {}
     counted_neighbors: dict[int, int] = {}
+    counted_around_total = 0
 
     for idx, r in enumerate(lane_rows):
         if kind == "review":
             size, new_nbs = _review_row_delta(
-                r, cur_grp, picked_ids, picked_ords_by_grp, counted_neighbors, grp_header_chars, grp_neighbors
+                r, cur_grp, picked_ids, picked_ords_by_grp, counted_neighbors, grp_header_chars, grp_neighbors,
+                counted_around_total=counted_around_total, around_chars=around_chars,
             )
         else:
-            size, new_nbs = len(r["source"]), []
+            size, new_nbs, _ = _translate_row_delta(
+                r, picked_ids, picked_ords_by_grp, counted_neighbors, counted_around_total, grp_neighbors,
+                around_chars=around_chars,
+            )
         if picked and (len(picked) >= limit or chars + size > max_chars):
             same_grp = bool(r["grp"] and r["grp"] == picked[-1]["grp"])
             over_review_chars = kind == "review" and chars + size > max_chars
@@ -785,20 +947,27 @@ def _select_candidates(
                         tail_fits = _review_tail_fits(
                             lane_rows[idx:], chars, max_chars, cur_grp, picked_ids,
                             picked_ords_by_grp, counted_neighbors, grp_header_chars, grp_neighbors,
+                            counted_around_total=counted_around_total, around_chars=around_chars,
                         )
                     else:
-                        tail_fits = chars + sum(len(x["source"]) for x in lane_rows[idx:]) <= max_chars
+                        tail_fits = _translate_tail_fits(
+                            lane_rows[idx:], chars, max_chars, picked_ids,
+                            picked_ords_by_grp, counted_neighbors, grp_neighbors,
+                            counted_around_total=counted_around_total, around_chars=around_chars,
+                        )
                 if not tail_fits:
                     break
         picked.append(r)
         hashes.add(r["source_hash"])
         chars += size
-        if kind == "review":
+        if kind == "review" or grp_neighbors:
             rid = r["id"]
             picked_ids.add(rid)
-            counted_neighbors.pop(rid, None)
+            removed = counted_neighbors.pop(rid, 0)
+            counted_around_total -= removed
             for nb_id, nb_len in new_nbs:
                 counted_neighbors[nb_id] = nb_len
+                counted_around_total += nb_len
             grp = r["grp"]
             if grp and r["ord"] is not None:
                 picked_ords_by_grp.setdefault(grp, set()).add(r["ord"])
@@ -831,6 +1000,7 @@ def _claim_db(
     s = project.settings
     max_units = max_units or (s["review_units"] if kind == "review" else s["batch_units"])
     max_chars = max_chars or (s["review_chars"] if kind == "review" else s["batch_chars"])
+    around_chars = s.get("around_chars", DEFAULT_AROUND_CHARS)
     want_status = "translated" if kind == "review" else "new"
     with db.Tx(conn):
         busy = {r[0] for r in conn.execute("SELECT source_hash FROM units WHERE task_id IS NOT NULL")}
@@ -843,7 +1013,7 @@ def _claim_db(
                 )
             }
         picked, hashes, first_kind = _select_candidates(
-            conn, kind, unit_kind, max_units, max_chars, busy, min_risk=min_risk
+            conn, kind, unit_kind, max_units, max_chars, busy, min_risk=min_risk, around_chars=around_chars
         )
         if not picked:
             return None

@@ -494,3 +494,189 @@ def test_content_words_and_filtering_reject_stopwords_and_placeholders(project):
     kept = Runner._filter_examples(examples, [1], {1: "The silver blade glows brightly."})
     assert kept == [{"source": related_src, "target": "Ασημένια λεπίδα λάμπει."}]
 
+
+def test_around_per_neighbor_truncation_is_shared_and_backwards_compatible(project):
+    """_truncate_around caps long neighbor source/target strings consistently across _around, around_lines, and _around_line_chars."""
+    assert DEFAULT_SETTINGS["around_chars"] == 8000
+    assert project.settings["around_chars"] == 8000
+
+    long_src = "Long narrative paragraph " + ("alpha " * 60)
+    long_tgt = "Μακρά αφηγηματική παράγραφος " + ("βήτα " * 60)
+    assert len(long_src) > tasks.AROUND_LINE_MAX
+    assert len(long_tgt) > tasks.AROUND_LINE_MAX
+
+    conn = project.conn
+    stamp = db.now()
+    with db.Tx(conn):
+        conn.execute("UPDATE units SET status='skip'")
+        conn.executemany(
+            "INSERT INTO units(uid, version, source, source_hash, kind, grp, ord, speaker, status, origin, target, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("tr_1", 1, long_src, project_mod.text_hash(long_src), "book",
+                 "book_trunc", 1, "Narrator", "translated", "agent:test", long_tgt, stamp),
+                ("tr_2", 1, "Short target paragraph.", project_mod.text_hash("Short target paragraph."), "book",
+                 "book_trunc", 2, "Narrator", "new", None, None, stamp),
+            ],
+        )
+
+    u2 = conn.execute("SELECT * FROM units WHERE uid='tr_2'").fetchone()
+    around = tasks._around(project, [u2])
+    assert "1" in around
+    sp, stored_src, stored_tgt = around["1"]["before"][0]
+    assert sp == "Narrator"
+    assert len(stored_src) <= tasks.AROUND_LINE_MAX and stored_src.endswith("…")
+    assert len(stored_tgt) <= tasks.AROUND_LINE_MAX and stored_tgt.endswith("…")
+
+    # Legacy untruncated context.json entries are still truncated by around_lines() and match _around_line_chars()
+    rendered_from_raw = tasks.around_lines([("Narrator", long_src, long_tgt)])
+    rendered_from_stored = tasks.around_lines([[sp, stored_src, stored_tgt]])
+    assert rendered_from_raw == rendered_from_stored
+    assert tasks._around_line_chars("Narrator", long_src, long_tgt) == len(rendered_from_raw[0]) + 1
+
+
+def test_around_two_pass_budget_prioritizes_immediate_neighbors_and_preserves_seen_ids(project):
+    """Tight around_chars keeps ord±1 across units before ord±2, preserves ord order, and only excludes kept IDs."""
+    conn = project.conn
+    stamp = db.now()
+    # Two separate conversations, each with ord 0, 1, 2 (new), 3, 4
+    # Make ord 0/4 share vocabulary with unit 1 so we can verify dropped neighbors stay eligible for similar_examples
+    shared = "obsidian citadel lantern prophecy "
+    rows = []
+    for c in range(2):
+        grp = f"dlg_tier_{c}"
+        for o in range(5):
+            if o == 2:
+                src = f"{shared}unit {c} center line"
+                rows.append((f"t{c}_{o}", 1, src, project_mod.text_hash(src), "dialogue", grp, o, "Hero", "new", None, None, stamp))
+            else:
+                src = f"{shared}conv{c} ord{o} " + ("x" * 60)
+                tgt = f"Συνομιλία{c} γρ{o} " + ("ω" * 60)
+                rows.append((f"t{c}_{o}", 1, src, project_mod.text_hash(src), "dialogue", grp, o, "Guide", "translated", "agent:test", tgt, stamp))
+    with db.Tx(conn):
+        conn.execute("UPDATE units SET status='skip'")
+        conn.executemany(
+            "INSERT INTO units(uid, version, source, source_hash, kind, grp, ord, speaker, status, origin, target, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+
+    u_rows = conn.execute("SELECT * FROM units WHERE uid IN ('t0_2', 't1_2') ORDER BY uid").fetchall()
+    # Measure single neighbor cost; set budget to fit 4 immediate neighbors (2 per unit) + 1 second-degree neighbor
+    sample_nb = conn.execute("SELECT speaker, source, target FROM units WHERE uid='t0_1'").fetchone()
+    one_cost = tasks._around_line_chars(sample_nb["speaker"], sample_nb["source"], sample_nb["target"])
+    tight_budget = one_cost * 5 + 20
+
+    seen_ids: set[int] = set()
+    around = tasks._around(project, u_rows, seen_ids=seen_ids, max_chars=tight_budget)
+
+    # Both units keep their immediate neighbors (ord 1 and ord 3) before unit 1 gets a second-degree neighbor
+    assert any("ord1" in src for _, src, _ in around["1"]["before"])
+    assert any("ord3" in src for _, src, _ in around["1"]["after"])
+    assert any("ord1" in src for _, src, _ in around["2"]["before"])
+    assert any("ord3" in src for _, src, _ in around["2"]["after"])
+
+    # Unit 1 gets ord0 in Pass 2 and keeps chronological order [ord0, ord1]
+    assert [src.split()[5] for _, src, _ in around["1"]["before"]] == ["ord0", "ord1"]
+    # Unit 2's second-degree neighbors (ord0, ord4) were dropped due to budget
+    assert len(around["2"]["before"]) == 1
+    assert len(around["2"]["after"]) == 1
+
+    # Only the 5 kept neighbor IDs are in seen_ids; dropped neighbors remain eligible for similar_examples()
+    assert len(seen_ids) == 5
+    dropped_ids = {
+        r["id"]
+        for r in conn.execute("SELECT id FROM units WHERE uid IN ('t0_4', 't1_0', 't1_4')").fetchall()
+    }
+    assert dropped_ids.isdisjoint(seen_ids)
+    examples = tasks.similar_examples(project, u_rows, limit=10, exclude_ids=seen_ids)
+    example_ids = {e["id"] for e in examples}
+    assert example_ids & dropped_ids
+    assert seen_ids.isdisjoint(example_ids)
+
+
+def test_around_chars_zero_disables_neighbor_injection(project):
+    """Setting around_chars=0 (or max_chars=0) disables neighbor injection cleanly."""
+    conn = project.conn
+    stamp = db.now()
+    with db.Tx(conn):
+        conn.execute("UPDATE units SET status='skip'")
+        conn.executemany(
+            "INSERT INTO units(uid, version, source, source_hash, kind, grp, ord, speaker, status, origin, target, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("z_1", 1, "Before line.", project_mod.text_hash("Before line."), "dialogue",
+                 "dlg_zero", 1, "Guide", "translated", "agent:test", "Πριν.", stamp),
+                ("z_2", 1, "Center line.", project_mod.text_hash("Center line."), "dialogue",
+                 "dlg_zero", 2, "Guide", "new", None, None, stamp),
+                ("z_3", 1, "After line.", project_mod.text_hash("After line."), "dialogue",
+                 "dlg_zero", 3, "Guide", "translated", "agent:test", "Μετά.", stamp),
+            ],
+        )
+
+    u2 = conn.execute("SELECT * FROM units WHERE uid='z_2'").fetchone()
+    assert tasks._around(project, [u2], max_chars=0) == {}
+
+    project.update_settings({"around_chars": 0})
+    info = tasks.claim(project, kind="translate", agent="test", commands=False)
+    assert info is not None and info["unit_count"] == 1
+    ctx = json.loads((project.path("work", info["id"]) / tasks.CONTEXT).read_text(encoding="utf-8"))
+    assert ctx["around"] == {}
+
+
+def test_suggest_unit_truncates_long_book_neighbors(project, monkeypatch):
+    """Single-unit suggest_unit sends truncated surrounding book paragraphs to the model."""
+    from localie.server import app as server_app, runner as runner_mod
+
+    conn = project.conn
+    stamp = db.now()
+    long_before = "Ancient chronicle opening paragraph " + ("word " * 140)
+    long_before_tgt = "Αρχαίο χρονικό πρώτη παράγραφος " + ("λέξη " * 140)
+    long_after = "Ancient chronicle closing paragraph " + ("tome " * 140)
+    long_after_tgt = "Αρχαίο χρονικό τελευταία παράγραφος " + ("τόμος " * 140)
+    center = "The sealed vault beneath the library holds the final key."
+    with db.Tx(conn):
+        conn.execute("UPDATE units SET status='skip'")
+        conn.executemany(
+            "INSERT INTO units(uid, version, source, source_hash, kind, grp, ord, status, origin, target, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("sb_1", 1, long_before, project_mod.text_hash(long_before), "book",
+                 "book_suggest", 1, "translated", "agent:test", long_before_tgt, stamp),
+                ("sb_2", 1, center, project_mod.text_hash(center), "book",
+                 "book_suggest", 2, "new", None, None, stamp),
+                ("sb_3", 1, long_after, project_mod.text_hash(long_after), "book",
+                 "book_suggest", 3, "translated", "agent:test", long_after_tgt, stamp),
+            ],
+        )
+    uid = conn.execute("SELECT id FROM units WHERE uid='sb_2'").fetchone()["id"]
+    project.update_settings({"api_fallbacks": "api:gemini:gemini-2.5-flash", "cli_only": False})
+
+    captured: list[prompts.PromptParts] = []
+
+    def fake_api_call(model, prompt, stop=None, timeout=600.0):
+        captured.append(prompt)
+        return server_app.api_engine.ApiReply(text="1| Ο σφραγισμένος θόλος κρατά το τελευταίο κλειδί.")
+
+    monkeypatch.setattr(server_app, "PROJECTS_DIR", project.folder.parent)
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+    monkeypatch.setattr(runner_mod, "engine_command", lambda eng: None)
+    monkeypatch.setattr(server_app.api_engine, "available", lambda m: m == "api:gemini:gemini-2.5-flash")
+    monkeypatch.setattr(server_app.api_engine, "call", fake_api_call)
+
+    try:
+        res = server_app.suggest_unit(project.slug, uid)
+        assert res["suggestion"] == "Ο σφραγισμένος θόλος κρατά το τελευταίο κλειδί."
+        assert len(captured) == 1
+        batch = captured[0].batch
+        around_rendered = [line for line in batch.splitlines() if line.startswith("#   (already translated)")]
+        assert len(around_rendered) == 2
+        for line in around_rendered:
+            assert "…" in line
+            assert len(line) <= tasks.AROUND_LINE_MAX * 2 + 40
+        assert long_before not in batch
+        assert long_after not in batch
+    finally:
+        runner_mod.drop(project.slug)
+
+

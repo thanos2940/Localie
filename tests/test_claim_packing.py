@@ -229,7 +229,7 @@ def test_review_sparse_dialogue_prompt_budget_counts_neighbors_synopses_notes_an
             )
             assert info["unit_count"] < 60  # far fewer than all 150 in one overflowing batch
         assert total_claimed == 150
-        assert batch_count >= 4
+        assert batch_count >= 3
     finally:
         p.close()
 
@@ -336,4 +336,203 @@ def test_review_fills_same_lane_across_risk_bands_skipping_other_lanes(tmp_path,
         assert {r["uid"] for r in rows[:2]} == {"d0000", "d0001"}
     finally:
         p.close()
+
+
+def test_sparse_translate_dialogue_and_book_batches_stay_within_around_and_batch_chars(tmp_path, monkeypatch):
+    """80 sparse 120-char dialogue units and 20 sparse 800-char book units respect around_chars and batch_chars."""
+    # Scenario A: 80 sparse 120-char dialogue units across 80 separate conversations, each with 4 translated neighbors
+    dlg_entries = []
+    for c in range(80):
+        for o in range(5):
+            dlg_entries.append((f"d{c:03}_o{o}", f"Dlg {c:03} line {o}: " + "a" * 105))
+    p_dlg = _make_project(tmp_path, monkeypatch, dlg_entries, name="Sparse Translate Dialogue")
+    try:
+        with db.Tx(p_dlg.conn):
+            for c in range(80):
+                grp = f"dlg_{c:03}"
+                for o in range(5):
+                    uid = f"d{c:03}_o{o}"
+                    if o == 2:
+                        p_dlg.conn.execute(
+                            "UPDATE units SET kind='dialogue', grp=?, ord=?, speaker='Astarion', status='new' WHERE uid=?",
+                            (grp, o, uid),
+                        )
+                    else:
+                        tgt = f"Διάλογος {c:03} γρ {o}: " + "ω" * 102
+                        p_dlg.conn.execute(
+                            "UPDATE units SET kind='dialogue', grp=?, ord=?, speaker='Shadowheart', "
+                            "target=?, status='translated', origin='agent:test' WHERE uid=?",
+                            (grp, o, tgt, uid),
+                        )
+
+        around_cap = DEFAULT_SETTINGS["around_chars"]
+        batch_cap = DEFAULT_SETTINGS["batch_chars"]
+        claimed = 0
+        while (info := tasks.claim(p_dlg, kind="translate", agent="test", commands=False)) is not None:
+            claimed += info["unit_count"]
+            folder = p_dlg.path("work", info["id"])
+            manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
+            ctx = json.loads((folder / tasks.CONTEXT).read_text(encoding="utf-8"))
+            sources = {int(k): v for k, v in manifest["sources"].items()}
+            items = sorted(sources)
+            parts = prompts.translate_prompt_parts(p_dlg, ctx, items, sources)
+            around_chars_used = sum(
+                tasks._around_line_chars(sp, src, tgt)
+                for entry in ctx["around"].values()
+                for side in ("before", "after")
+                for sp, src, tgt in entry.get(side, [])
+            )
+            assert around_chars_used <= around_cap
+            # Dynamic prompt stays aligned with batch_chars (+ small headers/TM overhead, not 5x-7x bloat)
+            assert len(parts.batch) <= batch_cap + 6000
+        assert claimed == 80
+    finally:
+        p_dlg.close()
+
+    # Scenario B: 20 sparse 800-char book units across 20 separate sections, each with 4 translated 800-char neighbors
+    book_entries = []
+    for s in range(20):
+        for o in range(5):
+            book_entries.append((f"b{s:02}_o{o}", f"Book {s:02} para {o}: " + "p" * 785))
+    p_book = _make_project(tmp_path, monkeypatch, book_entries, name="Sparse Translate Book")
+    try:
+        with db.Tx(p_book.conn):
+            for s in range(20):
+                grp = f"book_{s:02}"
+                for o in range(5):
+                    uid = f"b{s:02}_o{o}"
+                    if o == 2:
+                        p_book.conn.execute(
+                            "UPDATE units SET kind='book', grp=?, ord=?, status='new' WHERE uid=?",
+                            (grp, o, uid),
+                        )
+                    else:
+                        tgt = f"Βιβλίο {s:02} παρ {o}: " + "β" * 785
+                        p_book.conn.execute(
+                            "UPDATE units SET kind='book', grp=?, ord=?, target=?, status='translated', "
+                            "origin='agent:test' WHERE uid=?",
+                            (grp, o, tgt, uid),
+                        )
+
+        around_cap = DEFAULT_SETTINGS["around_chars"]
+        batch_cap = DEFAULT_SETTINGS["batch_chars"]
+        claimed = 0
+        batches = 0
+        while (info := tasks.claim(p_book, kind="translate", agent="test", commands=False)) is not None:
+            batches += 1
+            claimed += info["unit_count"]
+            folder = p_book.path("work", info["id"])
+            manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
+            ctx = json.loads((folder / tasks.CONTEXT).read_text(encoding="utf-8"))
+            sources = {int(k): v for k, v in manifest["sources"].items()}
+            items = sorted(sources)
+            parts = prompts.translate_prompt_parts(p_book, ctx, items, sources)
+            around_chars_used = sum(
+                tasks._around_line_chars(sp, src, tgt)
+                for entry in ctx["around"].values()
+                for side in ("before", "after")
+                for sp, src, tgt in entry.get(side, [])
+            )
+            assert around_chars_used <= around_cap
+            # Aligned packing splits the 20*800 + 8000 workload so dynamic prompt stays near batch_chars
+            assert len(parts.batch) <= batch_cap + 4000
+        assert claimed == 20
+        assert batches >= 2
+    finally:
+        p_book.close()
+
+
+def test_sparse_book_review_increases_batch_density_within_review_chars(tmp_path, monkeypatch):
+    """Sparse 800-char book review workload packs > 20 units/batch within review_chars instead of collapsing to ~6."""
+    entries = []
+    for s in range(40):
+        for o in range(5):
+            entries.append((f"rb{s:02}_o{o}", f"Chronicle {s:02} entry {o}: " + "n" * 778))
+    p = _make_project(tmp_path, monkeypatch, entries, name="Sparse Book Review")
+    try:
+        with db.Tx(p.conn):
+            for s in range(40):
+                grp = f"chronicle_{s:02}"
+                for o in range(5):
+                    uid = f"rb{s:02}_o{o}"
+                    tgt = f"Χρονικό {s:02} λήμμα {o}: " + "χ" * 780
+                    if o == 2:
+                        p.conn.execute(
+                            "UPDATE units SET kind='book', grp=?, ord=?, target=?, status='translated', "
+                            "origin='agent:test', risk=85 WHERE uid=?",
+                            (grp, o, tgt, uid),
+                        )
+                    else:
+                        p.conn.execute(
+                            "UPDATE units SET kind='book', grp=?, ord=?, target=?, status='reviewed', "
+                            "origin='human', risk=0 WHERE uid=?",
+                            (grp, o, tgt, uid),
+                        )
+
+        review_cap = DEFAULT_SETTINGS["review_chars"]
+        unit_counts = []
+        while (info := tasks.claim(p, kind="review", agent="test", commands=False)) is not None:
+            unit_counts.append(info["unit_count"])
+            folder = p.path("work", info["id"])
+            manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
+            ctx = json.loads((folder / tasks.CONTEXT).read_text(encoding="utf-8"))
+            sources = {int(k): v for k, v in manifest["sources"].items()}
+            current = {int(k): v for k, v in manifest["before"].items()}
+            items = sorted(sources)
+            parts = prompts.review_prompt_parts(p, ctx, items, sources, current, {})
+            assert len(parts.batch) <= review_cap + 4000
+        assert sum(unit_counts) == 40
+        # First batch packs substantially more than the uncapped 6-unit baseline
+        assert unit_counts[0] >= 20
+        assert len(unit_counts) <= 2
+    finally:
+        p.close()
+
+
+def test_review_row_delta_caps_cumulative_around_chars_and_refunds_picked_neighbors():
+    """_review_row_delta charges zero extra neighbor chars past around_chars and refunds picked neighbors cleanly."""
+    nb_len = tasks._around_line_chars("Guide", "x" * 500, "y" * 500)
+    # Truncated _around_line_chars must stay bounded by AROUND_LINE_MAX * 2 + overhead
+    assert nb_len == len(tasks.around_lines([("Guide", "x" * 500, "y" * 500)])[0]) + 1
+    assert nb_len < 420
+
+    grp_headers = {"g1": 30, "g2": 30}
+    grp_neighbors = {
+        "g1": [(101, 1, 300), (102, 3, 300)],
+        "g2": [(201, 1, 300), (202, 3, 300)],
+    }
+    r1 = {"id": 10, "grp": "g1", "ord": 2, "source": "hello", "target": "γεια", "context": None, "flags": None}
+    r2 = {"id": 20, "grp": "g2", "ord": 2, "source": "world", "target": "κόσμε", "context": None, "flags": None}
+
+    counted: dict[int, int] = {}
+    picked_ids: set[int] = set()
+    picked_ords: dict[str, set[int]] = {}
+
+    # With around_chars=500, r1 has 600 raw neighbor chars -> only 500 charged
+    d1, new1 = tasks._review_row_delta(
+        r1, None, picked_ids, picked_ords, counted, grp_headers, grp_neighbors,
+        counted_around_total=0, around_chars=500,
+    )
+    assert d1 == len("hello") + len("γεια") + 30 + 500
+    for nb_id, l in new1:
+        counted[nb_id] = l
+    picked_ids.add(r1["id"])
+    picked_ords.setdefault("g1", set()).add(2)
+
+    # Already past around_chars=500 (raw=600) -> r2 charges 0 extra neighbor chars
+    d2, new2 = tasks._review_row_delta(
+        r2, "g1", picked_ids, picked_ords, counted, grp_headers, grp_neighbors,
+        counted_around_total=600, around_chars=500,
+    )
+    assert d2 == len("world") + len("κόσμε") + 30 + 0
+    assert len(new2) == 2
+
+    # With around_chars=0, zero neighbor chars are charged from the start
+    d_zero, new_zero = tasks._review_row_delta(
+        r1, None, set(), {}, {}, grp_headers, grp_neighbors,
+        counted_around_total=0, around_chars=0,
+    )
+    assert d_zero == len("hello") + len("γεια") + 30
+    assert new_zero == []
+
 
