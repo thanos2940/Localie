@@ -45,7 +45,9 @@ CALL_TIMEOUT = 30 * 60
 CALL_TIMEOUT_GRACE = 60
 WAIT_GRACE = 5.0
 _MODEL_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}\Z")
-SMALL_BLOCK = 20   # refused chunks this small skip the retry and may go to a fallback of another family
+SMALL_BLOCK = 20           # refused chunks this small skip the retry and may use a paid API fallback
+MAX_BLOCK_SPLIT_DEPTH = 3  # max binary-bisection splits per chunk before flagging remaining lines blocked
+MAX_BLOCK_CALLS = 8        # max safety-recovery calls per batch before flagging remaining lines blocked
 # Lines that most often make a model's safety filter refuse a whole answer: children/pregnancy,
 # self-harm/suicide, and explicit horror/gore/graphic violence (excluding ordinary RPG combat words).
 SENSITIVE = re.compile(
@@ -466,6 +468,13 @@ REFUSAL_PROSE = re.compile(
     r")",
     re.I,
 )
+
+
+_REVIEW_OK_RE = re.compile(r"\A[\s`*_\"']*ok(?:\b|$)", re.I)
+
+
+def _is_review_ok(text: str) -> bool:
+    return bool(_REVIEW_OK_RE.match(text or ""))
 
 
 def _is_prose_refusal(text: str) -> bool:
@@ -2282,9 +2291,20 @@ class Runner:
         self.log(f"Lane {lane + 1}: {task_id} — {len(items_all)} {phase} items with {model or 'default model'}.")
         tokens = [0, 0]
         blocked: set[int] = set()
+        block_calls = 0
         producers: dict[int, tuple[str, str]] = {}
         interrupted = False
         first = {"sent": 0, "back": 0, "chars": 0, "plain": True}   # the first answer of a translation batch, for the batch size
+
+        def _mark_blocked(chunk_items: list[int]) -> None:
+            blocked.update(chunk_items)
+            if len(chunk_items) > 1:
+                self.log(f"Lane {lane + 1}: {len(chunk_items)} lines are refused by the model's safety filter; "
+                         f"leaving them for later or for you.", "warn")
+            elif chunk_items:
+                self.log(f"Lane {lane + 1}: line {chunk_items[0]} is refused by the model's safety filter; "
+                         f"leaving it for later or for you.", "warn")
+
         for round_no in range(1 + int(cfg.get("fix_rounds", 2))):
             if self.stop_event.is_set():
                 break
@@ -2299,7 +2319,7 @@ class Runner:
                          f"(cheaper than a separate fix round).")
                 break
             # a round is one request; it is only split when a safety filter refuses it
-            ch0: dict = {"items": todo, "model": model, "tries": 0}
+            ch0: dict = {"items": todo, "model": model, "tries": 0, "split_depth": 0}
             if len(todo) < len(items_all):
                 ch0["ctx"] = self._chunk_ctx(project, ctx, todo, sources)
             chunks = [ch0]
@@ -2344,13 +2364,13 @@ class Runner:
                                 ch = {**ch, "items": remaining_items}
                                 if base_ctx is not None:
                                     ch["ctx"] = self._chunk_ctx(project, base_ctx, remaining_items, sources)
-                    nxt = self._after_block(ch, self._models(phase), lane, sources, project=project, ctx=ctx, salvaged=salvaged)
+                    block_calls += 1
+                    nxt = self._after_block({**ch, "block_calls": block_calls}, self._models(phase), lane, sources,
+                                            project=project, ctx=ctx, salvaged=salvaged)
                     if nxt:
                         chunks[:0] = nxt
                     else:
-                        blocked.add(ch["items"][0])
-                        self.log(f"Lane {lane + 1}: line {ch['items'][0]} is refused by the model's safety filter; "
-                                 f"leaving it for later or for you.", "warn")
+                        _mark_blocked(ch["items"])
                     continue
                 if reply.failure:
                     self._failure(reply, ch["model"], lane, task_id)
@@ -2365,16 +2385,15 @@ class Runner:
                 self.consecutive_errors = 0
                 self._recovered(ch["model"])
                 updates, terms = tasks.parse_reply(reply.text, allowed=set(ch["items"]))
-                if not updates and phase != "review" and _is_prose_refusal(reply.text):
+                if not updates and (phase != "review" or not _is_review_ok(reply.text)) and _is_prose_refusal(reply.text):
                     first["plain"] = False
                     self.log(f"Lane {lane + 1}: the model refused in plain text; treating as a safety block.", "warn")
-                    nxt = self._after_block(ch, models, lane, sources, project=project, ctx=ctx)
+                    block_calls += 1
+                    nxt = self._after_block({**ch, "block_calls": block_calls}, models, lane, sources, project=project, ctx=ctx)
                     if nxt:
                         chunks[:0] = nxt
                     else:
-                        blocked.add(ch["items"][0])
-                        self.log(f"Lane {lane + 1}: line {ch['items'][0]} is refused by the model's safety filter; "
-                                 f"leaving it for later or for you.", "warn")
+                        _mark_blocked(ch["items"])
                     continue
                 if phase == "translate" or (phase == "review" and round_no > 0):
                     updates = self._realign(project, lane, ch["items"], updates, reply.text, sources, manifest)
@@ -2502,37 +2521,42 @@ class Runner:
         return out
 
     def _pick_block_fallback(self, current_model: str, tried: tuple[str, ...], models: list[str],
-                             budget: dict) -> tuple[str | None, tuple[str, ...] | None, bool]:
-        """Return ``(model, next_tried, is_api)`` for a small refused chunk, preferring cross-family CLI."""
+                             budget: dict, *, allow_api: bool = True) -> tuple[str | None, tuple[str, ...] | None, bool]:
+        """Return ``(model, next_tried, is_api)`` for a refused chunk, preferring cross-family CLI."""
         family = _family(current_model)
         for alt in models:
             if (not api_engine.is_api(alt) and alt != current_model and _family(alt) != family
                     and self._available(alt) and alt not in tried):
-                return alt, (*tried, current_model), False
-        lim_proj_cost = max(0.0, float(self._settings().get("budget_cost_project") or 0.0))
-        if not budget["blocked"] and not self._settings().get("cli_only"):
-            for alt in models:
-                if (api_engine.is_api(alt) and alt != current_model and api_engine.available(alt)
-                        and (lim_proj_cost <= 0 or _is_priced_api_model(alt))
-                        and not self._is_reservation_saturated(budget, model=alt)
-                        and self._available(alt) and alt not in tried):
-                    return alt, (*tried, current_model, alt), True
+                return alt, tuple(dict.fromkeys((*tried, current_model))), False
+        if allow_api:
+            lim_proj_cost = max(0.0, float(self._settings().get("budget_cost_project") or 0.0))
+            if not budget["blocked"] and not self._settings().get("cli_only"):
+                for alt in models:
+                    if (api_engine.is_api(alt) and alt != current_model and api_engine.available(alt)
+                            and (lim_proj_cost <= 0 or _is_priced_api_model(alt))
+                            and not self._is_reservation_saturated(budget, model=alt)
+                            and self._available(alt) and alt not in tried):
+                        return alt, tuple(dict.fromkeys((*tried, current_model, alt))), True
         return None, None, False
 
     def _after_block(self, ch: dict, models: list[str], lane: int, sources: dict[int, str],
                      project: Project | None = None, ctx: dict | None = None,
-                     salvaged: bool = False) -> list[dict]:
+                     salvaged: bool = False, block_calls: int | None = None) -> list[dict]:
         """A provider's safety filter refused a whole answer because of one or a few lines.
-        1. big zero-output request with no SENSITIVE matches: retry once (answers vary);
-        2. pull lines matching SENSITIVE into their own chunk, keeping the rest on the primary
-           model and routing small risky chunks directly to a cross-family CLI or API fallback;
-        3. a small refused chunk goes to a CLI fallback of another family (no such filter there),
-           or to an available within-budget API fallback if no CLI fallback can take it;
-        4. otherwise split it in half on the CLI model; a single refused line is left for a person."""
+        1. pull lines matching SENSITIVE into their own chunk, keeping the rest on the primary
+           model and routing risky chunks of any size to a cross-family CLI fallback (or small
+           risky chunks to an available within-budget API fallback);
+        2. route any non-SENSITIVE or isolated refused chunk to an untried cross-family CLI
+           fallback (or small chunks to a within-budget API fallback) before retrying or splitting;
+        3. if no fallback is available on a big zero-output chunk with no SENSITIVE matches, retry once;
+        4. otherwise bisect up to MAX_BLOCK_SPLIT_DEPTH / MAX_BLOCK_CALLS without bouncing back to
+           a model that already refused; remaining lines are flagged blocked for a person."""
         items = ch["items"]
         settings = self._settings()
         cli_only = bool(settings.get("cli_only"))
         budget = self._check_budget(settings)
+        split_depth = int(ch.get("split_depth", 0))
+        calls_used = int(ch.get("block_calls", 0)) if block_calls is None else block_calls
 
         def usable(m: str) -> bool:
             if not self._available(m):
@@ -2546,57 +2570,72 @@ class Runner:
                 )
             return True
 
-        first = next((m for m in models if usable(m)), ch["model"])
+        usable_models = [m for m in models if usable(m)]
+        first = usable_models[0] if usable_models else ch["model"]
         active = ch["model"] if usable(ch["model"]) else first
         plain = {n: re.sub(r"<[^>]+>", " ", sources.get(n, "")) for n in items}
         risky = [n for n in items if SENSITIVE.search(plain[n])]
         rest = [n for n in items if n not in risky]
-        if ch["tries"] == 0 and len(items) > SMALL_BLOCK and not salvaged and not ch.get("salvaged") and not risky:
-            self.log(f"Lane {lane + 1}: the safety filter refused {len(items)} lines; retrying once.", "warn")
-            return [{**ch, "model": active, "tries": 1}]
         base_ctx = ch.get("ctx") if ch.get("ctx") is not None else ctx
         if len(items) > 1 and not ch.get("isolated") and risky and rest:
             risky_model = active
-            risky_tried = (*ch.get("tried", ()), ch["model"])
+            risky_tried = tuple(dict.fromkeys((*ch.get("tried", ()), ch["model"])))
             routed_note = ""
-            if len(risky) <= SMALL_BLOCK:
-                alt, next_tried, alt_is_api = self._pick_block_fallback(
-                    ch["model"], ch.get("tried", ()), [m for m in models if usable(m)], budget
-                )
-                if alt is not None and next_tried is not None:
-                    risky_model = alt
-                    risky_tried = next_tried
-                    routed_note = (f" and sending the {len(risky)} refused line(s) to {alt}" if alt_is_api
-                                   else f" and trying {alt} for the {len(risky)} refused line(s)")
+            alt, next_tried, alt_is_api = self._pick_block_fallback(
+                ch["model"], ch.get("tried", ()), usable_models, budget, allow_api=len(risky) <= SMALL_BLOCK
+            )
+            if alt is not None and next_tried is not None:
+                risky_model = alt
+                risky_tried = next_tried
+                routed_note = (f" and sending the {len(risky)} refused line(s) to {alt}" if alt_is_api
+                               else f" and trying {alt} for the {len(risky)} refused line(s)")
             self.log(f"Lane {lane + 1}: setting aside {len(risky)} line(s) that usually trip the filter; "
                      f"sending the other {len(rest)} on their own{routed_note}.", "warn")
             out = [
-                {"items": rest, "model": active, "tries": 1, "isolated": True},
-                {"items": risky, "model": risky_model, "tries": 1, "isolated": True, "tried": risky_tried},
+                {"items": rest, "model": active, "tries": 1, "isolated": True, "split_depth": split_depth},
+                {"items": risky, "model": risky_model, "tries": 1, "isolated": True, "tried": risky_tried,
+                 "split_depth": split_depth},
             ]
             if project is not None and base_ctx is not None:
                 for sub in out:
                     sub["ctx"] = self._chunk_ctx(project, base_ctx, sub["items"], sources)
             return out
-        if len(items) <= SMALL_BLOCK:
-            alt, next_tried, alt_is_api = self._pick_block_fallback(
-                ch["model"], ch.get("tried", ()), [m for m in models if usable(m)], budget
-            )
-            if alt is not None and next_tried is not None:
-                if alt_is_api:
-                    self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
-                else:
-                    self.log(f"Lane {lane + 1}: trying {alt} for {len(items)} refused line(s).", "warn")
-                nxt = {"items": items, "model": alt, "tries": 1, "isolated": True, "tried": next_tried}
-                if "ctx" in ch:
-                    nxt["ctx"] = ch["ctx"]
-                return [nxt]
-        if len(items) > 1:
+        alt, next_tried, alt_is_api = self._pick_block_fallback(
+            ch["model"], ch.get("tried", ()), usable_models, budget, allow_api=len(items) <= SMALL_BLOCK
+        )
+        if alt is not None and next_tried is not None:
+            if alt_is_api:
+                self.log(f"Lane {lane + 1}: sending the {len(items)} refused line(s) to {alt}.", "warn")
+            else:
+                self.log(f"Lane {lane + 1}: trying {alt} for {len(items)} refused line(s).", "warn")
+            nxt = {
+                "items": items,
+                "model": alt,
+                "tries": 1,
+                "isolated": True,
+                "tried": next_tried,
+                "split_depth": split_depth,
+            }
+            if "ctx" in ch:
+                nxt["ctx"] = ch["ctx"]
+            return [nxt]
+        if (ch["tries"] == 0 and len(items) > SMALL_BLOCK and not salvaged and not ch.get("salvaged")
+                and not risky and calls_used < MAX_BLOCK_CALLS):
+            self.log(f"Lane {lane + 1}: the safety filter refused {len(items)} lines; retrying once.", "warn")
+            retried = {k: v for k, v in ch.items() if k != "block_calls"}
+            retried.update(model=active, tries=1, split_depth=split_depth)
+            return [retried]
+        if len(items) > 1 and split_depth < MAX_BLOCK_SPLIT_DEPTH and calls_used < MAX_BLOCK_CALLS:
             mid = len(items) // 2
             self.log(f"Lane {lane + 1}: splitting {len(items)} refused lines to find the one the filter objects to.", "warn")
-            tried = tuple(m for m in (*ch.get("tried", ()), ch["model"]) if m != first)  # don't ask a refuser twice
-            out = [{"items": items[:mid], "model": first, "tries": 1, "isolated": True, "tried": tried},
-                   {"items": items[mid:], "model": first, "tries": 1, "isolated": True, "tried": tried}]
+            tried = tuple(dict.fromkeys((*ch.get("tried", ()), ch["model"])))
+            split_model = next((m for m in usable_models if not api_engine.is_api(m) and m not in tried), active)
+            out = [
+                {"items": items[:mid], "model": split_model, "tries": 1, "isolated": True,
+                 "tried": tried, "split_depth": split_depth + 1},
+                {"items": items[mid:], "model": split_model, "tries": 1, "isolated": True,
+                 "tried": tried, "split_depth": split_depth + 1},
+            ]
             if project is not None and base_ctx is not None:
                 for sub in out:
                     sub["ctx"] = self._chunk_ctx(project, base_ctx, sub["items"], sources)
