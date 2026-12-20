@@ -12,31 +12,17 @@ from __future__ import annotations
 import struct
 
 from .base import PH_TAGS, BinaryReader, Entry, Format, FormatError
+from .uefstring import pack_fstring, read_fstring
 
 MAGIC = bytes.fromhex("0E147475674A03FC4A15909DC3377F1B")
 
 
 def _read_fstring(r: BinaryReader, what: str = "FString") -> str:
-    n = r.unpack_one("<i", f"{what} length")
-    if n == 0:
-        return ""
-    if n < 0:
-        size = -n * 2
-        raw = r.read_bytes(size, f"UTF-16 {what}")
-        return raw[:-2].decode("utf-16-le", "replace")
-    raw = r.read_bytes(n, what)
-    return raw[:-1].decode("latin-1")
+    return read_fstring(r, what)
 
 
 def _fstring(text: str) -> bytes:
-    if not text:
-        return struct.pack("<i", 0)
-    try:
-        raw = text.encode("ascii")
-        return struct.pack("<i", len(raw) + 1) + raw + b"\x00"
-    except UnicodeEncodeError:
-        raw = text.encode("utf-16-le")
-        return struct.pack("<i", -(len(raw) // 2 + 1)) + raw + b"\x00\x00"
+    return pack_fstring(text, fmt_name="locres")
 
 
 class _Locres:
@@ -78,6 +64,8 @@ class _Locres:
                 else:
                     text = _read_fstring(r, "text")
                     self.entries.append((ns, key, text, None, None))
+        if self.version == 0 and r.pos != len(data):
+            r.fail(f"unexpected trailing bytes in legacy locres ({len(data) - r.pos} bytes remaining)")
         self.end = r.pos
 
     def _read_array(self, offset: int):
@@ -96,8 +84,18 @@ class _Locres:
         return strings, refs
 
 
+def _escape_key_part(part: str) -> str:
+    return part.replace("\\", "\\\\").replace("::", "\\:\\:")
+
+
 def entry_key(ns: str, key: str) -> str:
-    return f"{ns}::{key}" if ns else key
+    esc_key = _escape_key_part(key)
+    if not ns:
+        return esc_key
+    esc_ns = _escape_key_part(ns)
+    if (len(ns) - len(ns.rstrip(":"))) % 2 == 1:
+        esc_ns = esc_ns[:-1] + "\\:"
+    return f"{esc_ns}::{esc_key}"
 
 
 class LocresFormat(Format):
@@ -123,10 +121,11 @@ class LocresFormat(Format):
         loc = _Locres(data)
         out, seen = [], set()
         for ns, key, text, _, _ in loc.entries:
-            k = entry_key(ns, key)
-            if k in seen or not text.strip():
+            raw_id = (ns, key)
+            if raw_id in seen or not text.strip():
                 continue
-            seen.add(k)
+            seen.add(raw_id)
+            k = entry_key(ns, key)
             out.append(Entry(key=k, text=text, note=f"{ns}: {key}" if ns and len(key) < 60 and not key.isalnum() else ""))
         return out
 

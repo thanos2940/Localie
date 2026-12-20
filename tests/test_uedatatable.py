@@ -139,6 +139,36 @@ def test_uedatatable_sniff_read_write_roundtrip():
     assert fmt.write(raw, {"V_P0001_intro_01": "I've got this!"}, opts) == raw
 
 
+def test_uedatatable_write_enforces_max_text_and_rejects_embedded_nul():
+    from localie.formats.base import FormatError
+    from localie.formats.uedatatable import MAX_TEXT
+
+    raw = _make_zen_datatable([("V_P0001_01", "Short text", 0)])
+    fmt = formats.get("uedatatable")
+
+    # Embedded NUL is rejected
+    with pytest.raises(FormatError, match=r"embedded NUL"):
+        fmt.write(raw, {"V_P0001_01": "Bad\x00Text"})
+
+    # Length == MAX_TEXT (20000) -> 20001 units including NUL terminator -> rejected
+    with pytest.raises(FormatError, match=r"exceeds maximum"):
+        fmt.write(raw, {"V_P0001_01": "A" * MAX_TEXT})
+    with pytest.raises(FormatError, match=r"exceeds maximum"):
+        fmt.write(raw, {"V_P0001_01": "Ω" * MAX_TEXT})
+    # Surrogate pairs: 10000 emoji = 20000 UTF-16 code units -> 20001 with NUL -> rejected
+    with pytest.raises(FormatError, match=r"exceeds maximum"):
+        fmt.write(raw, {"V_P0001_01": "😀" * (MAX_TEXT // 2)})
+
+    # Length == MAX_TEXT - 1 (19999) -> 20000 units including NUL -> accepted and round-trips cleanly
+    max_ascii = "A" * (MAX_TEXT - 1)
+    patched_ascii = fmt.write(raw, {"V_P0001_01": max_ascii})
+    assert [e.text for e in fmt.read(patched_ascii)] == [max_ascii]
+
+    max_utf16 = "Ω" * (MAX_TEXT - 1)
+    patched_utf16 = fmt.write(raw, {"V_P0001_01": max_utf16})
+    assert [e.text for e in fmt.read(patched_utf16)] == [max_utf16]
+
+
 def test_iostore_directory_full():
     def fstr(s: str) -> bytes:
         b = s.encode("ascii") + b"\x00"

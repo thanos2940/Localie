@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import struct
 
-from .base import Entry, Format, FormatError, with_newlines
+from .base import BinaryReader, Entry, Format, FormatError, with_newlines
 from .locres import LocresFormat
+from .uefstring import pack_fstring, read_fstring
 
 MAX_TEXT = 20000
 _ZEN_TRAILER = b"\xc1\x83\x2a\x9e"
@@ -29,37 +30,19 @@ _LAYOUTS: tuple[tuple[int | str, ...], ...] = (
 
 
 def _read_fstring(data: bytes, pos: int, limit: int) -> tuple[str, int] | None:
-    if pos + 4 > limit:
+    if pos < 0 or limit < pos or limit > len(data):
         return None
-    (n,) = struct.unpack_from("<i", data, pos)
-    pos += 4
-    if n == 0:
-        return "", pos
+    buf = data if limit == len(data) else data[:limit]
     try:
-        if 0 < n <= MAX_TEXT:
-            end = pos + n
-            if end > limit or data[end - 1:end] != b"\x00":
-                return None
-            return data[pos:end - 1].decode("utf-8"), end
-        if -MAX_TEXT <= n < 0:
-            end = pos - 2 * n
-            if end > limit or data[end - 2:end] != b"\x00\x00":
-                return None
-            return data[pos:end - 2].decode("utf-16-le"), end
-    except UnicodeDecodeError:
+        r = BinaryReader(buf, "uedatatable", pos=pos)
+        text = read_fstring(r, "FString", max_units=MAX_TEXT, ascii_encoding="utf-8", errors="strict")
+        return text, r.pos
+    except FormatError:
         return None
-    return None
 
 
 def _pack_fstring(text: str) -> bytes:
-    if not text:
-        return struct.pack("<i", 0)
-    try:
-        raw = text.encode("ascii")
-        return struct.pack("<i", len(raw) + 1) + raw + b"\x00"
-    except UnicodeEncodeError:
-        raw = text.encode("utf-16-le")
-        return struct.pack("<i", -(len(raw) // 2 + 1)) + raw + b"\x00\x00"
+    return pack_fstring(text, max_units=MAX_TEXT, fmt_name="uedatatable")
 
 
 def _parse_namemap(data: bytes, imp_pub_off: int, header_size: int) -> list[str] | None:
