@@ -3,6 +3,24 @@ import {
 } from './core.js';
 import { openAddTermModal } from './glossary.js';
 
+function svgIcon(d, size = 16) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', d);
+  svg.appendChild(path);
+  return svg;
+}
+
 export async function strings(params = {}) {
   const i = state.info;
   const parsedOffset = Math.max(0, Number.parseInt(params.offset, 10) || 0);
@@ -17,6 +35,7 @@ export async function strings(params = {}) {
     grp: params.grp || '',
     speaker: params.speaker || '',
     origin: params.origin || '',
+    label: params.label || '',
     has_note: params.has_note === '1' || params.has_note === 'true',
     include_obsolete: params.include_obsolete === '1' || params.include_obsolete === 'true',
     sort: params.sort === 'default' ? '' : (params.sort || ''),
@@ -69,6 +88,8 @@ export async function strings(params = {}) {
   let savedViews = [];
   let activeViewId = null;
   let facetsLoadedForObsolete = null;
+  let labelFacets = [];
+  let onFacetsUpdated = null;
   let popoverOpen = false;
   const checkedIds = new Set();
   let selectAllMatching = false;
@@ -81,6 +102,7 @@ export async function strings(params = {}) {
   const grpSel = select([['', 'Any file / section']], f.grp, { 'aria-label': 'File / section' });
   const speakerSel = select([['', 'Any speaker']], f.speaker, { 'aria-label': 'Speaker' });
   const originSel = select([['', 'Any origin']], f.origin, { 'aria-label': 'Origin' });
+  const labelSel = select([['', 'Any label']], f.label, { 'aria-label': 'Label' });
   const kindSel = select(KIND_OPTS, f.kind, { 'aria-label': 'Kind' });
   const hasNoteCb = h('input', { type: 'checkbox', checked: f.has_note });
   const flagged = h('input', { type: 'checkbox', checked: f.flagged });
@@ -147,9 +169,12 @@ export async function strings(params = {}) {
     facetsLoadedForObsolete = wantObs;
     try {
       const data = await api(`/p/${state.slug}/units/facets?include_obsolete=${wantObs ? '1' : '0'}`);
+      labelFacets = data.label || [];
       populateFacetSelect(grpSel, 'Any file / section', data.grp, f.grp);
       populateFacetSelect(speakerSel, 'Any speaker', data.speaker, f.speaker);
       populateFacetSelect(originSel, 'Any origin', data.origin, f.origin);
+      populateFacetSelect(labelSel, 'Any label', data.label, f.label);
+      onFacetsUpdated?.();
     } catch {
       facetsLoadedForObsolete = null;
     }
@@ -179,6 +204,7 @@ export async function strings(params = {}) {
     return (f.grp ? 1 : 0)
       + (f.speaker ? 1 : 0)
       + (f.origin ? 1 : 0)
+      + (f.label ? 1 : 0)
       + (f.kind ? 1 : 0)
       + (f.has_note ? 1 : 0)
       + (f.flagged ? 1 : 0)
@@ -201,9 +227,13 @@ export async function strings(params = {}) {
     if (f.origin && ![...originSel.options].some((o) => o.value === f.origin)) {
       originSel.append(h('option', { value: f.origin }, f.origin));
     }
+    if (f.label && ![...labelSel.options].some((o) => o.value === f.label)) {
+      labelSel.append(h('option', { value: f.label }, f.label));
+    }
     grpSel.value = f.grp;
     speakerSel.value = f.speaker;
     originSel.value = f.origin;
+    labelSel.value = f.label;
     kindSel.value = f.kind;
     hasNoteCb.checked = f.has_note;
     flagged.checked = f.flagged;
@@ -231,6 +261,7 @@ export async function strings(params = {}) {
     if (f.grp) qs.set('grp', f.grp);
     if (f.speaker) qs.set('speaker', f.speaker);
     if (f.origin) qs.set('origin', f.origin);
+    if (f.label) qs.set('label', f.label);
     if (f.has_note) qs.set('has_note', '1');
     if (f.include_obsolete) qs.set('include_obsolete', '1');
     if (f.sort) qs.set('sort', f.sort);
@@ -260,6 +291,7 @@ export async function strings(params = {}) {
       grp: f.grp,
       speaker: f.speaker,
       origin: f.origin,
+      label: f.label,
       has_note: f.has_note,
       include_obsolete: f.include_obsolete,
       sort: f.sort,
@@ -299,6 +331,7 @@ export async function strings(params = {}) {
     if (f.grp) addChip(`file: ${f.grp}`, () => { f.grp = ''; });
     if (f.speaker) addChip(`speaker: ${f.speaker}`, () => { f.speaker = ''; });
     if (f.origin) addChip(`origin: ${f.origin}`, () => { f.origin = ''; });
+    if (f.label) addChip(`Label: ${f.label}`, () => { f.label = ''; });
     if (f.has_note) addChip('Has note', () => { f.has_note = false; });
     if (f.include_obsolete) addChip('Include obsolete', () => { f.include_obsolete = false; loadFacets(true); });
     if (f.code) addChip(`issue: ${f.code}`, () => { f.code = ''; });
@@ -325,6 +358,7 @@ export async function strings(params = {}) {
             grp: '',
             speaker: '',
             origin: '',
+            label: '',
             has_note: false,
             include_obsolete: false,
             sort: '',
@@ -403,6 +437,7 @@ export async function strings(params = {}) {
         }, 'Clear')),
       h('div', { class: 'bulk-actions' },
         h('button', { type: 'button', onclick: () => runBulkAction('approve') }, 'Approve'),
+        h('button', { type: 'button', onclick: () => openBulkLabelsModal() }, 'Labels'),
         hasSelectedWarnings
           ? h('button', { type: 'button', class: 'warn-btn', onclick: () => openBulkDismissModal() }, 'Ignore warnings')
           : null,
@@ -415,6 +450,133 @@ export async function strings(params = {}) {
           : h('button', { type: 'button', onclick: () => runBulkAction('skip') }, 'Skip'),
         h('button', { type: 'button', onclick: () => openPretranslateModal() }, 'Pre-translate (TM)'),
         h('button', { type: 'button', class: 'primary', onclick: () => openFindReplaceModal() }, 'Find & Replace')));
+  }
+
+  function parseBulkLabelsInput(raw) {
+    const parts = (raw || '').split(',');
+    const out = [];
+    const seen = new Set();
+    for (const part of parts) {
+      const norm = part.trim().replace(/\s+/g, ' ');
+      if (!norm) continue;
+      if (norm.length > 48) {
+        return { labels: [], error: `Label "${norm.slice(0, 24)}…" exceeds 48 characters.` };
+      }
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    }
+    if (!out.length) {
+      return { labels: [], error: 'Enter at least one label.' };
+    }
+    return { labels: out, error: null };
+  }
+
+  function openBulkLabelsModal() {
+    const count = selectedCount();
+    if (!count) return;
+    const targetPayload = bulkTargetPayload();
+    const scopeText = selectAllMatching
+      ? `all ${fmt(total)} matching strings`
+      : `${fmt(count)} selected string${count === 1 ? '' : 's'}`;
+
+    let mode = 'add_labels';
+    const labelInput = h('input', {
+      type: 'text',
+      placeholder: 'e.g. patch-1.4, qa-sweep',
+      autocomplete: 'off',
+    });
+    const addTab = h('button', {
+      type: 'button',
+      class: 'chip-btn active',
+      onclick: () => setMode('add_labels'),
+    }, 'Add labels');
+    const removeTab = h('button', {
+      type: 'button',
+      class: 'chip-btn',
+      onclick: () => setMode('remove_labels'),
+    }, 'Remove labels');
+
+    let closeFn = () => {};
+    const submitBtn = h('button', {
+      type: 'button',
+      class: 'primary',
+      onclick: () => submit(),
+    }, 'Add labels');
+
+    function setMode(nextMode) {
+      mode = nextMode;
+      addTab.classList.toggle('active', mode === 'add_labels');
+      removeTab.classList.toggle('active', mode === 'remove_labels');
+      submitBtn.textContent = mode === 'add_labels' ? 'Add labels' : 'Remove labels';
+    }
+
+    async function submit() {
+      const { labels, error } = parseBulkLabelsInput(labelInput.value);
+      if (error) {
+        toast(error, 'warn');
+        labelInput.focus();
+        return;
+      }
+      submitBtn.disabled = true;
+      try {
+        const res = await api(`/p/${state.slug}/units/bulk`, {
+          method: 'POST',
+          body: { ...targetPayload, action: mode, labels },
+        });
+        const verb = mode === 'add_labels' ? 'Added' : 'Removed';
+        const prep = mode === 'add_labels' ? 'to' : 'from';
+        const labelList = (res.labels || labels).join(', ');
+        const msg = res.updated > 0
+          ? `${verb} "${labelList}" ${prep} ${fmt(res.updated)} string${res.updated === 1 ? '' : 's'}.`
+          : `No changes needed for "${labelList}".`;
+        toast(msg, res.updated > 0 ? 'ok' : 'warn');
+        closeFn();
+        clearSelection();
+        await Promise.all([loadFacets(true), load(true)]);
+        if (selected) open(selected).catch(() => {});
+      } catch (e) {
+        fail(e);
+        submitBtn.disabled = false;
+      }
+    }
+
+    labelInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submit();
+      }
+    });
+
+    const quickPickEl = labelFacets.length
+      ? h('div', { class: 'stack', style: { gap: '4px' } },
+          h('span', { class: 'small muted' }, 'Existing labels'),
+          h('div', { class: 'chip-picker' }, labelFacets.slice(0, 16).map((x) => h('button', {
+            type: 'button',
+            class: 'chip-btn',
+            onclick: () => {
+              const cur = labelInput.value.split(',').map((s) => s.trim().replace(/\s+/g, ' ')).filter(Boolean);
+              if (!cur.includes(x.value)) {
+                cur.push(x.value);
+                labelInput.value = cur.join(', ');
+              }
+              labelInput.focus();
+            },
+          }, `${x.value} (${fmt(x.count)})`))))
+      : null;
+
+    const body = h('div', { class: 'stack' },
+      h('div', { class: 'small muted' }, `Scope: ${scopeText}. Translations, status, and notes are not modified.`),
+      h('div', { class: 'chip-picker', role: 'group', 'aria-label': 'Label action' }, addTab, removeTab),
+      field('Labels (comma-separated, max 48 chars each)', labelInput),
+      quickPickEl,
+      h('div', { class: 'row', style: { justifyContent: 'flex-end', marginTop: '6px' } },
+        h('button', { type: 'button', onclick: () => closeFn() }, 'Cancel'),
+        submitBtn));
+
+    closeFn = modal('Bulk labels', body, [], { narrow: true });
+    labelInput.focus();
   }
 
   function openBulkDismissModal() {
@@ -1023,6 +1185,7 @@ export async function strings(params = {}) {
       grp: f.grp,
       speaker: f.speaker,
       origin: f.origin,
+      label: f.label,
       has_note: f.has_note,
       include_obsolete: f.include_obsolete,
       sort: f.sort,
@@ -1071,7 +1234,12 @@ export async function strings(params = {}) {
         onclick: () => open(u.id),
       },
       h('td', { class: 'col-check', onclick: (e) => e.stopPropagation() }, cb),
-      h('td', {}, h('div', { class: 'cell-text' }, rich(u.source))),
+      h('td', {},
+        h('div', { class: 'cell-text' }, rich(u.source)),
+        (u.labels && u.labels.length)
+          ? h('div', { class: 'row-labels', 'data-purpose': 'row-labels' },
+              u.labels.map((lbl) => h('span', { class: 'unit-label-chip' }, lbl)))
+          : null),
       h('td', {}, u.target
         ? h('div', { class: 'cell-text' }, rich(u.target))
         : h('span', { class: 'muted small' }, u.ref ? 'ref: ' + u.ref.slice(0, 80) : '—')),
@@ -1141,6 +1309,132 @@ export async function strings(params = {}) {
     const aiSuggestWrap = h('div', { class: 'ai-suggest-slot' });
     const issuesEl = h('div', { class: 'issues' });
     const note = h('input', { value: u.note || '', placeholder: 'Note for yourself / reviewers' });
+    let currentLabels = [...(u.labels || [])];
+    const editorLabelsEl = h('div', { class: 'editor-labels', 'data-purpose': 'editor-labels' });
+    const labelInput = h('input', {
+      type: 'text',
+      class: 'label-add-input',
+      placeholder: '+ Add label',
+      maxlength: '48',
+      autocomplete: 'off',
+      'aria-label': 'Add label',
+    });
+    const labelSuggestEl = h('span', { class: 'label-suggestions', 'data-purpose': 'label-suggestions' });
+
+    function syncRowLabels(unitId, nextLabels) {
+      const idx = rows.findIndex((row) => row.id === unitId);
+      if (idx < 0) return;
+      rows[idx].labels = [...nextLabels];
+      const tr = tbody.children[idx];
+      if (!tr) return;
+      const sourceTd = tr.children[1];
+      if (!sourceTd) return;
+      const existingWrap = sourceTd.querySelector('.row-labels');
+      if (nextLabels.length) {
+        const nextWrap = h('div', { class: 'row-labels', 'data-purpose': 'row-labels' },
+          nextLabels.map((lbl) => h('span', { class: 'unit-label-chip' }, lbl)));
+        if (existingWrap) existingWrap.replaceWith(nextWrap);
+        else sourceTd.append(nextWrap);
+      } else if (existingWrap) {
+        existingWrap.remove();
+      }
+    }
+
+    function renderLabelSuggestions() {
+      const qVal = labelInput.value.trim().toLowerCase();
+      const matches = labelFacets
+        .filter((x) => !currentLabels.includes(x.value) && (!qVal || x.value.toLowerCase().includes(qVal)))
+        .slice(0, 4);
+      labelSuggestEl.replaceChildren(...matches.map((x) => h('button', {
+        type: 'button',
+        class: 'label-suggest-btn',
+        title: `Attach label "${x.value}" (${fmt(x.count)} strings)`,
+        onclick: () => attachLabel(x.value),
+      }, `+ ${x.value}`)));
+    }
+
+    async function attachLabel(raw) {
+      if (typeof raw !== 'string') return;
+      if (raw.includes(',')) {
+        toast('Labels cannot contain commas.', 'warn');
+        return;
+      }
+      const norm = raw.trim().replace(/\s+/g, ' ');
+      if (!norm) return;
+      if (norm.length > 48) {
+        toast('Labels must be 48 characters or fewer.', 'warn');
+        return;
+      }
+      if (currentLabels.includes(norm)) {
+        labelInput.value = '';
+        renderLabelSuggestions();
+        return;
+      }
+      labelInput.disabled = true;
+      try {
+        const res = await api(`/p/${state.slug}/units/${u.id}/labels`, {
+          method: 'POST',
+          body: { label: norm },
+        });
+        currentLabels = res.labels || [];
+        labelInput.value = '';
+        renderEditorLabels();
+        syncRowLabels(u.id, currentLabels);
+        loadFacets(true).catch(() => {});
+      } catch (e) {
+        fail(e);
+      } finally {
+        labelInput.disabled = false;
+        labelInput.focus();
+      }
+    }
+
+    async function detachLabel(lbl, btn) {
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api(`/p/${state.slug}/units/${u.id}/labels?label=${encodeURIComponent(lbl)}`, {
+          method: 'DELETE',
+        });
+        currentLabels = res.labels || [];
+        renderEditorLabels();
+        syncRowLabels(u.id, currentLabels);
+        loadFacets(true).catch(() => {});
+        if (f.label && f.label === lbl) {
+          load(true).catch(fail);
+        }
+      } catch (e) {
+        fail(e);
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    function renderEditorLabels() {
+      const chips = currentLabels.map((lbl) => h('span', { class: 'unit-label-chip is-removable' },
+        h('span', {}, lbl),
+        h('button', {
+          type: 'button',
+          'aria-label': `Remove label ${lbl}`,
+          onclick: (e) => detachLabel(lbl, e.currentTarget),
+        }, '×')));
+      editorLabelsEl.replaceChildren(
+        ...chips,
+        h('div', { class: 'label-add-wrap' }, labelInput, labelSuggestEl),
+      );
+      renderLabelSuggestions();
+    }
+
+    labelInput.addEventListener('input', renderLabelSuggestions);
+    labelInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        attachLabel(labelInput.value);
+      }
+    });
+    onFacetsUpdated = () => {
+      if (editorLabelsEl.isConnected) renderLabelSuggestions();
+    };
+    renderEditorLabels();
+
     let ignoredOpen = true;
     let currentDismissed = u.dismissed_issues || [];
 
@@ -1590,7 +1884,6 @@ export async function strings(params = {}) {
     }
 
     let showSourceDiff = Boolean(u.previous_source);
-    const sourceBlock = h('div', { class: 'text-block' });
     const renderSourceBlock = () => {
       fill(sourceBlock, showSourceDiff && u.previous_source ? renderDiff(u.previous_source, u.source) : rich(u.source));
     };
@@ -1674,6 +1967,9 @@ export async function strings(params = {}) {
         h('span', {}, h('kbd', {}, 'Ctrl+H'), ' Replace'),
         h('span', {}, h('kbd', {}, '?'), ' Shortcuts')),
       field('Note', note),
+      h('div', { class: 'labels-section', 'data-purpose': 'editor-labels-section' },
+        h('h3', { style: { margin: '0 0 8px' } }, 'Labels'),
+        editorLabelsEl),
       u.conversation
         ? h('div', {},
             h('h3', {}, `Conversation · ${u.conversation.group}`),
@@ -1738,6 +2034,7 @@ export async function strings(params = {}) {
     f.grp = grpSel.value;
     f.speaker = speakerSel.value;
     f.origin = originSel.value;
+    f.label = labelSel.value;
     f.kind = kindSel.value;
     f.has_note = hasNoteCb.checked;
     f.flagged = flagged.checked;
@@ -1752,6 +2049,7 @@ export async function strings(params = {}) {
     f.grp = '';
     f.speaker = '';
     f.origin = '';
+    f.label = '';
     f.kind = '';
     f.has_note = false;
     f.flagged = false;
@@ -1772,6 +2070,7 @@ export async function strings(params = {}) {
   field('File / section', grpSel),
   field('Speaker', speakerSel),
   field('Origin', originSel),
+  field('Label', labelSel),
   field('Kind', kindSel),
   h('div', { class: 'filters-popover-checks' },
     h('label', { class: 'check' }, hasNoteCb, 'Has note'),
@@ -1802,6 +2101,7 @@ export async function strings(params = {}) {
       grp: vf.grp || '',
       speaker: vf.speaker || '',
       origin: vf.origin || '',
+      label: vf.label || '',
       has_note: Boolean(vf.has_note),
       include_obsolete: Boolean(vf.include_obsolete),
       sort: vf.sort === 'default' ? '' : (vf.sort || ''),

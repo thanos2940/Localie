@@ -725,3 +725,68 @@ button.link-btn:hover { border-color: transparent; text-decoration: underline; }
 .pill.source-changed { background: var(--warn-bg); color: var(--warn); }
 .source-changed-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 14px 0 6px; }
 
+/* string labels (neutral pills distinct from inline .tok markup spans) */
+.row-labels { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 5px; }
+.unit-label-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.unit-label-chip.is-removable {
+  border-radius: 99px;
+  padding: 2px 7px 2px 9px;
+  color: var(--text);
+  font-size: 11.5px;
+}
+.unit-label-chip.is-removable button {
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--muted);
+  border-radius: 99px;
+  cursor: pointer;
+}
+.unit-label-chip.is-removable button:hover { color: var(--text); border-color: transparent; }
+
+.labels-section { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.editor-labels { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.label-add-wrap { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.label-add-input {
+  width: 112px;
+  padding: 2px 9px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 11.5px;
+  line-height: 1.5;
+  transition: width 150ms ease, border-color 150ms ease;
+}
+.label-add-input:focus { width: 152px; border-color: var(--accent); outline: none; }
+.label-suggestions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.label-suggest-btn {
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  background: var(--accent-2);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.label-suggest-btn:hover { border-color: var(--accent); filter: brightness(0.97); }
+
+

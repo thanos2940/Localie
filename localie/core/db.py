@@ -650,6 +650,23 @@ def _source_diff_columns(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS ix_units_source_changed ON units(id) WHERE previous_source IS NOT NULL"
     )
+
+
+def _unit_labels(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS unit_labels ("
+        "unit_id    INTEGER NOT NULL, "
+        "label      TEXT NOT NULL, "
+        "created_at TEXT NOT NULL, "
+        "PRIMARY KEY (unit_id, label))"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_unit_labels_label ON unit_labels(label, unit_id)")
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS unit_labels_ad AFTER DELETE ON units "
+        "BEGIN "
+        "DELETE FROM unit_labels WHERE unit_id = old.id; "
+        "END"
+    )
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -670,6 +687,7 @@ MIGRATIONS = [
     _facets_and_saved_filters,
     _export_file_state,
     _source_diff_columns,
+    _unit_labels,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -865,3 +883,134 @@ class Tx:
         elif self.conn.in_transaction:
             self.conn.execute("COMMIT")
         return False
+
+
+LABEL_MAX_LEN = 48
+_LABEL_WS_RE = re.compile(r"\s+")
+
+
+def normalize_label(raw: str) -> str:
+    """Trim whitespace, collapse internal spaces, reject commas, and enforce the 48-char limit."""
+    if not isinstance(raw, str):
+        raise ValueError("label must be a string")
+    if "," in raw:
+        raise ValueError("label cannot contain commas")
+    label = _LABEL_WS_RE.sub(" ", raw.strip())
+    if not label:
+        raise ValueError("label cannot be empty")
+    if len(label) > LABEL_MAX_LEN:
+        raise ValueError(f"label exceeds maximum length of {LABEL_MAX_LEN} characters")
+    return label
+
+
+def normalize_labels(raw_labels) -> list[str]:
+    """Normalize and deduplicate an iterable of label strings."""
+    if isinstance(raw_labels, str):
+        items = [raw_labels]
+    elif isinstance(raw_labels, (list, tuple, set)):
+        items = list(raw_labels)
+    else:
+        raise ValueError("labels must be a list of strings")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        norm = normalize_label(item)
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def load_unit_labels(conn: sqlite3.Connection, unit_ids: list[int]) -> dict[int, list[str]]:
+    """Batch-load sorted label lists for the given unit IDs."""
+    if not unit_ids:
+        return {}
+    result: dict[int, list[str]] = {}
+    unique_ids = list(dict.fromkeys(unit_ids))
+    for i in range(0, len(unique_ids), 500):
+        chunk = unique_ids[i:i + 500]
+        placeholders = ",".join("?" * len(chunk))
+        for row in conn.execute(
+            f"SELECT unit_id, label FROM unit_labels WHERE unit_id IN ({placeholders}) ORDER BY unit_id, label ASC",
+            chunk,
+        ):
+            result.setdefault(row["unit_id"], []).append(row["label"])
+    return result
+
+
+def add_unit_labels(
+    conn: sqlite3.Connection,
+    unit_ids: list[int],
+    labels: list[str],
+    stamp: str | None = None,
+) -> tuple[int, int]:
+    """Attach normalized labels to unit_ids inside caller's transaction. Returns (units_changed, rows_added)."""
+    if not unit_ids or not labels:
+        return 0, 0
+    ts = stamp or now()
+    existing = load_unit_labels(conn, unit_ids)
+    to_insert: list[tuple[int, str, str]] = []
+    changed_units: set[int] = set()
+    for uid in dict.fromkeys(unit_ids):
+        have = set(existing.get(uid, ()))
+        for lbl in labels:
+            if lbl not in have:
+                to_insert.append((uid, lbl, ts))
+                changed_units.add(uid)
+                have.add(lbl)
+    if to_insert:
+        conn.executemany(
+            "INSERT OR IGNORE INTO unit_labels(unit_id, label, created_at) VALUES (?, ?, ?)",
+            to_insert,
+        )
+    return len(changed_units), len(to_insert)
+
+
+def remove_unit_labels(
+    conn: sqlite3.Connection,
+    unit_ids: list[int],
+    labels: list[str],
+) -> tuple[int, int]:
+    """Remove normalized labels from unit_ids inside caller's transaction. Returns (units_changed, rows_removed)."""
+    if not unit_ids or not labels:
+        return 0, 0
+    existing = load_unit_labels(conn, unit_ids)
+    label_set = set(labels)
+    to_delete: list[tuple[int, str]] = []
+    changed_units: set[int] = set()
+    for uid in dict.fromkeys(unit_ids):
+        for lbl in existing.get(uid, ()):
+            if lbl in label_set:
+                to_delete.append((uid, lbl))
+                changed_units.add(uid)
+    if to_delete:
+        conn.executemany(
+            "DELETE FROM unit_labels WHERE unit_id = ? AND label = ?",
+            to_delete,
+        )
+    return len(changed_units), len(to_delete)
+
+
+def set_unit_labels(
+    conn: sqlite3.Connection,
+    unit_id: int,
+    labels: list[str],
+    stamp: str | None = None,
+) -> list[str]:
+    """Replace all labels on a single unit inside caller's transaction. Returns sorted label list."""
+    norm = normalize_labels(labels)
+    ts = stamp or now()
+    if norm:
+        placeholders = ",".join("?" * len(norm))
+        conn.execute(
+            f"DELETE FROM unit_labels WHERE unit_id = ? AND label NOT IN ({placeholders})",
+            (unit_id, *norm),
+        )
+        conn.executemany(
+            "INSERT OR IGNORE INTO unit_labels(unit_id, label, created_at) VALUES (?, ?, ?)",
+            [(unit_id, lbl, ts) for lbl in norm],
+        )
+    else:
+        conn.execute("DELETE FROM unit_labels WHERE unit_id = ?", (unit_id,))
+    return sorted(norm)
+
