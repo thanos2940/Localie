@@ -7,9 +7,10 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from localie.core import db, interchange, tasks, tm
+from localie.core import db, interchange, risk, tasks, tm
 from localie.core.project import Project
 from localie.server import app as server
+from localie.server.runner import Runner
 
 
 @pytest.fixture()
@@ -199,10 +200,11 @@ def test_auto_pretranslate_on_source_import_and_language_isolation(tmp_path, iso
             ("s004", "A brand new quest awaits."),
         ])
         try:
-            u1 = p2.conn.execute("SELECT target, status, origin FROM units WHERE uid='s001'").fetchone()
+            u1 = p2.conn.execute("SELECT target, status, origin, risk FROM units WHERE uid='s001'").fetchone()
             assert u1["target"] == "Καλώς ήρθες στην ταβέρνα."
-            assert u1["status"] == "translated"
+            assert u1["status"] == "checked"
             assert u1["origin"] == f"tm:{p1.slug}"
+            assert u1["risk"] == 0
 
             u2 = p2.conn.execute("SELECT target, origin FROM units WHERE uid='s002'").fetchone()
             assert u2["target"] == "Κερδίζεις [1] εμπειρία."
@@ -314,7 +316,7 @@ def test_tmx_14b_export_and_import_workspace_and_project(tmp_path, isolated_proj
         # tm.db was NOT written during dry-run
         assert tm.workspace_stats(p)["total_segments"] == 1
 
-        # 3) Apply workspace TMX import
+        # 3) Apply workspace TMX import -> auto-pretranslates empty matching units immediately
         applied = client.post(
             f"/api/p/{p.slug}/tm/import",
             files={"file": ("studio.tmx", tmx_upload, "application/x-tmx+xml")},
@@ -322,8 +324,15 @@ def test_tmx_14b_export_and_import_workspace_and_project(tmp_path, isolated_proj
             headers=_headers(),
         )
         assert applied.status_code == 200
-        assert applied.json()["imported"] == 2
+        a_json = applied.json()
+        assert a_json["imported"] == 2
+        assert a_json["pretranslated"] == 1
+        assert a_json["tm_invalid"] == 0
         assert tm.workspace_stats(p)["total_segments"] == 3  # 1 from project + 2 from tmx:studio
+        h2_after_tm = p.conn.execute("SELECT target, status, origin FROM units WHERE uid='h002'").fetchone()
+        assert h2_after_tm["target"] == "Κερδίζεις [1] χρυσό."
+        assert h2_after_tm["status"] == "translated"
+        assert h2_after_tm["origin"] == "tm:tmx:studio"
 
         # 4) Export workspace TM as TMX
         wexp = client.get(f"/api/p/{p.slug}/tm/export", headers=_headers())
@@ -334,6 +343,8 @@ def test_tmx_14b_export_and_import_workspace_and_project(tmp_path, isolated_proj
         assert len(wroot.findall("./body/tu")) == 3
 
         # 5) Import TMX directly into project via /api/p/{slug}/interchange/import (source-matched)
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET target=NULL, status='new', origin=NULL WHERE uid='h002'")
         imp = client.post(
             f"/api/p/{p.slug}/interchange/import",
             files={"file": ("studio.tmx", tmx_upload, "application/x-tmx+xml")},
@@ -471,3 +482,261 @@ def test_similar_examples_includes_cross_project_tm_prioritizing_local_reviewed(
     finally:
         p_sib.close()
         p_cur.close()
+
+
+def test_claim_time_pretranslate_sibling_sync_twins_invalid_and_runner_next(tmp_path, isolated_projects):
+    p_a = _create_project(tmp_path, "Sibling A", [
+        ("a1", "Open the iron door."),
+        ("a2", "Press &lt;i&gt;Enter&lt;/i&gt; to continue."),
+        ("a3", "Drink the healing potion."),
+    ])
+    # Project B is created BEFORE Project A syncs into tm.db
+    p_b = _create_project(tmp_path, "Sibling B", [
+        ("b1", "Open the iron door."),
+        ("b1_twin", "Open the iron door."),  # unlocked twin sharing source_hash
+        ("b2", "Press &lt;i&gt;Enter&lt;/i&gt; to continue."),  # invalid TM match (missing <i>)
+        ("b3", "Drink the healing potion."),
+        ("b4", "Explore the forgotten ruins."),  # unmatched -> must be claimed
+    ])
+    p_all_tm = _create_project(tmp_path, "All Matched", [
+        ("m1", "Open the iron door."),
+        ("m2", "Drink the healing potion."),
+    ])
+    try:
+        stamp = db.now()
+        with db.Tx(p_a.conn):
+            p_a.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='a1'",
+                ("Άνοιξε τη σιδερένια πόρτα.", stamp),
+            )
+            p_a.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='a2'",
+                ("Πάτα Enter για συνέχεια.", stamp),  # broken <i> tag -> invalid
+            )
+            p_a.conn.execute(
+                "UPDATE units SET target=?, status='checked', origin='agent:test', updated_at=? WHERE uid='a3'",
+                ("Πιες το θεραπευτικό φίλτρο.", stamp),
+            )
+        assert tm.sync_project(p_a) == 3
+
+        # Claim on Project B with small batch window (max_units=2) so the refill loop must run
+        claimed = tasks.claim(p_b, kind="translate", agent="tester", max_units=2)
+        assert claimed is not None
+        claimed_uids = {
+            r["uid"]
+            for r in p_b.conn.execute(
+                "SELECT u.uid FROM task_items ti JOIN units u ON u.id = ti.ref_id WHERE ti.task_id=?",
+                (claimed["id"],),
+            ).fetchall()
+        }
+        # Only the invalid-TM unit (b2) and the unmatched unit (b4) are claimed for LLM translation
+        assert claimed_uids == {"b2", "b4"}
+
+        # Valid matches and unlocked twin are pre-translated and marked checked with risk=0
+        for uid, expected in (
+            ("b1", "Άνοιξε τη σιδερένια πόρτα."),
+            ("b1_twin", "Άνοιξε τη σιδερένια πόρτα."),
+            ("b3", "Πιες το θεραπευτικό φίλτρο."),
+        ):
+            row = p_b.conn.execute("SELECT target, status, origin, risk, task_id FROM units WHERE uid=?", (uid,)).fetchone()
+            assert row["target"] == expected
+            assert row["status"] == "checked"
+            assert row["origin"] == f"tm:{p_a.slug}"
+            assert row["risk"] == 0
+            assert row["task_id"] is None
+
+        # Runner._next on a project where all units match TM claims zero tasks and fills all units
+        runner = Runner(p_all_tm.folder, exe_override={"antigravity": ["fake-cli"]})
+        runner.config["phases"] = ["translate"]
+        task_row, phase, _wait, _model = runner._next(p_all_tm, lane=0)
+        assert task_row is None
+        assert phase is None
+        for uid, expected in (
+            ("m1", "Άνοιξε τη σιδερένια πόρτα."),
+            ("m2", "Πιες το θεραπευτικό φίλτρο."),
+        ):
+            row = p_all_tm.conn.execute("SELECT target, status, origin, risk FROM units WHERE uid=?", (uid,)).fetchone()
+            assert row["target"] == expected
+            assert row["status"] == "checked"
+            assert row["origin"] == f"tm:{p_a.slug}"
+            assert row["risk"] == 0
+    finally:
+        p_a.close()
+        p_b.close()
+        p_all_tm.close()
+
+
+def test_auto_pretranslate_disabled_skips_claim_and_tmx_import(tmp_path, isolated_projects, client):
+    p_src = _create_project(tmp_path, "Donor Off", [
+        ("d1", "Open the iron door."),
+    ])
+    p_dst = _create_project(tmp_path, "Opt Out", [
+        ("u1", "Open the iron door."),
+        ("u2", "Close the wooden chest."),
+    ])
+    try:
+        p_dst.update_settings({"auto_pretranslate_tm": False})
+        stamp = db.now()
+        with db.Tx(p_src.conn):
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='d1'",
+                ("Άνοιξε τη σιδερένια πόρτα.", stamp),
+            )
+        assert tm.sync_project(p_src) == 1
+
+        # TMX import with auto_pretranslate_tm=False leaves u2 untouched
+        tmx_bytes = b"""<?xml version="1.0" encoding="UTF-8"?>
+<tmx version="1.4">
+  <header srclang="en" datatype="plaintext"/>
+  <body>
+    <tu tuid="ext-1">
+      <tuv xml:lang="en"><seg>Close the wooden chest.</seg></tuv>
+      <tuv xml:lang="el"><seg>\xce\x9a\xce\xbb\xce\xb5\xce\xaf\xcf\x83\xce\xb5 \xcf\x84\xce\xbf \xce\xbe\xcf\x8d\xce\xbb\xce\xb9\xce\xbd\xce\xbf \xcf\x83\xce\xb5\xce\xbd\xcf\x84\xce\xbf\xcf\x8d\xce\xba\xce\xb9.</seg></tuv>
+    </tu>
+  </body>
+</tmx>
+"""
+        resp = client.post(
+            f"/api/p/{p_dst.slug}/tm/import",
+            files={"file": ("ext.tmx", tmx_bytes, "application/x-tmx+xml")},
+            data={"dry_run": "false"},
+            headers=_headers(),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["imported"] == 1
+        assert resp.json()["pretranslated"] == 0
+        assert resp.json()["tm_invalid"] == 0
+        u2 = p_dst.conn.execute("SELECT target, status FROM units WHERE uid='u2'").fetchone()
+        assert u2["target"] is None
+        assert u2["status"] == "new"
+
+        # tasks.claim with auto_pretranslate_tm=False claims both u1 and u2 without pre-translating
+        claimed = tasks.claim(p_dst, kind="translate", agent="tester", max_units=10)
+        assert claimed is not None
+        assert claimed["unit_count"] == 2
+        u1 = p_dst.conn.execute("SELECT target, status FROM units WHERE uid='u1'").fetchone()
+        assert u1["target"] is None
+        assert u1["status"] == "claimed"
+    finally:
+        p_src.close()
+        p_dst.close()
+
+
+def test_verified_tm_skips_review_while_tmx_and_warned_remain_reviewable(tmp_path, isolated_projects, client):
+    p_src = _create_project(tmp_path, "Verified Donor", [
+        ("v1", "Welcome to the tavern."),
+        ("v2", "Close the wooden chest."),
+        ("v3", "Are you ready for battle?"),  # Greek '?' instead of ';' triggers punctuation warning
+    ])
+    p_dst = _create_project(tmp_path, "Review Target", [
+        ("r1", "Welcome to the tavern."),        # clean reviewed TM -> checked, risk=0, never reviewed
+        ("r2", "Close the wooden chest."),       # clean checked TM -> checked, risk=0, never reviewed
+        ("r3", "Are you ready for battle?"),     # reviewed TM with QA warning -> translated, risk>0, reviewable
+        ("r4", "You gain [1] gold."),            # tmx TM entry -> translated, reviewable at review_share=100
+    ])
+    try:
+        stamp = db.now()
+        with db.Tx(p_src.conn):
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='v1'",
+                ("Καλώς ήρθες στην ταβέρνα.", stamp),
+            )
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='checked', origin='agent:test', updated_at=? WHERE uid='v2'",
+                ("Κλείσε το ξύλινο σεντούκι.", stamp),
+            )
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='v3'",
+                ("Είσαι έτοιμος για μάχη?", stamp),  # Latin '?' in Greek produces warning
+            )
+        assert tm.sync_project(p_src) == 3
+
+        # Add TMX entry for r4
+        tmx_bytes = b"""<?xml version="1.0" encoding="UTF-8"?>
+<tmx version="1.4">
+  <header srclang="en" datatype="plaintext"/>
+  <body>
+    <tu tuid="tmx-1">
+      <tuv xml:lang="en"><seg>You gain [1] gold.</seg></tuv>
+      <tuv xml:lang="el"><seg>\xce\x9a\xce\xb5\xcf\x81\xce\xb4\xce\xaf\xce\xb6\xce\xb5\xce\xb9\xcf\x82 [1] \xcf\x87\xcf\x81\xcf\x85\xcf\x83\xcf\x8c.</seg></tuv>
+    </tu>
+  </body>
+</tmx>
+"""
+        resp = client.post(
+            f"/api/p/{p_dst.slug}/tm/import",
+            files={"file": ("studio.tmx", tmx_bytes, "application/x-tmx+xml")},
+            data={"dry_run": "false"},
+            headers=_headers(),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["pretranslated"] == 4
+
+        rows = {
+            r["uid"]: r
+            for r in p_dst.conn.execute("SELECT uid, status, risk, flags, origin FROM units").fetchall()
+        }
+        assert rows["r1"]["status"] == "checked"
+        assert rows["r1"]["risk"] == 0
+        assert rows["r2"]["status"] == "checked"
+        assert rows["r2"]["risk"] == 0
+        assert rows["r3"]["status"] == "translated"
+        assert rows["r3"]["risk"] > 0
+        assert rows["r3"]["flags"] is not None
+        assert rows["r4"]["status"] == "translated"
+        assert rows["r4"]["origin"] == "tm:tmx:studio"
+
+        # Rescore and verify review claims at review_share=100 skip r1 and r2 completely
+        with db.Tx(p_dst.conn):
+            risk.rescore(p_dst.conn)
+        min_risk_100 = risk.review_floor(p_dst.conn, 100)
+        assert min_risk_100 == 0
+        rev = tasks.claim(p_dst, kind="review", agent="tester", max_units=10, min_risk=min_risk_100)
+        assert rev is not None
+        rev_uids = {
+            r["uid"]
+            for r in p_dst.conn.execute(
+                "SELECT u.uid FROM task_items ti JOIN units u ON u.id = ti.ref_id WHERE ti.task_id=?",
+                (rev["id"],),
+            ).fetchall()
+        }
+        assert rev_uids == {"r3", "r4"}
+
+        # No further review batches remain for r1 or r2
+        assert tasks.claim(p_dst, kind="review", agent="tester", max_units=10, min_risk=0) is None
+    finally:
+        p_src.close()
+        p_dst.close()
+
+
+def test_tm_resync_skips_tm_origin_units(tmp_path, isolated_projects):
+    p_src = _create_project(tmp_path, "Original Game", [
+        ("o1", "Welcome to the tavern."),
+    ])
+    try:
+        stamp = db.now()
+        with db.Tx(p_src.conn):
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='o1'",
+                ("Καλώς ήρθες στην ταβέρνα.", stamp),
+            )
+        assert tm.sync_project(p_src) == 1
+
+        p_dst = _create_project(tmp_path, "Sequel Copy", [
+            ("c1", "Welcome to the tavern."),
+        ])
+        try:
+            row = p_dst.conn.execute("SELECT id, status, origin FROM units WHERE uid='c1'").fetchone()
+            assert row["status"] == "checked"
+            assert row["origin"] == f"tm:{p_src.slug}"
+
+            # Neither sync_project nor sync_unit_ids re-syncs tm:-origin units under p_dst.slug
+            assert tm.sync_project(p_dst) == 0
+            assert tm.sync_unit_ids(p_dst, [row["id"]]) == 0
+            stats = tm.workspace_stats(p_dst)
+            assert stats["total_segments"] == 1
+            assert [p["slug"] for p in stats["projects"]] == [p_src.slug]
+        finally:
+            p_dst.close()
+    finally:
+        p_src.close()

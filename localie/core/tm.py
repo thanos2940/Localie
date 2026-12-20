@@ -7,7 +7,7 @@ import sqlite3
 from pathlib import Path
 from typing import Iterable
 
-from . import db, glossary, langs, markup
+from . import db, glossary, langs, markup, risk
 from . import project as project_mod
 
 TM_SCHEMA_VERSION = 1
@@ -182,8 +182,10 @@ def sync_units(project: project_mod.Project, unit_rows: Iterable[dict | sqlite3.
             continue
         if status not in ("reviewed", "checked"):
             continue
-        sh = r["source_hash"] if "source_hash" in r.keys() and r["source_hash"] else project_mod.text_hash(source)
         origin = (r["origin"] if "origin" in r.keys() else None) or "human"
+        if origin.startswith("tm:"):
+            continue
+        sh = r["source_hash"] if "source_hash" in r.keys() and r["source_hash"] else project_mod.text_hash(source)
         updated = (r["updated_at"] if "updated_at" in r.keys() else None) or stamp
         rec = (src_lang, tgt_code, sh, source, target, project.slug, origin, status, updated)
         prev_idx = seen_hashes.get(sh)
@@ -230,6 +232,7 @@ def sync_project(project: project_mod.Project, *, force: bool = False) -> int:
         "SELECT source, source_hash, target, status, origin, updated_at "
         "FROM units WHERE status IN ('reviewed', 'checked') "
         "AND target IS NOT NULL AND trim(target) != '' "
+        "AND coalesce(origin, '') NOT LIKE 'tm:%' "
         "ORDER BY CASE status WHEN 'reviewed' THEN 0 ELSE 1 END, updated_at DESC, id DESC"
     ).fetchall()
     if not rows:
@@ -242,7 +245,8 @@ def sync_project(project: project_mod.Project, *, force: bool = False) -> int:
     for r in rows:
         source = r["source"] or ""
         target = r["target"] or ""
-        if not source.strip() or not target.strip():
+        origin = r["origin"] or "human"
+        if not source.strip() or not target.strip() or origin.startswith("tm:"):
             continue
         sh = r["source_hash"] or project_mod.text_hash(source)
         if sh in seen_hashes:
@@ -255,7 +259,7 @@ def sync_project(project: project_mod.Project, *, force: bool = False) -> int:
             source,
             target,
             project.slug,
-            r["origin"] or "human",
+            origin,
             r["status"],
             r["updated_at"] or stamp,
         ))
@@ -430,6 +434,7 @@ def pretranslate_units(
     exclude_ids: set[int] | None = None,
     preview_limit: int = 200,
     exclude_project: str | None = None,
+    tm_by_hash: dict[str, list[dict]] | None = None,
 ) -> dict:
     """Pre-translate exact 100% TM matches for a given list of project unit rows."""
     if conflict_mode not in PRETRANSLATE_CONFLICT_MODES:
@@ -475,8 +480,9 @@ def pretranslate_units(
             "rows": [],
         }
 
-    hashes = [r["source_hash"] or project_mod.text_hash(r["source"]) for r in eligible_rows]
-    tm_by_hash = lookup_exact(project, hashes, exclude_project=exclude_project)
+    if tm_by_hash is None:
+        hashes = [r["source_hash"] or project_mod.text_hash(r["source"]) for r in eligible_rows]
+        tm_by_hash = lookup_exact(project, hashes, exclude_project=exclude_project)
 
     conn = project.conn
     keep_original = {g["term"] for g in glossary.usable_rows(conn) if g["keep_original"]}
@@ -509,7 +515,20 @@ def pretranslate_units(
             invalid += 1
         else:
             warns = [i for i in issues if i["level"] != markup.ERROR] or None
-            to_apply.append((r, new_target, origin, warns))
+            if best.get("status") in ("reviewed", "checked") and not warns:
+                new_status = "checked"
+                new_risk = 0
+            else:
+                new_status = "translated"
+                new_risk = risk.score(
+                    warns,
+                    r["source"],
+                    new_target,
+                    origin=origin,
+                    status="translated",
+                    attempts=0,
+                )
+            to_apply.append((r, new_target, origin, warns, new_status, new_risk))
 
         if len(preview_rows) < preview_limit:
             preview_rows.append({
@@ -527,19 +546,24 @@ def pretranslate_units(
     updated = len(to_apply)
     if not dry_run and to_apply:
         stamp = db.now()
+        actual_updated = 0
         with db.Tx(conn):
-            for r, new_target, origin, warns in to_apply:
+            for r, new_target, origin, warns, new_status, new_risk in to_apply:
                 flags_json = json.dumps(warns, ensure_ascii=False) if warns else None
-                conn.execute(
-                    "UPDATE units SET target=?, status='translated', origin=?, flags=?, "
-                    "updated_at=?, attempts=0, risk=0 WHERE id=? AND task_id IS NULL AND status != 'reviewed'",
-                    (new_target, origin, flags_json, stamp, r["id"]),
+                cur = conn.execute(
+                    "UPDATE units SET target=?, status=?, origin=?, flags=?, "
+                    "updated_at=?, attempts=0, risk=? WHERE id=? AND task_id IS NULL AND status != 'reviewed'",
+                    (new_target, new_status, origin, flags_json, stamp, new_risk, r["id"]),
                 )
-                conn.execute(
-                    "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                    (r["id"], new_target, origin, stamp),
-                )
-        project_mod.clear_caches(project.folder)
+                if cur.rowcount > 0:
+                    actual_updated += cur.rowcount
+                    conn.execute(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        (r["id"], new_target, origin, stamp),
+                    )
+        updated = actual_updated
+        if actual_updated:
+            project_mod.clear_caches(project.folder)
 
     return {
         "ok": True,
