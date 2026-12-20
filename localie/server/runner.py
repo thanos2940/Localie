@@ -1075,7 +1075,6 @@ class Runner:
         self.seq = 0
         self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "tokens_out": 0,
                         "cached_in": 0, "cost_usd": 0.0, "calls": 0, "quota_hits": 0}
-        self._budget_paused: set[str] = set()
         self._budget_logged: str | None = None
         self._api_reservations: dict[int, dict] = {}
         self._api_reservation_seq: int = 0
@@ -1085,6 +1084,12 @@ class Runner:
         self.enabled = bool(state.get("enabled"))
         self.config = {**DEFAULT_CONFIG, **state.get("config", {})}
         self.pauses: dict[str, float] = {m: float(t) for m, t in state.get("pauses", {}).items() if float(t) > time.time()}
+        raw_budget_paused = state.get("budget_paused")
+        self._budget_paused: set[str] = (
+            {m for m in raw_budget_paused if isinstance(m, str) and m in self.pauses}
+            if isinstance(raw_budget_paused, list)
+            else set()
+        )
         # model -> {"size": lines per translation batch that this model handles, "clean": clean batches in a row}
         self.review_done_said = False
         self.batch_sizes: dict[str, dict] ={m: dict(v) for m, v in (state.get("batch_sizes") or {}).items()}
@@ -1110,6 +1115,7 @@ class Runner:
     def _save(self) -> None:
         with self.lock:
             state = {"enabled": self.enabled, "config": self.config, "pauses": self.pauses,
+                     "budget_paused": sorted(self._budget_paused),
                      "batch_sizes": self.batch_sizes, "status": self.status,
                      "message": self.message, "updated_at": db.now()}
         with self._conn() as conn:
@@ -1277,6 +1283,7 @@ class Runner:
         with self.lock:
             self.pauses.clear()
             self.recovering.clear()
+            self._budget_paused.clear()
         self._wake()
         self._save()
         self.log("Pauses cleared by you; trying again now.", "warn")
@@ -1547,17 +1554,24 @@ class Runner:
         save_needed = False
         log_msg = ""
         with self.lock:
+            before_budget_paused = set(self._budget_paused)
             if status["blocked"]:
                 if status["scope"] == "day":
                     until_ts = time.time() + _seconds_until_midnight()
                     for m in api_models:
-                        if self.pauses.get(m, 0) < until_ts - 60:
+                        existing = self.pauses.get(m, 0)
+                        if existing >= until_ts and m not in self._budget_paused:
+                            continue
+                        if existing < until_ts - 60:
                             save_needed = True
-                        self.pauses[m] = max(self.pauses.get(m, 0), until_ts)
+                        self.pauses[m] = max(existing, until_ts)
                         self.recovering[m] = None
                         self._budget_paused.add(m)
                 else:
+                    now = time.time()
                     for m in api_models:
+                        if self.pauses.get(m, 0) > now and m not in self._budget_paused:
+                            continue
                         self._budget_paused.add(m)
                 if self._budget_logged != status["reason"]:
                     self._budget_logged = status["reason"]
@@ -1574,6 +1588,8 @@ class Runner:
                         self.recovering.pop(m, None)
                     self._budget_paused.clear()
                 self._budget_logged = None
+            if self._budget_paused != before_budget_paused:
+                save_needed = True
         if save_needed:
             self._save()
         if log_msg:
@@ -1733,12 +1749,19 @@ class Runner:
         keys = sorted({(m or "default") for m in (group or [model])})
         with self.lock:
             fresh = [k for k in keys if self.pauses.get(k, 0) < until_ts - 60]
+            budget_changed = False
             for k in keys:
-                self.pauses[k] = max(self.pauses.get(k, 0), until_ts)
+                existing = self.pauses.get(k, 0)
+                if until_ts >= existing and k in self._budget_paused:
+                    self._budget_paused.discard(k)
+                    budget_changed = True
+                self.pauses[k] = max(existing, until_ts)
                 self.recovering[k] = None
-        if not fresh:
+        if not fresh and not budget_changed:
             return
         self._save()
+        if not fresh:
+            return
         until = datetime.now() + timedelta(seconds=seconds)
         self.log(f"{why} — {', '.join(keys)} paused until {until:%H:%M} ({_human(seconds)}).", "warn")
 

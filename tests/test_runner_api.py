@@ -1231,3 +1231,202 @@ def test_unpriced_api_call_without_usd_cap_tracks_unpriced_tokens_and_flags_unkn
     assert status_capped["has_unknown_cost"] is True
     assert "cannot be verified" in status_capped["reason"]
 
+
+def test_daily_budget_pause_persists_across_restart_and_clears_on_settings_put(project, monkeypatch, api):
+    from starlette.testclient import TestClient
+    from localie import paths as paths_mod
+    from localie.core import db
+    from localie.server import app as app_mod
+
+    projects_root = project.folder.parent
+    monkeypatch.setattr(paths_mod, "PROJECTS_DIR", projects_root)
+    monkeypatch.setattr(app_mod, "PROJECTS_DIR", projects_root)
+
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": API,
+        "budget_tokens_day": 500,
+    })
+    db.add_usage(project.conn, "api", API, calls=1, tokens_in=300, cached_in=100, tokens_out=150, cost_usd=0.01)
+
+    # First runner hits the daily token cap and persists both pauses and budget_paused to SQLite
+    r1 = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r1.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+    r1._pause("fake-1", 300, "quota test")
+    picked1, wait1 = r1._pick("translate")
+    assert picked1 is None and wait1 > 0
+    assert API in r1.pauses
+    assert API in r1._budget_paused
+
+    saved = db.get_meta(project.conn, "runner", {})
+    assert API in saved["pauses"]
+    assert saved["budget_paused"] == [API]
+
+    # Simulate restart: construct a fresh Runner from the same project database
+    r2 = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r2.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+    assert API in r2.pauses
+    assert r2._budget_paused == {API}
+    assert "fake-1" in r2.pauses and "fake-1" not in r2._budget_paused
+
+    # Register restarted runner and raise budget_tokens_day via PUT /api/p/{slug}/settings
+    woken = threading.Event()
+    orig_wake = r2._wake
+
+    def track_wake():
+        woken.set()
+        orig_wake()
+
+    monkeypatch.setattr(r2, "_wake", track_wake)
+    monkeypatch.setitem(runner_mod._RUNNERS, project.slug, r2)
+
+    client = TestClient(
+        app_mod.app,
+        base_url="http://127.0.0.1:8765",
+        headers={"X-Localie-Token": app_mod.API_TOKEN},
+    )
+    resp = client.put(f"/api/p/{project.slug}/settings", json={"budget_tokens_day": 5000})
+    assert resp.status_code == 200
+    assert woken.is_set()
+    assert API not in r2.pauses
+    assert r2._budget_paused == set()
+    # Non-budget pause on CLI model remains intact
+    assert "fake-1" in r2.pauses
+
+    saved_after = db.get_meta(project.conn, "runner", {})
+    assert API not in saved_after["pauses"]
+    assert saved_after["budget_paused"] == []
+
+    # _pick selects the API model immediately
+    picked2, wait2 = r2._pick("translate")
+    assert picked2 == API and wait2 == 0.0
+
+    # Also verify disabling budget_tokens_day (setting to 0) clears a restored daily budget pause
+    project.update_settings({"budget_tokens_day": 500})
+    r2.refresh_budget()
+    assert API in r2.pauses and API in r2._budget_paused
+
+    r3 = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r3.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+    assert API in r3.pauses and r3._budget_paused == {API}
+    monkeypatch.setitem(runner_mod._RUNNERS, project.slug, r3)
+
+    resp2 = client.put(f"/api/p/{project.slug}/settings", json={"budget_tokens_day": 0})
+    assert resp2.status_code == 200
+    assert API not in r3.pauses
+    assert r3._budget_paused == set()
+    picked3, wait3 = r3._pick("translate")
+    assert picked3 == API and wait3 == 0.0
+
+
+def test_non_budget_pause_survives_restart_and_daily_budget_cap_does_not_overwrite_longer_pause(project, api):
+    from localie.core import db
+
+    api_auth = "api:openai:gpt-4o-mini"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": f"{API}, {api_auth}",
+        "budget_tokens_day": 500,
+    })
+    db.add_usage(project.conn, "api", API, calls=1, tokens_in=300, cached_in=100, tokens_out=150, cost_usd=0.01)
+
+    r1 = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r1.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+    # Give api_auth a non-budget pause longer than local midnight (48 hours)
+    r1._pause(api_auth, 48 * 3600, "invalid API key")
+    auth_until = r1.pauses[api_auth]
+
+    # Trigger daily budget cap: API gets midnight pause + budget_paused, api_auth keeps its longer auth pause
+    r1._check_budget()
+    assert API in r1.pauses and API in r1._budget_paused
+    assert r1.pauses[api_auth] == auth_until
+    assert api_auth not in r1._budget_paused
+
+    # Restart and raise daily cap: API unpauses, api_auth stays paused until auth_until
+    r2 = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r2.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+    assert r2._budget_paused == {API}
+    assert r2.pauses[api_auth] == pytest.approx(auth_until, abs=1.0)
+
+    project.update_settings({"budget_tokens_day": 5000})
+    r2.refresh_budget()
+    assert API not in r2.pauses
+    assert r2._budget_paused == set()
+    assert api_auth in r2.pauses
+    assert r2.pauses[api_auth] == pytest.approx(auth_until, abs=1.0)
+
+
+def test_runner_loads_missing_or_malformed_budget_paused_and_filters_expired(project):
+    from localie.core import db
+
+    future = time.time() + 3600
+    past = time.time() - 60
+
+    # Legacy state without budget_paused field
+    db.set_meta(project.conn, "runner", {
+        "enabled": False,
+        "config": {},
+        "pauses": {API: future, "api:openai:expired": past},
+        "batch_sizes": {},
+        "status": "stopped",
+        "message": "",
+    })
+    r_legacy = Runner(project.folder, exe_override={"antigravity": FAKE})
+    assert API in r_legacy.pauses
+    assert "api:openai:expired" not in r_legacy.pauses
+    assert r_legacy._budget_paused == set()
+
+    # Malformed non-list budget_paused values default cleanly to empty set
+    for bad in (None, API, 123, {"a": 1}, True):
+        db.set_meta(project.conn, "runner", {
+            "enabled": False,
+            "config": {},
+            "pauses": {API: future},
+            "budget_paused": bad,
+            "batch_sizes": {},
+            "status": "stopped",
+            "message": "",
+        })
+        r_bad = Runner(project.folder, exe_override={"antigravity": FAKE})
+        assert r_bad._budget_paused == set()
+
+    # Mixed list keeps only string IDs with active unexpired pauses
+    db.set_meta(project.conn, "runner", {
+        "enabled": False,
+        "config": {},
+        "pauses": {API: future, "api:openai:expired": past},
+        "budget_paused": [API, "api:openai:expired", "api:openai:missing", 42, None],
+        "batch_sizes": {},
+        "status": "stopped",
+        "message": "",
+    })
+    r_mixed = Runner(project.folder, exe_override={"antigravity": FAKE})
+    assert r_mixed._budget_paused == {API}
+
+
+def test_resume_now_clears_and_persists_empty_budget_paused(project, api):
+    from localie.core import db
+
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": API,
+        "budget_tokens_day": 500,
+    })
+    db.add_usage(project.conn, "api", API, calls=1, tokens_in=300, cached_in=100, tokens_out=150, cost_usd=0.01)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+    r._check_budget()
+    assert API in r.pauses
+    assert r._budget_paused == {API}
+
+    r.resume_now()
+    assert r.pauses == {}
+    assert r.recovering == {}
+    assert r._budget_paused == set()
+
+    saved = db.get_meta(project.conn, "runner", {})
+    assert saved["pauses"] == {}
+    assert saved["budget_paused"] == []
+
+
