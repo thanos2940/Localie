@@ -1273,9 +1273,17 @@ def test_unit_suggest_valid_without_db_mutation(tmp_path: Path, monkeypatch):
 
         seen_calls: list[tuple] = []
 
-        def fake_api_call(model, prompt, stop=None, timeout=600.0):
-            seen_calls.append((model, prompt, timeout))
-            return server.api_engine.ApiReply(text="1| Γεια σου κόσμε")
+        def fake_api_call(model, prompt, stop=None, timeout=600.0, max_tokens=None, cache_static=True):
+            seen_calls.append((model, prompt, timeout, max_tokens, cache_static))
+            return server.api_engine.ApiReply(
+                text="1| Γεια σου κόσμε",
+                tokens_in=120,
+                tokens_out=18,
+                cached_in=0,
+                cost_usd=0.00012,
+                cost_unknown=False,
+                seconds=0.4,
+            )
 
         monkeypatch.setattr(server.api_engine, "available", lambda m: m == "api:gemini:gemini-2.5-flash")
         monkeypatch.setattr(server.api_engine, "call", fake_api_call)
@@ -1288,14 +1296,26 @@ def test_unit_suggest_valid_without_db_mutation(tmp_path: Path, monkeypatch):
         assert data["issues"] == []
         assert len(seen_calls) == 1
         assert seen_calls[0][2] == 45.0
+        assert 256 <= seen_calls[0][3] <= 1024
+        assert seen_calls[0][4] is False
 
-        # Database must not be mutated by suggestion requests
+        # Database units/history must not be mutated, while usage row IS recorded
         with server.opened(slug) as p:
             row = p.conn.execute("SELECT target, status FROM units WHERE id=?", (uid,)).fetchone()
             assert row["target"] is None
             assert row["status"] == "new"
             hist_count = p.conn.execute("SELECT count(*) FROM history WHERE unit_id=?", (uid,)).fetchone()[0]
             assert hist_count == 0
+            u_row = p.conn.execute(
+                "SELECT calls, tokens_in, tokens_out, cached_in, cost_usd FROM usage WHERE engine='api' AND model=?",
+                ("api:gemini:gemini-2.5-flash",),
+            ).fetchone()
+            assert u_row is not None
+            assert u_row["calls"] == 1
+            assert u_row["tokens_in"] == 120
+            assert u_row["tokens_out"] == 18
+            assert u_row["cached_in"] == 0
+            assert abs(u_row["cost_usd"] - 0.00012) < 1e-9
     finally:
         runner.drop(slug)
 
@@ -1317,7 +1337,9 @@ def test_unit_suggest_reports_validation_issues(tmp_path: Path, monkeypatch):
         monkeypatch.setattr(
             runner,
             "call_model",
-            lambda engine, exe, model, prompt, cwd, stop, **kw: runner.Reply(text="1| Γεια σου, καλώς ήρθες!"),
+            lambda engine, exe, model, prompt, cwd, stop, **kw: runner.Reply(
+                text="1| Γεια σου, καλώς ήρθες!", tokens_in=85, tokens_out=12, cached_in=10, seconds=0.3
+            ),
         )
 
         status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
@@ -1327,6 +1349,18 @@ def test_unit_suggest_reports_validation_issues(tmp_path: Path, monkeypatch):
         assert data["model"] == "gemini-3.8-flash-low"
         assert any(i["level"] == "error" for i in data["issues"])
         assert any("{name}" in i["msg"] or "placeholder" in i["msg"].lower() or "tag" in i["msg"].lower() for i in data["issues"])
+
+        # CLI suggestion call must also be recorded in SQLite usage table
+        with server.opened(slug) as p:
+            u_row = p.conn.execute(
+                "SELECT calls, tokens_in, tokens_out, cached_in FROM usage WHERE engine='antigravity' AND model=?",
+                ("gemini-3.8-flash-low",),
+            ).fetchone()
+            assert u_row is not None
+            assert u_row["calls"] == 1
+            assert u_row["tokens_in"] == 85
+            assert u_row["tokens_out"] == 12
+            assert u_row["cached_in"] == 10
     finally:
         runner.drop(slug)
 
@@ -1374,5 +1408,233 @@ def test_unit_suggest_missing_model_cli_only_budget_and_404(tmp_path: Path, monk
         assert "Daily API budget cap reached" in (payload.get("detail") or payload.get("error") or "")
     finally:
         runner.drop(slug)
+
+
+def test_unit_suggest_exact_tm_fast_path_project_and_shared_tm(tmp_path: Path, monkeypatch):
+    from localie.core.project import text_hash
+
+    monkeypatch.setattr(runner, "antigravity_models", lambda force=False: [])
+    monkeypatch.setattr(runner, "engine_command", lambda eng: None)
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, model="")
+    api_calls: list = []
+    cli_calls: list = []
+
+    def fail_api(*a, **kw):
+        api_calls.append((a, kw))
+        raise AssertionError("API should not be called on exact TM hit")
+
+    def fail_cli(*a, **kw):
+        cli_calls.append((a, kw))
+        raise AssertionError("CLI should not be called on exact TM hit")
+
+    monkeypatch.setattr(server.api_engine, "call", fail_api)
+    monkeypatch.setattr(runner, "call_model", fail_cli)
+    try:
+        with server.opened(slug) as p:
+            h_same = text_hash("Open the gate now.")
+            h_tmdb = text_hash("Close the gate now.")
+            p.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, status, target, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                ("u_src_reviewed", 1, "Open the gate now.", h_same, "dialogue", "reviewed", "Άνοιξε την πύλη τώρα.", "2026-01-02T00:00:00Z"),
+            )
+            p.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, status, target, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                ("u_src_trans", 1, "Open the gate now.", h_same, "dialogue", "translated", "Παλιά μετάφραση.", "2026-01-03T00:00:00Z"),
+            )
+            uid_local = p.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, status) VALUES (?,?,?,?,?,?)",
+                ("u_new_local", 1, "Open the gate now.", h_same, "dialogue", "new"),
+            ).lastrowid
+            uid_shared = p.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, status) VALUES (?,?,?,?,?,?)",
+                ("u_new_shared", 1, "Close the gate now.", h_tmdb, "dialogue", "new"),
+            ).lastrowid
+            p.conn.commit()
+
+            # Populate shared tm.db with an exact match for u_new_shared
+            tm_path = server.tm.tm_db_path(p)
+            src_lang, tgt_code = server.tm.project_lang_pair(p)
+            with server.db.pooled(tm_path, initialize=False) as tconn:
+                server.tm.init_tm(tconn)
+                tconn.execute(
+                    "INSERT INTO tm_entries(source_lang, target_code, source_hash, source, target, project_slug, origin, status, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (src_lang, tgt_code, h_tmdb, "Close the gate now.", "Κλείσε την πύλη τώρα.", "other-game", "human", "reviewed", "2026-01-02T00:00:00Z"),
+                )
+                tconn.commit()
+
+        # 1. In-project exact TM hit prefers 'reviewed' over 'translated' and makes zero LLM calls
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid_local}/suggest", headers=AUTH)
+        assert status == 200
+        data = json.loads(body)
+        assert data["model"] == "tm"
+        assert data["suggestion"] == "Άνοιξε την πύλη τώρα."
+        assert data["issues"] == []
+        assert api_calls == [] and cli_calls == []
+
+        # 2. Shared tm.db exact TM hit makes zero LLM calls
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid_shared}/suggest", headers=AUTH)
+        assert status == 200
+        data = json.loads(body)
+        assert data["model"] == "tm"
+        assert data["suggestion"] == "Κλείσε την πύλη τώρα."
+        assert data["issues"] == []
+        assert api_calls == [] and cli_calls == []
+
+        # 3. When unit's current target already equals the TM candidate, skip TM and call the LLM
+        with server.opened(slug) as p:
+            p.update_settings({"api_fallbacks": "api:gemini:gemini-2.5-flash", "cli_only": False})
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated' WHERE id=?",
+                ("Κλείσε την πύλη τώρα.", uid_shared),
+            )
+            p.conn.commit()
+
+        llm_calls: list = []
+
+        def fake_api(model, prompt, stop=None, timeout=600.0, max_tokens=None, cache_static=True):
+            llm_calls.append((model, prompt, max_tokens, cache_static))
+            return server.api_engine.ApiReply(text="1| Σφράγισε την πύλη αμέσως.", tokens_in=50, tokens_out=10)
+
+        monkeypatch.setattr(server.api_engine, "available", lambda m: True)
+        monkeypatch.setattr(server.api_engine, "call", fake_api)
+
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid_shared}/suggest", headers=AUTH)
+        assert status == 200
+        data = json.loads(body)
+        assert data["model"] == "api:gemini:gemini-2.5-flash"
+        assert data["suggestion"] == "Σφράγισε την πύλη αμέσως."
+        assert len(llm_calls) == 1
+    finally:
+        runner.drop(slug)
+
+
+def test_unit_suggest_compact_prompt_and_deduplicated_around_examples(tmp_path: Path, monkeypatch):
+    from localie.core.project import text_hash
+
+    monkeypatch.setattr(runner, "antigravity_models", lambda force=False: [])
+    monkeypatch.setattr(runner, "engine_command", lambda eng: None)
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, model="")
+    try:
+        with server.opened(slug) as p:
+            p.update_settings({"api_fallbacks": "api:anthropic:claude-sonnet-4-5", "cli_only": False})
+            neighbor_src = "Beware the silver dragon guardian near the ancient tower."
+            target_src = "Watch out for the silver dragon guardian inside the tower."
+            p.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, grp, ord, status, target) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                ("dlg_1", 1, neighbor_src, text_hash(neighbor_src), "dialogue", "sec_tower", 1, "translated",
+                 "Πρόσεχε τον ασημένιο δράκο φύλακα κοντά στον αρχαίο πύργο."),
+            )
+            uid = p.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, grp, ord, status) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                ("dlg_2", 1, target_src, text_hash(target_src), "dialogue", "sec_tower", 2, "new"),
+            ).lastrowid
+            p.conn.commit()
+
+        captured: list = []
+
+        def fake_api(model, prompt, stop=None, timeout=600.0, max_tokens=None, cache_static=True):
+            captured.append((model, prompt, max_tokens, cache_static))
+            return server.api_engine.ApiReply(text="1| Πρόσεχε τον ασημένιο δράκο φύλακα μέσα στον πύργο.", tokens_in=90, tokens_out=15)
+
+        monkeypatch.setattr(server.api_engine, "available", lambda m: True)
+        monkeypatch.setattr(server.api_engine, "call", fake_api)
+
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 200
+        assert len(captured) == 1
+        _, prompt, max_tokens, cache_static = captured[0]
+        assert isinstance(prompt, server.prompts.PromptParts)
+        assert max_tokens == 256
+        assert cache_static is False
+
+        # Only the dialogue note from KIND_NOTES, no + term instructions
+        assert server.tasks.KIND_NOTES["dialogue"] in prompt.static
+        for other in ("name", "rules", "description", "narration", "book"):
+            assert server.tasks.KIND_NOTES[other] not in prompt.static
+        assert "+ term |" not in prompt.static
+
+        # Neighbor line appears in around context, never duplicated in examples
+        assert neighbor_src in prompt.dynamic
+        assert "## Lines translated earlier" not in prompt.dynamic
+    finally:
+        runner.drop(slug)
+
+
+def test_unit_suggest_unpriced_budget_rejection_and_concurrent_reservations(tmp_path: Path, monkeypatch):
+    import concurrent.futures
+    import threading
+    import pytest
+
+    monkeypatch.setattr(runner, "antigravity_models", lambda force=False: [])
+    monkeypatch.setattr(runner, "engine_command", lambda eng: None)
+    monkeypatch.setattr(server.api_engine, "available", lambda m: True)
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, model="")
+    try:
+        with server.opened(slug) as p:
+            uid = p.conn.execute("SELECT id FROM units LIMIT 1").fetchone()["id"]
+            # 1. Unpriced API model rejected when budget_cost_project > 0
+            p.update_settings({
+                "api_fallbacks": "api:openai:custom-unpriced-model",
+                "cli_only": False,
+                "budget_cost_project": 1.0,
+            })
+
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 400
+        err = json.loads(body).get("detail") or ""
+        assert "price" in err.lower() or "budget" in err.lower()
+
+        # 2. Concurrent requests respect _reserve_api_budget() and release reservations in finally
+        with server.opened(slug) as p:
+            p.update_settings({
+                "api_fallbacks": "api:gemini:gemini-2.5-flash",
+                "cli_only": False,
+                "budget_cost_project": 0.0,
+                "budget_tokens_day": 1500,
+                "budget_tokens_project": 0,
+            })
+            folder = p.folder
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_api(model, prompt, stop=None, timeout=600.0, max_tokens=None, cache_static=True):
+            entered.set()
+            release.wait(timeout=5.0)
+            return server.api_engine.ApiReply(text="1| Γεια", tokens_in=100, tokens_out=10, cost_usd=0.0001)
+
+        monkeypatch.setattr(server.api_engine, "call", slow_api)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_call, "POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+            assert entered.wait(timeout=5.0)
+            # Second concurrent request should be blocked by in-flight reservation headroom
+            s2, b2 = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+            assert s2 == 400
+            assert "reserved" in (json.loads(b2).get("detail") or "").lower()
+            release.set()
+            s1, _ = f1.result(timeout=5.0)
+            assert s1 == 200
+
+        # Reservation must be released after completion
+        rn = runner.get(folder)
+        assert rn._reserved_spend()["in_flight"] == 0
+
+        # Reservation must also be released if api_engine.call raises
+        def boom_api(*a, **kw):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(server.api_engine, "call", boom_api)
+        with pytest.raises(RuntimeError):
+            rn.call_once("api", None, "api:gemini:gemini-2.5-flash", "hello", folder, max_tokens=256, cache_static=False)
+        assert rn._reserved_spend()["in_flight"] == 0
+    finally:
+        runner.drop(slug)
+
 
 

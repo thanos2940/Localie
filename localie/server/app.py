@@ -1764,6 +1764,59 @@ def _extract_suggestion(reply_text: str, source: str) -> tuple[str, str | None]:
     return suggestion, suggestion_f
 
 
+def _suggest_max_tokens(source: str) -> int:
+    """Bounded output token cap for single-string suggestions, clamped to [256, 1024]."""
+    return max(256, min(1024, max(1, len(source or ""))))
+
+
+def _suggest_from_tm(p: Project, r, matches: list[dict]) -> dict | None:
+    """Return a validated exact TM suggestion from the current project or tm.db, skipping the current target."""
+    source_hash = r["source_hash"]
+    if not source_hash:
+        return None
+    source = r["source"]
+    kind = r["kind"]
+    unit_uid = r["uid"]
+    current_target = (r["target"] or "").strip()
+
+    candidates: list[tuple[str, str | None]] = []
+    local_rows = p.conn.execute(
+        "SELECT target, target_f FROM units "
+        "WHERE source_hash=? AND id != ? "
+        "AND status IN ('translated', 'checked', 'reviewed') "
+        "AND target IS NOT NULL AND trim(target) != '' "
+        "ORDER BY CASE status WHEN 'reviewed' THEN 0 WHEN 'checked' THEN 1 ELSE 2 END, "
+        "updated_at DESC, id DESC",
+        (source_hash, r["id"]),
+    ).fetchall()
+    for row in local_rows:
+        candidates.append((row["target"], row["target_f"]))
+
+    tm_hits = tm.lookup_exact(p, [source_hash]).get(source_hash) or []
+    for entry in tm_hits:
+        candidates.append((entry.get("target") or "", None))
+
+    for raw_target, raw_target_f in candidates:
+        cand = _trim_breaks(raw_target, source)
+        if not cand.strip():
+            continue
+        if current_target and cand.strip() == current_target:
+            continue
+        cand_f = _trim_breaks(raw_target_f, source) if raw_target_f else None
+        issues = _validate(p, source, cand, kind, matches, uid=unit_uid)
+        if cand_f:
+            issues += [
+                dict(i, msg="feminine: " + i["msg"])
+                for i in markup.validate(source, cand_f, p.adapter, p.lang, kind)
+                if i["level"] == "error"
+            ]
+        out = {"suggestion": cand, "model": "tm", "issues": issues}
+        if cand_f:
+            out["suggestion_f"] = cand_f
+        return out
+    return None
+
+
 @app.post("/api/p/{slug}/units/{uid}/suggest")
 def suggest_unit(slug: str, uid: int):
     with opened(slug) as p:
@@ -1771,8 +1824,16 @@ def suggest_unit(slug: str, uid: int):
         if r is None:
             raise HTTPException(404)
         matches = glossary.matcher(p.conn, p.vocab()).find(r["source"])
-        similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid] if r["kind"] != "name" else []
-        around = tasks._around(p, [r])
+        tm_suggestion = _suggest_from_tm(p, r, matches)
+        if tm_suggestion is not None:
+            return tm_suggestion
+        around_ids: set[int] = set()
+        around = tasks._around(p, [r], seen_ids=around_ids)
+        similar = (
+            [s for s in tasks.similar_examples(p, [r], 3, max_chars=1200, exclude_ids=around_ids) if s.get("id") != uid]
+            if r["kind"] != "name"
+            else []
+        )
         ctx = {
             "glossary": matches,
             "examples": [{"source": e["source"], "target": e["target"]} for e in similar],
@@ -1788,7 +1849,7 @@ def suggest_unit(slug: str, uid: int):
             "refs": [r["ref"]] if p.settings.get("include_reference") else [],
             "around": around,
         }
-        prompt = prompts.translate_prompt_parts(p, ctx, [1], {1: r["source"]})
+        prompt = prompts.suggest_prompt_parts(p, ctx, r["source"], r["kind"])
         folder = p.folder
         settings = dict(p.settings)
         source = r["source"]
@@ -1797,24 +1858,20 @@ def suggest_unit(slug: str, uid: int):
 
     rn = runner.get(folder)
     model, engine, exe = _pick_suggest_model(rn, settings)
-    stop_ev = threading.Event()
-    if engine == "api":
-        reply = api_engine.call(model, prompt, stop_ev, timeout=45.0)
-        if reply.failure:
-            raise HTTPException(400, reply.message or f"AI suggestion failed ({reply.failure}).")
-        reply_text = reply.text
-    else:
-        timer = threading.Timer(45.0, stop_ev.set)
-        timer.start()
-        try:
-            reply = runner.call_model(engine, exe, model, prompt, folder, stop_ev)
-        finally:
-            timer.cancel()
-        if stop_ev.is_set() and (reply.failure == "stopped" or not (reply.text or "").strip()):
-            raise HTTPException(400, "AI suggestion timed out after 45 seconds.")
-        if reply.failure:
-            raise HTTPException(400, reply.message or f"AI suggestion failed ({reply.failure}).")
-        reply_text = reply.text
+    reply = rn.call_once(
+        engine,
+        exe,
+        model,
+        prompt,
+        folder,
+        settings=settings,
+        timeout=45.0,
+        max_tokens=_suggest_max_tokens(source),
+        cache_static=False,
+    )
+    if reply.failure:
+        raise HTTPException(400, reply.message or f"AI suggestion failed ({reply.failure}).")
+    reply_text = reply.text
 
     suggestion, suggestion_f = _extract_suggestion(reply_text, source)
     with opened(slug) as p:

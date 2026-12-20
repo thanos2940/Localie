@@ -176,6 +176,59 @@ def translate_prompt(project: Project, ctx: dict, items: list[int], sources: dic
     return translate_prompt_parts(project, ctx, items, sources).combined
 
 
+def _suggest_static(project: Project, kind: str) -> str:
+    """Compact static instructions for a single-string inline suggestion."""
+    c = project.config
+    src, lang = c.get("source_lang", "English"), c["target_lang"]
+    game = project.adapter.GAME_NAME
+    markup_help = getattr(project.adapter, "MARKUP_HELP", "Keep every tag and placeholder exactly as written.")
+    extras = getattr(project.adapter, "PROMPT_EXTRAS", None) or {}
+    out = [
+        f"You are an expert video-game localizer working on {game} from {src} into {lang}. "
+        f"Accuracy, natural {lang} and consistency matter more than speed.",
+        "Do not use tools and do not open or write files: everything you need is in this message. "
+        "Answer with plain text only, in exactly the format below.",
+    ]
+    guide = project.read_text("context_guide.md").strip()
+    if guide:
+        out.append("## Game context\n" + guide)
+    style = project.read_text("style_rules.md").strip()
+    if style:
+        out.append(f"## {lang} style rules\n" + style)
+    adapter_notes = getattr(project.adapter, "KIND_NOTES", KIND_NOTES)
+    kind_note = adapter_notes.get(kind, KIND_NOTES.get(kind, "")) if kind else ""
+    if kind_note:
+        out.append(f"## Text kind\n- {KIND_LABEL.get(kind, kind)}: {kind_note}")
+    out.append(
+        "## Answer format\n"
+        f"- Translate the single {src} line into natural {lang}, using any glossary terms and nearby context where they apply.\n"
+        f"- Answer with one line: `1| translation`. No code fences, no comments, no {src} text in the answer.\n"
+        f"- {markup_help}\n"
+        "- `\\n` inside the line is a line break in the game: keep the same number of them.\n"
+        + extras.get("translate_format_extra", "")
+        + "- If the line must stay exactly as it is (key names, codes, names, Latin incantations, invented languages), "
+        "answer `1| =` — do not copy it."
+    )
+    return "\n\n".join(out)
+
+
+def suggest_prompt_parts(project: Project, ctx: dict, source: str, kind: str = "") -> PromptParts:
+    """Compact prompt for a single-string inline suggestion."""
+    resolved_kind = kind or ((ctx.get("kinds") or [""])[0] or "")
+    batch_parts: list[str] = []
+    g = _glossary_section(ctx.get("glossary") or [])
+    if g:
+        batch_parts.append(g)
+    ex = ctx.get("examples") or []
+    if ex:
+        batch_parts.append(
+            "## Lines translated earlier (stay consistent with their wording)\n"
+            + "\n".join(f"- {escape(e['source'])} → {escape(e['target'])}" for e in ex)
+        )
+    batch_parts.append("\n".join(["## Line to translate", *_line_block(ctx, [1], {1: source})]))
+    return PromptParts(static=_suggest_static(project, resolved_kind), batch="\n\n".join(batch_parts))
+
+
 CONVERSATION_NOTES = (
     "## Conversations\n"
     "Lines from the same conversation are grouped under `# === Conversation ===`, in the order they are spoken "

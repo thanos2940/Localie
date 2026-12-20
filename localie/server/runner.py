@@ -1488,7 +1488,12 @@ class Runner:
             return True
         return api_engine.price_for(provider, model_name) is None
 
-    def _estimate_api_call(self, model: str, prompt: str | prompts.PromptParts) -> dict:
+    def _estimate_api_call(
+        self,
+        model: str,
+        prompt: str | prompts.PromptParts,
+        max_tokens: int | None = None,
+    ) -> dict:
         """Conservative pre-call token and USD estimate for an API request."""
         if isinstance(prompt, prompts.PromptParts):
             total_chars = len(prompt.static) + len(prompt.dynamic)
@@ -1503,6 +1508,8 @@ class Runner:
             recent = list(self._api_recent_out)
         recent_out = math.ceil(sum(recent) / len(recent)) if recent else 0
         tokens_out = max(API_RESERVATION_OUT_FLOOR, recent_out, dynamic_out)
+        if max_tokens is not None and max_tokens > 0:
+            tokens_out = min(tokens_out, int(max_tokens))
         total_tokens = tokens_in + tokens_out
 
         cost_usd: float | None = None
@@ -1592,6 +1599,7 @@ class Runner:
         model: str,
         prompt: str | prompts.PromptParts,
         settings: dict | None = None,
+        max_tokens: int | None = None,
     ) -> tuple[int | None, str, bool]:
         """Atomically check committed + reserved API spend under ``self.lock`` and record a reservation.
 
@@ -1600,7 +1608,7 @@ class Runner:
         reservations saturate the remaining headroom.
         """
         s = self._settings() if settings is None else settings
-        est = self._estimate_api_call(model, prompt)
+        est = self._estimate_api_call(model, prompt, max_tokens=max_tokens)
         blocked_status: dict | None = None
         unpause_status: dict | None = None
         with self.lock:
@@ -2170,28 +2178,75 @@ class Runner:
                          f"line(s) but kept counting) — {slip['dropped']} answers are asked again.", "warn")
         return fixed
 
+    def _prepare_api_call(
+        self,
+        model: str,
+        prompt: str | prompts.PromptParts,
+        settings: dict,
+        *,
+        log_prefix: str = "",
+        max_tokens: int | None = None,
+    ) -> tuple[int | None, Reply | None]:
+        """Enforce API-only policies (cli_only, unpriced cost cap, atomic budget reservation)."""
+        if bool(settings.get("cli_only")):
+            msg = f"Blocked API model {model} because 'CLI only' is enabled."
+            self.log(f"{log_prefix}: {msg}" if log_prefix else msg, "warn")
+            return None, Reply(failure="error", message=msg)
+        lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
+        if lim_proj_cost > 0 and not _is_priced_api_model(model):
+            msg = _unpriced_cap_message(model, lim_proj_cost)
+            with self.lock:
+                self._budget_paused.add(model)
+            self.log(f"{log_prefix}: {msg}." if log_prefix else f"{msg}.", "warn")
+            return None, Reply(failure="budget", message=msg)
+        reservation_id, reason, _saturated = self._reserve_api_budget(
+            model, prompt, settings=settings, max_tokens=max_tokens
+        )
+        if reservation_id is None:
+            return None, Reply(failure="budget", message=reason)
+        return reservation_id, None
+
+    def _record_call_usage(self, engine: str, model: str, reply: Reply, *, record_recent_out: bool = True) -> None:
+        """Update in-memory session totals and persist per-day usage counts to SQLite."""
+        cost = float(reply.cost_usd or 0.0)
+        cached_val = reply.cached_in or reply.cached_tokens
+        unpriced = (reply.tokens_in + reply.tokens_out + cached_val) if (engine == "api" and reply.cost_unknown) else 0
+        with self.lock:
+            self.session["calls"] += 1
+            self.session["tokens_in"] += reply.tokens_in
+            self.session["cached_in"] += cached_val
+            self.session["tokens_out"] += reply.tokens_out
+            self.session["cost_usd"] += cost
+            if engine == "api" and reply.tokens_out > 0 and record_recent_out:
+                self._api_recent_out.append(int(reply.tokens_out))
+        self._usage(
+            engine,
+            model,
+            calls=1,
+            tokens_in=reply.tokens_in,
+            tokens_out=reply.tokens_out,
+            cached_in=cached_val,
+            cost_usd=cost,
+            unpriced_tokens=unpriced,
+            seconds=reply.seconds,
+            failures=int(bool(reply.failure) and reply.failure not in ("stopped", "blocked")),
+            quota_hits=int(reply.failure == "quota"),
+        )
+
     def _call(self, lane: int, engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts,
               folder: Path) -> Reply:
         model = (model or "").strip()
         reservation_id: int | None = None
-        if api_engine.is_api(model):       # a fallback model reached over HTTP, not through the agent CLI
+        is_api = api_engine.is_api(model)
+        if is_api:       # a fallback model reached over HTTP, not through the agent CLI
             settings = self._settings()
-            if bool(settings.get("cli_only")):
-                msg = f"Blocked API model {model} because 'CLI only' is enabled."
-                self.log(f"Lane {lane + 1}: {msg}", "warn")
-                return Reply(failure="error", message=msg)
-            lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
-            if lim_proj_cost > 0 and not _is_priced_api_model(model):
-                msg = _unpriced_cap_message(model, lim_proj_cost)
-                with self.lock:
-                    self._budget_paused.add(model)
-                self.log(f"Lane {lane + 1}: {msg}.", "warn")
-                return Reply(failure="budget", message=msg)
-            reservation_id, reason, _saturated = self._reserve_api_budget(model, prompt)
-            if reservation_id is None:
-                return Reply(failure="budget", message=reason)
+            reservation_id, blocked = self._prepare_api_call(
+                model, prompt, settings, log_prefix=f"Lane {lane + 1}"
+            )
+            if blocked is not None:
+                return blocked
         try:
-            if api_engine.is_api(model):
+            if is_api:
                 r = api_engine.call(model, prompt, self.stop_event)
                 cached = r.cached_in or r.cached_tokens
                 reply = Reply(text=r.text, tokens_in=r.tokens_in, tokens_out=r.tokens_out,
@@ -2215,21 +2270,7 @@ class Runner:
                 finally:
                     with self.lock:
                         self.procs.pop(lane, None)
-            cost = float(reply.cost_usd or 0.0)
-            cached_val = reply.cached_in or reply.cached_tokens
-            unpriced = (reply.tokens_in + reply.tokens_out + cached_val) if (engine == "api" and reply.cost_unknown) else 0
-            with self.lock:
-                self.session["calls"] += 1
-                self.session["tokens_in"] += reply.tokens_in
-                self.session["cached_in"] += cached_val
-                self.session["tokens_out"] += reply.tokens_out
-                self.session["cost_usd"] += cost
-                if engine == "api" and reply.tokens_out > 0:
-                    self._api_recent_out.append(int(reply.tokens_out))
-            self._usage(engine, model, calls=1, tokens_in=reply.tokens_in, tokens_out=reply.tokens_out,
-                        cached_in=cached_val, cost_usd=cost, unpriced_tokens=unpriced, seconds=reply.seconds,
-                        failures=int(bool(reply.failure) and reply.failure not in ("stopped", "blocked")),
-                        quota_hits=int(reply.failure == "quota"))
+            self._record_call_usage(engine, model, reply, record_recent_out=True)
         finally:
             if reservation_id is not None:
                 self._release_api_reservation(reservation_id)
@@ -2238,6 +2279,98 @@ class Runner:
         if reply.tools_used:
             self.log(f"Lane {lane + 1}: the model used tools ({', '.join(map(str, reply.tools_used[:5]))}) — answers are "
                      f"still read from its reply.", "warn")
+        return reply
+
+    def call_once(
+        self,
+        engine: str,
+        exe: list[str] | None,
+        model: str,
+        prompt: str | prompts.PromptParts,
+        folder: Path,
+        *,
+        settings: dict | None = None,
+        timeout: float | None = 45.0,
+        max_tokens: int | None = None,
+        cache_static: bool = True,
+        stop_event: threading.Event | None = None,
+    ) -> Reply:
+        """Run a single interactive model call with full API budget enforcement and usage accounting."""
+        model = (model or "").strip()
+        is_api = api_engine.is_api(model)
+        s = self._settings() if settings is None else settings
+        reservation_id: int | None = None
+        if is_api:
+            reservation_id, blocked = self._prepare_api_call(
+                model, prompt, s, log_prefix="Suggest", max_tokens=max_tokens
+            )
+            if blocked is not None:
+                return blocked
+        elif not exe:
+            return Reply(failure="error", message=f"No executable configured for CLI engine '{engine}'.")
+
+        call_stop = stop_event if stop_event is not None else threading.Event()
+        used_engine = "api" if is_api else engine
+        try:
+            if is_api:
+                api_timeout = float(timeout) if timeout is not None else 600.0
+                r = api_engine.call(
+                    model,
+                    prompt,
+                    call_stop,
+                    timeout=api_timeout,
+                    max_tokens=max_tokens,
+                    cache_static=cache_static,
+                )
+                cached = r.cached_in or r.cached_tokens
+                reply = Reply(
+                    text=r.text,
+                    tokens_in=r.tokens_in,
+                    tokens_out=r.tokens_out,
+                    cached_tokens=cached,
+                    cached_in=cached,
+                    cost_usd=r.cost_usd,
+                    cost_unknown=r.cost_unknown,
+                    seconds=r.seconds,
+                    failure=r.failure,
+                    message=r.message,
+                    wait=r.wait,
+                )
+            else:
+                timed_out = threading.Event()
+                timer: threading.Timer | None = None
+                if timeout is not None:
+                    def _on_timeout() -> None:
+                        timed_out.set()
+                        call_stop.set()
+
+                    timer = threading.Timer(float(timeout), _on_timeout)
+                    timer.start()
+                try:
+                    reply = call_model(engine, exe, model, prompt, folder, call_stop)
+                finally:
+                    if timer is not None:
+                        timer.cancel()
+                if timed_out.is_set() and (reply.failure == "stopped" or not (reply.text or "").strip()):
+                    secs = int(timeout) if timeout is not None else 45
+                    reply = Reply(
+                        text=reply.text,
+                        tokens_in=reply.tokens_in,
+                        tokens_out=reply.tokens_out,
+                        cached_tokens=reply.cached_tokens,
+                        cached_in=reply.cached_in,
+                        cost_usd=reply.cost_usd,
+                        cost_unknown=reply.cost_unknown,
+                        seconds=reply.seconds,
+                        failure="timeout",
+                        message=f"AI suggestion timed out after {secs} seconds.",
+                    )
+            self._record_call_usage(used_engine, model, reply, record_recent_out=False)
+        finally:
+            if reservation_id is not None:
+                self._release_api_reservation(reservation_id)
+        if used_engine == "api":
+            self._check_budget(settings=s)
         return reply
 
     def _batch(self, project: Project, lane: int, task, phase: str, model: str,

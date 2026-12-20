@@ -668,9 +668,17 @@ def _retry_after(headers, body: str = "") -> float | None:
     return _retry_from_body(body)
 
 
-def _build_request(provider: str, model_name: str, prompt: str | PromptParts, key: str) -> urllib.request.Request:
+def _build_request(
+    provider: str,
+    model_name: str,
+    prompt: str | PromptParts,
+    key: str,
+    max_tokens: int | None = None,
+    cache_static: bool = True,
+) -> urllib.request.Request:
     base = base_url(provider)
     headers = {"Content-Type": "application/json"}
+    out_tokens = int(max_tokens) if (max_tokens is not None and max_tokens > 0) else MAX_OUTPUT_TOKENS
     if isinstance(prompt, PromptParts):
         static = prompt.static if prompt.static and prompt.static.strip() else ""
         dynamic = prompt.dynamic
@@ -686,17 +694,20 @@ def _build_request(provider: str, model_name: str, prompt: str | PromptParts, ke
             payload["systemInstruction"] = {"parts": [{"text": static}]}
         payload["contents"] = [{"role": "user", "parts": [{"text": dynamic}]}]
         payload["safetySettings"] = [{"category": c, "threshold": "BLOCK_NONE"} for c in _SAFETY_CATEGORIES]
-        payload["generationConfig"] = {"maxOutputTokens": MAX_OUTPUT_TOKENS}
+        payload["generationConfig"] = {"maxOutputTokens": out_tokens}
     elif provider == "anthropic":
         url = f"{base}/v1/messages"
         headers["x-api-key"] = key
         headers["anthropic-version"] = "2023-06-01"
         payload = {
             "model": model_name,
-            "max_tokens": MAX_OUTPUT_TOKENS,
+            "max_tokens": out_tokens,
         }
         if static:
-            payload["system"] = [{"type": "text", "text": static, "cache_control": {"type": "ephemeral"}}]
+            system_block: dict = {"type": "text", "text": static}
+            if cache_static:
+                system_block["cache_control"] = {"type": "ephemeral"}
+            payload["system"] = [system_block]
         payload["messages"] = [{"role": "user", "content": dynamic}]
     else:
         url = f"{base}/chat/completions"
@@ -709,7 +720,7 @@ def _build_request(provider: str, model_name: str, prompt: str | PromptParts, ke
         payload = {
             "model": model_name,
             "messages": messages,
-            "max_tokens": MAX_OUTPUT_TOKENS,
+            "max_tokens": out_tokens,
         }
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     return urllib.request.Request(url, data=body, headers=headers, method="POST")
@@ -853,7 +864,14 @@ def _abort_connection(conn: http.client.HTTPConnection) -> None:
         pass
 
 
-def call(model: str, prompt: str | PromptParts, stop: threading.Event | None = None, timeout: float = 600.0) -> ApiReply:
+def call(
+    model: str,
+    prompt: str | PromptParts,
+    stop: threading.Event | None = None,
+    timeout: float = 600.0,
+    max_tokens: int | None = None,
+    cache_static: bool = True,
+) -> ApiReply:
     """Call an API model once and return an ``ApiReply``; never raises."""
     try:
         provider, model_name = parse(model)
@@ -877,7 +895,7 @@ def call(model: str, prompt: str | PromptParts, stop: threading.Event | None = N
     conn: http.client.HTTPConnection | None = None
     done = threading.Event()
     try:
-        req = _build_request(provider, model_name, prompt, key)
+        req = _build_request(provider, model_name, prompt, key, max_tokens=max_tokens, cache_static=cache_static)
         conn, target, extra_headers = _open_connection(req.full_url, timeout)
         if stop is not None:
             active_conn = conn
