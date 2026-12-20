@@ -427,24 +427,71 @@ def alignment(
     return found
 
 
+def _live_summary(conn, *, at: str | None = None) -> dict:
+    """Aggregate live QA summary counts from units, unit_flags, and dismissed_flags."""
+    checked = conn.execute(
+        f"SELECT count(*) FROM units WHERE status IN {_TRANSLATED_SQL} AND target IS NOT NULL"
+    ).fetchone()[0]
+    by_code_rows = conn.execute(
+        f"SELECT uf.code, count(DISTINCT uf.unit_id) "
+        f"FROM unit_flags uf JOIN units u ON u.id = uf.unit_id "
+        f"WHERE u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL "
+        f"GROUP BY uf.code"
+    ).fetchall()
+    by_code = {r[0]: int(r[1]) for r in by_code_rows}
+    flagged = conn.execute(
+        f"SELECT count(DISTINCT uf.unit_id) "
+        f"FROM unit_flags uf JOIN units u ON u.id = uf.unit_id "
+        f"WHERE u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL"
+    ).fetchone()[0]
+    errors = conn.execute(
+        f"SELECT count(DISTINCT u.id) "
+        f"FROM units u, json_each(u.flags) j "
+        f"WHERE u.id IN (SELECT DISTINCT unit_id FROM unit_flags) "
+        f"AND u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL "
+        f"AND u.flags IS NOT NULL AND json_valid(u.flags) AND json_type(u.flags) = 'array' "
+        f"AND json_extract(j.value, '$.level') = ?",
+        (markup.ERROR,),
+    ).fetchone()[0]
+    ignored_by_code = dismissed_counts(conn)
+    ignored = conn.execute(
+        f"SELECT count(DISTINCT df.unit_id) "
+        f"FROM dismissed_flags df JOIN units u ON u.id = df.unit_id "
+        f"WHERE u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL "
+        f"AND df.target_hash = target_hash(u.target)"
+    ).fetchone()[0]
+    return {
+        "checked": int(checked),
+        "flagged": int(flagged),
+        "errors": int(errors),
+        "by_code": by_code,
+        "ignored": int(ignored),
+        "ignored_by_code": ignored_by_code,
+        "risk": risk.summary(conn)["bands"],
+        "at": at,
+    }
+
+
 def send_back(project: Project, codes: list[str]) -> dict:
     """Strings flagged with these problems go back to the translation queue; their current text
     stays in the history. Your own edits and approved strings are left alone."""
     codes = [c for c in codes if c in RETRANSLATE]
     if not codes:
-        return {"count": 0}
+        return {"count": 0, "skipped": 0}
     conn = project.conn
-    ids = [r[0] for r in conn.execute(
-        f"SELECT DISTINCT unit_id FROM unit_flags WHERE code IN ({','.join('?' * len(codes))})",
-        codes)]
     with db.Tx(conn):
+        ids = [r[0] for r in conn.execute(
+            f"SELECT DISTINCT uf.unit_id "
+            f"FROM unit_flags uf JOIN units u ON u.id = uf.unit_id "
+            f"WHERE uf.code IN ({','.join('?' * len(codes))}) "
+            f"AND u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL",
+            codes)]
         count = requeue(conn, ids)
+        skipped = len(ids) - count
         last = db.get_meta(conn, "qa_last")
         if last:  # keep the summary honest until the next full check
-            for c in codes:
-                last["by_code"].pop(c, None)
-            db.set_meta(conn, "qa_last", last)
-    return {"count": count}
+            db.set_meta(conn, "qa_last", _live_summary(conn, at=last.get("at")))
+    return {"count": count, "skipped": skipped}
 
 
 def requeue(conn, ids: list[int]) -> int:
