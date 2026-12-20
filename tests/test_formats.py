@@ -545,6 +545,150 @@ def test_rpgmaker_events_choices_and_database():
     assert [(e.key, e.kind) for e in entries] == [("Items1.name", "name"), ("Items1.description", "description")]
 
 
+@pytest.mark.parametrize("indent", [None, 2])
+def test_rpgmaker_multiline_401_and_405_verify_resource(tmp_path, indent):
+    from localie.adapters.generic import GenericAdapter
+
+    mv_map = {"displayName": "Port", "events": [None, {"id": 1, "name": "EV001", "pages": [{"list": [
+        {"code": 101, "indent": 0, "parameters": ["Actor1", 0, 0, 2, "Mira"]},
+        {"code": 401, "indent": 0, "parameters": ["First line."]},
+        {"code": 401, "indent": 0, "parameters": ["Second line."]},
+        {"code": 101, "indent": 0, "parameters": ["Actor1", 0, 0, 2, "Mira"]},
+        {"code": 401, "indent": 0, "parameters": ["One line."]},
+        {"code": 105, "indent": 0, "parameters": [2, False]},
+        {"code": 405, "indent": 0, "parameters": ["Scroll one."]},
+        {"code": 405, "indent": 0, "parameters": ["Scroll two."]},
+        {"code": 105, "indent": 1, "parameters": [2, False]},
+        {"code": 405, "indent": 1, "parameters": ["Short scroll."]},
+        {"code": 320, "indent": 0, "parameters": [1, "Hero"]},
+        {"code": 0, "indent": 0, "parameters": []},
+    ]}]}]}
+    data = json.dumps(mv_map, ensure_ascii=False, indent=indent).encode("utf-8")
+    fmt = formats.get("rpgmaker_mv")
+    opts = fmt.detect(data, "www/data/Map002.json")
+    entries = fmt.read(data, opts)
+    by = {e.text: e for e in entries}
+
+    k_401_shrink = by["First line.\nSecond line."].key
+    k_401_grow = by["One line."].key
+    k_405_shrink = by["Scroll one.\nScroll two."].key
+    k_405_grow = by["Short scroll."].key
+    k_after = by["Hero"].key
+
+    own = {
+        k_401_shrink: "Μία μόνο γραμμή.",
+        k_401_grow: "Πρώτη\r\nΔεύτερη\rΤρίτη",
+        k_405_shrink: "Σύντομο κείμενο.",
+        k_405_grow: "Κύλιση 1\nΚύλιση 2\nΚύλιση 3",
+        k_after: "Ήρωας",
+    }
+
+    out = fmt.write(data, own, opts)
+    back = {e.key: e.text for e in fmt.read(out, {**opts, "view": "written"})}
+    assert back[k_401_shrink] == "Μία μόνο γραμμή."
+    assert back[k_401_grow] == "Πρώτη\nΔεύτερη\nΤρίτη"
+    assert back[k_405_shrink] == "Σύντομο κείμενο."
+    assert back[k_405_grow] == "Κύλιση 1\nΚύλιση 2\nΚύλιση 3"
+    assert back[k_after] == "Ήρωας"
+
+    parsed = json.loads(out.decode("utf-8"))
+    cmds = parsed["events"][1]["pages"][0]["list"]
+    assert [(c["code"], c["indent"], c["parameters"]) for c in cmds] == [
+        (101, 0, ["Actor1", 0, 0, 2, "Mira"]),
+        (401, 0, ["Μία μόνο γραμμή."]),
+        (101, 0, ["Actor1", 0, 0, 2, "Mira"]),
+        (401, 0, ["Πρώτη"]),
+        (401, 0, ["Δεύτερη"]),
+        (401, 0, ["Τρίτη"]),
+        (105, 0, [2, False]),
+        (405, 0, ["Σύντομο κείμενο."]),
+        (105, 1, [2, False]),
+        (405, 1, ["Κύλιση 1"]),
+        (405, 1, ["Κύλιση 2"]),
+        (405, 1, ["Κύλιση 3"]),
+        (320, 0, [1, "Ήρωας"]),
+        (0, 0, []),
+    ]
+
+    orig_rel = "originals/Map002.json"
+    (tmp_path / "originals").mkdir(exist_ok=True)
+    (tmp_path / orig_rel).write_bytes(data)
+    adapter = GenericAdapter({}, tmp_path)
+    resource = {"id": "r01", "format": "rpgmaker_mv", "original": orig_rel, "options": opts}
+    verified_own = {
+        k_401_shrink: "Μία μόνο γραμμή.",
+        k_401_grow: "Πρώτη\nΔεύτερη\nΤρίτη",
+        k_405_shrink: "Σύντομο κείμενο.",
+        k_405_grow: "Κύλιση 1\nΚύλιση 2\nΚύλιση 3",
+        k_after: "Ήρωας",
+    }
+    verified_bytes, kept, lost, _, _ = adapter._verify_resource(resource, tmp_path, verified_own)
+    assert lost == {}
+    assert kept == verified_own
+    assert verified_bytes is not None and verified_bytes != data
+    assert json.loads(verified_bytes.decode("utf-8")) == parsed
+
+
+def test_rpgmaker_nested_choices_and_malformed_events():
+    nested_map = {"events": [None, {"id": 1, "pages": [{"list": [
+        {"code": 102, "indent": 0, "parameters": [["Ask about town", "Leave"], 1, 0, 2, 0]},
+        {"code": 402, "indent": 0, "parameters": [0, "Ask about town"]},
+        {"code": 102, "indent": 1, "parameters": [["Inn", "Market"], 1, 0, 2, 0]},
+        {"code": 402, "indent": 1, "parameters": [0, "Inn"]},
+        {"code": 102, "indent": 2, "parameters": [["Book room", "Back"], 1, 0, 2, 0]},
+        {"code": 402, "indent": 2, "parameters": [0, "Book room"]},
+        {"code": 402, "indent": 2, "parameters": [1, "Back"]},
+        {"code": 404, "indent": 2, "parameters": []},
+        {"code": 402, "indent": 1, "parameters": [1, "Market"]},
+        {"code": 404, "indent": 1, "parameters": []},
+        {"code": 402, "indent": 0, "parameters": [1, "Leave"]},
+        {"code": 404, "indent": 0, "parameters": []},
+        {"code": 0, "indent": 0, "parameters": []},
+    ]}]}]}
+    data = json.dumps(nested_map, ensure_ascii=False).encode("utf-8")
+    _, out, _ = roundtrip("rpgmaker_mv", "www/data/Map003.json", data)
+    cmds = json.loads(out.decode("utf-8"))["events"][1]["pages"][0]["list"]
+    assert cmds[0]["parameters"][0] == ["Ελ Ask about town", "Ελ Leave"]
+    assert cmds[1]["parameters"] == [0, "Ελ Ask about town"]
+    assert cmds[2]["parameters"][0] == ["Ελ Inn", "Ελ Market"]
+    assert cmds[3]["parameters"] == [0, "Ελ Inn"]
+    assert cmds[4]["parameters"][0] == ["Ελ Book room", "Ελ Back"]
+    assert cmds[5]["parameters"] == [0, "Ελ Book room"]
+    assert cmds[6]["parameters"] == [1, "Ελ Back"]
+    assert cmds[8]["parameters"] == [1, "Ελ Market"]
+    assert cmds[10]["parameters"] == [1, "Ελ Leave"]
+
+    # Malformed: inner 102 omits 404 before outer 402 at lower indent
+    missing_404 = {"events": [None, {"id": 1, "pages": [{"list": [
+        {"code": 102, "indent": 0, "parameters": [["Outer A", "Outer B"], 1, 0, 2, 0]},
+        {"code": 402, "indent": 0, "parameters": [0, "Outer A"]},
+        {"code": 102, "indent": 1, "parameters": [["Inner A"], 1, 0, 2, 0]},
+        {"code": 402, "indent": 1, "parameters": [0, "Inner A"]},
+        {"code": 402, "indent": 0, "parameters": [1, "Outer B"]},
+        {"code": 0, "indent": 0, "parameters": []},
+    ]}]}]}
+    _, out2, _ = roundtrip("rpgmaker_mv", "www/data/Map004.json", json.dumps(missing_404).encode("utf-8"))
+    cmds2 = json.loads(out2.decode("utf-8"))["events"][1]["pages"][0]["list"]
+    assert cmds2[3]["parameters"] == [0, "Ελ Inner A"]
+    assert cmds2[4]["parameters"] == [1, "Ελ Outer B"]
+
+    # Malformed: indent omitted on 102/402/404 falls back to stack top
+    missing_indent = {"events": [None, {"id": 1, "pages": [{"list": [
+        {"code": 102, "parameters": [["Top A", "Top B"], 1, 0, 2, 0]},
+        {"code": 402, "parameters": [0, "Top A"]},
+        {"code": 102, "parameters": [["Sub A"], 1, 0, 2, 0]},
+        {"code": 402, "parameters": [0, "Sub A"]},
+        {"code": 404, "parameters": []},
+        {"code": 402, "parameters": [1, "Top B"]},
+        {"code": 404, "parameters": []},
+        {"code": 0, "parameters": []},
+    ]}]}]}
+    _, out3, _ = roundtrip("rpgmaker_mv", "www/data/Map005.json", json.dumps(missing_indent).encode("utf-8"))
+    cmds3 = json.loads(out3.decode("utf-8"))["events"][1]["pages"][0]["list"]
+    assert cmds3[3]["parameters"] == [0, "Ελ Sub A"]
+    assert cmds3[5]["parameters"] == [1, "Ελ Top B"]
+
+
 # ---- registry / language -------------------------------------------------------------------------
 def test_sniffing_picks_the_specific_format():
     assert formats.best("www/data/System.json", b'{"gameTitle":"x"}').id == "rpgmaker_mv"
