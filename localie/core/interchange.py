@@ -632,6 +632,7 @@ def apply_imported_units(
     origin: str,
     stamp: str,
     with_note: bool = False,
+    expansion: float = 1.0,
 ) -> list[int]:
     """Persist validated bulk-imported translations, history rows, and recomputed risk scores.
 
@@ -662,7 +663,7 @@ def apply_imported_units(
         "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
         hist_rows,
     )
-    risk.rescore(conn, ids=updated_ids)
+    risk.rescore(conn, ids=updated_ids, expansion=expansion)
     return updated_ids
 
 
@@ -725,7 +726,10 @@ def apply_editable_reference(
     with db.Tx(conn):
         conn.executemany("UPDATE units SET ref=? WHERE id=?", matched_pairs)
         if editable_updates:
-            apply_imported_units(conn, editable_updates, origin="import:reference", stamp=stamp, with_note=False)
+            apply_imported_units(
+                conn, editable_updates, origin="import:reference", stamp=stamp,
+                with_note=False, expansion=project.lang.expansion,
+            )
     if editable_updates:
         clear_caches(project.folder)
     return len(matched_pairs), len(editable_updates)
@@ -938,7 +942,10 @@ def import_strings(
             for unit, new_target, new_note, warns in to_apply
         ]
         with db.Tx(conn):
-            apply_imported_units(conn, updates, origin=origin, stamp=stamp, with_note=True)
+            apply_imported_units(
+                conn, updates, origin=origin, stamp=stamp,
+                with_note=True, expansion=project.lang.expansion,
+            )
         clear_caches(project.folder)
 
     return {

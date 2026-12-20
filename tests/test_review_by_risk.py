@@ -542,3 +542,81 @@ def test_review_floor_ignores_stuck_review_strings(project):
         conn.execute("UPDATE units SET attempts=? WHERE uid='s03'", (STUCK_AFTER,))
     assert risk.review_floor(conn, 20) == 101
 
+
+def test_cjk_review_floor_stops_after_flagged_strings(tmp_path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    sources = [
+        (f"c{i:02}", f"The quiet winding road number {i} leads safely to the old harbour town.")
+        for i in range(10)
+    ]
+    pak = make_english_pak(tmp_path / "English.pak", sources)
+    p = Project.create("CJK Risk Test", "bg3", "Chinese (Simplified)", "zh-hans", source_path=str(pak))
+    try:
+        p.import_source()
+        exp = p.lang.expansion
+        assert exp == pytest.approx(0.45)
+
+        # Clean ~20-char Chinese translations for ~69-char English sources (ratio ~0.29:
+        # below unscaled 0.5, well inside zh-hans scaled band [0.225, 1.17]).
+        with db.Tx(p.conn):
+            for i, (uid, _) in enumerate(sources):
+                flags = json.dumps([{"level": "warning", "code": "glossary", "msg": "glossary"}]) if i == 0 else None
+                p.conn.execute(
+                    "UPDATE units SET target=?, status='translated', origin='agent:test', flags=? WHERE uid=?",
+                    (f"宁静蜿蜒的道路第{i}号安稳地通向那座古老的港口小镇。", flags, uid),
+                )
+            risk.rescore(p.conn, expansion=exp)
+
+        risks = {r["uid"]: r["risk"] for r in p.conn.execute("SELECT uid, risk FROM units")}
+        assert risks["c00"] == 40
+        assert all(risks[f"c{i:02}"] == 0 for i in range(1, 10)), risks
+
+        # 20% share of 10 = 2 strings, but only c00 has a real warning sign.
+        assert risk.review_floor(p.conn, 20) == 1
+        info = tasks.claim(p, kind="review", agent="test", min_risk=1, commands=False)
+        assert info is not None
+        assert claimed_uids(p, info) == ["c00"]
+
+        # Once c00 is reviewed (checked), review_floor stops at 101 instead of claiming clean strings.
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET status='checked', task_id=NULL WHERE uid='c00'")
+        assert risk.review_floor(p.conn, 20) == 101
+        assert tasks.claim(p, kind="review", agent="test", min_risk=101, commands=False) is None
+    finally:
+        p.close()
+
+
+def test_submit_uses_project_lang_expansion_for_cjk(tmp_path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    sources = [
+        ("c00", "The quiet winding road number 0 leads safely to the old harbour town."),
+        ("c01", "The quiet winding road number 1 leads safely to the old harbour town."),
+    ]
+    pak = make_english_pak(tmp_path / "English.pak", sources)
+    p = Project.create("CJK Submit Test", "bg3", "Chinese (Simplified)", "zh-hans", source_path=str(pak))
+    try:
+        p.import_source()
+        info = tasks.claim(p, kind="translate", agent="test", max_units=2, commands=False)
+        folder = p.path("work", info["id"])
+        # Line 1: clean ~22-char Chinese translation (ratio ~0.32, clean for zh-hans).
+        # Line 2: truncated 5-char translation (ratio ~0.07, below 0.225 -> OFF_LENGTH / length).
+        (folder / tasks.WORK).write_text(
+            "1| 宁静蜿蜒的道路零号安稳地通向那座古老的港口小镇。\n"
+            "2| 港口小镇。\n",
+            encoding="utf-8",
+        )
+        report = tasks.submit(p, info["id"], agent="test")
+        assert report["ok"], report
+        risks = [
+            r[0]
+            for r in p.conn.execute(
+                "SELECT u.risk FROM task_items t JOIN units u ON u.id=t.ref_id WHERE t.task_id=? ORDER BY t.n",
+                (info["id"],),
+            )
+        ]
+        assert risks[0] == 0
+        assert risks[1] >= 25
+    finally:
+        p.close()
+
+

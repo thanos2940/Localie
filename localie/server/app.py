@@ -1657,7 +1657,7 @@ def dismiss_unit_warning(slug: str, uid: int, body: dict = Body(...)):
                 "UPDATE units SET flags=? WHERE id=?",
                 (qa._dump_flags(active_issues), uid),
             )
-            risk.rescore(p.conn, [uid])
+            risk.rescore(p.conn, [uid], expansion=p.lang.expansion)
             new_risk = int(p.conn.execute("SELECT risk FROM units WHERE id=?", (uid,)).fetchone()[0])
         return {
             "ok": True,
@@ -1691,7 +1691,7 @@ def restore_unit_warning(slug: str, uid: int, code: str = "", body: dict | None 
                 "UPDATE units SET flags=? WHERE id=?",
                 (qa._dump_flags(active_issues), uid),
             )
-            risk.rescore(p.conn, [uid])
+            risk.rescore(p.conn, [uid], expansion=p.lang.expansion)
             new_risk = int(p.conn.execute("SELECT risk FROM units WHERE id=?", (uid,)).fetchone()[0])
         return {
             "ok": True,
@@ -2681,7 +2681,7 @@ def units_bulk(slug: str, body: dict = Body(...)):
                     updated_ids.append(r["id"])
                     dismissed_total += len(to_dismiss)
                 if updated_ids:
-                    risk.rescore(p.conn, updated_ids)
+                    risk.rescore(p.conn, updated_ids, expansion=p.lang.expansion)
             return {
                 "ok": True,
                 "action": "dismiss_warnings",
@@ -2729,7 +2729,7 @@ def units_bulk(slug: str, body: dict = Body(...)):
                     )
                     updated_ids_r.append(r["id"])
                 if updated_ids_r:
-                    risk.rescore(p.conn, updated_ids_r)
+                    risk.rescore(p.conn, updated_ids_r, expansion=p.lang.expansion)
             return {
                 "ok": True,
                 "action": "restore_warnings",

@@ -1491,7 +1491,7 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                             "AND status='new'",
                             [params for params, _ in twin_by_hash.values()],
                         )
-            risk.rescore_with_copies(conn, saved_ids)
+            risk.rescore_with_copies(conn, saved_ids, expansion=project.lang.expansion)
         terms_file = folder / TERMS
         if terms_file.is_file():
             try:

@@ -1860,7 +1860,7 @@ class Runner:
 
     def _review_floor(self, project: Project, settings: dict | None = None) -> int:
         """The lowest risk score a review batch takes now (the "review_share" setting, riskiest first)."""
-        if risk.ensure(project.conn):
+        if risk.ensure(project.conn, expansion=project.lang.expansion):
             self.log("Scored every translation by how likely it is wrong (once per project).")
         s = self._settings() if settings is None else settings
         share = int(s.get("review_share", 20) or 0)

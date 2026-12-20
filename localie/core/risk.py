@@ -32,6 +32,7 @@ def score(
     status: str = "translated",
     attempts: int = 0,
     history: int = 0,
+    expansion: float = 1.0,
 ) -> int:
     """Risk score (0-100) for one saved translation."""
     tgt_trimmed = (target or "").strip()
@@ -45,8 +46,9 @@ def score(
         probs.append(RETRANSLATED)
     src_len = len((source or "").strip())
     if src_len >= 20 and "length" not in codes:
+        exp = max(0.25, expansion or 1.0)
         ratio = len(tgt_trimmed) / src_len
-        if ratio < LENGTH_BAND[0] or ratio > LENGTH_BAND[1]:
+        if ratio < LENGTH_BAND[0] * exp or ratio > LENGTH_BAND[1] * exp:
             probs.append(OFF_LENGTH)
 
     if not probs:
@@ -74,6 +76,7 @@ def rescore(
     conn: sqlite3.Connection,
     ids: list[int] | None = None,
     progress: Callable[[str], None] = lambda m: None,
+    expansion: float = 1.0,
 ) -> dict[str, int]:
     """Recompute units.risk from the database inside the caller's transaction."""
     if ids is None:
@@ -117,6 +120,7 @@ def rescore(
             status=r["status"],
             attempts=r["attempts"],
             history=history_counts.get(r["id"], 0),
+            expansion=expansion,
         )
         if new_risk >= 40:
             risky += 1
@@ -183,19 +187,23 @@ def review_floor(conn: sqlite3.Connection, share: float) -> int:
     return 1 if top > 0 else 101
 
 
-def ensure(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda m: None) -> bool:
+def ensure(
+    conn: sqlite3.Connection,
+    progress: Callable[[str], None] = lambda m: None,
+    expansion: float = 1.0,
+) -> bool:
     """Score a project that was translated before scores existed (once). True when it did the work."""
     from . import db
 
     if db.get_meta(conn, "risk_scored"):
         return False
     with db.Tx(conn):
-        rescore(conn, progress=progress)
+        rescore(conn, progress=progress, expansion=expansion)
         db.set_meta(conn, "risk_scored", db.now())
     return True
 
 
-def rescore_with_copies(conn: sqlite3.Connection, ids: list[int]) -> None:
+def rescore_with_copies(conn: sqlite3.Connection, ids: list[int], expansion: float = 1.0) -> None:
     """Score these strings and the copies made from them for identical originals."""
     ids = list(dict.fromkeys(ids))
     twins: list[int] = []
@@ -204,7 +212,7 @@ def rescore_with_copies(conn: sqlite3.Connection, ids: list[int]) -> None:
         twins += [r[0] for r in conn.execute(
             "SELECT id FROM units WHERE origin='propagated' AND source_hash IN "
             f"(SELECT source_hash FROM units WHERE id IN ({','.join('?' * len(chunk))}))", chunk)]
-    rescore(conn, ids=ids + twins)
+    rescore(conn, ids=ids + twins, expansion=expansion)
 
 
 def band(risk_score: int) -> str:
