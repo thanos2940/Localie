@@ -471,3 +471,84 @@ def test_similar_examples_includes_cross_project_tm_prioritizing_local_reviewed(
     finally:
         p_sib.close()
         p_cur.close()
+
+
+def test_tm_import_rejects_dtd_and_pretranslate_validates_exclude_ids(tmp_path, isolated_projects, client):
+    p_src = _create_project(tmp_path, "TM Guard Donor", [
+        ("g1", "Open the door."),
+        ("g2", "Close the window."),
+    ])
+    p_dst = _create_project(tmp_path, "TM Guard Target", [
+        ("t1", "Open the door."),
+        ("t2", "Close the window."),
+    ])
+    try:
+        stamp = db.now()
+        with db.Tx(p_src.conn):
+            p_src.conn.execute("UPDATE units SET target='Άνοιξε την πόρτα.', status='reviewed', updated_at=? WHERE uid='g1'", (stamp,))
+            p_src.conn.execute("UPDATE units SET target='Κλείσε το παράθυρο.', status='reviewed', updated_at=? WHERE uid='g2'", (stamp,))
+        assert tm.sync_project(p_src) == 2
+
+        # 1) TMX with DTD / entity declaration is rejected with HTTP 400 on both TM and interchange import routes
+        dtd_tmx = (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            b'<!DOCTYPE tmx [<!ENTITY e "boom">]>\n'
+            b'<tmx version="1.4"><header srclang="en"/><body>'
+            b'<tu><tuv xml:lang="en"><seg>Open the door.</seg></tuv>'
+            b'<tuv xml:lang="el"><seg>&e;</seg></tuv></tu>'
+            b'</body></tmx>'
+        )
+        r_tm_dtd = client.post(
+            f"/api/p/{p_dst.slug}/tm/import",
+            files={"file": ("dtd.tmx", dtd_tmx, "application/x-tmx+xml")},
+            data={"dry_run": "true"},
+            headers=_headers(),
+        )
+        assert r_tm_dtd.status_code == 400
+        assert "DTD" in r_tm_dtd.json().get("detail", "")
+
+        r_ic_dtd = client.post(
+            f"/api/p/{p_dst.slug}/interchange/import",
+            files={"file": ("dtd.tmx", dtd_tmx, "application/x-tmx+xml")},
+            data={"conflict_mode": "fill_empty", "dry_run": "true"},
+            headers=_headers(),
+        )
+        assert r_ic_dtd.status_code == 400
+        assert "DTD" in r_ic_dtd.json().get("detail", "")
+
+        # 2) Malformed exclude_ids returns HTTP 400 instead of 500 or iterating string chars
+        for bad_excl in ("123", "", 123, True, False, {"a": 1}, [None], [True], [False], ["1"], ["abc"], [1.5]):
+            r_bad = client.post(
+                f"/api/p/{p_dst.slug}/tm/pretranslate",
+                json={"conflict_mode": "fill_empty", "dry_run": True, "exclude_ids": bad_excl},
+                headers=_headers(),
+            )
+            assert r_bad.status_code == 400, f"expected 400 for exclude_ids={bad_excl!r}, got {r_bad.status_code}"
+
+        # 3) Omitted, null, empty, and valid integer exclude_ids succeed
+        for valid_payload in (
+            {"conflict_mode": "fill_empty", "dry_run": True},
+            {"conflict_mode": "fill_empty", "dry_run": True, "exclude_ids": None},
+            {"conflict_mode": "fill_empty", "dry_run": True, "exclude_ids": []},
+        ):
+            r_ok = client.post(
+                f"/api/p/{p_dst.slug}/tm/pretranslate",
+                json=valid_payload,
+                headers=_headers(),
+            )
+            assert r_ok.status_code == 200
+            assert r_ok.json()["valid"] == 2
+
+        ids = {r["uid"]: r["id"] for r in p_dst.conn.execute("SELECT id, uid FROM units").fetchall()}
+        r_excl = client.post(
+            f"/api/p/{p_dst.slug}/tm/pretranslate",
+            json={"conflict_mode": "fill_empty", "dry_run": False, "exclude_ids": [ids["t1"]]},
+            headers=_headers(),
+        )
+        assert r_excl.status_code == 200
+        assert r_excl.json()["updated"] == 1
+        assert p_dst.conn.execute("SELECT target FROM units WHERE id=?", (ids["t1"],)).fetchone()["target"] is None
+        assert p_dst.conn.execute("SELECT target FROM units WHERE id=?", (ids["t2"],)).fetchone()["target"] == "Κλείσε το παράθυρο."
+    finally:
+        p_src.close()
+        p_dst.close()

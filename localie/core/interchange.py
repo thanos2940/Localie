@@ -510,7 +510,7 @@ def parse_tmx(data: bytes, source_code: str, target_code: str, *, include_invali
     """Parse a TMX 1.4b document into normalized segment dicts."""
     doc = decode(data)
     try:
-        root = ET.fromstring(doc.text)
+        root = _safe_xml_fromstring(doc.text)
     except ET.ParseError as exc:
         raise ValueError(f"malformed TMX XML: {exc}") from None
     if _local_tag(root.tag).lower() != "tmx":
