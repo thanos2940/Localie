@@ -534,3 +534,288 @@ def test_yaml_sequence_item_nested_mapping_keys():
         }
 
 
+def test_yaml_multiline_plain_scalars():
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    fmt = YamlFormat()
+    src = (
+        "# header comment\n"
+        "en:\n"
+        "  desc: First line of description\n"
+        "    second line of description\n"
+        "\n"
+        "    second paragraph here\n"
+        "  # keep this comment\n"
+        "  short: One line\n"
+        "    continued with comment # trailing note\n"
+        "  tips:\n"
+        "    - Press space to jump\n"
+        "      over obstacles\n"
+        "    - Keep moving\n"
+        "  after: Untouched\n"
+    ).encode("utf-8")
+
+    entries = fmt.read(src)
+    by_key = {e.key: e.text for e in entries}
+
+    assert by_key["en.desc"] == (
+        "First line of description second line of description\nsecond paragraph here"
+    )
+    assert by_key["en.short"] == "One line continued with comment"
+    assert by_key["en.tips.0"] == "Press space to jump over obstacles"
+    assert by_key["en.tips.1"] == "Keep moving"
+    assert by_key["en.after"] == "Untouched"
+    if yaml is not None:
+        parsed_src = yaml.safe_load(src)
+        assert by_key["en.desc"] == parsed_src["en"]["desc"]
+        assert by_key["en.short"] == parsed_src["en"]["short"]
+        assert by_key["en.tips.0"] == parsed_src["en"]["tips"][0]
+        assert by_key["en.tips.1"] == parsed_src["en"]["tips"][1]
+
+    # Write both plain and colon-containing translations; no orphaned source lines may remain
+    trans = {
+        "en.desc": "Περιγραφή: νέα έκδοση",
+        "en.short": "Σύντομο κείμενο",
+        "en.tips.0": "Πάτα space: άλμα",
+    }
+    out = fmt.write(src, trans)
+    fmt.validate(out)
+    out_text = out.decode("utf-8")
+
+    assert "second line of description" not in out_text
+    assert "second paragraph here" not in out_text
+    assert "continued with comment" not in out_text
+    assert "over obstacles" not in out_text
+    assert "# header comment" in out_text
+    assert "# keep this comment" in out_text
+    assert "# trailing note" in out_text
+
+    if yaml is not None:
+        parsed_out = yaml.safe_load(out)
+        assert parsed_out["en"]["desc"] == trans["en.desc"]
+        assert parsed_out["en"]["short"] == trans["en.short"]
+        assert parsed_out["en"]["tips"] == [trans["en.tips.0"], "Keep moving"]
+        assert parsed_out["en"]["after"] == "Untouched"
+
+    back = {e.key: e.text for e in fmt.read(out)}
+    assert back["en.desc"] == trans["en.desc"]
+    assert back["en.short"] == trans["en.short"]
+    assert back["en.tips.0"] == trans["en.tips.0"]
+    assert back["en.after"] == "Untouched"
+
+
+def test_yaml_multiline_quoted_scalars():
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    fmt = YamlFormat()
+    src = (
+        "en:\n"
+        '  dq_fold: "Hello\n'
+        '    world\n'
+        '\n'
+        '    next paragraph" # keep comment\n'
+        '  dq_cont: "Joined \\\n'
+        '    seamlessly"\n'
+        "  sq_fold: 'It''s a\n"
+        "    multiline\n"
+        "\n"
+        "    single-quoted ''value'''\n"
+        "  after: Keep me\n"
+    ).encode("utf-8")
+
+    entries = fmt.read(src)
+    by_key = {e.key: e.text for e in entries}
+
+    assert list(by_key.keys()) == ["en.dq_fold", "en.dq_cont", "en.sq_fold", "en.after"]
+    assert by_key["en.dq_fold"] == "Hello world\nnext paragraph"
+    assert by_key["en.dq_cont"] == "Joined seamlessly"
+    assert by_key["en.sq_fold"] == "It's a multiline\nsingle-quoted 'value'"
+    assert by_key["en.after"] == "Keep me"
+    if yaml is not None:
+        parsed_src = yaml.safe_load(src)["en"]
+        assert by_key["en.dq_fold"] == parsed_src["dq_fold"]
+        assert by_key["en.dq_cont"] == parsed_src["dq_cont"]
+        assert by_key["en.sq_fold"] == parsed_src["sq_fold"]
+
+    trans = {
+        "en.dq_fold": 'Γεια "κόσμε"\nνέα παράγραφος',
+        "en.dq_cont": "Ενωμένο κείμενο",
+        "en.sq_fold": "Είναι 'εντάξει'",
+    }
+    out = fmt.write(src, trans)
+    fmt.validate(out)
+    out_text = out.decode("utf-8")
+    assert "# keep comment" in out_text
+    assert "next paragraph" not in out_text
+    assert "seamlessly" not in out_text
+    assert "single-quoted" not in out_text
+
+    back = {e.key: e.text for e in fmt.read(out)}
+    for full_key, expected in trans.items():
+        assert back[full_key] == expected
+    assert back["en.after"] == "Keep me"
+    if yaml is not None:
+        parsed_out = yaml.safe_load(out)["en"]
+        for full_key, expected in trans.items():
+            short_key = full_key.split(".", 1)[1]
+            assert parsed_out[short_key] == expected
+        assert parsed_out["after"] == "Keep me"
+
+
+def test_yaml_flow_collections_inline_and_multiline():
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    fmt = YamlFormat()
+    src = (
+        "en:\n"
+        '  tags: ["Fire", Ice, 42, true]\n'
+        '  meta: {title: Sword, desc: "A sharp blade", count: 3}\n'
+        "  nested: [\n"
+        "    {\n"
+        "      name: Potion, # inline comment\n"
+        "      labels: ['Heal', Restore],\n"
+        "    },\n"
+        "    [One, \"Two\"],\n"
+        "  ]\n"
+        "  empty_seq: []\n"
+        "  empty_map: {}\n"
+        "  after: Done\n"
+    ).encode("utf-8")
+
+    entries = fmt.read(src)
+    by_key = {e.key: e.text for e in entries}
+    assert by_key == {
+        "en.tags.0": "Fire",
+        "en.tags.1": "Ice",
+        "en.meta.title": "Sword",
+        "en.meta.desc": "A sharp blade",
+        "en.nested.0.name": "Potion",
+        "en.nested.0.labels.0": "Heal",
+        "en.nested.0.labels.1": "Restore",
+        "en.nested.1.0": "One",
+        "en.nested.1.1": "Two",
+        "en.after": "Done",
+    }
+
+    # Translations containing flow delimiters (, [ ] { }) must be quoted so YAML stays valid
+    trans = {
+        "en.tags.0": "Φωτιά, καυτή",
+        "en.tags.1": "Πάγος, [ψυχρός]",
+        "en.meta.title": "Σπαθί {βασιλικό}",
+        "en.meta.desc": "Κοφτερή, λεπίδα",
+        "en.nested.0.name": "Φίλτρο [HP]",
+        "en.nested.0.labels.1": "Ανάκτηση, +10",
+        "en.nested.1.0": "Ένα}Δύο",
+    }
+    out = fmt.write(src, trans)
+    fmt.validate(out)
+    out_text = out.decode("utf-8")
+    assert "# inline comment" in out_text
+    assert 'Ice' not in out_text
+    assert '"Πάγος, [ψυχρός]"' in out_text
+    assert '"Σπαθί {βασιλικό}"' in out_text
+
+    if yaml is not None:
+        parsed_out = yaml.safe_load(out)["en"]
+        assert parsed_out["tags"] == ["Φωτιά, καυτή", "Πάγος, [ψυχρός]", 42, True]
+        assert parsed_out["meta"] == {"title": "Σπαθί {βασιλικό}", "desc": "Κοφτερή, λεπίδα", "count": 3}
+        assert parsed_out["nested"] == [
+            {"name": "Φίλτρο [HP]", "labels": ["Heal", "Ανάκτηση, +10"]},
+            ["Ένα}Δύο", "Two"],
+        ]
+        assert parsed_out["empty_seq"] == []
+        assert parsed_out["empty_map"] == {}
+        assert parsed_out["after"] == "Done"
+
+    back = {e.key: e.text for e in fmt.read(out)}
+    for k, expected in trans.items():
+        assert back[k] == expected
+    assert back["en.nested.0.labels.0"] == "Heal"
+    assert back["en.nested.1.1"] == "Two"
+
+
+def test_yaml_crlf_preservation_multiline_and_flow():
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    fmt = YamlFormat()
+    src_lf = (
+        "en:\n"
+        "  plain_multi: First line\n"
+        "    second line\n"
+        '  dq_multi: "Quote line 1\n'
+        '    quote line 2"\n'
+        "  flow_multi: [\n"
+        "    Alpha,\n"
+        "    Beta,\n"
+        "  ]\n"
+        "  keep: Untouched\n"
+    )
+    src_crlf = src_lf.replace("\n", "\r\n").encode("utf-8")
+
+    trans = {
+        "en.plain_multi": "Νέο: κείμενο",
+        "en.dq_multi": "Μετάφραση",
+        "en.flow_multi.0": "Άλφα, 1",
+    }
+    out = fmt.write(src_crlf, trans)
+    fmt.validate(out)
+
+    assert b"\r\n" in out
+    assert out.count(b"\n") == out.count(b"\r\n")
+
+    if yaml is not None:
+        parsed = yaml.safe_load(out)["en"]
+        assert parsed == {
+            "plain_multi": "Νέο: κείμενο",
+            "dq_multi": "Μετάφραση",
+            "flow_multi": ["Άλφα, 1", "Beta"],
+            "keep": "Untouched",
+        }
+    back = {e.key: e.text for e in fmt.read(out)}
+    assert back["en.plain_multi"] == "Νέο: κείμενο"
+    assert back["en.dq_multi"] == "Μετάφραση"
+    assert back["en.flow_multi.0"] == "Άλφα, 1"
+    assert back["en.flow_multi.1"] == "Beta"
+    assert back["en.keep"] == "Untouched"
+
+
+def test_yaml_explicit_encoding_cp1253_roundtrip():
+    fmt = YamlFormat()
+    src_text = (
+        "el:\n"
+        "  greeting: Καλημέρα\n"
+        "  untouched: Αμετάβλητο κείμενο\n"
+    )
+    src_bytes = src_text.encode("cp1253")
+    opts = {"encoding": "cp1253"}
+
+    entries = fmt.read(src_bytes, opts=opts)
+    by_key = {e.key: e.text for e in entries}
+    assert by_key == {
+        "el.greeting": "Καλημέρα",
+        "el.untouched": "Αμετάβλητο κείμενο",
+    }
+
+    out = fmt.write(src_bytes, {"el.greeting": "Καλησπέρα"}, opts=opts)
+    fmt.validate(out, opts=opts)
+
+    decoded = out.decode("cp1253")
+    assert "greeting: Καλησπέρα\n" in decoded
+    assert "untouched: Αμετάβλητο κείμενο\n" in decoded
+
+    back = {e.key: e.text for e in fmt.read(out, opts=opts)}
+    assert back == {
+        "el.greeting": "Καλησπέρα",
+        "el.untouched": "Αμετάβλητο κείμενο",
+    }
+
+
+
