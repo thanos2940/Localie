@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterator
 
-from . import db
+from . import db, pathguard
 from .build import collect_texts, verify_entries
 from .project import Project
 
@@ -58,19 +58,95 @@ def _acquire_lock(project: Project, *, blocking: bool = False, action: str = "op
         lock.release()
 
 
+def _allowed_work_roots(project: Project, game_dir: str | Path | None) -> list[Path]:
+    """Canonical allowed roots for ``work_dir``: project folder, game_dir, and default sibling Localie-work."""
+    roots: list[Path] = [project.folder.resolve()]
+    if game_dir:
+        roots.append(Path(game_dir).resolve())
+        if hasattr(project.adapter, "default_work_dir"):
+            default_work = Path(project.adapter.default_work_dir(game_dir))
+            # Keep the final component unresolved so a symlink at Localie-work pointing outside is rejected.
+            roots.append(default_work.parent.resolve() / default_work.name)
+    return roots
+
+
+def validate_settings(project: Project, settings: dict) -> dict:
+    """Validate single-file game path settings against their allowed containment boundaries."""
+    game_dir = settings.get("game_dir") or ""
+    source_override = settings.get("game_source_file") or ""
+    context_override = settings.get("game_context_files") or ""
+    work_override = settings.get("work_dir") or ""
+
+    if (source_override or context_override) and not game_dir:
+        raise ValueError("set the game folder first")
+
+    if source_override:
+        pathguard.resolve_contained_path(
+            game_dir,
+            source_override,
+            base_root=game_dir,
+            allow_root=False,
+            label="game source file",
+        )
+
+    if context_override:
+        for entry in [x.strip() for x in context_override.split(";") if x.strip()]:
+            pathguard.resolve_contained_path(
+                game_dir,
+                entry,
+                base_root=game_dir,
+                allow_root=False,
+                label="game context file",
+            )
+
+    if work_override:
+        work_roots = _allowed_work_roots(project, game_dir or None)
+        pathguard.resolve_contained_path(
+            work_roots,
+            work_override,
+            base_root=game_dir or project.folder,
+            allow_root=True,
+            resolve_roots=False,
+            label="work directory",
+        )
+
+    return settings
+
+
+def _contained_in_game(game_dir: str | Path, candidate: str | Path, label: str) -> Path:
+    return pathguard.resolve_contained_path(
+        game_dir,
+        candidate,
+        base_root=game_dir,
+        allow_root=False,
+        label=label,
+    )
+
+
 def paths(project: Project) -> dict:
     s = project.settings
     game_dir = s.get("game_dir")
     if not game_dir or not hasattr(project.adapter, "game_paths"):
         return {}
     p = project.adapter.game_paths(game_dir)
-    if s.get("game_source_file"):
-        p["source"] = Path(s["game_source_file"])
+    source_cand = s.get("game_source_file") or p["source"]
+    p["source"] = _contained_in_game(game_dir, source_cand, "game source file")
     if s.get("game_context_files"):
-        p["context"] = [Path(x.strip()) for x in s["game_context_files"].split(";") if x.strip()]
+        ctx_raw = [x.strip() for x in s["game_context_files"].split(";") if x.strip()]
+    else:
+        ctx_raw = list(p.get("context") or [])
+    p["context"] = [_contained_in_game(game_dir, c, "game context file") for c in ctx_raw]
     suffix = getattr(project.adapter, "BACKUP_SUFFIX", ".localie-original")
-    p["backup"] = p["source"].with_name(p["source"].name + suffix)
-    p["work"] = Path(s.get("work_dir") or project.adapter.default_work_dir(game_dir))
+    p["backup"] = _contained_in_game(game_dir, p["source"].with_name(p["source"].name + suffix), "game backup file")
+    work_cand = s.get("work_dir") or project.adapter.default_work_dir(game_dir)
+    p["work"] = pathguard.resolve_contained_path(
+        _allowed_work_roots(project, game_dir),
+        work_cand,
+        base_root=game_dir,
+        allow_root=True,
+        resolve_roots=False,
+        label="work directory",
+    )
     return p
 
 
@@ -160,7 +236,9 @@ def ensure_original(project: Project, candidate: str | None = None) -> dict:
     p = paths(project)
     if not p:
         raise ValueError("set the game folder first")
+    game_dir = project.settings["game_dir"]
     backup = p["backup"]
+    _contained_in_game(game_dir, backup.with_name(backup.name + ".localie-tmp"), "game temp file")
     made = None
     if not (backup.is_file() and file_language(project, backup) == "source"):
         for c in [p["source"], candidate, project.config.get("source_path")]:
@@ -186,6 +264,7 @@ def export_to_game(project: Project, fallback: str | None = None, reason: str = 
         p = paths(project)
         if not p:
             raise ValueError("set the game folder first")
+        game_dir = project.settings["game_dir"]
         live, backup = p["source"], p["backup"]
         if not backup.is_file():
             ensure_original(project)
@@ -197,12 +276,15 @@ def export_to_game(project: Project, fallback: str | None = None, reason: str = 
             if not ours and file_language(project, live) == "source" and _hash(live) != _hash(backup):
                 # the game put a new original in place (a patch, or "verify game files")
                 progress("The game's file was replaced by a new original — refreshing the backup and re-importing…")
-                atomic_copy(backup, backup.with_name(backup.name + ".prev"))
+                prev = _contained_in_game(game_dir, backup.with_name(backup.name + ".prev"), "game backup file")
+                _contained_in_game(game_dir, prev.with_name(prev.name + ".localie-tmp"), "game temp file")
+                _contained_in_game(game_dir, backup.with_name(backup.name + ".localie-tmp"), "game temp file")
+                atomic_copy(backup, prev)
                 atomic_copy(live, backup)
                 result["game_updated"] = project.import_source(str(backup), progress=progress)
         progress("Collecting translations…")
         texts, counts = collect_texts(project, fallback)
-        tmp = live.with_name(live.name + ".localie-tmp")
+        tmp = _contained_in_game(game_dir, live.with_name(live.name + ".localie-tmp"), "game temp file")
         progress(f"Writing {live.name} ({counts['translated']:,} translated strings)…")
         report = project.adapter.build(backup, tmp, texts, fast=True)
         bad = verify_entries(project.adapter.extract(backup), project.adapter.extract(tmp), texts)
@@ -230,6 +312,8 @@ def restore_original(project: Project, *, wait: bool = False) -> dict:
         p = paths(project)
         if not p or not p["backup"].is_file():
             raise FileNotFoundError("no backup of the original next to the game's file")
+        game_dir = project.settings["game_dir"]
+        _contained_in_game(game_dir, p["source"].with_name(p["source"].name + ".localie-tmp"), "game temp file")
         atomic_copy(p["backup"], p["source"], f"{p['source'].name} is in use — close the game first.")
         db.set_meta(project.conn, "last_export", None)
         return {"restored": str(p["source"])}

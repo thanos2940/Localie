@@ -1233,3 +1233,277 @@ def test_unity_catalog_for_and_patch_containment(tmp_path: Path):
         unity.catalog_for(real_game, "Game_Data/SymCat/aa/bundle.bundle")
 
 
+def test_create_manifest_and_from_scan_reject_unsafe_resource_ids_and_paths(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from localie.adapters import generic
+    from localie.core import project as proj_mod
+    from localie.server import app as server, runner
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir()
+    monkeypatch.setattr(proj_mod, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(server, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(runner, "PROJECTS_DIR", projects_dir)
+
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    (game_dir / "strings.json").write_text('{"k": "Hello"}', encoding="utf-8")
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"k": "SECRET"}', encoding="utf-8")
+
+    proj_folder = tmp_path / "manual_proj"
+    proj_folder.mkdir()
+
+    bad_rids = ["../pwn", "..\\pwn", "a/b", "a\\b", "r01\x00", "C:evil", "..", ".hidden", "r..1"]
+    for bad_rid in bad_rids:
+        with pytest.raises(ValueError):
+            generic.create_manifest(
+                proj_folder,
+                game_dir,
+                [{"id": bad_rid, "path": "strings.json", "format": "json"}],
+                "Test",
+                {"id": "custom"},
+            )
+    assert not (proj_folder / "pwn__strings.json").exists()
+    assert not (tmp_path / "pwn__strings.json").exists()
+
+    bad_paths = [
+        "../outside.json",
+        "..\\outside.json",
+        str(outside),
+        "/etc/passwd",
+        "C:/Windows/win.ini",
+        "C:\\Windows\\win.ini",
+        "strings\x00.json",
+    ]
+    sym_in_game = game_dir / "escape.json"
+    try:
+        sym_in_game.symlink_to(outside)
+        bad_paths.append("escape.json")
+    except OSError:
+        pass
+
+    for bad_path in bad_paths:
+        with pytest.raises(ValueError):
+            generic.create_manifest(
+                proj_folder,
+                game_dir,
+                [{"id": "r01", "path": bad_path, "format": "json"}],
+                "Test",
+                {"id": "custom"},
+            )
+
+    headers = {"X-Localie-Token": server.API_TOKEN}
+    client = TestClient(server.app, base_url="http://127.0.0.1:8765", raise_server_exceptions=False)
+
+    # POST /api/projects/from-scan rejects crafted resource IDs, paths, references, and target codes with HTTP 400
+    bad_bodies = [
+        {"name": "BadID1", "target_code": "el", "game_dir": str(game_dir),
+         "resources": [{"id": "../../pwn", "path": "strings.json", "format": "json"}]},
+        {"name": "BadID2", "target_code": "el", "game_dir": str(game_dir),
+         "resources": [{"id": "a\\b", "path": "strings.json", "format": "json"}]},
+        {"name": "BadID3", "target_code": "el", "game_dir": str(game_dir),
+         "resources": [{"id": "r01\x00", "path": "strings.json", "format": "json"}]},
+        {"name": "BadPath1", "target_code": "el", "game_dir": str(game_dir),
+         "resources": [{"id": "r01", "path": "../outside.json", "format": "json"}]},
+        {"name": "BadPath2", "target_code": "el", "game_dir": str(game_dir),
+         "resources": [{"id": "r01", "path": "C:/Windows/win.ini", "format": "json"}]},
+        {"name": "BadRef", "target_code": "el", "game_dir": str(game_dir),
+         "resources": [{"id": "r01", "path": "strings.json", "format": "json"}],
+         "reference": [{"path": "../outside.json", "format": "json"}]},
+        {"name": "BadCode", "target_code": "../el", "game_dir": str(game_dir),
+         "resources": [{"id": "r01", "path": "strings.json", "format": "json"}]},
+    ]
+    if sym_in_game.is_symlink():
+        bad_bodies.append(
+            {"name": "BadSym", "target_code": "el", "game_dir": str(game_dir),
+             "resources": [{"id": "r01", "path": "escape.json", "format": "json"}]}
+        )
+
+    for payload in bad_bodies:
+        resp = client.post("/api/projects/from-scan", headers=headers, json=payload)
+        assert resp.status_code == 400, f"expected 400 for {payload}, got {resp.status_code}: {resp.text}"
+    assert list(projects_dir.iterdir()) == []
+
+
+def test_read_resource_bytes_and_import_reference_resources_containment(projects):
+    from localie.adapters import generic
+    from localie.core import gamefolder
+
+    game_dir = projects / "ref_game"
+    game_dir.mkdir()
+    (game_dir / "en.json").write_text('{"greet": "Hello world"}', encoding="utf-8")
+    (game_dir / "el.json").write_text('{"greet": "Γεια σου κόσμε"}', encoding="utf-8")
+    outside = projects / "outside_ref.json"
+    outside.write_text('{"greet": "SECRET"}', encoding="utf-8")
+
+    sym_ref = game_dir / "sym_ref.json"
+    bad_paths = [
+        "../outside_ref.json",
+        "..\\outside_ref.json",
+        str(outside),
+        "/etc/passwd",
+        "C:/Windows/win.ini",
+        "el\x00.json",
+    ]
+    try:
+        sym_ref.symlink_to(outside)
+        bad_paths.append("sym_ref.json")
+    except OSError:
+        pass
+
+    for bad in bad_paths:
+        with pytest.raises(ValueError):
+            generic.read_resource_bytes(game_dir, {"path": bad})
+
+    res = gamefolder.create_project(
+        "RefTest", "Greek", "el", str(game_dir),
+        [{"id": "r01", "path": "en.json", "format": "json", "language": "en", "install": "replace"}],
+        "RefTest", {"id": "custom"},
+    )
+    p = Project(projects / "projects" / res["slug"])
+    try:
+        for bad in bad_paths:
+            with pytest.raises(ValueError):
+                gamefolder.import_reference_resources(p, str(game_dir), [{"path": bad, "format": "json"}])
+        # Valid reference inside game_dir still works
+        ok = gamefolder.import_reference_resources(p, str(game_dir), [{"path": "el.json", "format": "json"}])
+        assert ok["matched"] == 1
+    finally:
+        p.close()
+
+
+def test_patch_pak_and_iostore_path_containment(tmp_path: Path):
+    from localie.core.gamefolder import _patch_iostore_paths, _patch_pak_path
+
+    game_dir = tmp_path / "ue_game"
+    paks = game_dir / "MyGame" / "Content" / "Paks"
+    paks.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    # Valid target codes and relative paths succeed
+    for code in ("el", "zh-hans", "pt_BR"):
+        pak = _patch_pak_path(game_dir, "MyGame/Content/Paks/pak0.pak", code)
+        assert pak == (paks / "~mods" / f"Localie_{code}_P.pak").resolve()
+        utoc, ucas, ppak = _patch_iostore_paths(game_dir, "MyGame/Content/Paks/pak0.utoc", code)
+        assert utoc == (paks / "~mods" / f"Localie_{code}_P.utoc").resolve()
+        assert ucas == (paks / "~mods" / f"Localie_{code}_P.ucas").resolve()
+        assert ppak == (paks / "~mods" / f"Localie_{code}_P.pak").resolve()
+
+    # Invalid target codes are rejected
+    for bad_code in ("", "../evil", "el/../../x", "el\\x", "el\x00", "C:el", "..", "el..x", " el"):
+        with pytest.raises(ValueError):
+            _patch_pak_path(game_dir, "MyGame/Content/Paks/pak0.pak", bad_code)
+        with pytest.raises(ValueError):
+            _patch_iostore_paths(game_dir, "MyGame/Content/Paks/pak0.utoc", bad_code)
+
+    # Traversal/absolute/drive-prefix/null-byte pak paths are rejected
+    for bad_rel in ("../outside/pak0.pak", "/etc/pak0.pak", "C:/Game/pak0.pak", "MyGame/pak\x00.pak"):
+        with pytest.raises(ValueError):
+            _patch_pak_path(game_dir, bad_rel, "el")
+        with pytest.raises(ValueError):
+            _patch_iostore_paths(game_dir, bad_rel, "el")
+
+    # Symlinked ~mods directory pointing outside game_dir is rejected
+    mods_link = paks / "~mods"
+    try:
+        mods_link.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlinks not supported: {exc}")
+
+    with pytest.raises(ValueError, match="escapes"):
+        _patch_pak_path(game_dir, "MyGame/Content/Paks/pak0.pak", "el")
+    with pytest.raises(ValueError, match="escapes"):
+        _patch_iostore_paths(game_dir, "MyGame/Content/Paks/pak0.utoc", "el")
+
+
+def test_export_restore_refresh_reject_tampered_manifest_and_symlinks(projects):
+    from localie.core import gamefolder
+
+    game_dir = projects / "tamper_game"
+    game_dir.mkdir()
+    live = game_dir / "strings.json"
+    live.write_text('{"k": "Hello world"}', encoding="utf-8")
+
+    outside = projects / "outside_file.json"
+    outside.write_text('{"k": "OUTSIDE_UNTOUCHED"}', encoding="utf-8")
+    outside_bak = projects / "outside_file.json.localie-original"
+    outside_bak.write_text('{"k": "OUTSIDE_BACKUP"}', encoding="utf-8")
+
+    res = gamefolder.create_project(
+        "TamperTest", "Greek", "el", str(game_dir),
+        [{"id": "r01", "path": "strings.json", "format": "json", "language": "en", "install": "replace"}],
+        "TamperTest", {"id": "custom"},
+    )
+    p = Project(projects / "projects" / res["slug"])
+    try:
+        _translate_all(p)
+        orig_man = json.loads(p.adapter.manifest_path.read_text(encoding="utf-8"))
+
+        # 1. Tampered manifest resource path blocks status, export, restore, and _refresh_locked
+        for bad_path in ("../outside_file.json", str(outside), "C:/Windows/win.ini", "a\x00.json"):
+            p.adapter.manifest["resources"][0]["path"] = bad_path
+            with pytest.raises(ValueError):
+                gamefolder.status(p)
+            with pytest.raises(ValueError):
+                gamefolder.export(p)
+            with pytest.raises(ValueError):
+                gamefolder.restore(p)
+            with pytest.raises(ValueError):
+                gamefolder._refresh_locked(p)
+            assert outside.read_text(encoding="utf-8") == '{"k": "OUTSIDE_UNTOUCHED"}'
+
+        # 2. Tampered manifest original path blocks _refresh_locked before touching backup or outside file
+        p.adapter.manifest = json.loads(json.dumps(orig_man))
+        live.write_text('{"k": "Updated game text"}', encoding="utf-8")
+        for bad_orig in ("../../outside_file.json", str(outside), "C:/Windows/win.ini", "originals/a\x00.json"):
+            p.adapter.manifest["resources"][0]["original"] = bad_orig
+            with pytest.raises(ValueError):
+                gamefolder._refresh_locked(p)
+            assert outside.read_text(encoding="utf-8") == '{"k": "OUTSIDE_UNTOUCHED"}'
+
+        # 3. Tampered target_code blocks patch-pak export and restore without unlinking outside file
+        p.adapter.manifest = json.loads(json.dumps(orig_man))
+        p.adapter.manifest["resources"][0]["install"] = "patch-pak"
+        p.config["target_code"] = "../../outside"
+        with pytest.raises(ValueError):
+            gamefolder.export(p)
+        with pytest.raises(ValueError):
+            gamefolder.restore(p)
+
+        # 4. Symlinked live file or backup file pointing outside game_dir is rejected
+        p.config["target_code"] = "el"
+        p.adapter.manifest = json.loads(json.dumps(orig_man))
+        sym_live = game_dir / "sym_strings.json"
+        sym_bak = game_dir / "strings.json.localie-original"
+        try:
+            sym_live.symlink_to(outside)
+            sym_bak.symlink_to(outside_bak)
+        except OSError as exc:
+            pytest.skip(f"symlinks not supported: {exc}")
+
+        p.adapter.manifest["resources"][0]["path"] = "sym_strings.json"
+        with pytest.raises(ValueError, match="escapes"):
+            gamefolder.export(p)
+        with pytest.raises(ValueError, match="escapes"):
+            gamefolder.restore(p)
+        with pytest.raises(ValueError, match="escapes"):
+            gamefolder._refresh_locked(p)
+        assert outside.read_text(encoding="utf-8") == '{"k": "OUTSIDE_UNTOUCHED"}'
+
+        p.adapter.manifest["resources"][0]["path"] = "strings.json"
+        with pytest.raises(ValueError, match="escapes"):
+            gamefolder.export(p)
+        with pytest.raises(ValueError, match="escapes"):
+            gamefolder.restore(p)
+        with pytest.raises(ValueError, match="escapes"):
+            gamefolder._refresh_locked(p)
+        assert outside_bak.read_text(encoding="utf-8") == '{"k": "OUTSIDE_BACKUP"}'
+    finally:
+        p.close()
+        db.close_all_pools()
+
+
+
