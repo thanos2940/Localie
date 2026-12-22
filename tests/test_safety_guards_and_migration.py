@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import shutil
 import sqlite3
+import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -91,9 +94,13 @@ def _make_generic_game(tmp_path: Path) -> tuple[Path, list[dict]]:
         lambda: FileNotFoundError("no backup of the original next to the game's file"),
         lambda: ValueError("game folder is not configured"),
         lambda: gamefiles.GameLocked("English.pak is in use — close the game first."),
+        lambda: gamefiles.GameBusy("Cannot run restore: another game file operation is already running for this project."),
+        lambda: sqlite3.DatabaseError("database disk image is malformed"),
+        lambda: OSError("I/O error reading backup"),
+        lambda: RuntimeError("unexpected restore failure"),
     ],
 )
-def test_delete_project_aborts_with_409_when_restore_fails(tmp_path: Path, monkeypatch, exc_factory):
+def test_delete_project_aborts_with_409_when_restore_fails(tmp_path: Path, monkeypatch, caplog, exc_factory):
     projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
     game_dir, resources = _make_generic_game(tmp_path)
     created = gamefolder.create_project(
@@ -108,16 +115,29 @@ def test_delete_project_aborts_with_409_when_restore_fails(tmp_path: Path, monke
 
     monkeypatch.setattr(gamefiles, "restore_original", _boom)
 
-    status, raw = _call("DELETE", f"/api/p/{slug}", query="restore=1", headers=AUTH)
+    with caplog.at_level(logging.ERROR, logger="localie.server.app"):
+        status, raw = _call("DELETE", f"/api/p/{slug}", query="restore=1", headers=AUTH)
     assert status == 409
     payload = json.loads(raw)
     assert payload["code"] == "restore_failed"
     assert payload["can_force_delete"] is True
+    assert payload["error"]
+    assert payload["detail"] == payload["error"]
+    assert "Traceback" not in payload["error"]
+    assert any(slug in rec.getMessage() for rec in caplog.records)
     assert (proj_dir / "project.json").is_file()
     assert proj_dir.is_dir()
 
 
-def test_delete_project_force_delete_without_restore_override(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: gamefiles.GameLocked("locked by game"),
+        lambda: sqlite3.DatabaseError("database disk image is malformed"),
+        lambda: RuntimeError("unexpected restore failure"),
+    ],
+)
+def test_delete_project_force_delete_without_restore_override(tmp_path: Path, monkeypatch, exc_factory):
     projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
     game_dir, resources = _make_generic_game(tmp_path)
     created = gamefolder.create_project(
@@ -129,12 +149,13 @@ def test_delete_project_force_delete_without_restore_override(tmp_path: Path, mo
     monkeypatch.setattr(
         gamefiles,
         "restore_original",
-        lambda _p, **_kw: (_ for _ in ()).throw(gamefiles.GameLocked("locked by game")),
+        lambda _p, **_kw: (_ for _ in ()).throw(exc_factory()),
     )
 
     # First attempt without override -> 409, intact
-    status, _ = _call("DELETE", f"/api/p/{slug}", query="restore=1", headers=AUTH)
+    status, raw = _call("DELETE", f"/api/p/{slug}", query="restore=1", headers=AUTH)
     assert status == 409
+    assert json.loads(raw)["code"] == "restore_failed"
     assert (proj_dir / "project.json").is_file()
 
     # Explicit override -> 200, deleted
@@ -149,6 +170,144 @@ def test_delete_project_force_delete_without_restore_override(tmp_path: Path, mo
     assert status == 200
     assert json.loads(raw) == {"ok": True, "deleted": slug, "restored": None}
     assert not proj_dir.exists()
+
+
+def test_core_js_delete_guard_only_prompts_force_delete_on_restore_failed():
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+
+    core_js = (Path(__file__).resolve().parent.parent / "localie" / "server" / "static" / "js" / "core.js").as_uri()
+    script = f"""
+const dialogs = [];
+let autoConfirm = true;
+
+class FakeEl {{
+  constructor(tag) {{
+    this.tag = tag;
+    this.attrs = {{}};
+    this.className = '';
+    this.style = {{}};
+    this.kids = [];
+    this.listeners = {{}};
+    this.open = false;
+    this.isConnected = true;
+    this.offsetParent = {{}};
+  }}
+  setAttribute(k, v) {{ this.attrs[k] = v; }}
+  hasAttribute(k) {{ return k in this.attrs; }}
+  append(...items) {{ this.kids.push(...items); }}
+  addEventListener(ev, fn) {{ (this.listeners[ev] ||= []).push(fn); }}
+  querySelectorAll() {{ return []; }}
+  focus() {{}}
+  remove() {{ this.isConnected = false; }}
+  showModal() {{
+    this.open = true;
+    dialogs.push(this);
+    const buttons = [];
+    const walk = (n) => {{
+      if (!n || typeof n !== 'object') return;
+      if (n.tag === 'button') buttons.push(n);
+      for (const k of (n.kids || [])) walk(k);
+    }};
+    walk(this);
+    const confirmBtn = buttons.find((b) => b.kids.includes('Delete without restoring'));
+    const cancelBtn = buttons.find((b) => b.kids.includes('Cancel'));
+    const target = autoConfirm ? confirmBtn : cancelBtn;
+    if (target) {{
+      for (const fn of (target.listeners.click || [])) fn();
+    }}
+  }}
+  close() {{
+    this.open = false;
+    for (const fn of (this.listeners.close || [])) fn();
+  }}
+}}
+
+globalThis.Node = FakeEl;
+globalThis.HTMLElement = FakeEl;
+globalThis.document = {{
+  activeElement: null,
+  body: new FakeEl('body'),
+  querySelector: () => null,
+  createElement: (tag) => new FakeEl(tag),
+  createTextNode: (t) => String(t),
+  createDocumentFragment: () => new FakeEl('#frag'),
+}};
+globalThis.localStorage = {{ getItem: () => null, setItem() {{}} }};
+
+const fetchCalls = [];
+let nextResponses = [];
+globalThis.fetch = async (url, opts) => {{
+  fetchCalls.push({{ url, opts }});
+  const next = nextResponses.shift();
+  return {{
+    ok: next.status >= 200 && next.status < 300,
+    status: next.status,
+    statusText: next.statusText || '',
+    json: async () => next.body,
+  }};
+}};
+
+const {{ deleteProjectWithRestoreGuard }} = await import({json.dumps(core_js)});
+
+// 1. Non-restore 409 codes must NOT open the force-delete dialog and must rethrow the error message
+for (const [code, msg] of [
+  ['jobs_running', 'active background jobs still running'],
+  ['delete_in_progress', 'project is already being deleted'],
+  ['file_in_use', 'file is still in use'],
+]) {{
+  dialogs.length = 0;
+  fetchCalls.length = 0;
+  nextResponses = [{{ status: 409, body: {{ error: msg, detail: msg, code }} }}];
+  let caught = null;
+  try {{
+    await deleteProjectWithRestoreGuard('demo', 'Demo', true);
+  }} catch (e) {{
+    caught = e;
+  }}
+  if (!caught) throw new Error('Expected error for ' + code);
+  if (caught.status !== 409 || caught.code !== code || caught.message !== msg) {{
+    throw new Error('Unexpected error for ' + code + ': ' + JSON.stringify({{ status: caught.status, code: caught.code, message: caught.message }}));
+  }}
+  if (dialogs.length !== 0) {{
+    throw new Error('Force-delete dialog must not open for ' + code);
+  }}
+  if (fetchCalls.length !== 1) {{
+    throw new Error('Expected single DELETE call for ' + code + ', got ' + fetchCalls.length);
+  }}
+}}
+
+// 2. HTTP 409 with code === 'restore_failed' and restore=true opens confirmDialog and retries with force_delete_without_restore=1
+dialogs.length = 0;
+fetchCalls.length = 0;
+autoConfirm = true;
+nextResponses = [
+  {{ status: 409, body: {{ error: 'disk error', detail: 'disk error', code: 'restore_failed', can_force_delete: true }} }},
+  {{ status: 200, body: {{ ok: true, deleted: 'demo', restored: null }} }},
+];
+const res = await deleteProjectWithRestoreGuard('demo', 'Demo', true);
+if (!res || res.ok !== true) throw new Error('Expected force delete to succeed');
+if (dialogs.length !== 1) throw new Error('Expected exactly 1 force-delete dialog, got ' + dialogs.length);
+if (fetchCalls.length !== 2 || !fetchCalls[1].url.includes('force_delete_without_restore=1')) {{
+  throw new Error('Expected retry with force_delete_without_restore=1: ' + JSON.stringify(fetchCalls));
+}}
+
+// 3. HTTP 409 with code === 'restore_failed' when cancelled returns null without retrying
+dialogs.length = 0;
+fetchCalls.length = 0;
+autoConfirm = false;
+nextResponses = [
+  {{ status: 409, body: {{ error: 'disk error', detail: 'disk error', code: 'restore_failed', can_force_delete: true }} }},
+];
+const cancelled = await deleteProjectWithRestoreGuard('demo', 'Demo', true);
+if (cancelled !== null) throw new Error('Expected null when user cancels force delete');
+if (dialogs.length !== 1 || fetchCalls.length !== 1) {{
+  throw new Error('Expected 1 dialog and 1 fetch when cancelled');
+}}
+"""
+    proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
 # ---- Decoupled storage cleanup overrides --------------------------------------------------------

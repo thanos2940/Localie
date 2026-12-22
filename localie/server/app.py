@@ -7,6 +7,7 @@ import concurrent.futures
 import hmac
 import ipaddress
 import json
+import logging
 import ntpath
 import os
 import re
@@ -63,6 +64,7 @@ async def lifespan(_app):
 
 app = FastAPI(title="Localie", version=__version__, lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+log = logging.getLogger(__name__)
 
 API_TOKEN = secrets.token_urlsafe(24)                 # new on every start; the page carries it to the API
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
@@ -941,6 +943,13 @@ def migrate_model(slug: str, body: dict = Body(default={})):
     return updated
 
 
+def _delete_conflict(code: str, msg: str, *, can_force_delete: bool = False) -> JSONResponse:
+    content: dict[str, object] = {"error": msg, "detail": msg, "code": code}
+    if can_force_delete:
+        content["can_force_delete"] = True
+    return JSONResponse(status_code=409, content=content)
+
+
 @app.delete("/api/p/{slug}")
 def delete_one_project(
     slug: str,
@@ -957,43 +966,40 @@ def delete_one_project(
     runner.drop(slug)
     restored = None
     if do_restore and (folder / "project.json").is_file():
+        if _is_deleting(slug):
+            return _delete_conflict("delete_in_progress", f"project '{slug}' is already being deleted")
         try:
             with opened(slug) as p:
                 _ = p.conn  # fail fast on corrupt/future-schema projects before restore
                 restored = gamefiles.restore_original(p, wait=True)
-        except (FileNotFoundError, ValueError, gamefiles.GameLocked) as exc:
+        except HTTPException:
+            if _is_deleting(slug):
+                return _delete_conflict("delete_in_progress", f"project '{slug}' is already being deleted")
+            raise
+        except Exception as exc:
+            log.exception("Failed to restore original game files before deleting project '%s'", slug)
             if not force_delete:
-                msg = str(exc) or "Could not restore original game files before deleting the project."
-                return JSONResponse(
-                    status_code=409,
-                    content={
-                        "error": msg,
-                        "detail": msg,
-                        "code": "restore_failed",
-                        "can_force_delete": True,
-                    },
-                )
-            restored = None
-        except Exception:
+                msg = (str(exc) or "").strip() or "Could not restore original game files before deleting the project."
+                return _delete_conflict("restore_failed", msg, can_force_delete=True)
             restored = None
     with _DELETING_LOCK:
         if slug in _DELETING_SLUGS:
-            raise HTTPException(409, f"project '{slug}' is already being deleted")
+            return _delete_conflict("delete_in_progress", f"project '{slug}' is already being deleted")
         _DELETING_SLUGS.add(slug)
     try:
         runner.drop(slug)
         if not jobs.cancel_and_wait(slug, timeout=DELETE_JOB_TIMEOUT):
-            raise HTTPException(
-                409,
+            return _delete_conflict(
+                "jobs_running",
                 f"project '{slug}' has active background jobs still running; retry deletion once they finish",
             )
         try:
             delete_project(folder)
         except PermissionError as exc:
-            raise HTTPException(
-                409,
+            return _delete_conflict(
+                "file_in_use",
                 f"project '{slug}' could not be deleted because a file is still in use ({exc}); retry later",
-            ) from exc
+            )
     finally:
         with _DELETING_LOCK:
             _DELETING_SLUGS.discard(slug)
@@ -3300,7 +3306,7 @@ def game_action(slug: str, action: str, body: dict = Body(default={})):
                     diff_offset=diff_offset,
                     diff_limit=diff_limit,
                 )
-        return {"job": jobs.start("rescan", work)}
+        return {"job": jobs.start("rescan", work, project=slug)}
     raise HTTPException(404)
 
 

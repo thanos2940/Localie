@@ -758,14 +758,14 @@ export function antigravityModelSelect({ value = '', defaultLabel = '', includeD
 }
 
 // ---- Shared Delete Project Modal --------------------------------------------------------------
-async function deleteProjectWithRestoreGuard(slug, name, restore) {
+export async function deleteProjectWithRestoreGuard(slug, name, restore) {
   try {
     return await api(`/p/${encodeURIComponent(slug)}?restore=${restore ? '1' : '0'}`, {
       method: 'DELETE',
       body: { restore },
     });
   } catch (e) {
-    if (restore && e?.status === 409) {
+    if (restore && e?.status === 409 && (e.code || e.data?.code) === 'restore_failed') {
       const ok = await confirmDialog({
         title: 'Could not restore original game files',
         message: h('div', { class: 'stack', style: { gap: '8px' } },
