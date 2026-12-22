@@ -20,10 +20,11 @@ import random
 import re
 import statistics
 import threading
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import db, langs, markup
+from . import db, langs, markup, tm
 
 MIN_TRAIN = 3000          # aligned lines needed before a project's own weights replace the defaults
 TRAIN_SAMPLE = 60000      # lines used to learn them
@@ -44,8 +45,41 @@ _NOTES = re.compile(r"\[[^\[\]]*\]|\|")   # writers' notes and condition markers
 _NUM = re.compile(r"\d+(?:[.,]\d+)?")
 _TOKEN = re.compile(r"([^\W\d_]+(?:['’\-][^\W\d_]+)*)|([.!?…:;؟。！？：]+)")
 _WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
+_SPACELESS_PART = re.compile(f"({langs._SPACELESS_CHAR.pattern}+)")
 _STOP_CAPS = {"i", "i'm", "i'll", "i've", "i'd", "o", "ok"}
 _EMPHASIS = re.compile(r"</?(i|b|hl|I|B)>|<br>")
+
+
+def _norm_num(s: str) -> str:
+    """Normalize Unicode decimal digits (e.g. Arabic-Indic, fullwidth) to ASCII digits."""
+    if s.isascii():
+        return s
+    out = []
+    for c in s:
+        d = unicodedata.digit(c, None)
+        out.append(str(d) if d is not None else c)
+    return "".join(out)
+
+
+def _stems(folded: str) -> frozenset[str]:
+    """Extract content-word stems for spaced scripts and overlapping character bigrams for spaceless runs."""
+    if not langs._SPACELESS_CHAR.search(folded):
+        return frozenset(w[:max(4, len(w) - 2)] for w in _WORD.findall(folded) if len(w) >= 4)
+    out: set[str] = set()
+    for w in _WORD.findall(folded):
+        if not langs._SPACELESS_CHAR.search(w):
+            if len(w) >= 4:
+                out.add(w[:max(4, len(w) - 2)])
+            continue
+        for idx, seg in enumerate(_SPACELESS_PART.split(w)):
+            if not seg:
+                continue
+            if idx % 2 == 1:
+                if len(seg) >= 2:
+                    out.update(seg[i:i + 2] for i in range(len(seg) - 1))
+            elif len(seg) >= 4:
+                out.add(seg[:max(4, len(seg) - 2)])
+    return frozenset(out)
 
 
 @dataclass(slots=True)
@@ -121,10 +155,9 @@ def signature(text: str | None, protected: re.Pattern, greek_q: bool = False, st
             caps += 1
         start = brk = False
         seen = True
-    st = frozenset()
-    if stems:
-        st = frozenset(w[:max(4, len(w) - 2)] for w in _WORD.findall(langs.fold(plain)) if len(w) >= 4)
-    return Sig(math.log(len(plain) + 8), end, tuple(sorted(_NUM.findall(plain))), min(caps, 3), sents, min(q, 2),
+    st = _stems(langs.fold(plain)) if stems else frozenset()
+    digits = tuple(sorted(_norm_num(n) for n in _NUM.findall(plain)))
+    return Sig(math.log(len(plain) + 8), end, digits, min(caps, 3), sents, min(q, 2),
                min(ex, 2), int(raw.startswith("*")), tags, st)
 
 
@@ -225,13 +258,29 @@ def train(batches) -> Model:
 
 
 _default: Model | None = None
+_default_adapted: dict[tuple[str, bool, float, str, bool, float], Model] = {}
 
 
-def default_model() -> Model:
+def default_model(source_lang: langs.Language | None = None,
+                  target_lang: langs.Language | None = None) -> Model:
     global _default
     if _default is None:
         _default = Model.from_json(json.loads(DEFAULT_FILE.read_text(encoding="utf-8")))
-    return _default
+    if source_lang is None and target_lang is None:
+        return _default
+    src = source_lang or langs.get("en")
+    tgt = target_lang or langs.get("el")
+    src_exp = src.expansion if src.expansion > 0 else 1.0
+    tgt_exp = tgt.expansion if tgt.expansion > 0 else 1.0
+    key = (src.code, src.cased, src_exp, tgt.code, tgt.cased, tgt_exp)
+    m = _default_adapted.get(key)
+    if m is None:
+        table = {f: dict(vals) for f, vals in _default.table.items()}
+        if not src.cased or not tgt.cased:
+            table["caps"] = {k: 0.0 for k in table.get("caps", {})}
+        m = Model(table, _default.trained_on, math.log(tgt_exp / src_exp))
+        _default_adapted[key] = m
+    return m
 
 
 # ---- detection -----------------------------------------------------------------------------
@@ -317,7 +366,25 @@ def find_shifts(src: list[Sig], tgt: list[Sig | None], ref: list[Sig | None], mo
 
 
 def _norm_words(text: str) -> set[str]:
-    return set(_WORD.findall(langs.fold(_NOTES.sub(" ", re.sub(r"<[^>]*>", " ", text or "")))))
+    folded = langs.fold(_NOTES.sub(" ", re.sub(r"<[^>]*>", " ", text or "")))
+    if not langs._SPACELESS_CHAR.search(folded):
+        return set(_WORD.findall(folded))
+    out: set[str] = set()
+    for w in _WORD.findall(folded):
+        if not langs._SPACELESS_CHAR.search(w):
+            out.add(w)
+            continue
+        for idx, seg in enumerate(_SPACELESS_PART.split(w)):
+            if not seg:
+                continue
+            if idx % 2 == 1:
+                if len(seg) >= 2:
+                    out.update(seg[i:i + 2] for i in range(len(seg) - 1))
+                else:
+                    out.add(seg)
+            else:
+                out.add(seg)
+    return out
 
 
 def find_duplicates(sources: list[str], src: list[Sig], tgt: list[Sig | None], ref: list[Sig | None],
@@ -399,7 +466,7 @@ def realign(order: list[int], answers: dict[int, Sig], src: dict[int, Sig], ref:
 
 
 # ---- a project's model and checks ----------------------------------------------------------
-_models: dict[str, Model] = {}
+_models: dict[tuple[str, str, str], Model] = {}
 _lock = threading.Lock()
 
 
@@ -407,14 +474,42 @@ def _greek_q(project) -> bool:
     return ";" in project.lang.question_marks or project.lang.code == "el"
 
 
+def _source_lang(project) -> langs.Language:
+    """Resolve the project's source Language profile from config['source_lang'], falling back to English."""
+    raw = (getattr(project, "config", None) or {}).get("source_lang")
+    if not raw or not isinstance(raw, str) or not raw.strip():
+        return langs.get("en")
+    profiles = langs.all_profiles()
+    raw_s = raw.strip()
+    prof = langs.get(raw_s)
+    if prof.code in profiles:
+        return prof
+    code = tm.normalize_source_lang(raw_s)
+    prof = langs.get(code)
+    if prof.code in profiles:
+        return prof
+    raw_low = raw_s.lower()
+    for p in profiles.values():
+        if p.name.lower() == raw_low:
+            return p
+    return langs.get("en")
+
+
+def _model_key(project, src_lang: langs.Language | None = None) -> tuple[str, str, str]:
+    src = src_lang or _source_lang(project)
+    return (str(project.folder), src.code, project.lang.code)
+
+
 def model_for(project) -> Model:
     """The project's learned weights (after a quality check has trained them), else the defaults."""
-    key = str(project.folder)
+    src_lang = _source_lang(project)
+    key = _model_key(project, src_lang)
     with _lock:
         m = _models.get(key)
         if m is None:
             data = db.get_meta(project.conn, "align_model")
-            m = Model.from_json(data) if data and data.get("trained_on", 0) >= MIN_TRAIN else default_model()
+            m = (Model.from_json(data) if data and data.get("trained_on", 0) >= MIN_TRAIN
+                 else default_model(src_lang, project.lang))
             _models[key] = m
         return m
 
@@ -431,7 +526,7 @@ def usable(r) -> bool:
 
 def retrain(project, progress=lambda m: None) -> Model:
     """Learn the project's own weights from a sample of its saved batches."""
-    protected, gq, lang = project.adapter.PROTECTED, _greek_q(project), project.lang
+    protected, gq, lang, src_lang = project.adapter.PROTECTED, _greek_q(project), project.lang, _source_lang(project)
     ids = [r[0] for r in project.conn.execute(
         "SELECT id FROM tasks WHERE kind='translate' AND status='submitted' ORDER BY created_at")]
     random.Random(1).shuffle(ids)
@@ -440,7 +535,7 @@ def retrain(project, progress=lambda m: None) -> Model:
         if lines >= TRAIN_SAMPLE:
             break
         rows = batch_rows(project, tid)
-        batch = [(signature(r["source"], protected),
+        batch = [(signature(r["source"], protected, lang=src_lang),
                   signature(r["target"], protected, gq, True, lang=lang) if usable(r) else None,
                   signature(r["ref"], protected, gq, True, lang=lang) if r["ref"] else None) for r in rows]
         lines += sum(1 for b in batch if b[1] is not None)
@@ -451,7 +546,7 @@ def retrain(project, progress=lambda m: None) -> Model:
     m = train(batches)
     db.set_meta(project.conn, "align_model", m.to_json())
     with _lock:
-        _models[str(project.folder)] = m
+        _models[_model_key(project, src_lang)] = m
     return m
 
 
@@ -466,8 +561,8 @@ def check_lines(project, lines: list[tuple[str, str | None, str | None]], model:
     if len(lines) < 2:
         return {}
     model = model or model_for(project)
-    protected, gq, lang = project.adapter.PROTECTED, _greek_q(project), project.lang
-    src = [signature(s, protected) for s, _, _ in lines]
+    protected, gq, lang, src_lang = project.adapter.PROTECTED, _greek_q(project), project.lang, _source_lang(project)
+    src = [signature(s, protected, lang=src_lang) for s, _, _ in lines]
     tgt = [signature(t, protected, gq, True, lang=lang) if t else None for _, t, _ in lines]
     ref = [signature(r, protected, gq, True, lang=lang) if r else None for _, _, r in lines]
     out: dict[int, dict] = {}
@@ -496,11 +591,11 @@ def repair_reply(project, order: list[int], updates: dict[int, dict], extra: int
     if gap == 0:
         return updates, None
     gap = max(-MAX_OFFSET, min(MAX_OFFSET, gap))
-    protected, gq, lang = project.adapter.PROTECTED, _greek_q(project), project.lang
+    protected, gq, lang, src_lang = project.adapter.PROTECTED, _greek_q(project), project.lang, _source_lang(project)
     ids = [unit_ids[n] for n in order if n in unit_ids]
     refs = {r[0]: r[1] for r in project.conn.execute(
         f"SELECT id, ref FROM units WHERE id IN ({','.join('?' * len(ids))})", ids)} if ids else {}
-    src = {n: signature(sources[n], protected) for n in order}
+    src = {n: signature(sources[n], protected, lang=src_lang) for n in order}
     ref = {n: signature(refs.get(unit_ids.get(n)), protected, gq, True, lang=lang) if refs.get(unit_ids.get(n)) else None
            for n in order}
     answers = {n: signature(updates[n]["text"], protected, gq, True, lang=lang) for n in answered}
