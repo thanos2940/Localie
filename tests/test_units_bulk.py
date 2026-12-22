@@ -782,3 +782,381 @@ def test_bulk_chunked_commits_and_concurrent_task_lock(tmp_path: Path, monkeypat
     finally:
         runner.drop(slug)
 
+
+def test_select_bulk_units_projects_minimal_columns_and_keyset_streams(tmp_path: Path, monkeypatch):
+    slug, unit_ids, _uids = _seed_many_units(tmp_path, monkeypatch, count=6)
+    monkeypatch.setattr(server, "BULK_PAGE_SIZE", 2)
+    monkeypatch.setattr(server, "BULK_WRITE_CHUNK", 2)
+    try:
+        with server.opened(slug) as p:
+            for action, expected_cols in server._BULK_COLUMNS.items():
+                # Filter path (write mode): exact _BULK_COLUMNS projection
+                filter_pages = list(server._select_bulk_units(p, {"filter": {}}, action=action, dry_run=False))
+                assert [len(pg) for pg in filter_pages] == [2, 2, 2]
+                assert tuple(filter_pages[0][0].keys()) == expected_cols
+
+                # Explicit IDs path: exact _BULK_COLUMNS projection
+                id_pages = list(server._select_bulk_units(p, {"ids": unit_ids[:3]}, action=action, dry_run=False))
+                assert [len(pg) for pg in id_pages] == [2, 1]
+                assert tuple(id_pages[0][0].keys()) == expected_cols
+
+            # dry_run=True with sort='updated_desc' adds only updated_at for keyset cursor
+            dry_pages = list(server._select_bulk_units(
+                p, {"filter": {"sort": "updated_desc"}}, action="replace", dry_run=True,
+            ))
+            assert [len(pg) for pg in dry_pages] == [2, 2, 2]
+            assert set(dry_pages[0][0].keys()) == set(server._BULK_COLUMNS["replace"]) | {"updated_at"}
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_bulk_approve_multipage_counts_chunked_tx_and_full_tm_sync(tmp_path: Path, monkeypatch):
+    from localie.core import tm
+
+    slug, unit_ids, _uids = _seed_many_units(tmp_path, monkeypatch, count=12)
+    monkeypatch.setattr(server, "BULK_PAGE_SIZE", 4)
+    monkeypatch.setattr(server, "BULK_WRITE_CHUNK", 3)
+    try:
+        # Leave 2 units untranslated (indices 1, 7) and 1 locked (index 5) -> 9 eligible across 3 pages
+        with server.opened(slug) as p:
+            with db.Tx(p.conn):
+                p.conn.execute("UPDATE units SET target=NULL, status='new' WHERE id IN (?, ?)", (unit_ids[1], unit_ids[7]))
+                p.conn.execute("UPDATE units SET task_id='open-task' WHERE id=?", (unit_ids[5],))
+
+        orig_tx = db.Tx
+        project_tx_count = 0
+
+        class CountingTx(orig_tx):
+            def __enter__(self):
+                nonlocal project_tx_count
+                db_file = self.conn.execute("PRAGMA database_list").fetchone()[2]
+                if db_file.endswith("localie.db"):
+                    project_tx_count += 1
+                return super().__enter__()
+
+        synced_rows: list[dict] = []
+        orig_sync = tm.sync_units
+
+        def spy_sync(project, units_list):
+            synced_rows.extend(units_list)
+            return orig_sync(project, units_list)
+
+        monkeypatch.setattr(db, "Tx", CountingTx)
+        monkeypatch.setattr(tm, "sync_units", spy_sync)
+
+        status, res = _post_bulk(slug, {"filter": {}, "action": "approve"})
+        assert status == 200
+        assert res["ok"] is True
+        assert res["updated"] == 9
+        assert res["skipped_locked"] == 1
+        assert res["skipped_untranslated"] == 2
+        # Page 1: 3 eligible -> 1 tx; Page 2: 2 eligible -> 1 tx; Page 3: 4 eligible -> 2 txs (3+1) = 4 project txs
+        assert project_tx_count == 4
+        # Every approved row across all pages was synced to TM
+        assert len(synced_rows) == 9
+        assert all(r["status"] == "reviewed" and r["source"] and r["target"] for r in synced_rows)
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_bulk_replace_clears_stale_dismissed_flags_and_fails_fast_at_row_cap(tmp_path: Path, monkeypatch):
+    slug, unit_ids, _uids = _seed_many_units(tmp_path, monkeypatch, count=8)
+    monkeypatch.setattr(server, "BULK_PAGE_SIZE", 2)
+    monkeypatch.setattr(server, "BULK_WRITE_CHUNK", 2)
+    try:
+        uid0 = unit_ids[0]
+        uid1 = unit_ids[1]
+        with server.opened(slug) as p:
+            stamp = db.now()
+            # Give uid0 and uid1 targets containing a Latin word 'Tab' and dismiss 'latin' on both
+            old_t0 = "Πατήστε Tab στην παλιά πόρτα."
+            old_t1 = "Κρατήστε Tab στην παλιά ασπίδα."
+            new_t1 = "Κρατήστε Tab στην αρχαία ασπίδα."
+            with db.Tx(p.conn):
+                p.conn.execute("UPDATE units SET target=?, flags=NULL WHERE id=?", (old_t0, uid0))
+                p.conn.execute("UPDATE units SET target=?, flags=NULL WHERE id=?", (old_t1, uid1))
+                p.conn.execute(
+                    "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                    (uid0, "latin", db.target_hash(old_t0), stamp),
+                )
+                # Pre-seed uid1 with a dismissal matching its *new* target hash to verify _partition_unit_issues
+                p.conn.execute(
+                    "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                    (uid1, "latin", db.target_hash(new_t1), stamp),
+                )
+
+        status, res = _post_bulk(slug, {
+            "ids": [uid0, uid1],
+            "action": "replace",
+            "find": "παλιά",
+            "replace": "αρχαία",
+            "dry_run": False,
+        })
+        assert status == 200
+        assert res["ok"] is True
+        assert res["updated"] == 2
+
+        with server.opened(slug) as p:
+            # uid0: stale dismissal was deleted and 'latin' warning re-surfaced in flags
+            assert p.conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (uid0,)).fetchone()[0] == 0
+            f0 = json.loads(p.conn.execute("SELECT flags FROM units WHERE id=?", (uid0,)).fetchone()[0] or "[]")
+            assert "latin" in {i["code"] for i in f0}
+            # uid1: hash-matching dismissal was preserved and 'latin' stayed suppressed
+            assert p.conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (uid1,)).fetchone()[0] == 1
+            f1 = json.loads(p.conn.execute("SELECT flags FROM units WHERE id=?", (uid1,)).fetchone()[0] or "[]")
+            assert "latin" not in {i["code"] for i in f1}
+
+        # Fail-fast row cap: with 8 rows, page_size=2, max_rows=3 -> stops on page 2 (never reads pages 3 & 4)
+        pages_yielded = 0
+        orig_select = server._select_bulk_units
+
+        def spy_select(*args, **kwargs):
+            for pg in orig_select(*args, **kwargs):
+                nonlocal pages_yielded
+                pages_yielded += 1
+                yield pg
+
+        monkeypatch.setattr(server, "_select_bulk_units", spy_select)
+        monkeypatch.setattr(server, "BULK_REPLACE_MAX_ROWS", 3)
+        status, err = _post_bulk(slug, {
+            "filter": {},
+            "action": "replace",
+            "find": "Παλιά",
+            "replace": "Αρχαία",
+            "dry_run": True,
+        })
+        assert status == 400
+        assert "maximum" in (err.get("detail") or err.get("error") or "").lower()
+        assert pages_yielded == 2
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_bulk_dismiss_and_restore_warnings_chunked_and_validation_outside_tx(tmp_path: Path, monkeypatch):
+    from localie.adapters.generic import GenericAdapter
+
+    slug, unit_ids, _uids = _seed_many_units(tmp_path, monkeypatch, count=7)
+    monkeypatch.setattr(server, "BULK_PAGE_SIZE", 3)
+    monkeypatch.setattr(server, "BULK_WRITE_CHUNK", 2)
+    try:
+        with server.opened(slug) as p:
+            stamp = db.now()
+            warn_flags = json.dumps([{"level": "warning", "code": "latin", "msg": "Latin word left over"}])
+            with db.Tx(p.conn):
+                for idx, uid in enumerate(unit_ids):
+                    task_id = "locked-task" if idx == 6 else None
+                    p.conn.execute(
+                        "UPDATE units SET target=?, flags=?, risk=40, task_id=?, updated_at=? WHERE id=?",
+                        (f"Πατήστε Tab γραμμή {idx}.", warn_flags, task_id, stamp, uid),
+                    )
+
+        orig_tx = db.Tx
+        tx_depth = 0
+        tx_count = 0
+
+        class TrackingTx(orig_tx):
+            def __enter__(self):
+                nonlocal tx_depth, tx_count
+                tx_depth += 1
+                tx_count += 1
+                return super().__enter__()
+
+            def __exit__(self, exc_type, exc, tb):
+                nonlocal tx_depth
+                try:
+                    return super().__exit__(exc_type, exc, tb)
+                finally:
+                    tx_depth -= 1
+
+        monkeypatch.setattr(db, "Tx", TrackingTx)
+
+        # 1) Chunked dismiss_warnings across 3 pages (3+3+1 rows, 6 unlocked, 1 locked)
+        status, res = _post_bulk(slug, {
+            "filter": {},
+            "action": "dismiss_warnings",
+            "code": "latin",
+        })
+        assert status == 200
+        assert res["ok"] is True
+        assert res["updated"] == 6
+        assert res["dismissed"] == 6
+        assert res["skipped_locked"] == 1
+        # Page 1 (3 unlocked -> 2 chunks: 2+1), Page 2 (3 unlocked -> 2 chunks: 2+1) = 4 txs
+        assert tx_count == 4
+
+        with server.opened(slug) as p:
+            assert p.conn.execute("SELECT count(*) FROM dismissed_flags WHERE code='latin'").fetchone()[0] == 6
+            assert p.conn.execute("SELECT count(*) FROM units WHERE flags IS NULL").fetchone()[0] == 6
+
+        # 2) Chunked restore_warnings: validation & batched stored_as must run OUTSIDE db.Tx
+        tx_count = 0
+        raw_issue_tx_depths: list[int] = []
+        stored_as_calls: list[tuple[int, int]] = []
+        orig_raw_issues = server._unit_raw_issues
+
+        def spy_raw_issues(*args, **kwargs):
+            raw_issue_tx_depths.append(tx_depth)
+            return orig_raw_issues(*args, **kwargs)
+
+        def spy_stored_as(self, texts: dict[str, str]):
+            stored_as_calls.append((tx_depth, len(texts)))
+            return {}
+
+        monkeypatch.setattr(server, "_unit_raw_issues", spy_raw_issues)
+        monkeypatch.setattr(GenericAdapter, "stored_as", spy_stored_as)
+
+        status, res_r = _post_bulk(slug, {
+            "filter": {"ignored": True, "code": "latin"},
+            "action": "restore_warnings",
+            "code": "latin",
+        })
+        assert status == 200
+        assert res_r["ok"] is True
+        assert res_r["updated"] == 6
+        assert res_r["restored"] == 6
+        assert res_r["skipped_locked"] == 0
+        assert tx_count == 4
+        # Every _unit_raw_issues and stored_as call happened outside db.Tx (tx_depth == 0)
+        assert len(raw_issue_tx_depths) == 6
+        assert all(d == 0 for d in raw_issue_tx_depths)
+        # stored_as batched once per page (3 rows on page 1, 3 rows on page 2)
+        assert stored_as_calls == [(0, 3), (0, 3)]
+
+        with server.opened(slug) as p:
+            assert p.conn.execute("SELECT count(*) FROM dismissed_flags").fetchone()[0] == 0
+            restored_with_latin = p.conn.execute(
+                "SELECT count(*) FROM unit_flags WHERE code='latin'"
+            ).fetchone()[0]
+            assert restored_with_latin == 7  # 6 restored + 1 locked
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_bulk_pretranslate_streams_pages_batches_stored_as_and_chunks_tx(tmp_path: Path, monkeypatch):
+    from localie.adapters.generic import GenericAdapter
+    from localie.core import tm
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(proj_mod, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(server, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(runner, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr("localie.paths.PROJECTS_DIR", projects_dir)
+
+    game_dir = tmp_path / "game"
+    game_dir.mkdir(parents=True, exist_ok=True)
+    strings = {f"s{i}": f"Quest objective number {i}." for i in range(1, 8)}
+    (game_dir / "strings.json").write_text(json.dumps(strings), encoding="utf-8")
+
+    donor = gamefolder.create_project(
+        name="Donor Bulk",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=[{"path": "strings.json", "format": "json", "language": "en", "install": "replace", "strings": 7}],
+        title="Donor Bulk",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    target = gamefolder.create_project(
+        name="Target Bulk",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=[{"path": "strings.json", "format": "json", "language": "en", "install": "replace", "strings": 7}],
+        title="Target Bulk",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    try:
+        with server.opened(donor["slug"]) as pd:
+            stamp = db.now()
+            with db.Tx(pd.conn):
+                for idx, r in enumerate(pd.conn.execute("SELECT id FROM units ORDER BY id").fetchall(), start=1):
+                    pd.conn.execute(
+                        "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE id=?",
+                        (f"Στόχος αποστολής {idx}.", stamp, r["id"]),
+                    )
+            assert tm.sync_project(pd) == 7
+
+        with server.opened(target["slug"]) as pt:
+            t_ids = [r["id"] for r in pt.conn.execute("SELECT id FROM units ORDER BY id").fetchall()]
+            t_uids = [r["uid"] for r in pt.conn.execute("SELECT uid FROM units ORDER BY id").fetchall()]
+
+        monkeypatch.setattr(server, "BULK_PAGE_SIZE", 3)
+        monkeypatch.setattr(tm, "PRETRANSLATE_WRITE_CHUNK", 2)
+
+        orig_tx = db.Tx
+        tx_depth = 0
+        tx_count = 0
+        lock_id = t_ids[2]
+
+        class TrackingTx(orig_tx):
+            def __enter__(self):
+                nonlocal tx_depth, tx_count
+                tx_depth += 1
+                tx_count += 1
+                return super().__enter__()
+
+            def __exit__(self, exc_type, exc, tb):
+                nonlocal tx_depth
+                res = super().__exit__(exc_type, exc, tb)
+                tx_depth -= 1
+                # Concurrently lock t_ids[2] (in chunk 2 of page 1) right after chunk 1 commits
+                if tx_count == 1:
+                    self.conn.execute("UPDATE units SET task_id='race-task' WHERE id=?", (lock_id,))
+                    self.conn.commit()
+                return res
+
+        stored_as_calls: list[tuple[int, int]] = []
+
+        def spy_stored_as(self, texts: dict[str, str]):
+            stored_as_calls.append((tx_depth, len(texts)))
+            return {}
+
+        clear_calls = 0
+        orig_clear = proj_mod.clear_caches
+
+        def spy_clear(folder):
+            nonlocal clear_calls
+            clear_calls += 1
+            return orig_clear(folder)
+
+        monkeypatch.setattr(db, "Tx", TrackingTx)
+        monkeypatch.setattr(GenericAdapter, "stored_as", spy_stored_as)
+        monkeypatch.setattr(proj_mod, "clear_caches", spy_clear)
+
+        status, res = _post_bulk(target["slug"], {
+            "filter": {},
+            "action": "pretranslate",
+            "conflict_mode": "fill_empty",
+            "dry_run": False,
+        })
+        assert status == 200
+        assert res["ok"] is True
+        assert res["matched"] == 7
+        assert res["updated"] == 6
+        assert res["skipped_locked"] == 1
+        # stored_as batched once per page (3 + 3 + 1), always outside db.Tx
+        assert stored_as_calls == [(0, 3), (0, 3), (0, 1)]
+        # clear_caches called exactly once at completion
+        assert clear_calls == 1
+        # Page 1: 3 -> 2 txs (2+1); Page 2: 3 -> 2 txs (2+1); Page 3: 1 -> 1 tx = 5 txs
+        assert tx_count == 5
+
+        with server.opened(target["slug"]) as pt:
+            locked_row = pt.conn.execute("SELECT target, task_id FROM units WHERE id=?", (lock_id,)).fetchone()
+            assert locked_row["target"] is None
+            assert locked_row["task_id"] == "race-task"
+            # No orphan history row for concurrently locked unit
+            assert pt.conn.execute("SELECT count(*) FROM history WHERE unit_id=?", (lock_id,)).fetchone()[0] == 0
+            assert pt.conn.execute("SELECT count(*) FROM history").fetchone()[0] == 6
+            assert len(t_uids) == 7
+    finally:
+        runner.drop(donor["slug"])
+        runner.drop(target["slug"])
+        db.close_all_pools()
+
+

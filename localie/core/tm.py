@@ -395,6 +395,41 @@ def lookup_exact(
     return out
 
 
+PRETRANSLATE_PAGE_SIZE = 2000
+PRETRANSLATE_WRITE_CHUNK = 500
+
+
+def _iter_row_pages(rows_or_pages, page_size: int):
+    """Yield pages of row mappings from either an iterable of pages or a flat sequence/iterable of rows."""
+    if isinstance(rows_or_pages, (list, tuple)):
+        if not rows_or_pages:
+            return
+        if isinstance(rows_or_pages[0], (list, tuple)):
+            for page in rows_or_pages:
+                if page:
+                    yield page
+            return
+        for i in range(0, len(rows_or_pages), page_size):
+            yield rows_or_pages[i:i + page_size]
+        return
+
+    buf: list = []
+    for item in rows_or_pages:
+        if isinstance(item, (list, tuple)):
+            if buf:
+                yield buf
+                buf = []
+            if item:
+                yield item
+        else:
+            buf.append(item)
+            if len(buf) >= page_size:
+                yield buf
+                buf = []
+    if buf:
+        yield buf
+
+
 def _validate_tm_candidate(
     project: project_mod.Project,
     uid: str,
@@ -403,27 +438,43 @@ def _validate_tm_candidate(
     kind: str,
     keep_original: set[str],
     vocab: set[str],
+    *,
+    val_ctx: markup.ValidationContext | None = None,
+    check_stored: bool = True,
 ) -> list[dict]:
     free = getattr(project.adapter, "free_line_breaks", None)
-    issues = markup.validate(
-        source,
-        target,
-        project.adapter,
-        project.lang,
-        kind,
-        allow_latin=keep_original,
-        vocab=vocab,
-        strict_breaks=not (free and free(uid)),
-    )
-    stored_as = getattr(project.adapter, "stored_as", None)
-    if stored_as and target.strip() and target.strip() != source.strip():
-        issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
+    strict_breaks = not (free and free(uid))
+    if val_ctx is not None:
+        issues = markup.validate(
+            source,
+            target,
+            project.adapter,
+            project.lang,
+            kind,
+            strict_breaks=strict_breaks,
+            ctx=val_ctx,
+        )
+    else:
+        issues = markup.validate(
+            source,
+            target,
+            project.adapter,
+            project.lang,
+            kind,
+            allow_latin=keep_original,
+            vocab=vocab,
+            strict_breaks=strict_breaks,
+        )
+    if check_stored:
+        stored_as = getattr(project.adapter, "stored_as", None)
+        if stored_as and target.strip() and target.strip() != source.strip():
+            issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
     return issues
 
 
 def pretranslate_units(
     project: project_mod.Project,
-    rows: list[sqlite3.Row | dict],
+    rows,
     *,
     conflict_mode: str = "fill_empty",
     dry_run: bool = True,
@@ -431,114 +482,163 @@ def pretranslate_units(
     preview_limit: int = 200,
     exclude_project: str | None = None,
 ) -> dict:
-    """Pre-translate exact 100% TM matches for a given list of project unit rows."""
+    """Pre-translate exact 100% TM matches from streamed row pages or a flat row sequence."""
     if conflict_mode not in PRETRANSLATE_CONFLICT_MODES:
         raise ValueError(
             f"invalid conflict_mode: {conflict_mode!r} (expected {', '.join(PRETRANSLATE_CONFLICT_MODES)})"
         )
     excluded = exclude_ids or set()
-    locked_count = 0
-    eligible_rows: list[sqlite3.Row | dict] = []
-    skipped_conflict = 0
-
-    for r in rows:
-        if r["id"] in excluded:
-            continue
-        if r["status"] in ("skip", "obsolete"):
-            continue
-        if r["task_id"] is not None:
-            locked_count += 1
-            continue
-        if r["status"] == "reviewed":
-            skipped_conflict += 1
-            continue
-        old_target = (r["target"] or "").strip()
-        if conflict_mode == "fill_empty" and old_target:
-            skipped_conflict += 1
-            continue
-        eligible_rows.append(r)
-
-    if not eligible_rows:
-        return {
-            "ok": True,
-            "action": "pretranslate",
-            "dry_run": dry_run,
-            "conflict_mode": conflict_mode,
-            "matched": 0,
-            "valid": 0,
-            "updated": 0,
-            "invalid": 0,
-            "skipped_locked": locked_count,
-            "skipped_conflict": skipped_conflict,
-            "skipped_no_match": 0,
-            "preview_truncated": False,
-            "rows": [],
-        }
-
-    hashes = [r["source_hash"] or project_mod.text_hash(r["source"]) for r in eligible_rows]
-    tm_by_hash = lookup_exact(project, hashes, exclude_project=exclude_project)
-
     conn = project.conn
-    keep_original = {g["term"] for g in glossary.usable_rows(conn) if g["keep_original"]}
-    vocab = project.vocab()
+    stored_as = getattr(project.adapter, "stored_as", None)
+    stamp = db.now() if not dry_run else ""
+    write_chunk = PRETRANSLATE_WRITE_CHUNK
 
-    matched = 0
-    invalid = 0
+    keep_original: set[str] | None = None
+    vocab: set[str] | None = None
+    val_ctx: markup.ValidationContext | None = None
+
+    locked_count = 0
+    skipped_conflict = 0
     skipped_no_match = 0
-    to_apply: list[tuple] = []  # (row, target, origin, warns)
+    matched = 0
+    valid = 0
+    updated = 0
+    invalid = 0
     preview_rows: list[dict] = []
 
-    for r in eligible_rows:
-        sh = r["source_hash"] or project_mod.text_hash(r["source"])
-        cands = tm_by_hash.get(sh) or []
-        best = next((c for c in cands if c["source"] == r["source"] and (c["target"] or "").strip()), None)
-        if best is None:
-            skipped_no_match += 1
+    for page in _iter_row_pages(rows, PRETRANSLATE_PAGE_SIZE):
+        eligible_rows: list[sqlite3.Row | dict] = []
+        for r in page:
+            if r["id"] in excluded:
+                continue
+            if r["status"] in ("skip", "obsolete"):
+                continue
+            if r["task_id"] is not None:
+                locked_count += 1
+                continue
+            if r["status"] == "reviewed":
+                skipped_conflict += 1
+                continue
+            old_target = (r["target"] or "").strip()
+            if conflict_mode == "fill_empty" and old_target:
+                skipped_conflict += 1
+                continue
+            eligible_rows.append(r)
+
+        if not eligible_rows:
             continue
-        new_target = best["target"].replace("\r\n", "\n")
-        old_target = (r["target"] or "").replace("\r\n", "\n")
-        if new_target == old_target:
-            skipped_conflict += 1
-            continue
 
-        matched += 1
-        origin = f"tm:{best['project_slug']}"
-        issues = _validate_tm_candidate(project, r["uid"], r["source"], new_target, r["kind"], keep_original, vocab)
-        has_err = markup.has_errors(issues)
-        if has_err:
-            invalid += 1
-        else:
-            warns = [i for i in issues if i["level"] != markup.ERROR] or None
-            to_apply.append((r, new_target, origin, warns))
+        hashes = [r["source_hash"] or project_mod.text_hash(r["source"]) for r in eligible_rows]
+        tm_by_hash = lookup_exact(project, hashes, exclude_project=exclude_project)
 
-        if len(preview_rows) < preview_limit:
-            preview_rows.append({
-                "id": r["id"],
-                "uid": r["uid"],
-                "source": r["source"],
-                "before": old_target,
-                "after": new_target,
-                "source_project": best["project_slug"],
-                "origin": origin,
-                "issues": issues,
-                "has_error": has_err,
-            })
+        page_candidates: list[tuple[sqlite3.Row | dict, str, str, str, str, list[dict]]] = []
+        stored_texts: dict[str, str] = {}
 
-    updated = len(to_apply)
-    if not dry_run and to_apply:
-        stamp = db.now()
-        with db.Tx(conn):
-            for r, new_target, origin, warns in to_apply:
+        for r in eligible_rows:
+            sh = r["source_hash"] or project_mod.text_hash(r["source"])
+            cands = tm_by_hash.get(sh) or []
+            best = next((c for c in cands if c["source"] == r["source"] and (c["target"] or "").strip()), None)
+            if best is None:
+                skipped_no_match += 1
+                continue
+            new_target = best["target"].replace("\r\n", "\n")
+            old_target = (r["target"] or "").replace("\r\n", "\n")
+            if new_target == old_target:
+                skipped_conflict += 1
+                continue
+
+            if val_ctx is None:
+                keep_original = {g["term"] for g in glossary.usable_rows(conn) if g["keep_original"]}
+                vocab = project.vocab()
+                val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep_original, vocab=vocab)
+
+            matched += 1
+            origin = f"tm:{best['project_slug']}"
+            issues = _validate_tm_candidate(
+                project,
+                r["uid"],
+                r["source"],
+                new_target,
+                r["kind"],
+                keep_original,
+                vocab,
+                val_ctx=val_ctx,
+                check_stored=False,
+            )
+            page_candidates.append((r, old_target, new_target, best["project_slug"], origin, issues))
+            if stored_as is not None and r["uid"] and new_target.strip() and new_target.strip() != r["source"].strip():
+                stored_texts[r["uid"]] = new_target
+
+        if stored_texts and stored_as is not None:
+            differ = stored_as(stored_texts)
+            if differ:
+                for r, _old_t, _new_t, _src_proj, _origin, issues in page_candidates:
+                    uid = r["uid"]
+                    if uid in stored_texts and uid in differ:
+                        issues.append(markup.format_issue(differ[uid]))
+
+        page_to_apply: list[tuple[int, str, str, str | None]] = []
+        for r, old_target, new_target, src_proj, origin, issues in page_candidates:
+            has_err = markup.has_errors(issues)
+            if has_err:
+                invalid += 1
+            else:
+                valid += 1
+                warns = [i for i in issues if i["level"] != markup.ERROR] or None
                 flags_json = json.dumps(warns, ensure_ascii=False) if warns else None
-                conn.execute(
-                    "UPDATE units SET target=?, status='translated', origin=?, flags=?, "
-                    "updated_at=?, attempts=0, risk=0 WHERE id=? AND task_id IS NULL AND status != 'reviewed'",
-                    (new_target, origin, flags_json, stamp, r["id"]),
-                )
-                conn.execute(
-                    "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                    (r["id"], new_target, origin, stamp),
-                )
+                page_to_apply.append((r["id"], new_target, origin, flags_json))
+
+            if len(preview_rows) < preview_limit:
+                preview_rows.append({
+                    "id": r["id"],
+                    "uid": r["uid"],
+                    "source": r["source"],
+                    "before": old_target,
+                    "after": new_target,
+                    "source_project": src_proj,
+                    "origin": origin,
+                    "issues": issues,
+                    "has_error": has_err,
+                })
+
+        if not dry_run and page_to_apply:
+            for i in range(0, len(page_to_apply), write_chunk):
+                chunk = page_to_apply[i:i + write_chunk]
+                chunk_ids = [uid for uid, _t, _o, _f in chunk]
+                placeholders = ",".join("?" * len(chunk_ids))
+                with db.Tx(conn):
+                    status_by_id = {
+                        row[0]: (row[1], row[2])
+                        for row in conn.execute(
+                            f"SELECT id, task_id, status FROM units WHERE id IN ({placeholders})",
+                            chunk_ids,
+                        )
+                    }
+                    active_chunk: list[tuple[int, str, str, str | None]] = []
+                    for item in chunk:
+                        st = status_by_id.get(item[0])
+                        if st is None:
+                            continue
+                        t_id, u_status = st
+                        if t_id is not None:
+                            locked_count += 1
+                        elif u_status == "reviewed":
+                            skipped_conflict += 1
+                        else:
+                            active_chunk.append(item)
+                    if active_chunk:
+                        cur = conn.executemany(
+                            "UPDATE units SET target=?, status='translated', origin=?, flags=?, "
+                            "updated_at=?, attempts=0, risk=0 WHERE id=? AND task_id IS NULL AND status != 'reviewed'",
+                            [(new_t, origin, flags_json, stamp, uid) for uid, new_t, origin, flags_json in active_chunk],
+                        )
+                        conn.executemany(
+                            "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                            [(uid, new_t, origin, stamp) for uid, new_t, origin, _flags in active_chunk],
+                        )
+                        updated += cur.rowcount
+
+    if not dry_run and updated > 0:
         project_mod.clear_caches(project.folder)
 
     return {
@@ -547,8 +647,8 @@ def pretranslate_units(
         "dry_run": dry_run,
         "conflict_mode": conflict_mode,
         "matched": matched,
-        "valid": len(to_apply),
-        "updated": updated,
+        "valid": valid,
+        "updated": valid if dry_run else updated,
         "invalid": invalid,
         "skipped_locked": locked_count,
         "skipped_conflict": skipped_conflict,
@@ -568,13 +668,25 @@ def pretranslate_project(
     exclude_project: str | None = None,
 ) -> dict:
     """Pre-translate exact 100% TM matches across all eligible units in a project."""
-    rows = project.conn.execute(
-        "SELECT id, uid, source, source_hash, target, status, kind, task_id "
-        "FROM units WHERE status NOT IN ('skip', 'obsolete') ORDER BY id"
-    ).fetchall()
+    def _iter_pages():
+        page_size = PRETRANSLATE_PAGE_SIZE
+        last_id = 0
+        while True:
+            page = project.conn.execute(
+                "SELECT id, uid, source, source_hash, target, status, kind, task_id "
+                "FROM units WHERE status NOT IN ('skip', 'obsolete') AND id > ? ORDER BY id ASC LIMIT ?",
+                (last_id, page_size),
+            ).fetchall()
+            if not page:
+                break
+            yield page
+            if len(page) < page_size:
+                break
+            last_id = page[-1]["id"]
+
     return pretranslate_units(
         project,
-        rows,
+        _iter_pages(),
         conflict_mode=conflict_mode,
         dry_run=dry_run,
         exclude_ids=exclude_ids,
