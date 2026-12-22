@@ -19,15 +19,18 @@ import threading
 import time
 import webbrowser
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import TypeVar
 from urllib.parse import quote, urlsplit
 
 import regex as _regex
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
 from starlette.background import BackgroundTask
 
 from .. import __version__, adapters, paths
@@ -48,7 +51,7 @@ from ..core.project import (
 )
 from ..engines import api as api_engine
 from ..paths import LSLIB_DIVINE, PROJECTS_DIR, STATIC_DIR
-from . import file_picker, jobs, runner, subprocess_supervisor
+from . import file_picker, jobs, runner, schemas, subprocess_supervisor
 
 
 @asynccontextmanager
@@ -223,6 +226,27 @@ def _unlink_quietly(path: Path) -> None:
         path.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def _format_validation_error(errors: Sequence[dict]) -> str:
+    parts: list[str] = []
+    for err in errors:
+        loc = [str(x) for x in (err.get("loc") or ()) if x != "body"]
+        msg = str(err.get("msg") or "invalid value")
+        if msg.startswith("Value error, "):
+            msg = msg[len("Value error, "):]
+        parts.append(f"{'.'.join(loc)}: {msg}" if loc else msg)
+    return "; ".join(parts) or "invalid request"
+
+
+@app.exception_handler(RequestValidationError)
+async def _request_validation_errors(request: Request, exc: RequestValidationError):
+    return JSONResponse({"error": _format_validation_error(exc.errors())}, status_code=400)
+
+
+@app.exception_handler(ValidationError)
+async def _pydantic_validation_errors(request: Request, exc: ValidationError):
+    return JSONResponse({"error": _format_validation_error(exc.errors())}, status_code=400)
 
 
 @app.exception_handler(Exception)
@@ -605,12 +629,10 @@ def _run_one_provider_test(kind: str, prov: str, timeout: float = 8.0) -> dict:
 
 
 @app.post("/api/providers/test")
-def test_provider(body: dict = Body(default={})):
-    if not isinstance(body, dict):
-        raise HTTPException(400, "invalid request body")
-    raw_provider = (body.get("provider") or "all").strip().lower()
-    raw_kind = (body.get("kind") or "").strip().lower()
-    timeout = min(float(body.get("timeout") or 8.0), 10.0)
+def test_provider(body: schemas.ProviderTestRequest = Body(default_factory=schemas.ProviderTestRequest)):
+    raw_provider = body.normalized_provider
+    raw_kind = body.normalized_kind
+    timeout = body.effective_timeout
 
     if raw_provider == "all":
         targets = [("api", p) for p in api_engine.PROVIDERS] + [("cli", c) for c in ("antigravity", "claude", "gemini")]
@@ -737,7 +759,7 @@ def scan_game(body: dict = Body(...)):
     def work(progress):
         rep = scanner.scan_file(file, source, target) if file else scanner.scan(folder, source, target, progress=progress)
         return rep.to_dict()
-    return {"job": jobs.start("scan", work)}
+    return {"job": jobs.start("scan", work, project=None)}
 
 
 @app.post("/api/projects/from-scan")
@@ -1124,11 +1146,11 @@ def get_doc(slug: str, name: str):
 
 
 @app.put("/api/p/{slug}/docs/{name}")
-def put_doc(slug: str, name: str, body: dict = Body(...)):
+def put_doc(slug: str, name: str, body: schemas.DocPutRequest):
     if name not in ("context_guide", "style_rules"):
         raise HTTPException(404)
     with opened(slug) as p:
-        p.write_text(f"{name}.md", body.get("text", ""))
+        p.write_text(f"{name}.md", body.text)
         return {"ok": True}
 
 
@@ -2153,6 +2175,13 @@ def _parse_bulk_filter(flt) -> dict:
 
 BULK_PAGE_SIZE = 2000
 BULK_WRITE_CHUNK = 500
+_T = TypeVar("_T")
+
+
+def _iter_chunks(items: Sequence[_T], size: int = BULK_WRITE_CHUNK) -> Iterator[Sequence[_T]]:
+    """Yield slices of ``items`` of at most ``size`` elements (safe for SQLite IN clauses)."""
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
 _BULK_COLUMNS = {
     "approve": ("id", "task_id", "target"),
     "reset": ("id", "task_id", "target"),
@@ -2180,8 +2209,7 @@ def _select_bulk_units(
             return iter(())
 
         def _iter_ids() -> Iterator[list[sqlite3.Row]]:
-            for i in range(0, len(clean_ids), BULK_WRITE_CHUNK):
-                chunk = clean_ids[i:i + BULK_WRITE_CHUNK]
+            for chunk in _iter_chunks(clean_ids, BULK_WRITE_CHUNK):
                 page = p.conn.execute(
                     f"SELECT id, uid, kind, status, source, source_hash, target, target_f, origin, task_id, flags FROM units "
                     f"WHERE status != 'obsolete' AND id IN ({','.join('?' * len(chunk))}) ORDER BY id",
@@ -2302,35 +2330,32 @@ def _make_replacer(find: str, replace: str, *, case_sensitive: bool = True, rege
 
 
 @app.post("/api/p/{slug}/units/bulk")
-def units_bulk(slug: str, body: dict = Body(...)):
-    action = body.get("action")
-    if not isinstance(action, str) or action not in ("approve", "reset", "skip", "unskip", "replace", "pretranslate", "dismiss_warnings", "restore_warnings"):
-        raise HTTPException(400, f"unknown action {action}")
+def units_bulk(slug: str, body: schemas.UnitsBulkRequest):
+    action = body.action
+    selector = {
+        "ids": body.ids,
+        "filter": body.filter.model_dump() if body.filter is not None else None,
+    }
 
     if action == "replace":
-        raw_find = body.get("find")
-        if raw_find is not None and not isinstance(raw_find, str):
-            raise HTTPException(400, "find must be a string")
-        raw_replace = body.get("replace")
-        if raw_replace is not None and not isinstance(raw_replace, str):
-            raise HTTPException(400, "replace must be a string")
-        raw_exclude = body.get("exclude_ids")
-        exclude_ids = set(_parse_int_id_list(raw_exclude, "exclude_ids")) if raw_exclude is not None else set()
+        raw_find = body.find
+        raw_replace = body.replace
+        exclude_ids = set(body.exclude_ids or ())
         replacer = _make_replacer(
             raw_find or "",
             raw_replace or "",
-            case_sensitive=bool(body.get("case_sensitive", True)),
-            regex=bool(body.get("regex", False)),
+            case_sensitive=body.case_sensitive,
+            regex=body.regex,
             row_timeout=BULK_REGEX_ROW_TIMEOUT,
         )
-        dry_run = bool(body.get("dry_run", False))
-        force = bool(body.get("force", False))
-        skip_errors = bool(body.get("skip_errors", False))
+        dry_run = body.dry_run
+        force = body.force
+        skip_errors = body.skip_errors
 
         # Snapshot rows and validation metadata, then release the pooled SQLite connection
         # before running user-supplied regex replacements and validation checks.
         with opened(slug) as p:
-            rows = [r for page in _select_bulk_units(p, body) for r in page]
+            rows = [r for page in _select_bulk_units(p, selector) for r in page]
             locked_count = sum(1 for r in rows if r["task_id"] is not None)
             unlocked = [dict(r) for r in rows if r["task_id"] is None]
             if len(unlocked) > BULK_REPLACE_MAX_ROWS:
@@ -2440,18 +2465,16 @@ def units_bulk(slug: str, body: dict = Body(...)):
         }
 
     with opened(slug) as p:
-        dry_run = bool(body.get("dry_run", False)) if action == "replace" else False
-        pages = _select_bulk_units(p, body, action=action, dry_run=dry_run)
+        dry_run = body.dry_run if action == "replace" else False
+        pages = _select_bulk_units(p, selector, action=action, dry_run=dry_run)
         stamp = db.now()
         write_chunk = BULK_WRITE_CHUNK
 
         if action == "pretranslate":
             rows = [r for page in pages for r in page]
-            conflict_mode = str(body.get("conflict_mode") or "fill_empty")
-            if conflict_mode not in tm.PRETRANSLATE_CONFLICT_MODES:
-                raise HTTPException(400, f"invalid conflict_mode: {conflict_mode}")
-            dry_run = bool(body.get("dry_run", False))
-            exclude_ids = {int(i) for i in (body.get("exclude_ids") or [])}
+            conflict_mode = body.conflict_mode or "fill_empty"
+            dry_run = body.dry_run
+            exclude_ids = set(body.exclude_ids or ())
             return tm.pretranslate_units(
                 p,
                 rows,
@@ -2624,8 +2647,8 @@ def units_bulk(slug: str, body: dict = Body(...)):
             all_bulk_rows = [r for page in pages for r in page]
             locked = [r for r in all_bulk_rows if r["task_id"] is not None]
             unlocked = [r for r in all_bulk_rows if r["task_id"] is None]
-            raw_code = str(body.get("code") or "").strip()
-            raw_codes = body.get("codes")
+            raw_code = (body.code or "").strip()
+            raw_codes = body.codes
             target_codes: set[str] | None = None
             if raw_codes is not None:
                 target_codes = {str(c).strip() for c in raw_codes if str(c).strip()}
@@ -2694,8 +2717,8 @@ def units_bulk(slug: str, body: dict = Body(...)):
             all_bulk_rows = [r for page in pages for r in page]
             locked = [r for r in all_bulk_rows if r["task_id"] is not None]
             unlocked = [r for r in all_bulk_rows if r["task_id"] is None]
-            raw_code = str(body.get("code") or "").strip()
-            raw_codes = body.get("codes")
+            raw_code = (body.code or "").strip()
+            raw_codes = body.codes
             target_codes_r: list[str] | None = None
             if raw_codes is not None:
                 target_codes_r = [str(c).strip() for c in raw_codes if str(c).strip()]
@@ -2957,22 +2980,22 @@ def _schedule_glossary_propagation(slug: str, terms) -> str | None:
 
 
 @app.post("/api/p/{slug}/glossary")
-def glossary_add(slug: str, body: dict = Body(...)):
-    term = (body.get("term") or "").strip()
-    if not term:
-        raise ValueError("term is empty")
-    ctype = body.get("type") or ""
-    translation = body.get("translation") or ""
-    status = body.get("status") or "approved"
-    keep_original = int(bool(body.get("keep_original")))
+def glossary_add(slug: str, body: schemas.GlossaryAddRequest):
+    term = body.term
+    ctype = body.type or ""
+    translation = body.translation or ""
+    status = body.status
+    keep_original = int(body.keep_original)
+    case_sensitive = int(
+        body.case_sensitive if body.case_sensitive is not None else (ctype in glossary.CASE_SENSITIVE_TYPES)
+    )
     with opened(slug) as p:
         try:
             p.conn.execute(
                 "INSERT INTO glossary(term, translation, type, gender, note, sense, status, case_sensitive, keep_original, origin, "
                 "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (term, translation, ctype, body.get("gender") or "", body.get("note") or "", body.get("sense") or "",
-                 status, int(body.get("case_sensitive", ctype in glossary.CASE_SENSITIVE_TYPES)),
-                 keep_original, "human", db.now()))
+                (term, translation, ctype, body.gender or "", body.note or "", body.sense or "",
+                 status, case_sensitive, keep_original, "human", db.now()))
         except sqlite3.IntegrityError:
             raise HTTPException(409, f"glossary term '{term}' already exists")
     job_id = None
@@ -2982,9 +3005,8 @@ def glossary_add(slug: str, body: dict = Body(...)):
 
 
 @app.put("/api/p/{slug}/glossary/{gid}")
-def glossary_edit(slug: str, gid: int, body: dict = Body(...)):
-    allowed = ("term", "translation", "type", "gender", "note", "sense", "status", "case_sensitive", "keep_original")
-    sets = {k: body[k] for k in allowed if k in body}
+def glossary_edit(slug: str, gid: int, body: schemas.GlossaryEditRequest):
+    sets = body.model_dump(include=body.model_fields_set)
     for k in ("case_sensitive", "keep_original"):
         if k in sets:
             sets[k] = int(bool(sets[k]))
@@ -3008,38 +3030,48 @@ def glossary_edit(slug: str, gid: int, body: dict = Body(...)):
 
 
 @app.post("/api/p/{slug}/glossary/bulk")
-def glossary_bulk(slug: str, body: dict = Body(...)):
-    ids = [int(i) for i in body.get("ids", [])]
-    action = body.get("action")
+def glossary_bulk(slug: str, body: schemas.GlossaryBulkRequest):
+    ids = body.ids
+    unique_ids = list(dict.fromkeys(ids))
+    action = body.action
     affected: list[str] = []
     count = 0
     with opened(slug) as p:
         if action == "delete":
-            if ids:
-                placeholders = ",".join("?" * len(ids))
-                affected = [r[0] for r in p.conn.execute(
-                    f"SELECT term FROM glossary WHERE id IN ({placeholders})", ids)]
+            if unique_ids:
                 with db.Tx(p.conn):
-                    p.conn.executemany("DELETE FROM glossary WHERE id=?", [(i,) for i in ids])
-                    glossary.clear_stale_counts(p.conn, ids)
+                    for chunk in _iter_chunks(unique_ids, BULK_WRITE_CHUNK):
+                        placeholders = ",".join("?" * len(chunk))
+                        affected.extend(
+                            r[0] for r in p.conn.execute(
+                                f"SELECT term FROM glossary WHERE id IN ({placeholders})", chunk
+                            )
+                        )
+                        p.conn.execute(f"DELETE FROM glossary WHERE id IN ({placeholders})", chunk)
+                    glossary.clear_stale_counts(p.conn, unique_ids)
             count = len(ids)
-        elif action in ("approved", "rejected", "candidate", "proposed"):
-            if ids:
-                placeholders = ",".join("?" * len(ids))
-                affected = [r[0] for r in p.conn.execute(
-                    f"SELECT term FROM glossary WHERE id IN ({placeholders}) AND status != ?", (*ids, action))]
+        elif action in glossary.STATUSES:
+            if unique_ids:
                 stamp = db.now()
                 with db.Tx(p.conn):
-                    p.conn.executemany("UPDATE glossary SET status=?, updated_at=? WHERE id=?",
-                                       [(action, stamp, i) for i in ids])
+                    for chunk in _iter_chunks(unique_ids, BULK_WRITE_CHUNK):
+                        placeholders = ",".join("?" * len(chunk))
+                        affected.extend(
+                            r[0] for r in p.conn.execute(
+                                f"SELECT term FROM glossary WHERE id IN ({placeholders}) AND status != ?",
+                                (*chunk, action),
+                            )
+                        )
+                        p.conn.execute(
+                            f"UPDATE glossary SET status=?, updated_at=? WHERE id IN ({placeholders})",
+                            (action, stamp, *chunk),
+                        )
             count = len(ids)
         elif action == "approve_all_proposed":
             affected = [r[0] for r in p.conn.execute("SELECT term FROM glossary WHERE status='proposed'")]
             with db.Tx(p.conn):
                 count = p.conn.execute("UPDATE glossary SET status='approved', updated_at=? WHERE status='proposed'",
                                        (db.now(),)).rowcount
-        else:
-            raise ValueError(f"unknown action {action}")
     job_id = _schedule_glossary_propagation(slug, affected) if affected else None
     return {"ok": True, "count": count, **({"propagation_job": job_id} if job_id else {})}
 
@@ -3167,15 +3199,12 @@ def task_files(slug: str, task_id: str):
 
 
 @app.put("/api/p/{slug}/tasks/{task_id}/file")
-def task_save_file(slug: str, task_id: str, body: dict = Body(...)):
-    name = body.get("name")
-    if name not in (tasks.WORK, tasks.GLOSSARY_WORK, tasks.TERMS):
-        raise ValueError("only the work file and new_terms.json can be edited")
+def task_save_file(slug: str, task_id: str, body: schemas.TaskSaveFileRequest):
     with opened(slug) as p:
         info = tasks.task_info(p, task_id)
         if info["status"] != "open":
             raise ValueError("task is not open")
-        (Path(info["path"]) / name).write_text(body.get("text", ""), encoding="utf-8")
+        (Path(info["path"]) / body.name).write_text(body.text, encoding="utf-8")
         return {"ok": True}
 
 
@@ -3254,7 +3283,7 @@ def game_settings(slug: str, body: dict = Body(...)):
 
 
 @app.post("/api/p/{slug}/game/{action}")
-def game_action(slug: str, action: str, body: dict = Body(default={})):
+def game_action(slug: str, action: str, body: dict = Body(default_factory=dict)):
     _require_project_dir(slug)
     if action == "original":
         with opened(slug) as p:
@@ -3279,28 +3308,22 @@ def game_action(slug: str, action: str, body: dict = Body(default={})):
         return {"job": jobs.start("context", work, project=slug)}
     if action == "rescan":   # generic projects, after a game patch
         from ..core import gamefolder
-        dry_run = bool(body.get("dry_run", False))
-        keep_uids = body.get("keep_uids")
-        keep_all = bool(body.get("keep_all", False))
-        exclude_uids = body.get("exclude_uids")
-        keep_approvals = bool(body.get("keep_approvals", False))
-        diff_offset = int(body.get("diff_offset", 0) or 0)
-        diff_limit = int(body.get("diff_limit", 200) or 200)
+        req = schemas.GameRescanRequest.model_validate(body)
 
         def work(progress):
             with opened(slug) as p:
                 return gamefolder.refresh(
                     p,
                     progress,
-                    dry_run=dry_run,
-                    keep_uids=keep_uids,
-                    keep_all=keep_all,
-                    exclude_uids=exclude_uids,
-                    keep_approvals=keep_approvals,
-                    diff_offset=diff_offset,
-                    diff_limit=diff_limit,
+                    dry_run=req.dry_run,
+                    keep_uids=req.keep_uids,
+                    keep_all=req.keep_all,
+                    exclude_uids=req.exclude_uids,
+                    keep_approvals=req.keep_approvals,
+                    diff_offset=req.diff_offset,
+                    diff_limit=req.diff_limit,
                 )
-        return {"job": jobs.start("rescan", work)}
+        return {"job": jobs.start("rescan", work, project=slug)}
     raise HTTPException(404)
 
 
@@ -3514,17 +3537,13 @@ async def tm_import(
 
 
 @app.post("/api/p/{slug}/tm/pretranslate")
-def tm_pretranslate(slug: str, body: dict = Body(default={})):
-    conflict_mode = str(body.get("conflict_mode") or "fill_empty")
-    if conflict_mode not in tm.PRETRANSLATE_CONFLICT_MODES:
-        raise HTTPException(400, f"invalid conflict_mode: {conflict_mode}")
-    dry_run = bool(body.get("dry_run", True))
-    exclude_ids = {int(i) for i in (body.get("exclude_ids") or [])}
+def tm_pretranslate(slug: str, body: schemas.TMPretranslateRequest = Body(default_factory=schemas.TMPretranslateRequest)):
+    exclude_ids = set(body.exclude_ids or ())
     with opened(slug) as p:
         return tm.pretranslate_project(
             p,
-            conflict_mode=conflict_mode,
-            dry_run=dry_run,
+            conflict_mode=body.conflict_mode,
+            dry_run=body.dry_run,
             exclude_ids=exclude_ids,
         )
 
