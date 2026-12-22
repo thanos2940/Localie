@@ -2218,23 +2218,72 @@ def _select_bulk_units(
         sql_where = " AND ".join(where) or "1=1"
         if norm_sort == "risk":
             order = "u.risk DESC, u.id ASC"
+            extra_cols = ", u.risk"
         elif norm_sort == "updated_desc":
             order = "coalesce(u.updated_at, '') DESC, u.id ASC"
+            extra_cols = ", u.updated_at"
         elif norm_sort == "updated_asc":
             order = "(u.updated_at IS NULL OR u.updated_at = '') ASC, coalesce(u.updated_at, '') ASC, u.id ASC"
+            extra_cols = ", u.updated_at"
         elif norm_sort == "grp_ord":
             order = "(u.grp IS NULL OR u.grp = '') ASC, coalesce(u.grp, '') ASC, (u.ord IS NULL) ASC, coalesce(u.ord, 0) ASC, u.id ASC"
+            extra_cols = ", u.grp, u.ord"
         else:
             order = "u.id ASC"
-        all_rows = p.conn.execute(
-            f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.source_hash, u.target, u.target_f, u.origin, u.task_id, u.flags FROM {from_sql} "
-            f"WHERE {sql_where} ORDER BY {order}",
-            params,
-        ).fetchall()
+            extra_cols = ""
+
+        select_sql = (
+            f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.source_hash, u.target, u.target_f, "
+            f"u.origin, u.task_id, u.flags{extra_cols} FROM {from_sql}"
+        )
 
         def _iter_filter() -> Iterator[list[sqlite3.Row]]:
-            for i in range(0, len(all_rows), BULK_PAGE_SIZE):
-                yield all_rows[i:i + BULK_PAGE_SIZE]
+            cursor_row: sqlite3.Row | None = None
+            while True:
+                if cursor_row is None:
+                    page = p.conn.execute(
+                        f"{select_sql} WHERE {sql_where} ORDER BY {order} LIMIT ?",
+                        [*params, BULK_PAGE_SIZE],
+                    ).fetchall()
+                else:
+                    if norm_sort == "risk":
+                        key_sql = "(u.risk < ? OR (u.risk = ? AND u.id > ?))"
+                        key_params = [cursor_row["risk"], cursor_row["risk"], cursor_row["id"]]
+                    elif norm_sort == "updated_desc":
+                        last_upd = cursor_row["updated_at"] or ""
+                        key_sql = "(coalesce(u.updated_at, '') < ? OR (coalesce(u.updated_at, '') = ? AND u.id > ?))"
+                        key_params = [last_upd, last_upd, cursor_row["id"]]
+                    elif norm_sort == "updated_asc":
+                        last_upd = cursor_row["updated_at"] or ""
+                        key_sql = "((u.updated_at IS NULL OR u.updated_at = ''), coalesce(u.updated_at, ''), u.id) > (?, ?, ?)"
+                        key_params = [1 if not last_upd else 0, last_upd, cursor_row["id"]]
+                    elif norm_sort == "grp_ord":
+                        last_grp = cursor_row["grp"] or ""
+                        last_ord = cursor_row["ord"]
+                        key_sql = (
+                            "((u.grp IS NULL OR u.grp = ''), coalesce(u.grp, ''), "
+                            "(u.ord IS NULL), coalesce(u.ord, 0), u.id) > (?, ?, ?, ?, ?)"
+                        )
+                        key_params = [
+                            1 if not last_grp else 0,
+                            last_grp,
+                            1 if last_ord is None else 0,
+                            0 if last_ord is None else last_ord,
+                            cursor_row["id"],
+                        ]
+                    else:
+                        key_sql = "u.id > ?"
+                        key_params = [cursor_row["id"]]
+                    page = p.conn.execute(
+                        f"{select_sql} WHERE ({sql_where}) AND {key_sql} ORDER BY {order} LIMIT ?",
+                        [*params, *key_params, BULK_PAGE_SIZE],
+                    ).fetchall()
+                if not page:
+                    break
+                yield page
+                if len(page) < BULK_PAGE_SIZE:
+                    break
+                cursor_row = page[-1]
 
         return _iter_filter()
     raise HTTPException(400, "either ids or filter is required")
@@ -2446,7 +2495,6 @@ def units_bulk(slug: str, body: dict = Body(...)):
         write_chunk = BULK_WRITE_CHUNK
 
         if action == "pretranslate":
-            rows = [r for page in pages for r in page]
             conflict_mode = str(body.get("conflict_mode") or "fill_empty")
             if conflict_mode not in tm.PRETRANSLATE_CONFLICT_MODES:
                 raise HTTPException(400, f"invalid conflict_mode: {conflict_mode}")
@@ -2454,7 +2502,7 @@ def units_bulk(slug: str, body: dict = Body(...)):
             exclude_ids = {int(i) for i in (body.get("exclude_ids") or [])}
             return tm.pretranslate_units(
                 p,
-                rows,
+                pages,
                 conflict_mode=conflict_mode,
                 dry_run=dry_run,
                 exclude_ids=exclude_ids,

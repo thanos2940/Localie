@@ -5,7 +5,7 @@ import json
 import re
 import sqlite3
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 from . import db, glossary, langs, markup
 from . import project as project_mod
@@ -91,6 +91,18 @@ _STOP = set(
 )
 
 PRETRANSLATE_CONFLICT_MODES = ("fill_empty", "overwrite_unapproved")
+TM_WRITE_CHUNK = 500
+TM_PAGE_SIZE = 500
+_WAL_CHECKPOINT_INTERVAL = 20
+_SQL_WS_CHARS = "' ' || char(9) || char(10) || char(13)"
+
+
+def _wal_checkpoint_passive(conn: sqlite3.Connection) -> None:
+    """Trigger a non-blocking passive WAL checkpoint to keep WAL files bounded."""
+    try:
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    except sqlite3.Error:
+        pass
 
 
 def normalize_source_lang(value: str | None) -> str:
@@ -145,25 +157,57 @@ def _open_tm(path: Path, *, create: bool = False):
     return db.pooled(path, initialize=False)
 
 
+_UPSERT_SQL = (
+    "INSERT INTO tm_entries("
+    "source_lang, target_code, source_hash, source, target, project_slug, origin, status, updated_at"
+    ") VALUES (?,?,?,?,?,?,?,?,?) "
+    "ON CONFLICT(source_lang, target_code, source_hash, project_slug) DO UPDATE SET "
+    "source=excluded.source, target=excluded.target, origin=excluded.origin, "
+    "status=excluded.status, updated_at=excluded.updated_at "
+    "WHERE ("
+    "(CASE excluded.status WHEN 'reviewed' THEN 0 WHEN 'checked' THEN 1 ELSE 2 END) "
+    "< (CASE tm_entries.status WHEN 'reviewed' THEN 0 WHEN 'checked' THEN 1 ELSE 2 END) "
+    "OR ("
+    "(CASE excluded.status WHEN 'reviewed' THEN 0 WHEN 'checked' THEN 1 ELSE 2 END) "
+    "= (CASE tm_entries.status WHEN 'reviewed' THEN 0 WHEN 'checked' THEN 1 ELSE 2 END) "
+    "AND excluded.updated_at >= tm_entries.updated_at"
+    ")) AND ("
+    "excluded.source IS NOT tm_entries.source OR excluded.target IS NOT tm_entries.target "
+    "OR excluded.origin IS NOT tm_entries.origin OR excluded.status IS NOT tm_entries.status "
+    "OR excluded.updated_at IS NOT tm_entries.updated_at"
+    ")"
+)
+
+
 def _upsert_entries(
     conn: sqlite3.Connection,
     entries: Iterable[tuple[str, str, str, str, str, str, str, str, str]],
+    *,
+    chunk_size: int | None = None,
 ) -> int:
-    rows = list(entries)
-    if not rows:
-        return 0
-    with db.Tx(conn):
-        conn.executemany(
-            "INSERT INTO tm_entries("
-            "source_lang, target_code, source_hash, source, target, project_slug, origin, status, updated_at"
-            ") VALUES (?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(source_lang, target_code, source_hash, project_slug) DO UPDATE SET "
-            "source=excluded.source, target=excluded.target, origin=excluded.origin, "
-            "status=CASE WHEN tm_entries.status='reviewed' AND excluded.status!='reviewed' THEN tm_entries.status ELSE excluded.status END, "
-            "updated_at=excluded.updated_at",
-            rows,
-        )
-    return len(rows)
+    limit = TM_WRITE_CHUNK if chunk_size is None else chunk_size
+    total = 0
+    chunks = 0
+    batch: list[tuple[str, str, str, str, str, str, str, str, str]] = []
+    for entry in entries:
+        batch.append(entry)
+        if len(batch) >= limit:
+            with db.Tx(conn):
+                conn.executemany(_UPSERT_SQL, batch)
+            total += len(batch)
+            chunks += 1
+            batch.clear()
+            if chunks % _WAL_CHECKPOINT_INTERVAL == 0:
+                _wal_checkpoint_passive(conn)
+    if batch:
+        with db.Tx(conn):
+            conn.executemany(_UPSERT_SQL, batch)
+        total += len(batch)
+        chunks += 1
+        batch.clear()
+    if chunks > 1:
+        _wal_checkpoint_passive(conn)
+    return total
 
 
 def sync_units(project: project_mod.Project, unit_rows: Iterable[dict | sqlite3.Row]) -> int:
@@ -222,49 +266,60 @@ def sync_unit_ids(project: project_mod.Project, unit_ids: Iterable[int]) -> int:
     return sync_units(project, rows)
 
 
-def sync_project(project: project_mod.Project, *, force: bool = False) -> int:
+def sync_project(project: project_mod.Project, *, force: bool = False, _checkpoint: bool = False) -> int:
     """Sync all reviewed and checked units from one project into workspace tm.db."""
     if not force and not project.settings.get("share_tm", True):
         return 0
-    rows = project.conn.execute(
-        "SELECT source, source_hash, target, status, origin, updated_at "
-        "FROM units WHERE status IN ('reviewed', 'checked') "
-        "AND target IS NOT NULL AND trim(target) != '' "
-        "ORDER BY CASE status WHEN 'reviewed' THEN 0 ELSE 1 END, updated_at DESC, id DESC"
-    ).fetchall()
-    if not rows:
+
+    def _fetch_page(last_id: int) -> list[sqlite3.Row]:
+        return project.conn.execute(
+            "SELECT id, source, source_hash, target, status, origin, updated_at "
+            "FROM units WHERE id > ? AND status IN ('reviewed', 'checked') "
+            "AND source IS NOT NULL AND trim(source) != '' "
+            "AND target IS NOT NULL AND trim(target) != '' "
+            "ORDER BY id ASC LIMIT ?",
+            (last_id, TM_PAGE_SIZE),
+        ).fetchall()
+
+    first_page = _fetch_page(0)
+    if not first_page:
         return 0
-    # Call _upsert_entries directly when force=True even if share_tm is False
+
     src_lang, tgt_code = project_lang_pair(project)
     stamp = db.now()
-    payload: list[tuple[str, str, str, str, str, str, str, str, str]] = []
-    seen_hashes: set[str] = set()
-    for r in rows:
-        source = r["source"] or ""
-        target = r["target"] or ""
-        if not source.strip() or not target.strip():
-            continue
-        sh = r["source_hash"] or project_mod.text_hash(source)
-        if sh in seen_hashes:
-            continue
-        seen_hashes.add(sh)
-        payload.append((
-            src_lang,
-            tgt_code,
-            sh,
-            source,
-            target,
-            project.slug,
-            r["origin"] or "human",
-            r["status"],
-            r["updated_at"] or stamp,
-        ))
-    if not payload:
-        return 0
+    slug = project.slug
+
+    def _iter_entries() -> Iterator[tuple[str, str, str, str, str, str, str, str, str]]:
+        page = first_page
+        while page:
+            for r in page:
+                source = r["source"] or ""
+                target = r["target"] or ""
+                if not source.strip() or not target.strip():
+                    continue
+                sh = r["source_hash"] or project_mod.text_hash(source)
+                yield (
+                    src_lang,
+                    tgt_code,
+                    sh,
+                    source,
+                    target,
+                    slug,
+                    r["origin"] or "human",
+                    r["status"],
+                    r["updated_at"] or stamp,
+                )
+            if len(page) < TM_PAGE_SIZE:
+                break
+            page = _fetch_page(page[-1]["id"])
+
     path = tm_db_path(project)
     with db.pooled(path, initialize=False) as conn:
         init_tm(conn)
-        return _upsert_entries(conn, payload)
+        synced = _upsert_entries(conn, _iter_entries())
+        if _checkpoint and synced > 0:
+            _wal_checkpoint_passive(conn)
+        return synced
 
 
 def rebuild_workspace_tm(projects_dir: Path | None = None) -> dict:
@@ -283,7 +338,7 @@ def rebuild_workspace_tm(projects_dir: Path | None = None) -> dict:
             continue
         try:
             if p.settings.get("share_tm", True):
-                n = sync_project(p)
+                n = sync_project(p, _checkpoint=True)
                 if n > 0:
                     synced_projects += 1
                     synced_entries += n
@@ -350,6 +405,39 @@ def workspace_stats(project: project_mod.Project) -> dict:
     }
 
 
+def _lookup_exact_conn(
+    conn: sqlite3.Connection,
+    src_lang: str,
+    tgt_code: str,
+    hashes: Iterable[str],
+    *,
+    exclude_project: str | None = None,
+) -> dict[str, list[dict]]:
+    unique_hashes = list(dict.fromkeys(h for h in hashes if h))
+    if not unique_hashes:
+        return {}
+    out: dict[str, list[dict]] = {}
+    for i in range(0, len(unique_hashes), 400):
+        chunk = unique_hashes[i:i + 400]
+        placeholders = ",".join("?" * len(chunk))
+        params: list = [src_lang, tgt_code, *chunk]
+        excl_sql = ""
+        if exclude_project:
+            excl_sql = " AND project_slug != ?"
+            params.append(exclude_project)
+        rows = conn.execute(
+            f"SELECT id, source_hash, source, target, project_slug, origin, status, updated_at "
+            f"FROM tm_entries WHERE source_lang=? AND target_code=? "
+            f"AND source_hash IN ({placeholders}){excl_sql} "
+            f"ORDER BY CASE status WHEN 'reviewed' THEN 0 WHEN 'checked' THEN 1 ELSE 2 END, "
+            f"updated_at DESC, id DESC",
+            params,
+        ).fetchall()
+        for r in rows:
+            out.setdefault(r["source_hash"], []).append(dict(r))
+    return out
+
+
 def lookup_exact(
     project: project_mod.Project,
     hashes: Iterable[str],
@@ -368,31 +456,12 @@ def lookup_exact(
     if not unique_hashes:
         return {}
     src_lang, tgt_code = project_lang_pair(project)
-    out: dict[str, list[dict]] = {}
     try:
         with db.pooled(path, initialize=False) as conn:
             init_tm(conn)
-            for i in range(0, len(unique_hashes), 400):
-                chunk = unique_hashes[i:i + 400]
-                placeholders = ",".join("?" * len(chunk))
-                params: list = [src_lang, tgt_code, *chunk]
-                excl_sql = ""
-                if exclude_project:
-                    excl_sql = " AND project_slug != ?"
-                    params.append(exclude_project)
-                rows = conn.execute(
-                    f"SELECT id, source_hash, source, target, project_slug, origin, status, updated_at "
-                    f"FROM tm_entries WHERE source_lang=? AND target_code=? "
-                    f"AND source_hash IN ({placeholders}){excl_sql} "
-                    f"ORDER BY CASE status WHEN 'reviewed' THEN 0 WHEN 'checked' THEN 1 ELSE 2 END, "
-                    f"updated_at DESC, id DESC",
-                    params,
-                ).fetchall()
-                for r in rows:
-                    out.setdefault(r["source_hash"], []).append(dict(r))
+            return _lookup_exact_conn(conn, src_lang, tgt_code, unique_hashes, exclude_project=exclude_project)
     except sqlite3.Error:
         return {}
-    return out
 
 
 def _validate_tm_candidate(
@@ -403,143 +472,248 @@ def _validate_tm_candidate(
     kind: str,
     keep_original: set[str],
     vocab: set[str],
+    *,
+    val_ctx: markup.ValidationContext | None = None,
 ) -> list[dict]:
     free = getattr(project.adapter, "free_line_breaks", None)
-    issues = markup.validate(
+    return markup.validate(
         source,
         target,
         project.adapter,
         project.lang,
         kind,
-        allow_latin=keep_original,
-        vocab=vocab,
+        allow_latin=None if val_ctx is not None else keep_original,
+        vocab=None if val_ctx is not None else vocab,
         strict_breaks=not (free and free(uid)),
+        ctx=val_ctx,
     )
-    stored_as = getattr(project.adapter, "stored_as", None)
-    if stored_as and target.strip() and target.strip() != source.strip():
-        issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
-    return issues
+
+
+def _iter_row_chunks(
+    rows: Iterable[sqlite3.Row | dict | Iterable[sqlite3.Row | dict]],
+    chunk_size: int | None = None,
+) -> Iterator[list[sqlite3.Row | dict]]:
+    """Yield bounded chunks of unit rows from an iterable of rows or an iterable of row pages."""
+    limit = TM_WRITE_CHUNK if chunk_size is None else chunk_size
+    buf: list[sqlite3.Row | dict] = []
+    for item in rows:
+        if isinstance(item, (sqlite3.Row, dict)):
+            buf.append(item)
+            if len(buf) >= limit:
+                yield buf
+                buf = []
+        else:
+            for r in item:
+                buf.append(r)
+                if len(buf) >= limit:
+                    yield buf
+                    buf = []
+    if buf:
+        yield buf
 
 
 def pretranslate_units(
     project: project_mod.Project,
-    rows: list[sqlite3.Row | dict],
+    rows: Iterable[sqlite3.Row | dict | Iterable[sqlite3.Row | dict]],
     *,
     conflict_mode: str = "fill_empty",
     dry_run: bool = True,
     exclude_ids: set[int] | None = None,
     preview_limit: int = 200,
     exclude_project: str | None = None,
+    _base_locked: int = 0,
+    _base_conflict: int = 0,
 ) -> dict:
-    """Pre-translate exact 100% TM matches for a given list of project unit rows."""
+    """Pre-translate exact 100% TM matches for a stream of project unit rows or pages."""
     if conflict_mode not in PRETRANSLATE_CONFLICT_MODES:
         raise ValueError(
             f"invalid conflict_mode: {conflict_mode!r} (expected {', '.join(PRETRANSLATE_CONFLICT_MODES)})"
         )
     excluded = exclude_ids or set()
-    locked_count = 0
-    eligible_rows: list[sqlite3.Row | dict] = []
-    skipped_conflict = 0
-
-    for r in rows:
-        if r["id"] in excluded:
-            continue
-        if r["status"] in ("skip", "obsolete"):
-            continue
-        if r["task_id"] is not None:
-            locked_count += 1
-            continue
-        if r["status"] == "reviewed":
-            skipped_conflict += 1
-            continue
-        old_target = (r["target"] or "").strip()
-        if conflict_mode == "fill_empty" and old_target:
-            skipped_conflict += 1
-            continue
-        eligible_rows.append(r)
-
-    if not eligible_rows:
-        return {
-            "ok": True,
-            "action": "pretranslate",
-            "dry_run": dry_run,
-            "conflict_mode": conflict_mode,
-            "matched": 0,
-            "valid": 0,
-            "updated": 0,
-            "invalid": 0,
-            "skipped_locked": locked_count,
-            "skipped_conflict": skipped_conflict,
-            "skipped_no_match": 0,
-            "preview_truncated": False,
-            "rows": [],
-        }
-
-    hashes = [r["source_hash"] or project_mod.text_hash(r["source"]) for r in eligible_rows]
-    tm_by_hash = lookup_exact(project, hashes, exclude_project=exclude_project)
-
-    conn = project.conn
-    keep_original = {g["term"] for g in glossary.usable_rows(conn) if g["keep_original"]}
-    vocab = project.vocab()
-
+    locked_count = _base_locked
+    skipped_conflict = _base_conflict
     matched = 0
+    valid = 0
+    updated = 0
     invalid = 0
     skipped_no_match = 0
-    to_apply: list[tuple] = []  # (row, target, origin, warns)
     preview_rows: list[dict] = []
 
-    for r in eligible_rows:
-        sh = r["source_hash"] or project_mod.text_hash(r["source"])
-        cands = tm_by_hash.get(sh) or []
-        best = next((c for c in cands if c["source"] == r["source"] and (c["target"] or "").strip()), None)
-        if best is None:
-            skipped_no_match += 1
-            continue
-        new_target = best["target"].replace("\r\n", "\n")
-        old_target = (r["target"] or "").replace("\r\n", "\n")
-        if new_target == old_target:
-            skipped_conflict += 1
-            continue
+    conn = project.conn
+    src_lang, tgt_code = project_lang_pair(project)
+    tm_path = tm_db_path(project)
+    stored_as = getattr(project.adapter, "stored_as", None)
+    stamp = "" if dry_run else db.now()
 
-        matched += 1
-        origin = f"tm:{best['project_slug']}"
-        issues = _validate_tm_candidate(project, r["uid"], r["source"], new_target, r["kind"], keep_original, vocab)
-        has_err = markup.has_errors(issues)
-        if has_err:
-            invalid += 1
+    keep_original: set[str] | None = None
+    vocab: set[str] | None = None
+    val_ctx: markup.ValidationContext | None = None
+    chunks_committed = 0
+
+    def _process_chunk(
+        chunk_rows: list[sqlite3.Row | dict],
+        tm_conn: sqlite3.Connection | None,
+    ) -> None:
+        nonlocal locked_count, skipped_conflict, matched, valid, updated, invalid, skipped_no_match
+        nonlocal keep_original, vocab, val_ctx, chunks_committed
+
+        chunk_eligible: list[sqlite3.Row | dict] = []
+        for r in chunk_rows:
+            if r["id"] in excluded:
+                continue
+            if r["status"] in ("skip", "obsolete"):
+                continue
+            if r["task_id"] is not None:
+                locked_count += 1
+                continue
+            if r["status"] == "reviewed":
+                skipped_conflict += 1
+                continue
+            old_target = (r["target"] or "").strip()
+            if conflict_mode == "fill_empty" and old_target:
+                skipped_conflict += 1
+                continue
+            chunk_eligible.append(r)
+
+        if not chunk_eligible:
+            return
+
+        if val_ctx is None:
+            keep_original = {g["term"] for g in glossary.usable_rows(conn) if g["keep_original"]}
+            vocab = project.vocab()
+            val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep_original, vocab=vocab)
+
+        if tm_conn is not None:
+            hashes = [r["source_hash"] or project_mod.text_hash(r["source"]) for r in chunk_eligible]
+            try:
+                tm_by_hash = _lookup_exact_conn(
+                    tm_conn, src_lang, tgt_code, hashes, exclude_project=exclude_project
+                )
+            except sqlite3.Error:
+                tm_by_hash = {}
         else:
-            warns = [i for i in issues if i["level"] != markup.ERROR] or None
-            to_apply.append((r, new_target, origin, warns))
+            tm_by_hash = {}
 
-        if len(preview_rows) < preview_limit:
-            preview_rows.append({
-                "id": r["id"],
-                "uid": r["uid"],
-                "source": r["source"],
-                "before": old_target,
-                "after": new_target,
-                "source_project": best["project_slug"],
-                "origin": origin,
-                "issues": issues,
-                "has_error": has_err,
-            })
+        chunk_candidates: list[tuple[sqlite3.Row | dict, str, str, str, str, list[dict]]] = []
+        stored_texts: dict[str, str] = {}
 
-    updated = len(to_apply)
-    if not dry_run and to_apply:
-        stamp = db.now()
-        with db.Tx(conn):
-            for r, new_target, origin, warns in to_apply:
-                flags_json = json.dumps(warns, ensure_ascii=False) if warns else None
-                conn.execute(
+        for r in chunk_eligible:
+            sh = r["source_hash"] or project_mod.text_hash(r["source"])
+            cands = tm_by_hash.get(sh) or []
+            best = next((c for c in cands if c["source"] == r["source"] and (c["target"] or "").strip()), None)
+            if best is None:
+                skipped_no_match += 1
+                continue
+            new_target = best["target"].replace("\r\n", "\n")
+            old_target = (r["target"] or "").replace("\r\n", "\n")
+            if new_target == old_target:
+                skipped_conflict += 1
+                continue
+
+            matched += 1
+            origin = f"tm:{best['project_slug']}"
+            issues = _validate_tm_candidate(
+                project, r["uid"], r["source"], new_target, r["kind"],
+                keep_original or set(), vocab or set(), val_ctx=val_ctx,
+            )
+            chunk_candidates.append((r, old_target, new_target, best["project_slug"], origin, issues))
+            if stored_as is not None and r["uid"] and new_target.strip() and new_target.strip() != r["source"].strip():
+                stored_texts[r["uid"]] = new_target
+
+        if stored_texts and stored_as is not None:
+            differ = stored_as(stored_texts)
+            if differ:
+                for r, _old_t, _new_t, _src_proj, _origin, issues in chunk_candidates:
+                    uid = r["uid"]
+                    if uid in stored_texts and uid in differ:
+                        issues.append(markup.format_issue(differ[uid]))
+
+        chunk_to_apply: list[tuple[sqlite3.Row | dict, str, str, list[dict] | None]] = []
+        for r, old_target, new_target, src_proj, origin, issues in chunk_candidates:
+            has_err = markup.has_errors(issues)
+            if has_err:
+                invalid += 1
+            else:
+                valid += 1
+                warns = [i for i in issues if i["level"] != markup.ERROR] or None
+                chunk_to_apply.append((r, new_target, origin, warns))
+
+            if len(preview_rows) < preview_limit:
+                preview_rows.append({
+                    "id": r["id"],
+                    "uid": r["uid"],
+                    "source": r["source"],
+                    "before": old_target,
+                    "after": new_target,
+                    "source_project": src_proj,
+                    "origin": origin,
+                    "issues": issues,
+                    "has_error": has_err,
+                })
+
+        if not dry_run and chunk_to_apply:
+            update_params = [
+                (
+                    new_target,
+                    origin,
+                    json.dumps(warns, ensure_ascii=False) if warns else None,
+                    stamp,
+                    r["id"],
+                )
+                for r, new_target, origin, warns in chunk_to_apply
+            ]
+            with db.Tx(conn):
+                cur = conn.executemany(
                     "UPDATE units SET target=?, status='translated', origin=?, flags=?, "
                     "updated_at=?, attempts=0, risk=0 WHERE id=? AND task_id IS NULL AND status != 'reviewed'",
-                    (new_target, origin, flags_json, stamp, r["id"]),
+                    update_params,
                 )
-                conn.execute(
-                    "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                    (r["id"], new_target, origin, stamp),
-                )
-        project_mod.clear_caches(project.folder)
+                chunk_updated = cur.rowcount
+                if chunk_updated == len(chunk_to_apply):
+                    conn.executemany(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        [(r["id"], new_target, origin, stamp) for r, new_target, origin, _w in chunk_to_apply],
+                    )
+                elif chunk_updated > 0:
+                    chunk_ids = [r["id"] for r, _t, _o, _w in chunk_to_apply]
+                    applied_ids = {
+                        row[0] for row in conn.execute(
+                            "SELECT id FROM units WHERE task_id IS NULL AND status = 'translated' AND updated_at = ? "
+                            f"AND id IN ({','.join('?' * len(chunk_ids))})",
+                            [stamp, *chunk_ids],
+                        )
+                    }
+                    conn.executemany(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        [
+                            (r["id"], new_target, origin, stamp)
+                            for r, new_target, origin, _w in chunk_to_apply
+                            if r["id"] in applied_ids
+                        ],
+                    )
+            updated += chunk_updated
+            chunks_committed += 1
+            if chunks_committed % _WAL_CHECKPOINT_INTERVAL == 0:
+                _wal_checkpoint_passive(conn)
+
+    if tm_path.is_file():
+        try:
+            with db.pooled(tm_path, initialize=False) as tm_conn:
+                init_tm(tm_conn)
+                for chunk_rows in _iter_row_chunks(rows, TM_WRITE_CHUNK):
+                    _process_chunk(chunk_rows, tm_conn)
+        except sqlite3.Error:
+            for chunk_rows in _iter_row_chunks(rows, TM_WRITE_CHUNK):
+                _process_chunk(chunk_rows, None)
+    else:
+        for chunk_rows in _iter_row_chunks(rows, TM_WRITE_CHUNK):
+            _process_chunk(chunk_rows, None)
+
+    if not dry_run and chunks_committed > 0:
+        if chunks_committed > 1:
+            _wal_checkpoint_passive(conn)
+        if updated > 0:
+            project_mod.clear_caches(project.folder)
 
     return {
         "ok": True,
@@ -547,8 +721,8 @@ def pretranslate_units(
         "dry_run": dry_run,
         "conflict_mode": conflict_mode,
         "matched": matched,
-        "valid": len(to_apply),
-        "updated": updated,
+        "valid": valid,
+        "updated": valid if dry_run else updated,
         "invalid": invalid,
         "skipped_locked": locked_count,
         "skipped_conflict": skipped_conflict,
@@ -568,18 +742,69 @@ def pretranslate_project(
     exclude_project: str | None = None,
 ) -> dict:
     """Pre-translate exact 100% TM matches across all eligible units in a project."""
-    rows = project.conn.execute(
+    if conflict_mode not in PRETRANSLATE_CONFLICT_MODES:
+        raise ValueError(
+            f"invalid conflict_mode: {conflict_mode!r} (expected {', '.join(PRETRANSLATE_CONFLICT_MODES)})"
+        )
+    conn = project.conn
+    excluded = exclude_ids or set()
+
+    # Compute exact skipped_locked and skipped_conflict counts via O(1)-memory SQL aggregates
+    # before pushing eligibility filters into keyset pagination.
+    non_empty_expr = f"(target IS NOT NULL AND trim(target, {_SQL_WS_CHARS}) != '')"
+    count_sql = (
+        "SELECT "
+        "COALESCE(SUM(CASE WHEN task_id IS NOT NULL THEN 1 ELSE 0 END), 0), "
+        f"COALESCE(SUM(CASE WHEN task_id IS NULL AND (status = 'reviewed' "
+        f"OR (? = 'fill_empty' AND {non_empty_expr})) THEN 1 ELSE 0 END), 0) "
+        "FROM units WHERE status NOT IN ('skip', 'obsolete')"
+    )
+    row = conn.execute(count_sql, (conflict_mode,)).fetchone()
+    base_locked = int(row[0]) if row else 0
+    base_conflict = int(row[1]) if row else 0
+
+    if excluded:
+        excl_list = list(excluded)
+        for i in range(0, len(excl_list), TM_WRITE_CHUNK):
+            chunk = excl_list[i:i + TM_WRITE_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            erow = conn.execute(
+                f"{count_sql} AND id IN ({placeholders})",
+                [conflict_mode, *chunk],
+            ).fetchone()
+            if erow:
+                base_locked -= int(erow[0])
+                base_conflict -= int(erow[1])
+
+    empty_filter = f" AND (target IS NULL OR trim(target, {_SQL_WS_CHARS}) = '')" if conflict_mode == "fill_empty" else ""
+    page_sql = (
         "SELECT id, uid, source, source_hash, target, status, kind, task_id "
-        "FROM units WHERE status NOT IN ('skip', 'obsolete') ORDER BY id"
-    ).fetchall()
+        "FROM units WHERE id > ? AND status NOT IN ('skip', 'obsolete') "
+        f"AND task_id IS NULL AND status != 'reviewed'{empty_filter} "
+        "ORDER BY id ASC LIMIT ?"
+    )
+
+    def _iter_pages() -> Iterator[list[sqlite3.Row]]:
+        last_id = 0
+        while True:
+            page = conn.execute(page_sql, (last_id, TM_PAGE_SIZE)).fetchall()
+            if not page:
+                break
+            yield page
+            if len(page) < TM_PAGE_SIZE:
+                break
+            last_id = page[-1]["id"]
+
     return pretranslate_units(
         project,
-        rows,
+        _iter_pages(),
         conflict_mode=conflict_mode,
         dry_run=dry_run,
-        exclude_ids=exclude_ids,
+        exclude_ids=excluded,
         preview_limit=preview_limit,
         exclude_project=exclude_project,
+        _base_locked=base_locked,
+        _base_conflict=base_conflict,
     )
 
 
