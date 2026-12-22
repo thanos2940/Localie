@@ -424,7 +424,8 @@ def scan(root: str | Path, source_lang: str = "en", target_lang: str = "el",
                             "'.venv\\Scripts\\python.exe -m pip install zstandard' and scan again.")
     if any("Oodle" in r.why for r in resources):
         report.notes.append("The game's text is Oodle-compressed. Install the decoder once with "
-                            "'.venv\\Scripts\\python.exe -m pip install pyooz' and scan again.")
+                            "'.venv\\Scripts\\python.exe -m pip install pyooz' (or place a trusted "
+                            "oo2core_*_win64.dll in tools/oodle/ or set LOCALIE_OODLE) and scan again.")
     if any("LZ4" in r.why and "pip install lz4" in r.why for r in resources):
         report.notes.append("Some archives use LZ4 compression. Install it once with "
                             "'.venv\\Scripts\\python.exe -m pip install lz4' and scan again.")

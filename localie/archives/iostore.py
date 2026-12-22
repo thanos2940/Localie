@@ -246,7 +246,7 @@ class IoStore:
             return data[:size]
         name = self.methods[method - 1].lower() if 0 < method <= len(self.methods) else ""
         if name == "oodle":
-            return oodle.decompress(data, size, [self.game_dir] if self.game_dir else None)
+            return oodle.decompress(data, size)
         if name == "zlib":
             out = inflate(data)
             if len(out) != size:
@@ -294,8 +294,7 @@ class IoStoreArchive(Archive):
         return self.io.chunk_id_hex(member)
 
     def _method_why_table(self) -> list[str]:
-        extra = [self.io.game_dir] if self.io.game_dir else None
-        oodle_ok = oodle.available(extra)
+        oodle_ok = oodle.available()
         lz4_ok = has_lz4()
         zstd_ok = has_zstd()
         table = [""]

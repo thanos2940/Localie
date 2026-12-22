@@ -1,9 +1,9 @@
-"""Oodle decompression through the open-source ``pyooz`` package or a Windows DLL.
+"""Oodle decompression through the open-source ``pyooz`` package or a trusted Windows DLL.
 
 Localie decodes Oodle streams using the ``pyooz`` package (import name ``ooz``) when installed.
-Alternatively, an ``oo2core_*_win64.dll`` on this computer can be used (next to the game, under
-``Engine/Binaries/ThirdParty/Oodle``, placed in ``tools/oodle/``, or named by the ``LOCALIE_OODLE``
-environment variable).
+Alternatively, a user-managed ``oo2core_*_win64.dll`` can be used when placed in ``tools/oodle/``
+or configured via the ``LOCALIE_OODLE`` environment variable. Scanned game folders are never
+searched for DLLs.
 """
 from __future__ import annotations
 
@@ -14,11 +14,18 @@ from pathlib import Path
 from ..paths import ROOT
 from .base import ArchiveCorruptError, ArchiveMissingCodecError
 
-INSTALL_HINT = "Oodle-compressed: install the decoder once with '.venv\\Scripts\\python.exe -m pip install pyooz'"
+INSTALL_HINT = (
+    "Oodle-compressed: install the decoder once with '.venv\\Scripts\\python.exe -m pip install pyooz', "
+    "or place a trusted oo2core_*_win64.dll in tools/oodle/ or set LOCALIE_OODLE"
+)
 
 _LIB = None
 _TRIED: set[str] = set()
 _ooz = None
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
 
 
 def _get_ooz():
@@ -34,23 +41,22 @@ def _get_ooz():
         return None
 
 
-def find(extra_dirs: list[Path] | None = None) -> Path | None:
+def find() -> Path | None:
     candidates: list[Path] = []
     if os.environ.get("LOCALIE_OODLE"):
         candidates.append(Path(os.environ["LOCALIE_OODLE"]))
-    for d in [ROOT / "tools" / "oodle", *(extra_dirs or [])]:
-        if d and Path(d).is_dir():
-            candidates += sorted(Path(d).glob("oo2core_*_win64.dll"), reverse=True)
-            candidates += sorted(Path(d).glob("Engine/Binaries/ThirdParty/Oodle/**/oo2core_*_win64.dll"), reverse=True)
+    tools_dir = ROOT / "tools" / "oodle"
+    if tools_dir.is_dir():
+        candidates += sorted(tools_dir.glob("oo2core_*_win64.dll"), reverse=True)
     return next((c for c in candidates if c.is_file()), None)
 
 
-def _load(extra_dirs: list[Path] | None = None):
+def _load():
     global _LIB
     if _LIB is not None:
         return _LIB
-    dll = find(extra_dirs)
-    if dll is None or str(dll) in _TRIED or os.name != "nt":
+    dll = find()
+    if dll is None or str(dll) in _TRIED or not _is_windows():
         return None
     _TRIED.add(str(dll))
     try:
@@ -79,19 +85,19 @@ def _decompress_dll(fn, data: bytes, size: int) -> bytes:
     return out.raw
 
 
-def backend(extra_dirs: list[Path] | None = None) -> str | None:
+def backend() -> str | None:
     if _get_ooz() is not None:
         return "pyooz"
-    if _load(extra_dirs) is not None:
+    if _load() is not None:
         return "dll"
     return None
 
 
-def available(extra_dirs: list[Path] | None = None) -> bool:
-    return backend(extra_dirs) is not None
+def available() -> bool:
+    return backend() is not None
 
 
-def decompress(data: bytes, size: int, extra_dirs: list[Path] | None = None) -> bytes:
+def decompress(data: bytes, size: int) -> bytes:
     if size < 0:
         raise ArchiveCorruptError("Oodle could not decompress this data")
     ooz = _get_ooz()
@@ -102,12 +108,12 @@ def decompress(data: bytes, size: int, extra_dirs: list[Path] | None = None) -> 
                 return bytes(out)
         except Exception:
             pass
-        fn = _load(extra_dirs)
+        fn = _load()
         if fn is not None:
             return _decompress_dll(fn, data, size)
         raise ArchiveCorruptError("Oodle could not decompress this data")
 
-    fn = _load(extra_dirs)
+    fn = _load()
     if fn is not None:
         return _decompress_dll(fn, data, size)
     raise ArchiveMissingCodecError(INSTALL_HINT)

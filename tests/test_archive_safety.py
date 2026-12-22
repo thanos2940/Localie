@@ -720,3 +720,156 @@ def test_scanner_finishes_with_malformed_and_unsupported_archives(tmp_path: Path
     assert "localization_nameless.ba2" in failed_paths
     assert "localization_bad.rpa" in failed_paths
     assert "localization_bad.pack" in failed_paths
+
+
+def _build_oodle_pak(out_path: Path, member_name: str, compressed_block: bytes, uncompressed_size: int) -> None:
+    """Write a minimal UE v8 .pak containing a single Oodle-compressed entry."""
+    block_count = 1
+    header_size = 24 + 20 + 4 + 1 + 4 + 4 + 16 * block_count
+    block_start = header_size
+    block_end = block_start + len(compressed_block)
+
+    def _entry_bytes(offset: int) -> bytes:
+        e = struct.pack("<qqq", offset, len(compressed_block), uncompressed_size)
+        e += struct.pack("<I", 1)  # method index 1 -> "Oodle"
+        e += hashlib.sha1(compressed_block).digest()
+        e += struct.pack("<i", block_count)
+        e += struct.pack("<qq", block_start, block_end)
+        e += b"\0" + struct.pack("<I", uncompressed_size)  # flags, block_size
+        return e
+
+    body = _entry_bytes(0) + compressed_block
+    index = _pack_fstring("../../../") + struct.pack("<i", 1) + _pack_fstring(member_name) + _entry_bytes(0)
+    methods_raw = b"Oodle".ljust(32, b"\0") + b"\0" * (32 * 4)
+    footer = (
+        b"\0" * 16
+        + b"\0"
+        + struct.pack("<IIqq", UE_MAGIC, 8, len(body), len(index))
+        + hashlib.sha1(index).digest()
+        + methods_raw
+    )
+    out_path.write_bytes(body + index + footer)
+
+
+def _plant_decoy_oodle_dlls(game_dir: Path) -> None:
+    (game_dir / "oo2core_9_win64.dll").write_bytes(b"MZdecoy-root")
+    third_party = game_dir / "Engine" / "Binaries" / "ThirdParty" / "Oodle" / "Win64"
+    third_party.mkdir(parents=True, exist_ok=True)
+    (third_party / "oo2core_9_win64.dll").write_bytes(b"MZdecoy-engine")
+
+
+def test_untrusted_game_folder_oodle_dll_ignored_in_pak_iostore_and_scan(tmp_path: Path, monkeypatch):
+    import ctypes
+    import types
+
+    monkeypatch.delenv("LOCALIE_OODLE", raising=False)
+    monkeypatch.setattr(oodle, "ROOT", tmp_path / "empty_localie_root")
+    monkeypatch.setattr(oodle, "_ooz", None)
+    monkeypatch.setattr(oodle, "_LIB", None)
+    monkeypatch.setattr(oodle, "_TRIED", set())
+    monkeypatch.setattr(oodle, "_is_windows", lambda: True)
+
+    windll_calls: list[str] = []
+    monkeypatch.setattr(ctypes, "WinDLL", lambda path: windll_calls.append(path), raising=False)
+
+    game = tmp_path / "UntrustedGame"
+    paks = game / "Game" / "Content" / "Paks"
+    paks.mkdir(parents=True)
+    _plant_decoy_oodle_dlls(game)
+
+    pak_path = paks / "Game-Windows.pak"
+    _build_oodle_pak(pak_path, "Game/Content/Localization/Game/en/Game.locres", b"fake-oodle", 12)
+
+    utoc_path = paks / "Game-Windows.utoc"
+    utoc_path.with_suffix(".ucas").write_bytes(b"fake-oodle")
+    dir_blob = _build_iostore_dir("../../../", [("Game/Content/Localization/Game/en/Game.locres", 0)])
+    utoc_path.write_bytes(
+        _build_utoc(
+            chunks=[(b"\x01" * 11 + b"\x01", 0, 12)],
+            blocks=[(0, 10, 12, 1)],  # method 1 = Oodle
+            methods=["Oodle"],
+            dir_bytes=dir_blob,
+        )
+    )
+
+    # Case 1: pyooz absent -> members() reports INSTALL_HINT, read() fails without WinDLL, scanner never loads DLL
+    monkeypatch.setitem(sys.modules, "ooz", None)
+
+    with UnrealPak(pak_path, game_dir=game) as pak:
+        assert pak.game_dir == game
+        ms = pak.members()
+        assert len(ms) == 1
+        assert ms[0].readable is False
+        assert ms[0].why == oodle.INSTALL_HINT
+        with pytest.raises(ArchiveError, match="Oodle-compressed"):
+            pak.read("Game/Content/Localization/Game/en/Game.locres")
+
+    with IoStoreArchive(utoc_path, game_dir=game) as io_ar:
+        assert io_ar.io.game_dir == game
+        ms = io_ar.members()
+        assert len(ms) == 1
+        assert ms[0].readable is False
+        assert ms[0].why == oodle.INSTALL_HINT
+        with pytest.raises(ArchiveMissingCodecError) as exc_info:
+            io_ar.read("Game/Content/Localization/Game/en/Game.locres")
+        assert str(exc_info.value) == oodle.INSTALL_HINT
+
+    rep = scanner.scan(game, "en", "el")
+    assert any("tools/oodle/" in n and "LOCALIE_OODLE" in n for n in rep.notes)
+    assert windll_calls == []
+
+    # Case 2: pyooz raises during decompression -> fallback must NOT load decoy DLL from game_dir
+    fake_ooz = types.ModuleType("ooz")
+
+    def failing_decompress(data, uncompressed_size):
+        raise RuntimeError("pyooz decode error")
+
+    fake_ooz.decompress = failing_decompress
+    monkeypatch.setitem(sys.modules, "ooz", fake_ooz)
+    monkeypatch.setattr(oodle, "_ooz", None)
+    monkeypatch.setattr(oodle, "_LIB", None)
+    monkeypatch.setattr(oodle, "_TRIED", set())
+
+    with UnrealPak(pak_path, game_dir=game) as pak:
+        with pytest.raises(ArchiveCorruptError, match="could not decompress"):
+            pak.read("Game/Content/Localization/Game/en/Game.locres")
+
+    with IoStoreArchive(utoc_path, game_dir=game) as io_ar:
+        with pytest.raises(ArchiveCorruptError, match="could not decompress"):
+            io_ar.read("Game/Content/Localization/Game/en/Game.locres")
+
+    assert windll_calls == []
+
+    # Case 3: trusted DLL via LOCALIE_OODLE still decodes both UnrealPak and IoStoreArchive
+    trusted_dll = tmp_path / "trusted" / "oo2core_9_win64.dll"
+    trusted_dll.parent.mkdir(parents=True)
+    trusted_dll.write_bytes(b"MZtrusted")
+    monkeypatch.setenv("LOCALIE_OODLE", str(trusted_dll))
+    monkeypatch.setitem(sys.modules, "ooz", None)
+    monkeypatch.setattr(oodle, "_ooz", None)
+    monkeypatch.setattr(oodle, "_LIB", None)
+    monkeypatch.setattr(oodle, "_TRIED", set())
+
+    def fake_trusted_windll(path: str):
+        windll_calls.append(path)
+
+        class _FakeLib:
+            @staticmethod
+            def OodleLZ_Decompress(data, dlen, out, size, *args):
+                ctypes.memmove(out, b"decoded_text", 12)
+                return 12
+
+        return _FakeLib()
+
+    monkeypatch.setattr(ctypes, "WinDLL", fake_trusted_windll, raising=False)
+
+    with UnrealPak(pak_path, game_dir=game) as pak:
+        assert pak.members()[0].readable is True
+        assert pak.read("Game/Content/Localization/Game/en/Game.locres") == b"decoded_text"
+
+    with IoStoreArchive(utoc_path, game_dir=game) as io_ar:
+        assert io_ar.members()[0].readable is True
+        assert io_ar.read("Game/Content/Localization/Game/en/Game.locres") == b"decoded_text"
+
+    assert windll_calls == [str(trusted_dll)]
+
