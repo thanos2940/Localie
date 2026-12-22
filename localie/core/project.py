@@ -89,6 +89,8 @@ DEFAULT_SETTINGS = {
     "tm_example_chars": 4000,    # max total source+target characters across those examples
     "share_tm": True,            # sync approved/reviewed strings into the workspace shared TM
     "auto_pretranslate_tm": True,  # fill 100% exact TM matches automatically during source import
+    "share_glossary": True,      # sync approved glossary terms into the workspace shared glossary
+    "use_workspace_glossary": True,  # inherit approved workspace glossary terms in prompts and QA
     "build_fallback": "reference",  # untranslated strings in a build: reference | source
     "game_dir": "",              # the game's install folder; its files are read and written in place
     "game_source_file": "",      # override: the game's localization file (default: from the game folder)

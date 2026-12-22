@@ -599,7 +599,7 @@ class BulkImportValidator:
 
     def __init__(self, project: Project):
         self.project = project
-        usable = glossary.usable_rows(project.conn)
+        usable = glossary.usable_rows(project.conn, project=project)
         keep_original = {g["term"] for g in usable if g["keep_original"]}
         vocab = project.vocab()
         self.val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep_original, vocab=vocab)
@@ -1060,6 +1060,81 @@ def export_glossary(project: Project, fmt: str = "csv", status: str = "") -> tup
     return _export_glossary_tbx(project, rows), f"{project.slug}-glossary{suffix}.tbx", "application/x-tbx+xml; charset=utf-8", len(rows)
 
 
+def _export_workspace_glossary_tbx(source_lang: str, target_code: str, rows: list[dict]) -> bytes:
+    src_lang = _normalize_lang_tag(source_lang) or source_lang or "en"
+    tgt_lang = _normalize_lang_tag(target_code) or target_code or "el"
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<martif type="TBX" xml:lang={_xml_attr(src_lang)}>',
+        "  <martifHeader>",
+        "    <fileDesc>",
+        f"      <titleStmt><title>Localie Workspace Glossary ({_xml_text(src_lang)} → {_xml_text(tgt_lang)})</title></titleStmt>",
+        "    </fileDesc>",
+        "  </martifHeader>",
+        "  <text>",
+        "    <body>",
+    ]
+    for r in rows:
+        lines.append(f'      <termEntry id="wg-{r["id"]}">')
+        if r.get("type"):
+            lines.append(f'        <descrip type="subjectField">{_xml_text(r["type"])}</descrip>')
+        if r.get("sense"):
+            lines.append(f'        <descrip type="definition">{_xml_text(r["sense"])}</descrip>')
+        if r.get("note"):
+            lines.append(f'        <note>{_xml_text(r["note"])}</note>')
+        lines.append(f'        <langSet xml:lang={_xml_attr(src_lang)}>')
+        lines.append(f'          <tig><term>{_xml_text(r["term"])}</term></tig>')
+        lines.append("        </langSet>")
+        tgt_text = r["term"] if r.get("keep_original") else (r.get("translation") or "")
+        lines.append(f'        <langSet xml:lang={_xml_attr(tgt_lang)}>')
+        lines.append("          <tig>")
+        lines.append(f"            <term>{_xml_text(tgt_text)}</term>")
+        if r.get("gender"):
+            lines.append(f'            <termNote type="grammaticalGender">{_xml_text(r["gender"])}</termNote>')
+        lines.append('            <termNote type="administrativeStatus">approved</termNote>')
+        lines.append("          </tig>")
+        lines.append("        </langSet>")
+        lines.append("      </termEntry>")
+    lines.extend([
+        "    </body>",
+        "  </text>",
+        "</martif>",
+        "",
+    ])
+    return "\n".join(lines).encode("utf-8")
+
+
+def export_workspace_glossary(
+    source_lang: str,
+    target_code: str,
+    fmt: str = "csv",
+    projects_dir: Path | None = None,
+) -> tuple[bytes, str, str, int]:
+    """Export shared workspace glossary entries for a language pair in CSV, TSV, or TBX format."""
+    from . import workspace_glossary
+
+    norm_fmt = (fmt or "csv").strip().lower()
+    if norm_fmt not in GLOSSARY_FORMATS:
+        raise ValueError(f"unsupported glossary format: {fmt!r} (expected csv, tsv, or tbx)")
+    src = tm.normalize_source_lang(source_lang) if source_lang else ""
+    tgt = tm.normalize_target_code(target_code) if target_code else ""
+    data = workspace_glossary.list_workspace_terms(
+        projects_dir=projects_dir,
+        source_lang=src,
+        target_code=tgt,
+        sort="term",
+        offset=0,
+        limit=50000,
+    )
+    rows = [{**r, "status": "approved"} for r in data["rows"]]
+    pair_suffix = f"-{src or 'all'}-{tgt or 'all'}"
+    if norm_fmt == "csv":
+        return _export_glossary_delimited(rows, ","), f"workspace-glossary{pair_suffix}.csv", "text/csv; charset=utf-8", len(rows)
+    if norm_fmt == "tsv":
+        return _export_glossary_delimited(rows, "\t"), f"workspace-glossary{pair_suffix}.tsv", "text/tab-separated-values; charset=utf-8", len(rows)
+    return _export_workspace_glossary_tbx(src or "en", tgt or "el", rows), f"workspace-glossary{pair_suffix}.tbx", "application/x-tbx+xml; charset=utf-8", len(rows)
+
+
 # ---------------------------------------------------------------------------
 # Glossary Import (CSV, TSV, TBX)
 # ---------------------------------------------------------------------------
@@ -1442,7 +1517,7 @@ def import_glossary(
 
     propagation = None
     if propagate and not dry_run and affected_terms:
-        propagation = glossary.propagate(conn, project.lang, ordinary=project.vocab(), terms=affected_terms)
+        propagation = glossary.propagate(conn, project.lang, ordinary=project.vocab(), terms=affected_terms, project=project)
 
     out = {
         "dry_run": dry_run,

@@ -1590,7 +1590,6 @@ export async function strings(params = {}) {
     }
 
     let showSourceDiff = Boolean(u.previous_source);
-    const sourceBlock = h('div', { class: 'text-block' });
     const renderSourceBlock = () => {
       fill(sourceBlock, showSourceDiff && u.previous_source ? renderDiff(u.previous_source, u.source) : rich(u.source));
     };

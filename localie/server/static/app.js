@@ -13,6 +13,7 @@ import { qaPage } from './js/qa.js';
 import { buildPage } from './js/build.js';
 import { settings } from './js/settings.js';
 import { providersPage } from './js/providers.js';
+import { workspaceGlossaryPage } from './js/workspace_glossary.js';
 
 initTheme();
 renderThemeSwitcher($('#theme-switch'));
@@ -83,11 +84,19 @@ async function renderSidebar(page) {
     onchange: (e) => { location.hash = e.target.value ? `#/p/${e.target.value}/overview` : '#/'; },
   }));
 
+  const wsCount = state.meta?.workspace_glossary_count || 0;
+  const sharedGlossaryLink = () => h('a', {
+    href: '#/glossary',
+    class: page === 'workspace_glossary' ? 'active' : '',
+    'aria-current': page === 'workspace_glossary' ? 'page' : null,
+  }, 'Shared Glossary', wsCount > 0 ? h('span', { class: 'count' }, fmt(wsCount)) : null);
+
   const nav = $('#nav');
   nav.replaceChildren();
   if (!state.slug || !state.info) {
     nav.append(
       h('a', { href: '#/', class: page === 'home' ? 'active' : '', 'aria-current': page === 'home' ? 'page' : null }, 'Projects'),
+      sharedGlossaryLink(),
       h('a', { href: '#/providers', class: page === 'providers' ? 'active' : '', 'aria-current': page === 'providers' ? 'page' : null }, 'Providers & Keys'),
     );
     return;
@@ -108,6 +117,7 @@ async function renderSidebar(page) {
   }
   nav.append(
     h('div', { class: 'nav-sep', role: 'separator' }),
+    sharedGlossaryLink(),
     h('a', { href: '#/providers', class: page === 'providers' ? 'active' : '', 'aria-current': page === 'providers' ? 'page' : null }, 'Providers & Keys'),
   );
 }
@@ -116,7 +126,7 @@ state.onSidebarRefresh = () => {
   const { parts } = parseHash();
   const active = parts[0] === 'p' && parts[1]
     ? (parts[2] || 'overview')
-    : (parts[0] === 'providers' ? 'providers' : 'home');
+    : (parts[0] === 'providers' ? 'providers' : (parts[0] === 'glossary' ? 'workspace_glossary' : 'home'));
   return renderSidebar(active).catch(() => {});
 };
 
@@ -171,6 +181,12 @@ async function route() {
       await renderSidebar(page);
       main.replaceChildren();
       await PAGES[page](params);
+    } else if (parts[0] === 'glossary') {
+      state.slug = null;
+      state.info = null;
+      await renderSidebar('workspace_glossary');
+      main.replaceChildren();
+      await workspaceGlossaryPage(params);
     } else if (parts[0] === 'providers') {
       state.slug = null;
       state.info = null;

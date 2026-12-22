@@ -943,7 +943,7 @@ def _write_workspace(project: Project, task_id: str, kind: str, units: list, twi
     target = work_root / task_id
     staging = Path(tempfile.mkdtemp(dir=str(work_root), prefix=f".stage-{task_id}-"))
     try:
-        m = glossary.matcher(project.conn, project.vocab())
+        m = glossary.matcher(project.conn, project.vocab(), project=project)
         matches: dict[int, dict] = {}
         for u in units:
             for hit in m.find(u["source"]):
@@ -1209,8 +1209,8 @@ def check(project: Project, task_id: str | None = None) -> dict:
     units = {r["id"]: r for r in conn.execute(
         f"SELECT * FROM units WHERE id IN ({','.join('?' * len(items))})", list(items.values()))}
     vocab = project.vocab()
-    m = glossary.matcher(conn, vocab)
-    keep = {r["term"] for r in glossary.usable_rows(conn) if r["keep_original"]}
+    m = glossary.matcher(conn, vocab, project=project)
+    keep = {r["term"] for r in glossary.usable_rows(conn, project=project) if r["keep_original"]}
     before = {int(k): v for k, v in manifest.get("before", {}).items()}
     free = getattr(project.adapter, "free_line_breaks", None)
     for n, uid in items.items():
@@ -1505,7 +1505,7 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
         conn.execute("UPDATE tasks SET status='submitted', finished_at=?, report=? WHERE id=?",
                      (stamp, json.dumps({"saved": saved, "released": released, "terms": terms_result}), task["id"]))
     if affected_terms:
-        glossary.propagate(conn, project.lang, ordinary=project.vocab(), terms=affected_terms)
+        glossary.propagate(conn, project.lang, ordinary=project.vocab(), terms=affected_terms, project=project)
     if task["kind"] == "review" and saved_ids and project.settings.get("share_tm", True):
         from . import tm
 

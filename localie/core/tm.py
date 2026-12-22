@@ -479,7 +479,7 @@ def pretranslate_units(
     tm_by_hash = lookup_exact(project, hashes, exclude_project=exclude_project)
 
     conn = project.conn
-    keep_original = {g["term"] for g in glossary.usable_rows(conn) if g["keep_original"]}
+    keep_original = {g["term"] for g in glossary.usable_rows(conn, project=project) if g["keep_original"]}
     vocab = project.vocab()
 
     matched = 0

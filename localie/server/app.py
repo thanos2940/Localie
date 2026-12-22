@@ -33,7 +33,7 @@ from starlette.background import BackgroundTask
 from .. import __version__, adapters, paths
 from ..adapters.bg3 import lslib
 from ..core import build as builder
-from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, prompts, qa, retention, risk, sections, tasks, tm
+from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, prompts, qa, retention, risk, sections, tasks, tm, workspace_glossary
 from ..formats.base import FormatError
 from ..core.project import (
     DEFAULT_SETTINGS,
@@ -476,6 +476,7 @@ def meta():
     agy_models = runner.antigravity_models()
     return {"version": __version__, "games": adapters.available(),
             "languages": [{"code": c, "name": n} for c, n in TARGET_LANGUAGES],
+            "workspace_glossary_count": workspace_glossary.total_workspace_count(PROJECTS_DIR),
             "models": {
                 "antigravity": agy_models,
                 "default_antigravity": _default_antigravity_model(agy_models),
@@ -1539,7 +1540,7 @@ def unit_detail(slug: str, uid: int):
         r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
             raise HTTPException(404)
-        m = glossary.matcher(p.conn, p.vocab()).find(r["source"])
+        m = glossary.matcher(p.conn, p.vocab(), project=p).find(r["source"])
         hist = p.conn.execute(
             "SELECT id, target, target_f, status, origin, at, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
             (uid,),
@@ -1596,7 +1597,7 @@ def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid
                                  strict_breaks=strict_breaks, ctx=val_ctx)
     else:
         if keep is None:
-            keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+            keep = {g["term"] for g in glossary.usable_rows(p.conn, project=p) if g["keep_original"]}
         if vocab is None:
             vocab = p.vocab()
         issues = markup.validate(source, target, p.adapter, p.lang, kind, allow_latin=keep, vocab=vocab,
@@ -1606,7 +1607,7 @@ def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid
         if uid and stored_as and target.strip() and target.strip() != source.strip():
             issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
     if matches is None:
-        m = matcher if matcher is not None else glossary.matcher(p.conn, vocab)
+        m = matcher if matcher is not None else glossary.matcher(p.conn, vocab, project=p)
         matches = m.find(source)
     return issues + glossary.check_terms(target, matches, p.lang)
 
@@ -1770,7 +1771,7 @@ def suggest_unit(slug: str, uid: int):
         r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
             raise HTTPException(404)
-        matches = glossary.matcher(p.conn, p.vocab()).find(r["source"])
+        matches = glossary.matcher(p.conn, p.vocab(), project=p).find(r["source"])
         similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid] if r["kind"] != "name" else []
         around = tasks._around(p, [r])
         ctx = {
@@ -2338,9 +2339,9 @@ def units_bulk(slug: str, body: dict = Body(...)):
                     400,
                     f"bulk replace exceeds maximum of {BULK_REPLACE_MAX_ROWS} rows; narrow your filter",
                 )
-            keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+            keep = {g["term"] for g in glossary.usable_rows(p.conn, project=p) if g["keep_original"]}
             vocab = p.vocab()
-            matcher = glossary.matcher(p.conn, vocab)
+            matcher = glossary.matcher(p.conn, vocab, project=p)
 
         deadline = time.monotonic() + BULK_REPLACE_DEADLINE
         candidates = []
@@ -2472,9 +2473,9 @@ def units_bulk(slug: str, body: dict = Body(...)):
             exclude_ids = set(_parse_int_id_list(body.get("exclude_ids") or [], "exclude_ids"))
 
             vocab = p.vocab()
-            keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+            keep = {g["term"] for g in glossary.usable_rows(p.conn, project=p) if g["keep_original"]}
             val_ctx = markup.context(p.adapter, p.lang, allow_latin=keep, vocab=vocab)
-            matcher = glossary.matcher(p.conn, vocab)
+            matcher = glossary.matcher(p.conn, vocab, project=p)
             stored_as = getattr(p.adapter, "stored_as", None)
 
             skipped_locked = 0
@@ -2701,8 +2702,8 @@ def units_bulk(slug: str, body: dict = Body(...)):
                 target_codes_r = [str(c).strip() for c in raw_codes if str(c).strip()]
             elif raw_code and raw_code != "all":
                 target_codes_r = [raw_code]
-            keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
-            matcher = glossary.matcher(p.conn, p.vocab())
+            keep = {g["term"] for g in glossary.usable_rows(p.conn, project=p) if g["keep_original"]}
+            matcher = glossary.matcher(p.conn, p.vocab(), project=p)
             updated_ids_r: list[int] = []
             restored_total = 0
             with db.Tx(p.conn):
@@ -2918,6 +2919,8 @@ def glossary_list(slug: str, status: str = "", q: str = "", type: str = "", offs
             next_cursor = _encode_cursor(key_fn(rows[-1])) if (has_extra and rows) else None
             has_more = has_extra
         counts = {r[0]: r[1] for r in p.conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
+        ws_stats = workspace_glossary.workspace_stats(p)
+        counts["workspace"] = ws_stats["total_terms"]
         stale_counts = glossary.get_stale_counts(p.conn)
         out = []
         for r in rows:
@@ -2929,6 +2932,7 @@ def glossary_list(slug: str, status: str = "", q: str = "", type: str = "", offs
             "total": total,
             "rows": out,
             "counts": counts,
+            "workspace": ws_stats,
             "types": glossary.TYPES,
             "genders": glossary.GENDERS,
             "next_cursor": next_cursor,
@@ -2951,9 +2955,151 @@ def _schedule_glossary_propagation(slug: str, terms) -> str | None:
         if _is_deleting(slug) or not (folder / "project.json").is_file():
             return {"terms": 0, "checked": 0, "updated": 0, "flagged": 0, "cleared": 0, "stale": {}}
         with opened(slug) as p:
-            return glossary.propagate(p.conn, p.lang, ordinary=p.vocab(), terms=batch, progress=progress)
+            return glossary.propagate(p.conn, p.lang, ordinary=p.vocab(), terms=batch, progress=progress, project=p)
 
     return jobs.coalesce(f"glossary_propagate:{slug}", "glossary-propagate", clean, work, project=slug)
+
+
+@app.get("/api/p/{slug}/glossary/workspace")
+def glossary_workspace_list(
+    slug: str,
+    q: str = "",
+    type: str = "",
+    origin: str = "",
+    sort: str = "term",
+    offset: int = 0,
+    limit: int = 100,
+):
+    with opened(slug) as p:
+        src_lang, tgt_code = tm.project_lang_pair(p)
+        stats = workspace_glossary.workspace_stats(p)
+        data = workspace_glossary.list_workspace_terms(
+            projects_dir=p.folder.parent,
+            source_lang=src_lang,
+            target_code=tgt_code,
+            origin_project=origin,
+            ctype=type,
+            q=q,
+            sort=sort,
+            offset=offset,
+            limit=limit,
+        )
+        local_by_key: dict[str, dict] = {}
+        for r in p.conn.execute(
+            "SELECT id, term, translation, type, gender, note, sense, status, case_sensitive, keep_original, origin "
+            "FROM glossary WHERE status IN ('approved', 'proposed', 'rejected')"
+        ):
+            local_by_key[(r["term"] or "").strip().lower()] = dict(r)
+
+        enriched = []
+        for w in data["rows"]:
+            local = local_by_key.get(w["term_key"])
+            if local is not None:
+                override_state = "rejected" if local["status"] == "rejected" else "overridden"
+            else:
+                override_state = "inherited"
+            enriched.append({
+                **w,
+                "override_state": override_state,
+                "local_row": local,
+            })
+        counts = {r[0]: r[1] for r in p.conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
+        counts["workspace"] = stats["total_terms"]
+        return {
+            "total": data["total"],
+            "rows": enriched,
+            "counts": counts,
+            "workspace": stats,
+            "origins": data["origins"],
+            "types": glossary.TYPES,
+            "genders": glossary.GENDERS,
+        }
+
+
+@app.put("/api/p/{slug}/glossary/workspace/settings")
+def glossary_workspace_settings(slug: str, body: dict = Body(...)):
+    changes = {}
+    for key in ("share_glossary", "use_workspace_glossary"):
+        if key in body:
+            changes[key] = bool(body[key])
+    with opened(slug) as p:
+        prev_share = bool(p.settings.get("share_glossary", True))
+        if changes:
+            p.update_settings(changes)
+        if changes.get("share_glossary") and not prev_share:
+            try:
+                workspace_glossary.sync_project(p)
+            except Exception:
+                pass
+        return workspace_glossary.workspace_stats(p)
+
+
+@app.post("/api/p/{slug}/glossary/workspace/sync")
+def glossary_workspace_sync(slug: str, body: dict = Body(default={})):
+    all_projects = bool(body.get("all_projects", True))
+    with opened(slug) as p:
+        if all_projects:
+            rebuilt = workspace_glossary.rebuild_workspace_glossary(p.folder.parent)
+            synced = rebuilt["entries"]
+            projects_synced = rebuilt["projects"]
+        else:
+            synced = workspace_glossary.sync_project(p, force=bool(body.get("force", False)))
+            projects_synced = 1 if synced > 0 else 0
+        stats = workspace_glossary.workspace_stats(p)
+        return {"ok": True, "synced": synced, "projects_synced": projects_synced, **stats}
+
+
+@app.post("/api/p/{slug}/glossary/workspace/override")
+def glossary_workspace_override(slug: str, body: dict = Body(...)):
+    term = (body.get("term") or "").strip()
+    if not term:
+        raise HTTPException(400, "term is empty")
+    status = (body.get("status") or "approved").strip().lower()
+    if status not in ("approved", "proposed", "rejected"):
+        raise HTTPException(400, f"invalid override status: {status}")
+    translation = (body.get("translation") or "").strip()
+    ctype = (body.get("type") or "").strip()
+    gender = (body.get("gender") or "").strip()
+    note = (body.get("note") or "").strip()
+    sense = (body.get("sense") or "").strip()
+    keep_original = int(bool(body.get("keep_original")))
+    case_sensitive = int(bool(body.get("case_sensitive", ctype in glossary.CASE_SENSITIVE_TYPES)))
+    stamp = db.now()
+
+    with opened(slug) as p:
+        existing = p.conn.execute(
+            "SELECT * FROM glossary WHERE lower(term)=lower(?) LIMIT 1",
+            (term,),
+        ).fetchone()
+        with db.Tx(p.conn):
+            if existing is not None:
+                gid = int(existing["id"])
+                p.conn.execute(
+                    "UPDATE glossary SET translation=?, type=?, gender=?, note=?, sense=?, status=?, "
+                    "case_sensitive=?, keep_original=?, origin='local_override', updated_at=? WHERE id=?",
+                    (translation, ctype, gender, note, sense, status, case_sensitive, keep_original, stamp, gid),
+                )
+            else:
+                cur = p.conn.execute(
+                    "INSERT INTO glossary(term, translation, type, gender, note, sense, status, "
+                    "case_sensitive, keep_original, origin, updated_at) VALUES (?,?,?,?,?,?,?,?,?,'local_override',?)",
+                    (term, translation, ctype, gender, note, sense, status, case_sensitive, keep_original, stamp),
+                )
+                gid = int(cur.lastrowid)
+        row = dict(p.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone())
+    job_id = _schedule_glossary_propagation(slug, [row["term"]])
+    return {"ok": True, "row": row, **({"propagation_job": job_id} if job_id else {})}
+
+
+@app.delete("/api/p/{slug}/glossary/workspace/override/{gid}")
+def glossary_workspace_override_reset(slug: str, gid: int):
+    with opened(slug) as p:
+        row = _glossary_row(p, gid)
+        with db.Tx(p.conn):
+            p.conn.execute("DELETE FROM glossary WHERE id=?", (gid,))
+            glossary.clear_stale_counts(p.conn, [gid])
+    job_id = _schedule_glossary_propagation(slug, [row["term"]])
+    return {"ok": True, "term": row["term"], **({"propagation_job": job_id} if job_id else {})}
 
 
 @app.post("/api/p/{slug}/glossary")
@@ -2967,7 +3113,7 @@ def glossary_add(slug: str, body: dict = Body(...)):
     keep_original = int(bool(body.get("keep_original")))
     with opened(slug) as p:
         try:
-            p.conn.execute(
+            cur = p.conn.execute(
                 "INSERT INTO glossary(term, translation, type, gender, note, sense, status, case_sensitive, keep_original, origin, "
                 "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (term, translation, ctype, body.get("gender") or "", body.get("note") or "", body.get("sense") or "",
@@ -2975,6 +3121,11 @@ def glossary_add(slug: str, body: dict = Body(...)):
                  keep_original, "human", db.now()))
         except sqlite3.IntegrityError:
             raise HTTPException(409, f"glossary term '{term}' already exists")
+        if status == "approved" and (translation.strip() or keep_original):
+            try:
+                workspace_glossary.sync_term_ids(p, [int(cur.lastrowid)])
+            except Exception:
+                pass
     job_id = None
     if status in glossary.USABLE and (translation.strip() or keep_original):
         job_id = _schedule_glossary_propagation(slug, [term])
@@ -2993,12 +3144,18 @@ def glossary_edit(slug: str, gid: int, body: dict = Body(...)):
         before = _glossary_row(p, gid)
         if not sets:
             return {"ok": True}
+        new_origin = "local_override" if before.get("origin") == "local_override" else "human"
         try:
-            p.conn.execute(f"UPDATE glossary SET {', '.join(k + '=?' for k in sets)}, origin='human', updated_at=? WHERE id=?",
-                           (*sets.values(), db.now(), gid))
+            p.conn.execute(f"UPDATE glossary SET {', '.join(k + '=?' for k in sets)}, origin=?, updated_at=? WHERE id=?",
+                           (*sets.values(), new_origin, db.now(), gid))
         except sqlite3.IntegrityError:
             raise HTTPException(409, f"glossary term '{sets.get('term', before['term'])}' already exists")
         after = dict(p.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone())
+        if after.get("status") == "approved" and ((after.get("translation") or "").strip() or after.get("keep_original")):
+            try:
+                workspace_glossary.sync_terms(p, [after])
+            except Exception:
+                pass
         if any(before.get(k) != after.get(k) for k in _PROPAGATE_FIELDS if k in sets):
             affected = [before["term"], after["term"]]
     job_id = _schedule_glossary_propagation(slug, affected) if affected else None
@@ -3022,6 +3179,10 @@ def glossary_bulk(slug: str, body: dict = Body(...)):
                 with db.Tx(p.conn):
                     p.conn.executemany("DELETE FROM glossary WHERE id=?", [(i,) for i in ids])
                     glossary.clear_stale_counts(p.conn, ids)
+                try:
+                    workspace_glossary.delete_origin_terms(p, affected)
+                except Exception:
+                    pass
             count = len(ids)
         elif action in ("approved", "rejected", "candidate", "proposed"):
             if ids:
@@ -3032,12 +3193,23 @@ def glossary_bulk(slug: str, body: dict = Body(...)):
                 with db.Tx(p.conn):
                     p.conn.executemany("UPDATE glossary SET status=?, updated_at=? WHERE id=?",
                                        [(action, stamp, i) for i in ids])
+                if action == "approved":
+                    try:
+                        workspace_glossary.sync_term_ids(p, ids)
+                    except Exception:
+                        pass
             count = len(ids)
         elif action == "approve_all_proposed":
+            approved_ids = [r[0] for r in p.conn.execute("SELECT id FROM glossary WHERE status='proposed'")]
             affected = [r[0] for r in p.conn.execute("SELECT term FROM glossary WHERE status='proposed'")]
             with db.Tx(p.conn):
                 count = p.conn.execute("UPDATE glossary SET status='approved', updated_at=? WHERE status='proposed'",
                                        (db.now(),)).rowcount
+            if approved_ids:
+                try:
+                    workspace_glossary.sync_term_ids(p, approved_ids)
+                except Exception:
+                    pass
         else:
             raise ValueError(f"unknown action {action}")
     job_id = _schedule_glossary_propagation(slug, affected) if affected else None
@@ -3090,6 +3262,11 @@ async def glossary_import(
             propagate=False,
         )
     if not dry_run:
+        with opened(slug) as p:
+            try:
+                workspace_glossary.sync_project(p)
+            except Exception:
+                pass
         affected = res.pop("affected_terms", [])
         job_id = _schedule_glossary_propagation(slug, affected) if affected else None
         if job_id:
@@ -3133,6 +3310,92 @@ def glossary_usage(slug: str, gid: int, limit: int = 200):
         else:
             glossary.set_stale_count(p.conn, gid, 0)
         return {"term": row, "rows": (missing + others)[:limit], "total": sum(counts.values()), "counts": counts}
+
+
+# ---- workspace shared glossary ------------------------------------------------------------
+@app.get("/api/workspace/glossary")
+def workspace_glossary_list(
+    source_lang: str = "",
+    target_code: str = "",
+    origin: str = "",
+    type: str = "",
+    q: str = "",
+    sort: str = "term",
+    offset: int = 0,
+    limit: int = 100,
+):
+    data = workspace_glossary.list_workspace_terms(
+        projects_dir=PROJECTS_DIR,
+        source_lang=source_lang,
+        target_code=target_code,
+        origin_project=origin,
+        ctype=type,
+        q=q,
+        sort=sort,
+        offset=offset,
+        limit=limit,
+    )
+    return {
+        **data,
+        "types": glossary.TYPES,
+        "genders": glossary.GENDERS,
+    }
+
+
+@app.post("/api/workspace/glossary")
+def workspace_glossary_add(body: dict = Body(...)):
+    try:
+        row = workspace_glossary.add_entry(body, projects_dir=PROJECTS_DIR)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return {"ok": True, "row": row, "total_all": workspace_glossary.total_workspace_count(PROJECTS_DIR)}
+
+
+@app.post("/api/workspace/glossary/sync")
+def workspace_glossary_sync():
+    rebuilt = workspace_glossary.rebuild_workspace_glossary(PROJECTS_DIR)
+    return {
+        "ok": True,
+        "projects": rebuilt["projects"],
+        "entries": rebuilt["entries"],
+        "total_all": workspace_glossary.total_workspace_count(PROJECTS_DIR),
+    }
+
+
+@app.get("/api/workspace/glossary/export")
+def workspace_glossary_export(source_lang: str = "", target_code: str = "", format: str = "csv"):
+    try:
+        data, filename, media_type, _ = interchange.export_workspace_glossary(
+            source_lang, target_code, fmt=format, projects_dir=PROJECTS_DIR,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Content-Disposition": _content_disposition(filename)},
+    )
+
+
+@app.put("/api/workspace/glossary/{entry_id}")
+def workspace_glossary_edit(entry_id: int, body: dict = Body(...)):
+    try:
+        updated = workspace_glossary.update_entry(entry_id, body, projects_dir=PROJECTS_DIR)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "a workspace glossary entry for that term already exists in this language pair") from None
+    if updated is None:
+        raise HTTPException(404, f"workspace glossary entry {entry_id} not found")
+    return updated
+
+
+@app.delete("/api/workspace/glossary/{entry_id}")
+def workspace_glossary_delete(entry_id: int):
+    deleted = workspace_glossary.delete_entry(entry_id, projects_dir=PROJECTS_DIR)
+    if not deleted:
+        raise HTTPException(404, f"workspace glossary entry {entry_id} not found")
+    return {"ok": True, "total_all": workspace_glossary.total_workspace_count(PROJECTS_DIR)}
 
 
 # ---- tasks & agents -----------------------------------------------------------------------

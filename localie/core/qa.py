@@ -165,8 +165,8 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
     progress(f"Checking {total:,} translated strings…")
 
     vocab = project.vocab()
-    m = glossary.matcher(conn, vocab)
-    keep = {r["term"] for r in glossary.usable_rows(conn) if r["keep_original"]}
+    m = glossary.matcher(conn, vocab, project=project)
+    keep = {r["term"] for r in glossary.usable_rows(conn, project=project) if r["keep_original"]}
     val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep, vocab=vocab)
     free = getattr(project.adapter, "free_line_breaks", None)
     stored_as = getattr(project.adapter, "stored_as", None)
