@@ -511,7 +511,8 @@ class Project:
         existing = {
             r["uid"]: r
             for r in conn.execute(
-                "SELECT id, uid, version, source, source_hash, target, target_f, status, kind, context, grp, ord, speaker FROM units"
+                "SELECT id, uid, version, source, source_hash, target, target_f, status, kind, "
+                "context, grp, ord, speaker, origin, attempts FROM units"
             )
         }
         seen = set()
@@ -520,7 +521,65 @@ class Project:
         exclude_set = set(exclude_uids or ())
         inserts, changes, versions, reclass, extras = [], [], [], [], []
         changed_diffs: list[dict] = []
+        changed_ids: list[int] = []
         kept = 0
+        demoted = 0
+        qa_error_count = 0
+        qa_error_uids: list[str] = []
+
+        # Lazy QA helpers initialized at most once per import_source call when changed units have targets.
+        qa_ready = False
+        val_ctx = None
+        matcher = None
+        free = None
+        history_counts: dict[int, int] | None = None
+        markup_mod = None
+        glossary_mod = None
+        risk_mod = None
+
+        def _ensure_qa(need_glossary: bool = False) -> None:
+            nonlocal qa_ready, val_ctx, matcher, free, markup_mod, glossary_mod, risk_mod
+            if not qa_ready:
+                from . import glossary as _glossary, markup as _markup, risk as _risk
+                markup_mod, glossary_mod, risk_mod = _markup, _glossary, _risk
+                vocab = self.vocab()
+                keep_orig = {r["term"] for r in glossary_mod.usable_rows(conn) if r["keep_original"]}
+                val_ctx = markup_mod.context(self.adapter, self.lang, allow_latin=keep_orig, vocab=vocab)
+                free = getattr(self.adapter, "free_line_breaks", None)
+                qa_ready = True
+            if need_glossary and matcher is None:
+                matcher = glossary_mod.matcher(conn, val_ctx.vocab)
+
+        def _ensure_history_counts() -> dict[int, int]:
+            nonlocal history_counts
+            if history_counts is None:
+                history_counts = {
+                    r[0]: r[1]
+                    for r in conn.execute("SELECT unit_id, count(*) FROM history GROUP BY unit_id")
+                }
+            return history_counts
+
+        def _validate_changed(src_text: str, tgt_text: str, uid: str, kind_val: str, *, include_glossary: bool) -> list[dict]:
+            _ensure_qa(need_glossary=include_glossary)
+            issues = markup_mod.validate(
+                src_text, tgt_text, self.adapter, self.lang, kind_val,
+                strict_breaks=not (free and free(uid)),
+                ctx=val_ctx,
+            )
+            src_stripped = src_text.strip()
+            tgt_stripped = tgt_text.strip()
+            if tgt_stripped == src_stripped and any(i["code"] == "untranslated" for i in issues):
+                issues = [i for i in issues if i["code"] not in ("untranslated", "kept")]
+                issues.append(markup_mod.issue(
+                    markup_mod.WARNING, "kept",
+                    "left unchanged — check that it should stay in the original language",
+                ))
+            if include_glossary and tgt_stripped != src_stripped:
+                hits = matcher.find(src_text)
+                if hits:
+                    issues += glossary_mod.check_terms(tgt_text, hits, self.lang)
+            return issues
+
         for e in entries:
             seen.add(e.uid)
             h = text_hash(e.text)
@@ -539,30 +598,58 @@ class Project:
                 if has_extra and (row["context"], row["grp"], row["ord"], row["speaker"]) != (ctx, grp, ord_val, speaker):
                     extras.append((ctx, grp, ord_val, speaker, row["id"]))
                 if row["source_hash"] != h:
-                    changed_diffs.append({
-                        "id": row["id"],
-                        "uid": e.uid,
-                        "old_source": row["source"],
-                        "new_source": e.text,
-                        "target": row["target"] or "",
-                        "status": row["status"],
-                        "kind": kind,
-                    })
+                    tgt = row["target"] or ""
+                    if dry_run:
+                        if tgt.strip() and kind not in SKIP_KINDS:
+                            preview_issues = _validate_changed(e.text, tgt, e.uid, kind, include_glossary=False)
+                            has_err = markup_mod.has_errors(preview_issues)
+                        else:
+                            preview_issues = []
+                            has_err = False
+                        if has_err:
+                            qa_error_count += 1
+                            qa_error_uids.append(e.uid)
+                        changed_diffs.append({
+                            "id": row["id"],
+                            "uid": e.uid,
+                            "old_source": row["source"],
+                            "new_source": e.text,
+                            "target": tgt,
+                            "status": row["status"],
+                            "kind": kind,
+                            "qa_issues": preview_issues,
+                            "has_qa_error": has_err,
+                        })
+                        continue
+                    changed_ids.append(row["id"])
                     should_keep = (kind not in SKIP_KINDS) and (
                         (keep_all and e.uid not in exclude_set) or (e.uid in keep_set)
                     )
-                    if should_keep:
-                        if row["status"] == "reviewed" and keep_approvals and row["target"]:
-                            new_status = "reviewed"
-                        elif row["target"]:
-                            new_status = "translated"
-                        else:
+                    if should_keep and tgt.strip():
+                        issues = _validate_changed(e.text, tgt, e.uid, kind, include_glossary=True)
+                        hist = _ensure_history_counts().get(row["id"], 0)
+                        if markup_mod.has_errors(issues):
                             new_status = "new"
-                        kept += 1
+                            demoted += 1
+                        elif row["status"] == "reviewed" and keep_approvals:
+                            new_status = "reviewed"
+                            kept += 1
+                        else:
+                            new_status = "translated"
+                            kept += 1
+                        new_flags = json.dumps(issues, ensure_ascii=False) if issues else None
+                        # Source changed, so prior human origin no longer exempts this translation from risk scoring.
+                        new_risk = risk_mod.score(
+                            issues, e.text, tgt,
+                            origin=None, status=new_status, attempts=row["attempts"], history=hist,
+                        )
                     else:
-                        new_status = status
+                        new_status = "new" if should_keep else status
+                        new_flags = None
+                        new_risk = 0
                     changes.append((
                         e.version, e.text, h, kind, new_status,
+                        new_flags, new_risk,
                         row["source"], stamp, stamp[:10], stamp, row["id"],
                     ))
                 else:
@@ -592,6 +679,8 @@ class Project:
                 "diff_limit": limit,
                 "diff_total": total_diffs,
                 "has_more_diffs": (offset + limit) < total_diffs,
+                "qa_error_count": qa_error_count,
+                "qa_error_uids": qa_error_uids,
             }
         bulk = len(inserts) > 5000
         with db.Tx(conn):
@@ -605,9 +694,14 @@ class Project:
                 progress("Building the search index…")
                 db.rebuild_units_fts(conn)
             conn.executemany(
-                "UPDATE units SET version=?, source=?, source_hash=?, kind=?, status=?, task_id=NULL, "
+                "UPDATE units SET version=?, source=?, source_hash=?, kind=?, status=?, flags=?, risk=?, task_id=NULL, "
                 "previous_source=?, source_changed_at=?, "
                 "note=trim(coalesce(note,'') || ' [source changed ' || ? || ']'), updated_at=? WHERE id=?", changes)
+            if changed_ids:
+                for i in range(0, len(changed_ids), 500):
+                    chunk = changed_ids[i:i + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    conn.execute(f"DELETE FROM dismissed_flags WHERE unit_id IN ({placeholders})", chunk)
             conn.executemany("UPDATE units SET version=? WHERE id=?", versions)
             conn.executemany("UPDATE units SET kind=?, status=? WHERE id=? AND task_id IS NULL", reclass)
             conn.executemany("UPDATE units SET status='obsolete' WHERE id=?", [(i,) for i in gone])
@@ -630,8 +724,9 @@ class Project:
                 pre = tm.pretranslate_project(self, conflict_mode="fill_empty", dry_run=False)
                 pretranslated = pre["updated"]
                 tm_invalid = pre["invalid"]
-        return {"total": len(entries), "added": added, "changed": changed, "kept": kept, "obsolete": len(gone),
-                "reclassified": len(reclass), "pretranslated": pretranslated, "tm_invalid": tm_invalid}
+        return {"total": len(entries), "added": added, "changed": changed, "kept": kept, "demoted": demoted,
+                "obsolete": len(gone), "reclassified": len(reclass),
+                "pretranslated": pretranslated, "tm_invalid": tm_invalid}
 
     def _extract_reference_texts(self, path: str) -> dict[str, str]:
         """Extract uid -> text from a reference translation file for both BG3 and generic projects."""

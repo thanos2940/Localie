@@ -717,6 +717,13 @@ button.link-btn:hover { border-color: transparent; text-decoration: underline; }
 .patch-diff-table tbody td { padding: 11px 12px; line-height: 1.5; }
 .patch-diff-table tbody tr:last-child td { border-bottom: none; }
 .patch-diff-table tbody tr:hover td { background: var(--panel-2); }
+.patch-diff-table tbody tr.patch-row-error td { background: color-mix(in srgb, var(--err-bg) 48%, var(--panel)); }
+.patch-diff-table tbody tr.patch-row-error:hover td { background: color-mix(in srgb, var(--err-bg) 68%, var(--panel)); }
+.patch-btn-safe { background: var(--accent-2); border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); color: var(--accent); font-weight: 600; }
+.patch-btn-safe:hover { background: color-mix(in srgb, var(--accent-2) 80%, var(--accent)); }
+.patch-mismatch-pill { font-weight: 600; }
+.patch-mismatch-wrap { margin-top: 6px; }
+.patch-mismatch-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 5px; background: var(--err-bg); color: var(--err); font-size: 11.5px; font-weight: 600; line-height: 1.35; }
 .patch-col-keep { text-align: center; }
 .patch-col-handle { font-weight: 600; color: var(--text); }
 .patch-col-diff, .patch-col-target { white-space: pre-wrap; word-break: break-word; }

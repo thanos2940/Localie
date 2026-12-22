@@ -605,8 +605,8 @@ def _dismissed_flags(conn: sqlite3.Connection) -> None:
         "END"
     )
     conn.execute(
-        "CREATE TRIGGER IF NOT EXISTS dismissed_flags_au_clear AFTER UPDATE OF status, target ON units "
-        "WHEN new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL "
+        "CREATE TRIGGER IF NOT EXISTS dismissed_flags_au_clear AFTER UPDATE OF status, target, source_hash ON units "
+        "WHEN new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL OR new.source_hash IS NOT old.source_hash "
         "BEGIN "
         "DELETE FROM dismissed_flags WHERE unit_id = new.id; "
         "END"
@@ -650,6 +650,19 @@ def _source_diff_columns(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS ix_units_source_changed ON units(id) WHERE previous_source IS NOT NULL"
     )
+
+
+def _dismissed_flags_clear_on_source_change(conn: sqlite3.Connection) -> None:
+    conn.execute("DROP TRIGGER IF EXISTS dismissed_flags_au_clear")
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS dismissed_flags_au_clear AFTER UPDATE OF status, target, source_hash ON units "
+        "WHEN new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL OR new.source_hash IS NOT old.source_hash "
+        "BEGIN "
+        "DELETE FROM dismissed_flags WHERE unit_id = new.id; "
+        "END"
+    )
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -670,6 +683,7 @@ MIGRATIONS = [
     _facets_and_saved_filters,
     _export_file_state,
     _source_diff_columns,
+    _dismissed_flags_clear_on_source_change,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

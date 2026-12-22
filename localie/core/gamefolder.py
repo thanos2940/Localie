@@ -12,9 +12,11 @@ Writes are atomic (temp file + replace); a file the game holds open raises GameL
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Callable
@@ -954,6 +956,22 @@ def refresh(
         )
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _refresh_locked(
     p: Project,
     progress: Callable[[str], None] = lambda m: None,
@@ -969,7 +987,8 @@ def _refresh_locked(
     game_dir = Path(p.settings.get("game_dir") or "")
     if not game_dir.is_dir():
         raise ValueError("set the game folder first")
-    man = p.adapter.manifest
+    old_man = p.adapter.manifest
+    staged_man = copy.deepcopy(old_man)
     base = p.adapter.manifest_path.parent
     last_meta = db.get_meta(p.conn, "game_export") or {}
     last_files = last_meta.get("files") or {}
@@ -977,7 +996,11 @@ def _refresh_locked(
     in_progress = bool(last_meta.get("in_progress"))
     changed: list[str] = []
     overrides: dict[str, bytes] = {}
-    for r in man["resources"]:
+    backup_updates: dict[Path, Path] = {}
+    original_updates: list[tuple[Path, bytes]] = []
+
+    # Phase 1: read and hash every resource without mutating backups, cached originals, or manifest.
+    for r in staged_man["resources"]:
         live = game_dir / r["path"]
         source = live
         if r.get("install") in ("replace", "archive"):
@@ -991,12 +1014,12 @@ def _refresh_locked(
                 elif in_progress:
                     if live_sha1 == orig_sha1:
                         if not dry_run:
-                            atomic_copy(live, backup)    # live matches recorded original; non-destructive
+                            backup_updates[backup] = live    # live matches recorded original; non-destructive
                     else:
                         source = backup                  # incomplete export: block destructive backup overwrite
                 else:
                     if not dry_run:
-                        atomic_copy(live, backup)        # the game put a new original in place
+                        backup_updates[backup] = live        # the game put a new original in place
         progress(f"Reading {r.get('member') or r['path']}…")
         if r.get("member"):
             with archives.open_archive(source, r.get("container") or None,
@@ -1009,11 +1032,12 @@ def _refresh_locked(
             if dry_run:
                 overrides[r["id"]] = data
             else:
-                (base / r["original"]).write_bytes(data)
+                original_updates.append((base / r["original"], data))
                 r["sha1"] = digest
                 if r.get("member"):
                     r["archive"] = generic._archive_facts(game_dir, {**r, "path": r["path"]})
             changed.append(r.get("member") or r["path"])
+
     if dry_run:
         if changed:
             entries = p.adapter.extract(p.adapter.manifest_path, overrides=overrides)
@@ -1040,6 +1064,8 @@ def _refresh_locked(
                 "diff_limit": limit,
                 "diff_total": 0,
                 "has_more_diffs": False,
+                "qa_error_count": 0,
+                "qa_error_uids": [],
             }
         return {
             "dry_run": True,
@@ -1053,18 +1079,82 @@ def _refresh_locked(
             "diff_limit": imp["diff_limit"],
             "diff_total": imp["diff_total"],
             "has_more_diffs": imp["has_more_diffs"],
+            "qa_error_count": imp.get("qa_error_count", 0),
+            "qa_error_uids": imp.get("qa_error_uids", []),
         }
-    p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
-    result = {"changed": changed, "changed_files": changed}
-    if changed:
-        result["import"] = p.import_source(
-            progress=progress,
-            keep_uids=keep_uids,
-            keep_all=keep_all,
-            exclude_uids=exclude_uids,
-            keep_approvals=keep_approvals,
-        )
-    return result
+
+    # Phase 2: commit staged backups, cached originals, manifest.json, and SQLite with full rollback on error.
+    manifest_bytes_new = json.dumps(staged_man, indent=1, ensure_ascii=False).encode("utf-8")
+    manifest_before = p.adapter.manifest_path.read_bytes() if p.adapter.manifest_path.is_file() else None
+    written_backups: list[tuple[Path, Path | None]] = []
+    written_originals: list[tuple[Path, Path | None]] = []
+    manifest_written = False
+
+    with tempfile.TemporaryDirectory(prefix="localie-refresh-rollback-") as rollback_tmp:
+        rollback_dir = Path(rollback_tmp)
+        snap_idx = 0
+
+        def _snapshot(target: Path) -> Path | None:
+            nonlocal snap_idx
+            if not target.is_file():
+                return None
+            snap = rollback_dir / f"snap_{snap_idx}"
+            snap_idx += 1
+            shutil.copy2(target, snap)
+            return snap
+
+        try:
+            for backup_path, live_path in backup_updates.items():
+                snap = _snapshot(backup_path)
+                atomic_copy(live_path, backup_path)
+                written_backups.append((backup_path, snap))
+
+            for orig_path, data in original_updates:
+                snap = _snapshot(orig_path)
+                _atomic_write_bytes(orig_path, data)
+                written_originals.append((orig_path, snap))
+
+            _atomic_write_bytes(p.adapter.manifest_path, manifest_bytes_new)
+            p.adapter.manifest = staged_man
+            manifest_written = True
+
+            result = {"changed": changed, "changed_files": changed}
+            if changed:
+                result["import"] = p.import_source(
+                    progress=progress,
+                    keep_uids=keep_uids,
+                    keep_all=keep_all,
+                    exclude_uids=exclude_uids,
+                    keep_approvals=keep_approvals,
+                )
+            return result
+        except BaseException:
+            p.adapter.manifest = old_man
+            if manifest_written:
+                try:
+                    if manifest_before is not None:
+                        _atomic_write_bytes(p.adapter.manifest_path, manifest_before)
+                    else:
+                        p.adapter.manifest_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for orig_path, snap in reversed(written_originals):
+                try:
+                    if snap is not None:
+                        atomic_copy(snap, orig_path)
+                    else:
+                        orig_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for backup_path, snap in reversed(written_backups):
+                try:
+                    if snap is not None:
+                        atomic_copy(snap, backup_path)
+                    else:
+                        backup_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
 
 
 def manifest_json(p: Project) -> str:
