@@ -1061,3 +1061,478 @@ def test_scan_unity_fonts_filters_unreachable_cross_file_fallbacks_and_prefers_s
     assert fb[0]["fallback_file_idx"] == 0
 
 
+def _minimal_latin_ttf() -> bytes:
+    """Build a minimal valid TrueType font whose cmap covers only ASCII A-z (0% Greek coverage)."""
+    subtable = struct.pack(
+        ">HHHHHHHHHHHHHH",
+        4,       # format
+        28,      # length
+        0,       # language
+        4,       # segCountX2 (2 segments)
+        4,       # searchRange
+        1,       # entrySelector
+        0,       # rangeShift
+        0x007A, 0xFFFF,  # endCodes
+        0,               # reservedPad
+        0x0041, 0xFFFF,  # startCodes
+        1, 1,            # idDeltas (signed 16-bit, positive here)
+    ) + struct.pack(">HH", 0, 0)  # idRangeOffsets -> total 32 bytes
+    subtable = subtable[:2] + struct.pack(">H", len(subtable)) + subtable[4:]
+    cmap = struct.pack(">HH", 0, 1) + struct.pack(">HHI", 3, 1, 12) + subtable
+    cmap = cmap + (b"\x00" * max(0, 2048 - len(cmap)))
+    tables = [
+        (b"cmap", cmap),
+        (b"head", b"\x00" * 54),
+        (b"hhea", b"\x00" * 36),
+        (b"maxp", b"\x00" * 6),
+    ]
+    sfnt = struct.pack(">IHHHH", 0x00010000, len(tables), 64, 2, 0)
+    offset = 12 + 16 * len(tables)
+    records = b""
+    body = b""
+    for tag, data in tables:
+        records += struct.pack(">4sIII", tag, 0, offset, len(data))
+        pad = (-len(data)) & 3
+        body += data + (b"\x00" * pad)
+        offset += len(data) + pad
+    return sfnt + records + body
+
+
+def test_scan_unity_fonts_deduplicates_replace_font_when_emitting_tmp_global_fallback(tmp_path: Path, monkeypatch):
+    from localie.archives import unity
+
+    latin_ttf = _minimal_latin_ttf()
+    assert fontscan.coverage(latin_ttf, "greek") == 0.0
+
+    game_dir = tmp_path / "game"
+    data_dir = game_dir / "Game_Data"
+    data_dir.mkdir(parents=True)
+    for name in ("resources.assets", "multi.bundle"):
+        (data_dir / name).write_bytes(b"\x00" * 300)
+
+    inventories = {
+        "resources.assets": {
+            "fonts": [
+                {"path_id": 10, "file_idx": 0, "file_name": "resources.assets",
+                 "name": "LiberationSerif", "ttf_name": "LiberationSerif", "data": latin_ttf, "size": len(latin_ttf)},
+                {"path_id": 11, "file_idx": 0, "file_name": "resources.assets",
+                 "name": "OtherSerif", "ttf_name": "OtherSerif", "data": latin_ttf, "size": len(latin_ttf)},
+            ],
+            "tmp_fonts": [
+                {
+                    "path_id": 200, "file_idx": 0, "file_name": "resources.assets",
+                    "name": "LiberationSerif SDF", "chars": set(), "pop_mode": 1, "multi_atlas": False,
+                    "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 50,
+                    "src_font": {"m_FileID": 0, "m_PathID": 10}, "src_font_file": "", "fallbacks": [],
+                },
+                {
+                    "path_id": 201, "file_idx": 0, "file_name": "resources.assets",
+                    "name": "StaticHUD SDF", "chars": {65, 66}, "pop_mode": 0, "multi_atlas": False,
+                    "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 0,
+                    "src_font": {}, "src_font_file": "", "fallbacks": [],
+                },
+            ],
+            "tmp_settings": {
+                "path_id": 300, "file_idx": 0, "file_name": "resources.assets",
+                "externals": [], "default_font": {}, "fallbacks": [],
+            },
+            "multi_file": False,
+            "file_names": {0: "resources.assets"},
+        },
+        "multi.bundle": {
+            "fonts": [
+                {"path_id": 10, "file_idx": 1, "file_name": "cab-fonts",
+                 "name": "LiberationSerif", "ttf_name": "LiberationSerif", "data": latin_ttf, "size": len(latin_ttf)},
+                {"path_id": 12, "file_idx": 1, "file_name": "cab-fonts",
+                 "name": "OtherFont", "ttf_name": "OtherFont", "data": latin_ttf, "size": len(latin_ttf)},
+            ],
+            "tmp_fonts": [
+                {
+                    "path_id": 200, "file_idx": 1, "file_name": "cab-fonts",
+                    "name": "LiberationSerif SDF", "chars": set(), "pop_mode": 1, "multi_atlas": False,
+                    "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 4,
+                    "src_font": {"m_FileID": 0, "m_PathID": 10}, "src_font_file": "", "fallbacks": [],
+                },
+                {
+                    "path_id": 201, "file_idx": 0, "file_name": "cab-settings",
+                    "name": "StaticHUD SDF", "chars": {65, 66}, "pop_mode": 0, "multi_atlas": False,
+                    "atlas_w": 512, "atlas_h": 512, "point_size": 36, "free_big_rects": 0,
+                    "src_font": {}, "src_font_file": "", "fallbacks": [],
+                },
+            ],
+            "tmp_settings": {
+                "path_id": 300, "file_idx": 0, "file_name": "cab-settings",
+                "externals": ["cab-fonts"], "default_font": {}, "fallbacks": [],
+            },
+            "multi_file": True,
+            "file_names": {0: "cab-settings", 1: "cab-fonts"},
+        },
+    }
+
+    class FakeUnity:
+        collect_on_close = True
+
+        def __init__(self, path: Path):
+            self.path = Path(path)
+
+        def font_inventory(self):
+            return inventories[self.path.name]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(unity, "have_unitypy", lambda: True)
+    monkeypatch.setattr(unity, "UnityAssets", FakeUnity)
+
+    # Single-file archive: emits tmp_global_fallback and removes replace_font for (0, 10)
+    monkeypatch.setattr(fontfix, "_unity_font_candidates", lambda *a, **kw: ["Game_Data/resources.assets"])
+    found: list[dict] = []
+    seen: set[str] = set()
+    fontfix._scan_unity_fonts(game_dir, {}, "greek", found, seen, lambda m: None)
+
+    fb = [f for f in found if f.get("action") == "tmp_global_fallback"]
+    rep = [f for f in found if f.get("action") == "replace_font"]
+    assert len(fb) == 1
+    assert fb[0]["font_path_id"] == 10
+    assert [r["path_id"] for r in rep] == [11]
+    assert "Game_Data/resources.assets::font:10" not in seen
+
+    # Multi-file archive: emits tmp_global_fallback and removes replace_font for (1, 10)
+    monkeypatch.setattr(fontfix, "_unity_font_candidates", lambda *a, **kw: ["Game_Data/multi.bundle"])
+    found_multi: list[dict] = []
+    seen_multi: set[str] = set()
+    fontfix._scan_unity_fonts(game_dir, {}, "greek", found_multi, seen_multi, lambda m: None)
+
+    fb_m = [f for f in found_multi if f.get("action") == "tmp_global_fallback"]
+    rep_m = [f for f in found_multi if f.get("action") == "replace_font"]
+    assert len(fb_m) == 1
+    assert fb_m[0]["font_path_id"] == 10
+    assert fb_m[0]["font_file_idx"] == 1
+    assert [(r.get("file_idx", 0), r["path_id"]) for r in rep_m] == [(1, 12)]
+    assert "Game_Data/multi.bundle::font:1:10" not in seen_multi
+
+
+def test_save_replacements_rejects_conflicting_unity_font_targets(tmp_path: Path, monkeypatch):
+    import pytest
+    from starlette.testclient import TestClient
+    from localie.server import app as srv
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(srv, "PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    (game_dir / "localization").mkdir(parents=True)
+    (game_dir / "localization" / "en.json").write_text(json.dumps({"k1": "Hello world"}), encoding="utf-8")
+
+    rep = scanner.scan(game_dir, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("FontConflict", "Greek", "el", str(game_dir),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        # Conflicting font_id for same (path, file_idx=0, path_id=10) -> ValueError
+        conflicting = {
+            "Game_Data/resources.assets::font:10": {
+                "font_id": "eb-garamond-regular",
+                "path": "Game_Data/resources.assets",
+                "install": "unity-font",
+                "container": "unity",
+                "action": "replace_font",
+                "path_id": 10,
+                "name": "LiberationSerif",
+            },
+            "Game_Data/resources.assets::tmp-fallback:300:200:10": {
+                "font_id": "noto-sans-regular",
+                "path": "Game_Data/resources.assets",
+                "install": "unity-font",
+                "container": "unity",
+                "action": "tmp_global_fallback",
+                "settings_path_id": 300,
+                "fallback_path_id": 200,
+                "font_path_id": 10,
+                "name": "TMP Global Fallback",
+            },
+        }
+        with pytest.raises(ValueError) as exc_info:
+            fontfix.save_replacements(p, conflicting)
+        msg = str(exc_info.value)
+        assert "Game_Data/resources.assets" in msg
+        assert "file_idx=0" in msg
+        assert "path_id=10" in msg
+        assert fontfix.saved_replacements(p) == {}
+
+        # Non-zero file_idx conflict also reports exact file_idx and path_id
+        conflicting_multi = {
+            "Game_Data/multi.bundle::font:2:42": {
+                "font_id": "eb-garamond-regular",
+                "path": "Game_Data/multi.bundle",
+                "install": "unity-font",
+                "container": "unity",
+                "action": "replace_font",
+                "file_idx": 2,
+                "path_id": 42,
+                "name": "LiberationSerif",
+            },
+            "Game_Data/multi.bundle::tmp-fallback:300:200:42": {
+                "font_id": "noto-sans-regular",
+                "path": "Game_Data/multi.bundle",
+                "install": "unity-font",
+                "container": "unity",
+                "action": "tmp_global_fallback",
+                "settings_file_idx": 0,
+                "settings_path_id": 300,
+                "fallback_file_idx": 2,
+                "fallback_path_id": 200,
+                "font_file_idx": 2,
+                "font_path_id": 42,
+                "name": "TMP Global Fallback",
+            },
+        }
+        with pytest.raises(ValueError) as exc_multi:
+            fontfix.save_replacements(p, conflicting_multi)
+        msg_multi = str(exc_multi.value)
+        assert "Game_Data/multi.bundle" in msg_multi
+        assert "file_idx=2" in msg_multi
+        assert "path_id=42" in msg_multi
+
+        # PUT /api/p/{slug}/fonts maps ValueError to HTTP 400
+        client = TestClient(
+            srv.app,
+            base_url="http://127.0.0.1:8765",
+            headers={"X-Localie-Token": srv.API_TOKEN},
+        )
+        resp = client.put(
+            f"/api/p/{res['slug']}/fonts",
+            json={"replacements": conflicting},
+        )
+        assert resp.status_code == 400
+        assert "Game_Data/resources.assets" in resp.text
+        assert "path_id=10" in resp.text
+
+        # Matching font_id for both entries on same target is accepted
+        matching = {
+            **conflicting,
+            "Game_Data/resources.assets::font:10": {
+                **conflicting["Game_Data/resources.assets::font:10"],
+                "font_id": "noto-sans-regular",
+            },
+        }
+        saved = fontfix.save_replacements(p, matching)
+        assert len(saved) == 2
+    finally:
+        db.close_all_pools()
+
+
+def test_unity_font_patches_detects_conflicts_and_deduplicates_matching_payloads():
+    # 1. Conflicting payloads on (0, 10) record an actionable problem and skip the conflicting target
+    # while keeping unrelated patches in the same archive.
+    font_map_conflict = {
+        "r::font:10": {
+            "install": "unity-font",
+            "path": "Game_Data/resources.assets",
+            "action": "replace_font",
+            "path_id": 10,
+            "font_id": "eb-garamond-regular",
+        },
+        "r::tmp-fallback:300:200:10": {
+            "install": "unity-font",
+            "path": "Game_Data/resources.assets",
+            "action": "tmp_global_fallback",
+            "settings_path_id": 300,
+            "fallback_path_id": 200,
+            "font_path_id": 10,
+            "font_id": "noto-sans-regular",
+        },
+        "r::font:11": {
+            "install": "unity-font",
+            "path": "Game_Data/resources.assets",
+            "action": "replace_font",
+            "path_id": 11,
+            "font_id": "eb-garamond-regular",
+        },
+    }
+    problems: list[str] = []
+    by_file = gamefolder._unity_font_patches(font_map_conflict, problems)
+    assert len(problems) == 1
+    assert "Game_Data/resources.assets" in problems[0]
+    assert "Font 10" in problems[0]
+    assert "file_idx=0" in problems[0]
+    assert len(by_file["Game_Data/resources.assets"]) == 1
+    assert by_file["Game_Data/resources.assets"][0]["action"] == "replace_font"
+    assert by_file["Game_Data/resources.assets"][0]["path_id"] == 11
+
+    # 2. Matching payloads on (0, 10) deduplicate to a single tmp_global_fallback write in either order.
+    replace_entry = {
+        "install": "unity-font",
+        "path": "Game_Data/resources.assets",
+        "action": "replace_font",
+        "path_id": 10,
+        "font_id": "noto-sans-regular",
+    }
+    fallback_entry = {
+        "install": "unity-font",
+        "path": "Game_Data/resources.assets",
+        "action": "tmp_global_fallback",
+        "settings_path_id": 300,
+        "fallback_path_id": 200,
+        "font_path_id": 10,
+        "font_id": "noto-sans-regular",
+    }
+    for ordered in (
+        {"a": replace_entry, "b": fallback_entry},
+        {"a": fallback_entry, "b": replace_entry},
+    ):
+        probs: list[str] = []
+        deduped = gamefolder._unity_font_patches(ordered, probs)
+        assert probs == []
+        patches = deduped["Game_Data/resources.assets"]
+        assert len(patches) == 1
+        assert patches[0]["action"] == "tmp_global_fallback"
+        assert patches[0]["font_path_id"] == 10
+
+
+def test_unity_styled_dynamic_fallback_end_to_end_scan_match_rebuild_verify(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    from localie.archives import unity
+    from .test_unity import _make_fake_unity_archive
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+
+    latin_ttf = _minimal_latin_ttf()
+    assert fontscan.coverage(latin_ttf, "greek") == 0.0
+
+    sf = SimpleNamespace(
+        name="resources.assets",
+        header=SimpleNamespace(endian="<"),
+        externals=[],
+    )
+    pad = (-len(latin_ttf)) & 3
+    font_raw = (
+        struct.pack("<i", len(b"LiberationSerif"))
+        + b"LiberationSerif"
+        + b"\x00" * ((-len(b"LiberationSerif")) & 3)
+        + struct.pack("<I", len(latin_ttf))
+        + latin_ttf
+        + (b"\x00" * pad)
+        + b"\x01\x00\x00\x00"
+    )
+
+    class FakeFontObj:
+        def __init__(self, af, pid: int, raw: bytes):
+            self.assets_file = af
+            self.path_id = pid
+            self.type = SimpleNamespace(name="Font")
+            self._raw = raw
+
+        def get_raw_data(self):
+            return self._raw
+
+        def set_raw_data(self, data: bytes):
+            self._raw = data
+
+    class FakeMonoObj:
+        def __init__(self, af, pid: int, tree: dict):
+            self.assets_file = af
+            self.path_id = pid
+            self.type = SimpleNamespace(name="MonoBehaviour")
+            self.serialized_type = SimpleNamespace(node=object())
+            self.tree = tree
+
+        def read_typetree(self, nodes=None):
+            return self.tree
+
+        def save_typetree(self, tree, nodes=None):
+            self.tree = tree
+
+    font_obj = FakeFontObj(sf, 10, font_raw)
+    dyn_tmp_obj = FakeMonoObj(sf, 200, {
+        "m_Name": "LiberationSerif SDF",
+        "m_SourceFontFile": {"m_FileID": 0, "m_PathID": 10},
+        "m_AtlasPopulationMode": 1,
+        "m_IsMultiAtlasTexturesEnabled": False,
+        "m_CharacterTable": [],
+        "m_GlyphTable": [],
+        "m_UsedGlyphRects": [],
+        "m_AtlasWidth": 512,
+        "m_AtlasHeight": 512,
+    })
+    static_tmp_obj = FakeMonoObj(sf, 201, {
+        "m_Name": "StaticHUD SDF",
+        "m_SourceFontFile": {"m_FileID": 0, "m_PathID": 0},
+        "m_AtlasPopulationMode": 0,
+        "m_IsMultiAtlasTexturesEnabled": False,
+        "m_CharacterTable": [{"m_Unicode": 65}, {"m_Unicode": 66}],
+        "m_GlyphTable": [],
+        "m_UsedGlyphRects": [],
+        "m_AtlasWidth": 512,
+        "m_AtlasHeight": 512,
+        "m_FallbackFontAssetTable": [],
+    })
+    settings_obj = FakeMonoObj(sf, 300, {"m_defaultFontAsset": {}, "m_fallbackFontAssets": []})
+
+    ar = _make_fake_unity_archive([font_obj, dyn_tmp_obj, static_tmp_obj, settings_obj])
+    ar.path = tmp_path / "game" / "Game_Data" / "resources.assets"
+    ar._obj_script[(id(sf), 200)] = ("Unity.TextMeshPro.dll", "TMPro.TMP_FontAsset", "TMP_FontAsset")
+    ar._obj_script[(id(sf), 201)] = ("Unity.TextMeshPro.dll", "TMPro.TMP_FontAsset", "TMP_FontAsset")
+    ar._obj_script[(id(sf), 300)] = ("Unity.TextMeshPro.dll", "TMPro.TMP_Settings", "TMP_Settings")
+    text_store = {"TextAsset/ui.json": b'{"hello": "Hello"}'}
+
+    def fake_rebuild(dest: Path, replacements: dict[str, bytes], font_patches: list[dict] | None = None):
+        if font_patches:
+            ar.patch_fonts(font_patches)
+        text_store.update(replacements)
+        dest.write_bytes(b"REBUILT")
+
+    ar.rebuild = fake_rebuild  # type: ignore[method-assign]
+    ar.close = lambda: None  # type: ignore[method-assign]
+
+    game_dir = tmp_path / "game"
+    (game_dir / "Game_Data").mkdir(parents=True)
+    (game_dir / "Game_Data" / "resources.assets").write_bytes(b"\x00" * 300)
+    (game_dir / "localization").mkdir(parents=True)
+    (game_dir / "localization" / "en.json").write_text(json.dumps({"k1": "Hello"}), encoding="utf-8")
+
+    monkeypatch.setattr(unity, "have_unitypy", lambda: True)
+    monkeypatch.setattr(unity, "UnityAssets", lambda path: ar)
+    monkeypatch.setattr(fontfix, "_unity_font_candidates", lambda *a, **kw: ["Game_Data/resources.assets"])
+
+    # 1. Scan emits single tmp_global_fallback and no replace_font for Font 10
+    found: list[dict] = []
+    seen: set[str] = set()
+    fontfix._scan_unity_fonts(game_dir, {}, "greek", found, seen, lambda m: None)
+    assert [f["action"] for f in found] == ["tmp_global_fallback"]
+    assert found[0]["font_path_id"] == 10
+
+    # 2. Heuristic match + save_replacements
+    lib = fontfix.library("greek")
+    matched = fontfix.match_heuristic(found, lib)
+    assert len(matched) == 1
+    rep = scanner.scan(game_dir, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("StyledFallbackE2E", "Greek", "el", str(game_dir),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        saved = fontfix.save_replacements(p, matched)
+        assert len(saved) == 1
+
+        # 3. Build patches, rebuild archive with both translated text and font patches, and verify
+        problems: list[str] = []
+        patches_by_file = gamefolder._unity_font_patches(saved, problems)
+        assert problems == []
+        fpatches = patches_by_file["Game_Data/resources.assets"]
+        assert len(fpatches) == 1
+
+        rebuilt_path = tmp_path / "resources.assets.rebuilt"
+        ar.rebuild(rebuilt_path, {"TextAsset/ui.json": '{"hello": "Γεια"}'.encode("utf-8")}, font_patches=fpatches)
+        assert rebuilt_path.is_file()
+        assert text_store["TextAsset/ui.json"] == '{"hello": "Γεια"}'.encode("utf-8")
+
+        # 4. Both _verify_unity_fonts (verify_font_patches) and verify_font_inventory succeed cleanly
+        gamefolder._verify_unity_fonts(ar, fpatches, rel="Game_Data/resources.assets")
+        assert ar.verify_font_patches(fpatches) == []
+        assert unity.verify_font_inventory(ar.font_inventory(), fpatches) == []
+    finally:
+        db.close_all_pools()
+
+
+

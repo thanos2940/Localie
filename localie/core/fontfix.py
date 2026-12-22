@@ -553,10 +553,27 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
             if key in seen:
                 continue
             seen.add(key)
-            # tmp_global_fallback already turns on multi-atlas on fb_pid; drop any separate tmp-multi entry for it
+            # tmp_global_fallback already turns on multi-atlas on fb_pid and replaces font_pid;
+            # drop any separate tmp-multi or replace_font entries targeting them.
             multi_key = f"{s_rel}::tmp-multi:{fb_fidx}:{fb_pid}" if s_multi else f"{s_rel}::tmp-multi:{fb_pid}"
-            found[:] = [item for item in found if item.get("key") != multi_key]
-            seen.discard(multi_key)
+            font_key = f"{s_rel}::font:{font_fidx}:{font_pid}" if s_multi else f"{s_rel}::font:{font_pid}"
+            removed_keys: set[str] = {multi_key, font_key}
+            kept: list[dict] = []
+            for item in found:
+                if item.get("key") == multi_key:
+                    continue
+                if (
+                    item.get("action") == "replace_font"
+                    and item.get("path") == s_rel
+                    and int(item.get("file_idx") or 0) == font_fidx
+                    and int(item.get("path_id") or 0) == font_pid
+                ):
+                    if item.get("key"):
+                        removed_keys.add(str(item["key"]))
+                    continue
+                kept.append(item)
+            found[:] = kept
+            seen.difference_update(removed_keys)
             preview = ", ".join(static_missing_names[:4]) + ("…" if len(static_missing_names) > 4 else "")
             entry = {
                 "key": key,
@@ -616,6 +633,7 @@ def save_replacements(p: Project, mapping: dict[str, dict]) -> dict[str, dict]:
     game_dir = Path(game_dir_str) if game_dir_str else None
     resolved_game_dir = game_dir.resolve() if game_dir is not None else None
     clean: dict[str, dict] = {}
+    unity_font_targets: dict[tuple[str, int, int], str] = {}
     for key, val in (mapping or {}).items():
         if not isinstance(val, dict):
             continue
@@ -670,6 +688,23 @@ def save_replacements(p: Project, mapping: dict[str, dict]) -> dict[str, dict]:
                             entry["sha1"] = _sha1_file(src)
                         except OSError:
                             pass
+        if install == "unity-font":
+            eff_action = str(entry.get("action") or "replace_font")
+            target: tuple[str, int, int] | None = None
+            if eff_action == "replace_font" and entry.get("path_id") is not None:
+                target = (norm_path, int(entry.get("file_idx") or 0), int(entry["path_id"]))
+            elif eff_action == "tmp_global_fallback" and entry.get("font_path_id") is not None:
+                default_fidx = int(entry.get("file_idx") or 0)
+                font_fidx = int(entry["font_file_idx"]) if entry.get("font_file_idx") is not None else default_fidx
+                target = (norm_path, font_fidx, int(entry["font_path_id"]))
+            if target is not None:
+                prev_fid = unity_font_targets.get(target)
+                if prev_fid is not None and prev_fid != fid:
+                    raise ValueError(
+                        f"conflicting Unity font replacements for {target[0]} "
+                        f"(file_idx={target[1]}, path_id={target[2]}): {prev_fid!r} vs {fid!r}"
+                    )
+                unity_font_targets[target] = fid
         clean[str(key)] = entry
     db.set_meta(p.conn, META_KEY, clean)
     return clean

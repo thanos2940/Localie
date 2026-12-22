@@ -1061,3 +1061,119 @@ def test_layouts_start_preserves_worker_error_and_surfaces_in_unity_and_scan(
     assert any("dotnet runtime missing" in n for n in rep.notes)
 
 
+def test_patch_fonts_rejects_conflicting_font_targets_before_mutation() -> None:
+    import struct
+    from types import SimpleNamespace
+    from localie.archives import ArchiveError
+    from localie.core import fontfix
+
+    sf0 = SimpleNamespace(
+        name="CAB-settings",
+        header=SimpleNamespace(endian="<"),
+        externals=[SimpleNamespace(path="archive:/CAB-fonts/CAB-fonts")],
+    )
+    sf1 = SimpleNamespace(
+        name="CAB-fonts",
+        header=SimpleNamespace(endian="<"),
+        externals=[],
+    )
+
+    ttf_orig = fontfix.font_bytes("open-sans-regular")
+    ttf_serif = fontfix.font_bytes("eb-garamond-regular")
+    ttf_sans = fontfix.font_bytes("noto-sans-regular")
+
+    def _font_raw(name: bytes, ttf: bytes) -> bytes:
+        npad = (-len(name)) & 3
+        tpad = (-len(ttf)) & 3
+        return (
+            struct.pack("<i", len(name))
+            + name
+            + (b"\x00" * npad)
+            + struct.pack("<I", len(ttf))
+            + ttf
+            + (b"\x00" * tpad)
+            + b"\x01\x00\x00\x00"
+        )
+
+    class FakeFontObj:
+        def __init__(self, af, pid: int, raw: bytes):
+            self.assets_file = af
+            self.path_id = pid
+            self.type = SimpleNamespace(name="Font")
+            self._raw = raw
+
+        def get_raw_data(self):
+            return self._raw
+
+        def set_raw_data(self, data: bytes):
+            self._raw = data
+
+    class FakeMonoObj:
+        def __init__(self, af, pid: int, tree: dict):
+            self.assets_file = af
+            self.path_id = pid
+            self.type = SimpleNamespace(name="MonoBehaviour")
+            self.serialized_type = SimpleNamespace(node=object())
+            self.tree = tree
+
+        def read_typetree(self, nodes=None):
+            return self.tree
+
+        def save_typetree(self, tree, nodes=None):
+            self.tree = tree
+
+    other_raw = _font_raw(b"OtherFont", ttf_orig)
+    fb_raw = _font_raw(b"LiberationSerif", ttf_orig)
+    other_font = FakeFontObj(sf1, 9, other_raw)
+    fb_font = FakeFontObj(sf1, 10, fb_raw)
+    fb_tmp = FakeMonoObj(sf1, 200, {
+        "m_Name": "LiberationSerif SDF",
+        "m_SourceFontFile": {"m_FileID": 0, "m_PathID": 10},
+        "m_AtlasPopulationMode": 1,
+        "m_IsMultiAtlasTexturesEnabled": False,
+        "m_CharacterTable": [{"m_Unicode": 65}],
+        "m_GlyphTable": [],
+        "m_UsedGlyphRects": [],
+        "m_AtlasWidth": 512,
+        "m_AtlasHeight": 512,
+    })
+    settings_obj = FakeMonoObj(sf0, 300, {"m_defaultFontAsset": {}, "m_fallbackFontAssets": []})
+
+    ar = _make_fake_unity_archive([settings_obj, other_font, fb_font, fb_tmp])
+    ar.path = Path("multi.bundle")
+    ar._obj_script[(id(sf0), 300)] = ("Unity.TextMeshPro.dll", "TMPro.TMP_Settings", "TMP_Settings")
+    ar._obj_script[(id(sf1), 200)] = ("Unity.TextMeshPro.dll", "TMPro.TMP_FontAsset", "TMP_FontAsset")
+
+    conflicting_patches = [
+        {"action": "replace_font", "file_idx": 1, "path_id": 9, "data": ttf_sans},
+        {"action": "replace_font", "file_idx": 1, "path_id": 10, "data": ttf_serif},
+        {
+            "action": "tmp_global_fallback",
+            "settings_file_idx": 0,
+            "settings_path_id": 300,
+            "fallback_file_idx": 1,
+            "fallback_path_id": 200,
+            "font_file_idx": 1,
+            "font_path_id": 10,
+            "data": ttf_sans,
+        },
+    ]
+    with pytest.raises(ArchiveError) as exc_info:
+        ar.patch_fonts(conflicting_patches)
+    assert "Font 10" in str(exc_info.value)
+    assert "file_idx=1" in str(exc_info.value)
+
+    # Archive must remain completely untouched (no half-applied edits on Font 9, Font 10, TMP, or settings)
+    assert other_font._raw == other_raw
+    assert fb_font._raw == fb_raw
+    assert fb_tmp.tree["m_IsMultiAtlasTexturesEnabled"] is False
+    assert settings_obj.tree["m_fallbackFontAssets"] == []
+
+    # Single tmp_global_fallback patch on the styled dynamic font succeeds and passes both verifiers
+    single_patch = [conflicting_patches[2]]
+    assert ar.patch_fonts(single_patch) == 1
+    assert ar.verify_font_patches(single_patch) == []
+    assert unity.verify_font_inventory(ar.font_inventory(), single_patch) == []
+
+
+
