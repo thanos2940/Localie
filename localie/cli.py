@@ -346,12 +346,40 @@ def _rewrite_moved_source_path(orig_proj: Path, dest_proj: Path) -> None:
         cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def cmd_move_data(args):
-    """Move every project to another folder (e.g. a bigger disk) and remember it in localie.json."""
-    import shutil
+def _sqlite_sidecars(db_file: Path) -> tuple[Path, Path]:
+    """Return the SQLite WAL and SHM sidecar paths for a database file."""
+    return (
+        db_file.with_name(f"{db_file.name}-wal"),
+        db_file.with_name(f"{db_file.name}-shm"),
+    )
+
+
+def _checkpoint_sqlite_db(db_file: Path, label: str) -> None:
+    """Drain pooled connections and fold WAL into a SQLite database before moving."""
     import sqlite3
 
     from .core import db
+
+    if not db_file.is_file():
+        return
+    db.close_pool(db_file)
+    conn = sqlite3.connect(db_file)
+    try:
+        row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    finally:
+        conn.close()
+    if row is not None and row[0] != 0:
+        raise RuntimeError(
+            f"Cannot move '{label}': {db_file.name} is busy (WAL checkpoint busy={row[0]}). "
+            f"Close Localie or any tool using this database and try again."
+        )
+
+
+def cmd_move_data(args):
+    """Move every project to another folder (e.g. a bigger disk) and remember it in localie.json."""
+    import shutil
+
+    from .core import tm
     from .paths import PROJECTS_DIR, save_config
 
     new = Path(args.folder).resolve()
@@ -368,28 +396,26 @@ def cmd_move_data(args):
         proj for proj in (sorted(old.iterdir()) if old.is_dir() else [])
         if (proj / "project.json").is_file()
     ]
+    src_tm_db = tm.tm_db_path(projects_dir=old)
+    dst_tm_db = tm.tm_db_path(projects_dir=new)
+    has_tm_db = src_tm_db.is_file()
 
     # Pre-flight validation: verify destinations and SQLite WAL checkpoints before copying or deleting anything.
     for proj in projects:
         dest = new / proj.name
         if dest.exists():
             raise FileExistsError(f"{dest} already exists — move or delete it first")
-        db_file = proj / "localie.db"
-        if db_file.is_file():  # fold the write-ahead log into the database before copying
-            db.close_pool(db_file)
-            conn = sqlite3.connect(db_file)
-            try:
-                row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            finally:
-                conn.close()
-            if row is not None and row[0] != 0:
-                raise RuntimeError(
-                    f"Cannot move '{proj.name}': localie.db is busy (WAL checkpoint busy={row[0]}). "
-                    f"Close Localie or any tool using this database and try again."
-                )
+        _checkpoint_sqlite_db(proj / "localie.db", proj.name)
+
+    if has_tm_db:
+        for dest_tm_file in (dst_tm_db, *_sqlite_sidecars(dst_tm_db)):
+            if dest_tm_file.exists():
+                raise FileExistsError(f"{dest_tm_file} already exists — move or delete it first")
+        _checkpoint_sqlite_db(src_tm_db, src_tm_db.name)
 
     new.mkdir(parents=True, exist_ok=True)
     moved: list[tuple[Path, Path]] = []
+    moved_files: list[tuple[Path, Path]] = []
     try:
         for proj in projects:
             dest = new / proj.name
@@ -402,15 +428,38 @@ def cmd_move_data(args):
                 raise RuntimeError(f"copy of {proj.name} does not match the original; nothing was removed")
             _rewrite_moved_source_path(proj, dest)
             moved.append((proj, dest))
+
+        if has_tm_db:
+            print(f"Copying {src_tm_db.name} → {dst_tm_db} …")
+            for src_file in (src_tm_db, *_sqlite_sidecars(src_tm_db)):
+                if not src_file.is_file():
+                    continue
+                dst_file = new / src_file.name
+                try:
+                    shutil.copy2(src_file, dst_file)
+                    if dst_file.stat().st_size != src_file.stat().st_size:
+                        raise RuntimeError(
+                            f"copy of {src_file.name} does not match the original; nothing was removed"
+                        )
+                except Exception:
+                    dst_file.unlink(missing_ok=True)
+                    raise
+                moved_files.append((src_file, dst_file))
     except Exception:
         for _, dest in moved:
             shutil.rmtree(dest, ignore_errors=True)
+        for _, dest_file in moved_files:
+            dest_file.unlink(missing_ok=True)
         raise
 
     save_config(projects_dir=str(new))
     for proj, _ in moved:
         shutil.rmtree(proj)
-    print(f"Moved {len(moved)} project(s) to {new}. Localie now uses that folder (saved in localie.json).")
+    if has_tm_db:
+        for old_file in (src_tm_db, *_sqlite_sidecars(src_tm_db)):
+            old_file.unlink(missing_ok=True)
+    tm_note = " and shared translation memory (tm.db)" if has_tm_db else ""
+    print(f"Moved {len(moved)} project(s){tm_note} to {new}. Localie now uses that folder (saved in localie.json).")
 
 
 def cmd_gui(args):

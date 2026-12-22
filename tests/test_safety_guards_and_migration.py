@@ -12,7 +12,7 @@ import pytest
 
 from localie import cli, paths as paths_mod
 from localie.adapters.generic import GenericAdapter
-from localie.core import build as build_mod, db, gamefiles, gamefolder, project as proj_mod
+from localie.core import build as build_mod, db, gamefiles, gamefolder, project as proj_mod, tm as tm_mod
 from localie.server import app as app_mod
 
 AUTH = {"host": "127.0.0.1:8765", "x-localie-token": app_mod.API_TOKEN}
@@ -334,3 +334,245 @@ def test_move_data_rewrites_legacy_source_path_and_preserves_generic_project(tmp
         assert len(entries) == 2
     finally:
         p.close()
+
+
+def test_move_data_migrates_tm_db_with_synced_and_tmx_entries(tmp_path: Path, monkeypatch):
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    game_dir, resources = _make_generic_game(tmp_path)
+    created = gamefolder.create_project(
+        "TM Move Game", "Greek", "el", str(game_dir), resources, "TM Move Game", {"id": "custom", "name": "Custom"}
+    )
+    slug = created["slug"]
+    orig_dir = projects_dir / slug
+
+    p = proj_mod.Project(orig_dir)
+    try:
+        synced = tm_mod.sync_units(
+            p,
+            [{"source": "Hello, world!", "target": "Γεια σου, κόσμε!", "status": "reviewed", "origin": "human"}],
+        )
+        assert synced == 1
+        imported = tm_mod.import_entries(
+            p,
+            [{"source": "Save game", "target": "Αποθήκευση παιχνιδιού"}],
+            source_slug="tmx:custom",
+            dry_run=False,
+        )
+        assert imported["imported"] == 1
+    finally:
+        p.close()
+
+    old_tm_db = tm_mod.tm_db_path(projects_dir=projects_dir)
+    assert old_tm_db.is_file()
+
+    saved_cfg: dict = {}
+    monkeypatch.setattr(paths_mod, "save_config", lambda **kw: saved_cfg.update(kw))
+
+    new_projects_dir = tmp_path / "new-tm-projects"
+    cli.cmd_move_data(SimpleNamespace(folder=str(new_projects_dir)))
+
+    assert saved_cfg.get("projects_dir") == str(new_projects_dir.resolve())
+    assert not orig_dir.exists()
+    assert not old_tm_db.exists()
+    assert not old_tm_db.with_name("tm.db-wal").exists()
+    assert not old_tm_db.with_name("tm.db-shm").exists()
+
+    new_tm_db = tm_mod.tm_db_path(projects_dir=new_projects_dir)
+    assert new_tm_db.is_file()
+
+    moved_p = proj_mod.Project(new_projects_dir / slug)
+    try:
+        entries = tm_mod.list_workspace_entries(moved_p)
+        by_source = {e["source"]: e for e in entries}
+        assert by_source["Hello, world!"]["target"] == "Γεια σου, κόσμε!"
+        assert by_source["Hello, world!"]["status"] == "reviewed"
+        assert by_source["Save game"]["target"] == "Αποθήκευση παιχνιδιού"
+        assert by_source["Save game"]["status"] == "tmx"
+    finally:
+        moved_p.close()
+        db.close_pool(new_tm_db)
+
+
+def test_move_data_migrates_tm_db_with_zero_projects(tmp_path: Path, monkeypatch):
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    old_tm_db = tm_mod.tm_db_path(projects_dir=projects_dir)
+    with db.pooled(old_tm_db, initialize=False) as conn:
+        tm_mod.init_tm(conn)
+        with db.Tx(conn):
+            conn.execute(
+                "INSERT INTO tm_entries("
+                "source_lang, target_code, source_hash, source, target, project_slug, origin, status, updated_at"
+                ") VALUES ('en','el','h1','Continue','Συνέχεια','tmx:only','tmx:import','tmx','2026-01-01T00:00:00Z')"
+            )
+    assert old_tm_db.is_file()
+
+    saved_cfg: dict = {}
+    monkeypatch.setattr(paths_mod, "save_config", lambda **kw: saved_cfg.update(kw))
+
+    new_projects_dir = tmp_path / "tm-only-dest"
+    cli.cmd_move_data(SimpleNamespace(folder=str(new_projects_dir)))
+
+    assert saved_cfg.get("projects_dir") == str(new_projects_dir.resolve())
+    assert not old_tm_db.exists()
+    assert not old_tm_db.with_name("tm.db-wal").exists()
+    assert not old_tm_db.with_name("tm.db-shm").exists()
+
+    new_tm_db = tm_mod.tm_db_path(projects_dir=new_projects_dir)
+    assert new_tm_db.is_file()
+    conn = sqlite3.connect(new_tm_db)
+    try:
+        rows = conn.execute("SELECT source, target FROM tm_entries").fetchall()
+        assert rows == [("Continue", "Συνέχεια")]
+    finally:
+        conn.close()
+
+
+def test_move_data_aborts_when_tm_db_wal_is_busy(tmp_path: Path, monkeypatch):
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    game_dir, resources = _make_generic_game(tmp_path)
+    created = gamefolder.create_project(
+        "TM Busy Game", "Greek", "el", str(game_dir), resources, "TM Busy Game", {"id": "custom", "name": "Custom"}
+    )
+    slug = created["slug"]
+    proj_dir = projects_dir / slug
+
+    p = proj_mod.Project(proj_dir)
+    try:
+        tm_mod.sync_units(
+            p,
+            [{"source": "Hello, world!", "target": "Γεια σου, κόσμε!", "status": "reviewed"}],
+        )
+    finally:
+        p.close()
+
+    old_tm_db = tm_mod.tm_db_path(projects_dir=projects_dir)
+    db.close_pool(old_tm_db)
+
+    # Hold an active read transaction on tm.db while another connection commits to WAL so checkpoint reports busy != 0
+    reader = sqlite3.connect(old_tm_db)
+    writer = sqlite3.connect(old_tm_db)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM tm_entries").fetchone()
+        writer.execute("INSERT OR REPLACE INTO tm_meta(key, value) VALUES ('__wal_test__', '1')")
+        writer.commit()
+
+        target = tmp_path / "tm-busy-target"
+        with pytest.raises(RuntimeError, match="busy"):
+            cli.cmd_move_data(SimpleNamespace(folder=str(target)))
+
+        assert (proj_dir / "project.json").is_file()
+        assert old_tm_db.is_file()
+        assert not (target / slug).exists()
+        assert not (target / "tm.db").exists()
+    finally:
+        reader.rollback()
+        reader.close()
+        writer.close()
+
+
+@pytest.mark.parametrize("existing_name", ["tm.db", "tm.db-wal", "tm.db-shm"])
+def test_move_data_rejects_tm_db_destination_collision(tmp_path: Path, monkeypatch, existing_name: str):
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    game_dir, resources = _make_generic_game(tmp_path)
+    created = gamefolder.create_project(
+        "TM Collision Game", "Greek", "el", str(game_dir), resources, "TM Collision Game", {"id": "custom", "name": "Custom"}
+    )
+    slug = created["slug"]
+    proj_dir = projects_dir / slug
+
+    p = proj_mod.Project(proj_dir)
+    try:
+        tm_mod.sync_units(
+            p,
+            [{"source": "Hello, world!", "target": "Γεια σου, κόσμε!", "status": "reviewed"}],
+        )
+    finally:
+        p.close()
+
+    old_tm_db = tm_mod.tm_db_path(projects_dir=projects_dir)
+    target = tmp_path / "tm-collision-target"
+    target.mkdir(parents=True, exist_ok=True)
+    (target / existing_name).write_bytes(b"preexisting")
+
+    with pytest.raises(FileExistsError, match=existing_name):
+        cli.cmd_move_data(SimpleNamespace(folder=str(target)))
+
+    # Pre-flight must fail before copying or removing anything
+    assert (proj_dir / "project.json").is_file()
+    assert old_tm_db.is_file()
+    assert not (target / slug).exists()
+
+
+def test_move_data_skips_missing_tm_db_cleanly(tmp_path: Path, monkeypatch):
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    game_dir, resources = _make_generic_game(tmp_path)
+    created = gamefolder.create_project(
+        "No TM Game", "Greek", "el", str(game_dir), resources, "No TM Game", {"id": "custom", "name": "Custom"}
+    )
+    slug = created["slug"]
+    orig_dir = projects_dir / slug
+    assert not tm_mod.tm_db_path(projects_dir=projects_dir).exists()
+
+    saved_cfg: dict = {}
+    monkeypatch.setattr(paths_mod, "save_config", lambda **kw: saved_cfg.update(kw))
+
+    new_projects_dir = tmp_path / "no-tm-dest"
+    cli.cmd_move_data(SimpleNamespace(folder=str(new_projects_dir)))
+
+    assert saved_cfg.get("projects_dir") == str(new_projects_dir.resolve())
+    assert not orig_dir.exists()
+    assert (new_projects_dir / slug / "project.json").is_file()
+    assert not (new_projects_dir / "tm.db").exists()
+
+
+def test_move_data_rolls_back_projects_and_tm_files_on_copy_failure(tmp_path: Path, monkeypatch):
+    import shutil
+
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    game_dir, resources = _make_generic_game(tmp_path)
+    created = gamefolder.create_project(
+        "TM Rollback Game", "Greek", "el", str(game_dir), resources, "TM Rollback Game", {"id": "custom", "name": "Custom"}
+    )
+    slug = created["slug"]
+    orig_dir = projects_dir / slug
+
+    p = proj_mod.Project(orig_dir)
+    try:
+        tm_mod.sync_units(
+            p,
+            [{"source": "Hello, world!", "target": "Γεια σου, κόσμε!", "status": "reviewed"}],
+        )
+    finally:
+        p.close()
+
+    old_tm_db = tm_mod.tm_db_path(projects_dir=projects_dir)
+    # Create a leftover -wal sidecar after checkpointing so tm.db copies first and sidecar copy fails
+    real_copy2 = shutil.copy2
+
+    def _failing_copy2(src, dst, *args, **kwargs):
+        src_path = Path(src)
+        dst_path = Path(dst)
+        if src_path.name == "tm.db-wal":
+            dst_path.write_bytes(b"partial")
+            raise OSError("simulated disk full during tm.db-wal copy")
+        res = real_copy2(src, dst, *args, **kwargs)
+        # Ensure sidecar exists when tm.db finishes copying so the second iteration triggers failure
+        old_tm_db.with_name("tm.db-wal").write_bytes(b"wal-bytes")
+        return res
+
+    saved_cfg: dict = {}
+    monkeypatch.setattr(paths_mod, "save_config", lambda **kw: saved_cfg.update(kw))
+    monkeypatch.setattr(shutil, "copy2", _failing_copy2)
+
+    target = tmp_path / "tm-rollback-dest"
+    with pytest.raises(OSError, match="simulated disk full"):
+        cli.cmd_move_data(SimpleNamespace(folder=str(target)))
+
+    # Config not updated, destination cleaned up, originals intact
+    assert saved_cfg == {}
+    assert not (target / slug).exists()
+    assert not (target / "tm.db").exists()
+    assert not (target / "tm.db-wal").exists()
+    assert (orig_dir / "project.json").is_file()
+    assert old_tm_db.is_file()
