@@ -908,7 +908,7 @@ def test_patch_iostore_export_rolls_back_ucas_on_utoc_lock_and_surfaces_rollback
 
         def lock_utoc(src, dst, *a, **k):
             dst_p = Path(dst)
-            if dst_p == ucas_out and not str(src).endswith(".localie-prev"):
+            if dst_p == ucas_out and not str(src).endswith(".prev"):
                 pending_at_ucas_replace.append(dict((db.get_meta(p.conn, "game_export") or {}).get("pending") or {}))
             if dst_p == utoc_out:
                 raise PermissionError("utoc locked")
@@ -924,7 +924,7 @@ def test_patch_iostore_export_rolls_back_ucas_on_utoc_lock_and_surfaces_rollback
         assert set(pending_at_ucas_replace[0]) == {ucas_key, utoc_key}
         assert ucas_out.read_bytes() == v1_ucas
         assert utoc_out.read_bytes() == v1_utoc
-        assert not ucas_out.with_name(ucas_out.name + ".localie-prev").exists()
+        assert not list(mods.glob(f".{ucas_out.name}.*.prev"))
         meta = db.get_meta(p.conn, "game_export")
         assert meta["pending"] == {}
         assert meta["files"][ucas_key] == _sha1(v1_ucas)
@@ -935,25 +935,26 @@ def test_patch_iostore_export_rolls_back_ucas_on_utoc_lock_and_surfaces_rollback
             dst_p = Path(dst)
             if dst_p == utoc_out:
                 raise PermissionError("utoc locked")
-            if dst_p == ucas_out and str(src).endswith(".localie-prev"):
+            if dst_p == ucas_out and str(src).endswith(".prev"):
                 raise PermissionError("ucas rollback locked")
             return real_replace(src, dst, *a, **k)
 
         monkeypatch.setattr(os, "replace", lock_utoc_and_rollback)
-        with pytest.raises(archives.IoStoreRollbackError, match="failed to roll back"):
+        with pytest.raises(archives.IoStoreRollbackError, match="failed to roll back") as rb_exc:
             gamefolder.export(p)
 
-        prev_ucas = ucas_out.with_name(ucas_out.name + ".localie-prev")
-        assert prev_ucas.is_file() and prev_ucas.read_bytes() == v1_ucas
+        prev_snaps = list(mods.glob(f".{ucas_out.name}.*.prev"))
+        assert len(prev_snaps) == 1 and prev_snaps[0].read_bytes() == v1_ucas
+        assert rb_exc.value.prev_path == prev_snaps[0]
         meta_after_fail = db.get_meta(p.conn, "game_export")
         assert set(meta_after_fail["pending"]) == {ucas_key, utoc_key}
 
-        # restore() cleans up all patch-iostore artifacts including .localie-prev
+        # restore() cleans up all patch-iostore artifacts including exclusive .prev snapshots
         monkeypatch.setattr(os, "replace", real_replace)
         gamefolder.restore(p)
         assert not utoc_out.exists()
         assert not ucas_out.exists()
-        assert not prev_ucas.exists()
+        assert not prev_snaps[0].exists()
         assert db.get_meta(p.conn, "game_export") is None
     finally:
         p.close()

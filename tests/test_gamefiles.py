@@ -172,7 +172,8 @@ def test_restore_original_atomic_and_preserves_live_on_gamelocked(setup, monkeyp
 
     def locked(src, dst, *a, **k):
         if Path(dst) == live:
-            assert Path(src).name.endswith(".localie-tmp")
+            assert Path(src).parent == live.parent
+            assert Path(src).name.startswith(f".{live.name}.") and Path(src).name.endswith(".tmp")
             raise PermissionError("in use")
         return real_replace(src, dst, *a, **k)
 
@@ -180,7 +181,7 @@ def test_restore_original_atomic_and_preserves_live_on_gamelocked(setup, monkeyp
     with pytest.raises(gamefiles.GameLocked):
         gamefiles.restore_original(p)
     assert live.read_bytes() == translated
-    assert not live.with_name("English.pak.localie-tmp").exists()
+    assert not list(live.parent.glob(f".{live.name}.*.tmp"))
     assert db.get_meta(p.conn, "last_export") is not None
 
     def track_replace(src, dst, *a, **k):
@@ -191,7 +192,8 @@ def test_restore_original_atomic_and_preserves_live_on_gamelocked(setup, monkeyp
     monkeypatch.setattr(os, "replace", track_replace)
     res = gamefiles.restore_original(p)
     assert res["restored"] == str(live)
-    assert replaced_via_tmp == ["English.pak.localie-tmp"]
+    assert len(replaced_via_tmp) == 1
+    assert replaced_via_tmp[0].startswith(f".{live.name}.") and replaced_via_tmp[0].endswith(".tmp")
     assert live.read_bytes() == orig
     assert db.get_meta(p.conn, "last_export") is None
 
@@ -202,10 +204,11 @@ def test_ensure_original_and_patch_refresh_use_atomic_copy_and_gamelocked(setup,
     prev = live.with_name("English.pak.localie-original.prev")
     real_replace = os.replace
 
-    # ensure_original raises GameLocked and cleans up .localie-tmp when backup replacement is locked
+    # ensure_original raises GameLocked and cleans up temp file when backup replacement is locked
     def lock_backup(src, dst, *a, **k):
         if Path(dst) == backup:
-            assert Path(src).name == "English.pak.localie-original.localie-tmp"
+            assert Path(src).parent == backup.parent
+            assert Path(src).name.startswith(f".{backup.name}.") and Path(src).name.endswith(".tmp")
             raise PermissionError("locked")
         return real_replace(src, dst, *a, **k)
 
@@ -213,9 +216,9 @@ def test_ensure_original_and_patch_refresh_use_atomic_copy_and_gamelocked(setup,
     with pytest.raises(gamefiles.GameLocked):
         gamefiles.ensure_original(p)
     assert not backup.exists()
-    assert not backup.with_name(backup.name + ".localie-tmp").exists()
+    assert not list(backup.parent.glob(f".{backup.name}.*.tmp"))
 
-    # ensure_original succeeds atomically via .localie-tmp
+    # ensure_original succeeds atomically via an exclusive sibling temp file
     seen: list[tuple[str, Path]] = []
 
     def track_replace(src, dst, *a, **k):
@@ -224,7 +227,7 @@ def test_ensure_original_and_patch_refresh_use_atomic_copy_and_gamelocked(setup,
 
     monkeypatch.setattr(os, "replace", track_replace)
     gamefiles.ensure_original(p)
-    assert ("English.pak.localie-original.localie-tmp", backup) in seen
+    assert any(name.startswith(f".{backup.name}.") and name.endswith(".tmp") and dst == backup for name, dst in seen)
 
     # export_to_game patch refresh copies .prev and backup atomically and raises GameLocked on lock
     translate_all(p)
@@ -237,14 +240,14 @@ def test_ensure_original_and_patch_refresh_use_atomic_copy_and_gamelocked(setup,
     monkeypatch.setattr(os, "replace", lock_backup)
     with pytest.raises(gamefiles.GameLocked):
         gamefiles.export_to_game(p)
-    assert not backup.with_name(backup.name + ".localie-tmp").exists()
+    assert not list(backup.parent.glob(f".{backup.name}.*.tmp"))
 
     seen.clear()
     monkeypatch.setattr(os, "replace", track_replace)
     res = gamefiles.export_to_game(p)
     assert res["game_updated"]["changed"] == 1
-    assert ("English.pak.localie-original.prev.localie-tmp", prev) in seen
-    assert ("English.pak.localie-original.localie-tmp", backup) in seen
+    assert any(name.startswith(f".{prev.name}.") and name.endswith(".tmp") and dst == prev for name, dst in seen)
+    assert any(name.startswith(f".{backup.name}.") and name.endswith(".tmp") and dst == backup for name, dst in seen)
 
 
 def test_build_install_and_restore_use_atomic_copy_and_gamelocked(setup, monkeypatch, tmp_path):
@@ -260,10 +263,11 @@ def test_build_install_and_restore_use_atomic_copy_and_gamelocked(setup, monkeyp
     backup = live.with_name("English.pak.localie-original")
     real_replace = os.replace
 
-    # build.install raises GameLocked on locked target, cleans .localie-tmp, and leaves live untouched
+    # build.install raises GameLocked on locked target, cleans temp file, and leaves live untouched
     def lock_live(src, dst, *a, **k):
         if Path(dst) == live:
-            assert Path(src).name == "English.pak.localie-tmp"
+            assert Path(src).parent == live.parent
+            assert Path(src).name.startswith(f".{live.name}.") and Path(src).name.endswith(".tmp")
             raise PermissionError("locked")
         return real_replace(src, dst, *a, **k)
 
@@ -272,7 +276,7 @@ def test_build_install_and_restore_use_atomic_copy_and_gamelocked(setup, monkeyp
         build.install(p, str(built), str(game))
     assert live.read_bytes() == orig
     assert backup.read_bytes() == orig
-    assert not live.with_name("English.pak.localie-tmp").exists()
+    assert not list(live.parent.glob(f".{live.name}.*.tmp"))
 
     # build.install succeeds atomically
     seen: list[tuple[str, Path]] = []
@@ -285,22 +289,22 @@ def test_build_install_and_restore_use_atomic_copy_and_gamelocked(setup, monkeyp
     backup.unlink()
     inst = build.install(p, str(built), str(game))
     assert inst["backup_created"] is True
-    assert ("English.pak.localie-original.localie-tmp", backup) in seen
-    assert ("English.pak.localie-tmp", live) in seen
+    assert any(name.startswith(f".{backup.name}.") and name.endswith(".tmp") and dst == backup for name, dst in seen)
+    assert any(name.startswith(f".{live.name}.") and name.endswith(".tmp") and dst == live for name, dst in seen)
     assert live.read_bytes() == built_bytes
 
-    # build.restore raises GameLocked on locked target, cleans .localie-tmp, and leaves live untouched
+    # build.restore raises GameLocked on locked target, cleans temp file, and leaves live untouched
     monkeypatch.setattr(os, "replace", lock_live)
     with pytest.raises(gamefiles.GameLocked):
         build.restore(p, str(game), "English.pak")
     assert live.read_bytes() == built_bytes
-    assert not live.with_name("English.pak.localie-tmp").exists()
+    assert not list(live.parent.glob(f".{live.name}.*.tmp"))
 
     # build.restore succeeds atomically
     seen.clear()
     monkeypatch.setattr(os, "replace", track_replace)
     rest = build.restore(p, str(game), "English.pak")
     assert rest["restored"] == str(live)
-    assert ("English.pak.localie-tmp", live) in seen
+    assert any(name.startswith(f".{live.name}.") and name.endswith(".tmp") and dst == live for name, dst in seen)
     assert live.read_bytes() == orig
 

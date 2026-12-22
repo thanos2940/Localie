@@ -22,6 +22,7 @@ from typing import Callable
 from .. import archives, formats
 from ..adapters import generic
 from . import db, fontfix, markup
+from .atomic import atomic_write_bytes, staged_file
 from .build import collect_texts
 from .gamefiles import GameLocked, _acquire_lock, atomic_copy  # noqa: F401  (the runner waits and retries on it)
 from .project import Project
@@ -219,21 +220,19 @@ def _verify_unity_fonts(check, fpatches: list[dict], rel: str = "", tmp: Path | 
 
 def _write_pak_atomic(out: Path, pak_files: dict[str, bytes], mount: str, version: int,
                       before_replace: Callable[[str], None] | None = None) -> str:
-    tmp = out.with_name(out.name + ".localie-tmp")
-    archives.write_patch_pak(tmp, pak_files, mount, version=version)
-    with archives.open_archive(tmp, "ue_pak") as check:
-        for member_name, expected_data in pak_files.items():
-            if check.read(member_name) != expected_data:
-                tmp.unlink(missing_ok=True)
-                raise RuntimeError("the patch pak did not verify")
-    digest = _sha1_file(tmp)
-    if before_replace is not None:
-        before_replace(digest)
-    try:
-        os.replace(tmp, out)
-    except PermissionError:
-        tmp.unlink(missing_ok=True)
-        raise GameLocked(f"{out.name} is in use — is the game running?") from None
+    with staged_file(out) as tmp:
+        archives.write_patch_pak(tmp, pak_files, mount, version=version)
+        with archives.open_archive(tmp, "ue_pak") as check:
+            for member_name, expected_data in pak_files.items():
+                if check.read(member_name) != expected_data:
+                    raise RuntimeError("the patch pak did not verify")
+        digest = _sha1_file(tmp)
+        if before_replace is not None:
+            before_replace(digest)
+        try:
+            os.replace(tmp, out)
+        except PermissionError:
+            raise GameLocked(f"{out.name} is in use — is the game running?") from None
     return digest
 
 
@@ -303,14 +302,12 @@ def status(p: Project) -> dict:
 
 # ---- export ----------------------------------------------------------------------------------------
 def _atomic_write(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".localie-tmp")
-    tmp.write_bytes(data)
-    try:
-        os.replace(tmp, path)
-    except PermissionError:
-        tmp.unlink(missing_ok=True)
-        raise GameLocked(f"{path.name} is in use — is the game running? Export again when it is closed.") from None
+    atomic_write_bytes(
+        path,
+        data,
+        on_permission_error=GameLocked,
+        locked_msg=f"{path.name} is in use — is the game running? Export again when it is closed.",
+    )
 
 
 def _original_ok(live: Path, expected_sha1: str | None, last_sha1: str | None,
@@ -467,10 +464,9 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                 elif facts.get("sha1") and live.is_file() and not _original_ok(live, facts["sha1"], written.get(rel), pending.get(rel)):
                     problems.append(f"{rel}: changed by someone else since the last export — not overwritten")
                     continue
-                tmp = live.with_name(live.name + ".localie-build")
                 is_unity = res[0].get("container") == "unity"
                 fpatches = unity_fonts.pop(rel, []) if is_unity else []
-                try:
+                with staged_file(live, suffix=".build") as tmp:
                     with archives.open_archive(backup, res[0].get("container") or None) as ar:
                         if is_unity and fpatches:
                             ar.rebuild(tmp, {r["member"]: new[r["id"]] for r in res}, font_patches=fpatches)
@@ -487,18 +483,14 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                                 raise RuntimeError(
                                     f"{rel}: patched fonts did not verify ({exc}); the game was not touched"
                                 ) from None
-                except Exception:
-                    tmp.unlink(missing_ok=True)
-                    raise
-                target_sha1 = _sha1_file(tmp)
-                _promote_if_live_matches(rel, live)
-                _checkpoint_pending(rel, target_sha1)
-                try:
-                    os.replace(tmp, live)
-                except PermissionError:
-                    tmp.unlink(missing_ok=True)
-                    _clear_pending(rel)
-                    raise GameLocked(f"{live.name} is in use — is the game running?") from None
+                    target_sha1 = _sha1_file(tmp)
+                    _promote_if_live_matches(rel, live)
+                    _checkpoint_pending(rel, target_sha1)
+                    try:
+                        os.replace(tmp, live)
+                    except PermissionError:
+                        _clear_pending(rel)
+                        raise GameLocked(f"{live.name} is in use — is the game running?") from None
                 fonts_applied += len(fpatches)
                 _checkpoint_commit(rel, target_sha1)
                 if is_unity:
@@ -737,22 +729,21 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             if flive.is_file() and not _original_ok(flive, orig_sha1, written.get(frel), pending.get(frel)):
                 problems.append(f"{frel}: changed by someone else since the last export — not overwritten")
                 continue
-        ftmp = flive.with_name(flive.name + ".localie-build")
         progress(f"Patching fonts in {frel}…")
         try:
-            with archives.open_archive(fbackup, "unity") as ar:
-                ar.rebuild(ftmp, {}, font_patches=fpatches)
-            with archives.open_archive(ftmp, "unity") as check:
-                _verify_unity_fonts(check, fpatches)
-            target_sha1 = _sha1_file(ftmp)
-            _promote_if_live_matches(frel, flive)
-            _checkpoint_pending(frel, target_sha1)
-            try:
-                os.replace(ftmp, flive)
-            except PermissionError:
-                ftmp.unlink(missing_ok=True)
-                _clear_pending(frel)
-                raise GameLocked(f"{flive.name} is in use — is the game running?") from None
+            with staged_file(flive, suffix=".build") as ftmp:
+                with archives.open_archive(fbackup, "unity") as ar:
+                    ar.rebuild(ftmp, {}, font_patches=fpatches)
+                with archives.open_archive(ftmp, "unity") as check:
+                    _verify_unity_fonts(check, fpatches)
+                target_sha1 = _sha1_file(ftmp)
+                _promote_if_live_matches(frel, flive)
+                _checkpoint_pending(frel, target_sha1)
+                try:
+                    os.replace(ftmp, flive)
+                except PermissionError:
+                    _clear_pending(frel)
+                    raise GameLocked(f"{flive.name} is in use — is the game running?") from None
             fonts_applied += len(fpatches)
             _checkpoint_commit(frel, target_sha1)
             _unity_catalog(game_dir, frel, written,
@@ -763,7 +754,6 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
         except GameLocked:
             raise
         except Exception as exc:
-            ftmp.unlink(missing_ok=True)
             if frel in pending:
                 _clear_pending(frel)
             problems.append(f"font {frel}: {exc}")
@@ -906,7 +896,12 @@ def restore(p: Project) -> dict:
                         p_out.unlink()
                         done.append(str(p_out.relative_to(game_dir)))
                         _persist_progress(key)
-                    p_out.with_name(p_out.name + ".localie-prev").unlink(missing_ok=True)
+                    for snap in p_out.parent.glob(f".{p_out.name}.*.prev"):
+                        if not snap.is_symlink():
+                            snap.unlink(missing_ok=True)
+                    legacy_prev = p_out.with_name(p_out.name + ".localie-prev")
+                    if not legacy_prev.is_symlink():
+                        legacy_prev.unlink(missing_ok=True)
             elif install == "loose":
                 resolved_game_dir = game_dir.resolve()
                 for r in res:

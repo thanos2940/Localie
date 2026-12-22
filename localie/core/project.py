@@ -338,7 +338,8 @@ class Project:
         delete_project(folder)
 
     def save_config(self) -> None:
-        self.config_path.write_text(json.dumps(self.config, indent=2, ensure_ascii=False), encoding="utf-8")
+        from .atomic import atomic_write_text
+        atomic_write_text(self.config_path, json.dumps(self.config, indent=2, ensure_ascii=False))
 
     def update_settings(self, changes: dict) -> dict:
         for k, v in changes.items():
@@ -382,7 +383,8 @@ class Project:
         return p.read_text(encoding="utf-8") if p.is_file() else ""
 
     def write_text(self, name: str, text: str) -> None:
-        self.path(name).write_text(text, encoding="utf-8")
+        from .atomic import atomic_write_text
+        atomic_write_text(self.path(name), text)
 
     def summary(self) -> dict:
         c = self.config

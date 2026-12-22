@@ -3175,7 +3175,8 @@ def task_save_file(slug: str, task_id: str, body: dict = Body(...)):
         info = tasks.task_info(p, task_id)
         if info["status"] != "open":
             raise ValueError("task is not open")
-        (Path(info["path"]) / name).write_text(body.get("text", ""), encoding="utf-8")
+        from ..core.atomic import atomic_write_text
+        atomic_write_text(Path(info["path"]) / name, body.get("text", ""))
         return {"ok": True}
 
 

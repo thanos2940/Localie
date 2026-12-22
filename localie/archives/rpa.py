@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import pickle
 
+from . import base as _base
 from .base import (Archive, ArchiveCorruptError, ArchiveError, ArchiveUnsupportedVersionError,
                    BoundedReader, Member, inflate, norm)
 
@@ -60,7 +61,7 @@ class RenpyArchive(Archive):
             r.seek(offset)
             raw_index = r.read_rest("index")
             try:
-                decompressed = inflate(raw_index)
+                decompressed = inflate(raw_index, max_size=_base.DEFAULT_MAX_INDEX_BYTES)
                 index = _SafeUnpickler(io.BytesIO(decompressed)).load()
             except ArchiveError:
                 raise

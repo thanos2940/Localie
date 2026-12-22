@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shutil
 import threading
 from contextlib import contextmanager
 from datetime import datetime
@@ -12,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from . import db
+from .atomic import atomic_copy_file, staged_file
 from .build import collect_texts, verify_entries
 from .project import Project
 
@@ -28,18 +28,13 @@ class GameBusy(Exception):
 
 
 def atomic_copy(src: Path, dst: Path, locked_msg: str | None = None) -> None:
-    """Copy ``src`` to ``dst`` atomically via a ``.localie-tmp`` sibling and ``os.replace``."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".localie-tmp")
-    try:
-        shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
-    except PermissionError:
-        tmp.unlink(missing_ok=True)
-        raise GameLocked(locked_msg or f"{dst.name} is in use — close the game first.") from None
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    """Copy ``src`` to ``dst`` atomically via an exclusive sibling temp file and ``os.replace``."""
+    atomic_copy_file(
+        src,
+        dst,
+        on_permission_error=GameLocked,
+        locked_msg=locked_msg or f"{dst.name} is in use — close the game first.",
+    )
 
 
 def _lock(project: Project) -> threading.Lock:
@@ -202,18 +197,16 @@ def export_to_game(project: Project, fallback: str | None = None, reason: str = 
                 result["game_updated"] = project.import_source(str(backup), progress=progress)
         progress("Collecting translations…")
         texts, counts = collect_texts(project, fallback)
-        tmp = live.with_name(live.name + ".localie-tmp")
-        progress(f"Writing {live.name} ({counts['translated']:,} translated strings)…")
-        report = project.adapter.build(backup, tmp, texts, fast=True)
-        bad = verify_entries(project.adapter.extract(backup), project.adapter.extract(tmp), texts)
-        if bad:
-            tmp.unlink(missing_ok=True)
-            raise RuntimeError(f"the new file did not verify ({bad} strings differ); the game's file was not touched")
-        try:
-            os.replace(tmp, live)
-        except PermissionError:
-            tmp.unlink(missing_ok=True)
-            raise GameLocked(f"{live.name} is in use — is the game running? The export will be retried later.") from None
+        with staged_file(live) as tmp:
+            progress(f"Writing {live.name} ({counts['translated']:,} translated strings)…")
+            report = project.adapter.build(backup, tmp, texts, fast=True)
+            bad = verify_entries(project.adapter.extract(backup), project.adapter.extract(tmp), texts)
+            if bad:
+                raise RuntimeError(f"the new file did not verify ({bad} strings differ); the game's file was not touched")
+            try:
+                os.replace(tmp, live)
+            except PermissionError:
+                raise GameLocked(f"{live.name} is in use — is the game running? The export will be retried later.") from None
         st = live.stat()
         info = {"at": db.now(), "path": str(live), "size": st.st_size, "mtime": st.st_mtime, "counts": counts,
                 "reason": reason, "entries": report["entries"]}

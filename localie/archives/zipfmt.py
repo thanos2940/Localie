@@ -13,6 +13,7 @@ import zipfile
 import zlib
 from pathlib import Path
 
+from . import base as _base
 from .base import Archive, ArchiveCorruptError, ArchiveError, Member, norm
 
 _SUPPORTED_COMPRESS = (
@@ -59,12 +60,29 @@ class ZipArchive(Archive):
                               "encrypted" if enc else "" if ok else f"compression method {i.compress_type}"))
         return out
 
-    def read(self, name: str) -> bytes:
+    def read(self, name: str, max_size: int | None = None) -> bytes:
         info = self._by.get(norm(name))
         if info is None:
             raise ArchiveError(f"{name} is not in {self.path.name}")
+        limit = _base.DEFAULT_MAX_DECOMPRESSED_BYTES if max_size is None else max_size
+        if limit < 0:
+            raise ArchiveCorruptError(f"{self.path.name}: {name}: invalid max output size ({limit})")
         try:
-            return self.zf.read(info)
+            out = bytearray()
+            with self.zf.open(info) as fp:
+                while True:
+                    to_read = min(65536, limit + 1 - len(out))
+                    chunk = fp.read(to_read)
+                    if not chunk:
+                        break
+                    out += chunk
+                    if len(out) > limit:
+                        raise ArchiveCorruptError(
+                            f"{self.path.name}: {name} exceeds maximum decompressed size ({limit} bytes)"
+                        )
+            return bytes(out)
+        except ArchiveError:
+            raise
         except (zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError) as exc:
             raise ArchiveCorruptError(f"{self.path.name}: {name}: {exc}") from None
         except (NotImplementedError, RuntimeError, OSError) as exc:
