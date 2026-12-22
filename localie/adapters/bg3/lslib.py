@@ -2,9 +2,9 @@
 built paks and to unpack game data (e.g. dialog files) for context mining."""
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
+from ...core import subprocess_supervisor
 from ...paths import LSLIB_DIVINE
 
 
@@ -15,8 +15,7 @@ def available() -> bool:
 def _run(args: list[str], timeout: int = 600) -> str:
     if not available():
         raise FileNotFoundError(f"LSLib not found at {LSLIB_DIVINE}")
-    proc = subprocess.run([str(LSLIB_DIVINE), "-g", "bg3", *args], capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=timeout)
+    proc = subprocess_supervisor.run_captured([str(LSLIB_DIVINE), "-g", "bg3", *args], timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout).strip()[-2000:])
     return proc.stdout

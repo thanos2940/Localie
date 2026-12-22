@@ -58,6 +58,11 @@ async def lifespan(_app):
         print(f"Resumed continuous translation for: {', '.join(resumed)}")
     yield
     runner.stop_all()
+    try:
+        from ..archives import unity
+        unity.close_all_generators()
+    except Exception:
+        pass
     db.close_all_pools()
 
 

@@ -2000,7 +2000,7 @@ def test_runner_exe_override_used_and_isolated_in_model_discovery(project, monke
             return SimpleNamespace(returncode=0, stdout="override-m\tOverride M\n", stderr="")
         return SimpleNamespace(returncode=0, stdout="default-m\tDefault M\n", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(runner_mod.subprocess_supervisor, "run_captured", fake_run)
 
     r = Runner(project.folder, exe_override={"antigravity": ["custom-agy"]})
     r.config.update(engine="antigravity", model="", review_model="", fallback_models=[])
@@ -2030,7 +2030,7 @@ def test_runner_info_pick_start_do_not_hold_lock_during_model_probe(project, mon
                 return SimpleNamespace(returncode=0, stdout="live-m\tLive M\n", stderr="")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        monkeypatch.setattr(subprocess, "run", fake_run)
+        monkeypatch.setattr(runner_mod.subprocess_supervisor, "run_captured", fake_run)
 
         r = Runner(project.folder, exe_override={"antigravity": ["agy"]})
         r.config.update(engine="antigravity", model="live-m", fallback_models=[])
@@ -2089,7 +2089,7 @@ def test_runner_pick_and_lane_tick_resolve_models_at_most_once(project, monkeypa
         calls.append(cmd)
         return SimpleNamespace(returncode=1, stdout="", stderr="down")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(runner_mod.subprocess_supervisor, "run_captured", fake_run)
 
     r = Runner(project.folder, exe_override={"antigravity": ["agy"]})
     r.config.update(engine="antigravity", model="m1", fallback_models=[], phases=["glossary", "translate", "review"])

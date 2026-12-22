@@ -311,7 +311,7 @@ def test_cli_auth_probes(monkeypatch, tmp_path: Path):
             return SimpleNamespace(returncode=1, stdout="", stderr="Not logged in. Please run /login.")
         return SimpleNamespace(returncode=1, stdout="", stderr="unexpected")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(runner.subprocess_supervisor, "run_captured", fake_run)
 
     # Test individual CLI probes via API
     s1, b1 = _call("POST", "/api/providers/test", AUTH, {"provider": "antigravity", "kind": "cli"})

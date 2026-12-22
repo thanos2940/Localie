@@ -219,7 +219,6 @@ def probe_cli_auth(engine: str, timeout: float = 8.0) -> dict:
         }
 
     path_str = " ".join(exe)
-    flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
     started = time.monotonic()
 
     if eng == "antigravity":
@@ -230,16 +229,7 @@ def probe_cli_auth(engine: str, timeout: float = 8.0) -> dict:
         cmd = [*exe, "--version"]
 
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            stdin=subprocess.DEVNULL,
-            timeout=limit,
-            creationflags=flags,
-        )
+        proc = subprocess_supervisor.run_captured(cmd, timeout=limit)
     except subprocess.TimeoutExpired:
         return {
             "provider": eng,
@@ -369,14 +359,7 @@ _MODELS_FAIL_TTL = 20.0
 
 def _probe_antigravity_models(cmd: list[str]) -> list[dict]:
     try:
-        proc = subprocess.run(
-            [*cmd, "models"],
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            timeout=20,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        proc = subprocess_supervisor.run_captured([*cmd, "models"], timeout=20)
     except (OSError, subprocess.SubprocessError):
         return []
     if proc.returncode != 0:
@@ -568,10 +551,8 @@ _FAMILIES = ("gemini", "claude", "gpt")
 def antigravity_quota(exe: list[str]) -> list[dict] | None:
     """Antigravity's quota groups — `agy -p /quota --output-format json` — without spending quota.
     Each group: {name, description, buckets: [{window, remaining_fraction, reset_time}]}."""
-    flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
     try:
-        proc = subprocess.run([*exe, "-p", "/quota", "--output-format", "json"], capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=60, stdin=subprocess.DEVNULL, creationflags=flags)
+        proc = subprocess_supervisor.run_captured([*exe, "-p", "/quota", "--output-format", "json"], timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return None
     for line in reversed(proc.stdout.splitlines()):

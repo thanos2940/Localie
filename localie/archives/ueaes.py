@@ -16,6 +16,7 @@ except ImportError:
     Cipher = algorithms = modes = None
 
 from localie import paths
+from ..core import subprocess_supervisor
 from .base import ArchiveMissingCodecError
 
 _CRYPTO_ERR = (
@@ -245,13 +246,10 @@ def aesdumpster_keys(exe_path: Path, tool_path: Path | None = None) -> list[byte
     if not tool.is_file() or not exe.is_file():
         return []
     try:
-        proc = subprocess.run(
+        proc = subprocess_supervisor.run_captured(
             [str(tool), str(exe)],
-            input="\n",
-            capture_output=True,
-            text=True,
+            stdin_text="\n",
             timeout=60,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         return []

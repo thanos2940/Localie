@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 
+from ...core import subprocess_supervisor
 from ...paths import LSLIB_DIVINE
 from .pak import PakReader
 
@@ -216,10 +217,10 @@ def character_names(paks: list[str | Path], work_dir: str | Path, text_of: Calla
         if not count or not LSLIB_DIVINE.is_file():
             return {}
         progress(f"Converting {count} character and template files with LSLib…")
-        proc = subprocess.run(
+        proc = subprocess_supervisor.run_captured(
             [str(LSLIB_DIVINE), "-g", "bg3", "-a", "convert-resources", "-s", str(work / "lsf"),
              "-d", str(work / "lsx"), "-i", "lsf", "-o", "lsx"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800,
+            timeout=1800,
         )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()[-2000:]

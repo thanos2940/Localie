@@ -442,11 +442,10 @@ def test_character_names_raises_on_divine_failure_and_cleans_work(tmp_path: Path
     monkeypatch.setattr(bg3_game, "LSLIB_DIVINE", fake_divine)
 
     def fake_run(cmd, **kwargs):
-        assert kwargs.get("text") is True
-        assert kwargs.get("encoding") == "utf-8"
+        assert kwargs.get("timeout") == 1800
         return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Fatal: corrupt LSF resource\n")
 
-    monkeypatch.setattr(bg3_game.subprocess, "run", fake_run)
+    monkeypatch.setattr(bg3_game.subprocess_supervisor, "run_captured", fake_run)
 
     with pytest.raises(RuntimeError, match=r"exit code 1.*corrupt LSF resource"):
         bg3_game.character_names([pak], work_dir, lambda _: None)

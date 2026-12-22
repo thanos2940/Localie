@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 from .. import paths
+from ..core import subprocess_supervisor
 from . import oodle, ueaes
 from .base import (LZ4_INSTALL_HINT, ZSTD_INSTALL_HINT, Archive, ArchiveCorruptError, ArchiveError,
                    ArchiveMissingCompanionError, ArchiveUnsupportedVersionError, BoundedReader, Member,
@@ -354,9 +355,16 @@ class IoStoreArchive(Archive):
         self.io.close()
 
 
-def _run_retoc(retoc: str, args: list[str]) -> str:
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    proc = subprocess.run([retoc, *args], capture_output=True, text=True, creationflags=flags)
+RETOC_TIMEOUT = 300.0
+
+
+def _run_retoc(retoc: str, args: list[str], *, timeout: float | None = None) -> str:
+    effective_timeout = RETOC_TIMEOUT if timeout is None else timeout
+    try:
+        proc = subprocess_supervisor.run_captured([retoc, *args], timeout=effective_timeout)
+    except subprocess.TimeoutExpired:
+        action = args[0] if args else "command"
+        raise ArchiveError(f"retoc {action} timed out after {int(effective_timeout)}s") from None
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
         raise ArchiveError(f"retoc {args[0]} failed: {detail[:300]}")
