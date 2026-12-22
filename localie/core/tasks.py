@@ -1307,17 +1307,23 @@ def _merge_blocked_flags(existing_flags_json: str | None, errs: list[dict]) -> s
 
 
 def submit(project: Project, task_id: str | None = None, partial: bool = False, agent: str | None = None,
-           count_untranslated: bool = True, blocked: set[int] | None = None) -> dict:
+           count_untranslated: bool = True, blocked: set[int] | None = None,
+           reviewed: set[int] | None = None) -> dict:
     """Validate and save a batch. With ``partial`` the valid lines are saved and the rest goes back to
     the queue; each returned string counts a failed attempt (strings left untranslated only when
     ``count_untranslated``, i.e. not when the batch was merely interrupted). Line numbers in ``blocked``
-    are excluded from saving, marked with a ``blocked`` warning, and capped at ``STUCK_AFTER`` attempts."""
+    are excluded from saving, marked with a ``blocked`` warning, and capped at ``STUCK_AFTER`` attempts.
+    For review tasks, when ``reviewed`` is provided, only line numbers in ``reviewed`` are promoted to
+    ``checked``; unreviewed lines are released back to ``translated`` without incrementing ``attempts``
+    when ``count_untranslated`` is false."""
     task = _task_row(project, task_id)
     if task["status"] != "open":
         raise TaskError(f"task {task['id']} is already {task['status']}")
     report = check(project, task["id"])
     blocked_set = set(blocked) if blocked else set()
-    blocking = report["remaining"] or report["errors"] or report["problems"] or blocked_set
+    reviewed_set = set(reviewed) if (task["kind"] == "review" and reviewed is not None) else None
+    unreviewed = [n for n in report["lines"] if n not in reviewed_set] if reviewed_set is not None else []
+    blocking = report["remaining"] or report["errors"] or report["problems"] or blocked_set or unreviewed
     if blocking and not partial:
         report["ok"] = False
         return report
@@ -1330,6 +1336,8 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
     stamp = db.now()
     terms_result = {}
     affected_terms: list[str] = []
+    saved_line_nums: list[int] = []
+    saved_ids: list[int] = []
     with db.Tx(conn):
         if task["kind"] == "glossary":
             reject_updates: list[tuple] = []
@@ -1375,12 +1383,12 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     "status='proposed', case_sensitive=?, origin=?, updated_at=? WHERE id=?",
                     propose_updates,
                 )
+            saved_line_nums = [n for n in items if report["lines"].get(n) is not None]
             saved = len(report["lines"])
             released = 0
         else:
             new_status = "checked" if task["kind"] == "review" else "translated"
             saved = released = 0
-            saved_ids: list[int] = []
             release_updates: list[tuple] = []
             blocked_updates: list[tuple] = []
             save_updates: list[tuple] = []
@@ -1396,11 +1404,12 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                         existing_flags[r["id"]] = r["flags"]
             for n, uid in items.items():
                 is_blocked = n in blocked_set
+                is_reviewed = reviewed_set is None or n in reviewed_set
                 line = report["lines"].get(n)
-                ok = (not is_blocked) and line is not None and n not in report["errors"]
+                ok = (not is_blocked) and is_reviewed and line is not None and n not in report["errors"]
                 if not ok:
                     back = "translated" if task["kind"] == "review" else "new"
-                    errs = report["errors"].get(n, [])
+                    errs = report["errors"].get(n, []) if (is_blocked or is_reviewed) else []
                     if is_blocked:
                         flags_json = _merge_blocked_flags(existing_flags.get(uid), errs)
                         blocked_updates.append((back, STUCK_AFTER, flags_json, uid, task["id"]))
@@ -1422,6 +1431,7 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                 prop_candidates.append((uid, line["text"], line.get("f"), flags, bool(line["changed"])))
                 saved += 1
                 saved_ids.append(uid)
+                saved_line_nums.append(n)
             if release_updates:
                 conn.executemany(
                     "UPDATE units SET task_id=NULL, status=?, attempts=attempts+?, "
@@ -1514,7 +1524,7 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
         except Exception:
             pass
     retention.trim_task(project.path("work", task["id"]))   # the brief and the context are not read again
-    report.update(ok=True, saved=saved, released=released, terms=terms_result)
+    report.update(ok=True, saved=saved, released=released, saved_lines=saved_line_nums, terms=terms_result)
     return report
 
 
