@@ -3266,7 +3266,10 @@ def game_action(slug: str, action: str, body: dict = Body(default={})):
         def work(progress):
             with opened(slug) as p:
                 res = gamefiles.export_to_game(p, fallback=fallback, reason="manual", progress=progress)
-            runner.get(proj(slug).folder).unexported = 0
+            if res.get("status") != "failed":
+                r = runner.get(proj(slug).folder)
+                with r.lock:
+                    r.unexported = 0
             return res
         return {"job": jobs.start("export", work, project=slug)}
     if action == "restore":
@@ -3312,12 +3315,20 @@ def project_fonts(slug: str):
     with opened(slug) as p:
         script = fontscan.script_for(p.config.get("target_code") or "el")
         diagnostics: list[dict] = []
+        fonts = fontfix.scan_project_fonts(p, diagnostics=diagnostics)
+        if not diagnostics:
+            scan_status = "complete"
+        elif fonts or all(d.get("code") == "truncated" for d in diagnostics):
+            scan_status = "partial"
+        else:
+            scan_status = "failed"
         return {
             "script": script,
-            "fonts": fontfix.scan_project_fonts(p, diagnostics=diagnostics),
+            "fonts": fonts,
             "library": fontfix.library(script),
             "replacements": fontfix.saved_replacements(p),
             "diagnostics": diagnostics,
+            "scan_status": scan_status,
         }
 
 

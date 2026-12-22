@@ -870,9 +870,18 @@ function genericGamePage(g, body) {
               const j = await api(`/p/${slug}/game/export`, { method: 'POST', body: { fallback: fallback.value } });
               const r = await runJob(j.job, exportStatus);
               exportStatus.textContent = '';
-              if (r.problems?.length) r.problems.forEach((p) => toast(p, 'error'));
+              const problems = r.problems || [];
+              const writtenCount = (r.written_files || []).length;
+              const status = r.status || (problems.length ? (writtenCount > 0 || r.fonts_applied ? 'partial' : 'failed') : 'ok');
+              if (problems.length) problems.forEach((p) => toast(p, status === 'failed' ? 'error' : 'warn'));
               const fnote = r.fonts_applied ? ` (+ ${r.fonts_applied} font replacement${r.fonts_applied > 1 ? 's' : ''})` : '';
-              toast(`Exported ${fmt(r.counts.translated)} translated strings${fnote} into the game.`, 'ok');
+              if (status === 'failed') {
+                toast('Export failed: no files were written.', 'error');
+              } else if (status === 'partial') {
+                toast(`Partially exported ${fmt(r.counts.translated)} translated strings${fnote} with ${problems.length} problem${problems.length === 1 ? '' : 's'}.`, 'warn');
+              } else {
+                toast(`Exported ${fmt(r.counts.translated)} translated strings${fnote} into the game.`, 'ok');
+              }
               await reload();
             });
           },
@@ -895,7 +904,7 @@ function genericGamePage(g, body) {
           },
         }, 'Put the originals back'),
         exportStatus),
-      last?.problems?.length ? h('div', { class: 'stack', style: { marginTop: '8px' } }, last.problems.map((p) => h('div', { class: 'issue warning' }, p))) : null,
+      last?.problems?.length ? h('div', { class: 'stack', style: { marginTop: '8px' } }, last.problems.map((p) => h('div', { class: `issue ${last.status === 'failed' ? 'error' : 'warning'}` }, p))) : null,
       h('p', { class: 'small muted', style: { marginTop: '8px' } }, last
         ? `Last export: ${last.at.replace('T', ' ').slice(0, 19)} — ${fmt(last.counts.translated)} translated, ${fmt(last.counts.reference)} from the reference, ${fmt(last.counts.source)} original (${last.reason})${last.fonts_applied ? ` · ${last.fonts_applied} font(s) patched` : ''}.`
         : 'Not exported yet.'),
@@ -907,13 +916,32 @@ function genericGamePage(g, body) {
       try {
         const fd = await api(`/p/${slug}/fonts`);
         const missing = fd.fonts || [];
+        const diagnostics = fd.diagnostics || [];
+        const scanStatus = fd.scan_status || (diagnostics.length ? (missing.length ? 'partial' : 'failed') : 'complete');
         const lib = fd.library || [];
         const reps = { ...(fd.replacements || {}) };
         const fontStatus = h('span', { class: 'progress-msgs' });
+        const diagBanners = diagnostics.length
+          ? h('div', { class: 'issues', style: { marginBottom: missing.length ? '10px' : '0' } },
+              diagnostics.map((d) => {
+                const cls = d.code === 'truncated' ? 'warning' : (scanStatus === 'failed' ? 'error' : 'warning');
+                return h('div', { class: `issue ${cls}` }, d.message || d.code || 'Font scan diagnostic');
+              }))
+          : null;
         if (!missing.length) {
-          fill(fontsCard,
-            h('h2', {}, 'Fonts & glyph compatibility'),
-            h('div', { class: 'issue ok' }, `All checked game fonts support ${fd.script} letters (or no replaceable .ufont/.ttf/.otf fonts were found).`));
+          if (diagnostics.length) {
+            fill(fontsCard,
+              h('h2', {}, 'Fonts & glyph compatibility'),
+              h('div', { class: 'small muted', style: { marginBottom: '8px' } },
+                scanStatus === 'failed'
+                  ? 'Font scan could not complete — compatibility could not be verified.'
+                  : 'Font scan finished with warnings — some fonts could not be checked.'),
+              diagBanners);
+          } else {
+            fill(fontsCard,
+              h('h2', {}, 'Fonts & glyph compatibility'),
+              h('div', { class: 'issue ok' }, `All checked game fonts support ${fd.script} letters (or no replaceable .ufont/.ttf/.otf fonts were found).`));
+          }
           return;
         }
         const selects = new Map();
@@ -972,6 +1000,7 @@ function genericGamePage(g, body) {
               h('button', { class: 'primary', onclick: autoMatch }, 'Auto-match with AI'),
               h('button', { onclick: (e) => runAction(e.target, saveFonts) }, 'Save font choices'),
               fontStatus)),
+          diagBanners,
           h('table', {},
             h('thead', {}, h('tr', {}, h('th', {}, 'Game font'), h('th', { style: { width: '110px' } }, 'Coverage'), h('th', {}, 'Replacement font'))),
             h('tbody', {}, frows)));

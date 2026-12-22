@@ -2458,15 +2458,36 @@ class Runner:
         p = Project(self.folder)
         try:
             res = gamefiles.export_to_game(p, reason="final" if final else "automatic")
+            problems = list(res.get("problems") or [])
+            written = list(res.get("written_files") or [])
+            fonts_applied = int(res.get("fonts_applied") or 0)
+            status = res.get("status") or (
+                "ok" if not problems else ("partial" if written or fonts_applied > 0 else "failed")
+            )
+            c = res.get("counts") or {}
+            where = res.get("destination") or res.get("path") or f"{len(written or (res.get('files') or {}))} file(s)"
+            if status == "failed":
+                with self.lock:
+                    self.last_export = time.time()
+                detail = "; ".join(problems[:3]) if problems else "no files were written"
+                self.log(f"Export failed (0 files written): {detail}", "error")
+                return
             with self.lock:
                 self.unexported = max(0, self.unexported - pending)
                 self.last_export = time.time()
-            c = res["counts"]
-            where = res.get("path") or f"{len(res.get('files') or {})} file(s)"
-            if res.get("problems"):
-                self.log("Export: " + "; ".join(res["problems"][:3]), "warn")
-            self.log(f"Exported to the game: {c['translated']:,} translated strings → {where}"
-                     f"{' (the game had been updated; source re-imported)' if res.get('game_updated') else ''}.", "ok")
+            if status == "partial":
+                detail = "; ".join(problems[:3])
+                self.log(
+                    f"Export completed with problems: {c.get('translated', 0):,} translated strings → {where}"
+                    f"{f' ({detail})' if detail else ''}.",
+                    "warn",
+                )
+                return
+            self.log(
+                f"Exported to the game: {c.get('translated', 0):,} translated strings → {where}"
+                f"{' (the game had been updated; source re-imported)' if res.get('game_updated') else ''}.",
+                "ok",
+            )
         except (gamefiles.GameLocked, gamefiles.GameBusy) as exc:
             self.log(f"Export postponed: {exc}", "warn")
         except Exception as exc:
