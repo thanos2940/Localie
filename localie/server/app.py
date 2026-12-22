@@ -2178,6 +2178,20 @@ def _select_bulk_units(
         clean_ids = list(dict.fromkeys(_parse_int_id_list(ids, "ids")))
         if not clean_ids:
             return iter(())
+        if action == "replace" and len(clean_ids) > BULK_REPLACE_MAX_ROWS:
+            unlocked_count = 0
+            for i in range(0, len(clean_ids), BULK_WRITE_CHUNK):
+                chunk = clean_ids[i:i + BULK_WRITE_CHUNK]
+                unlocked_count += p.conn.execute(
+                    f"SELECT count(*) FROM units WHERE status != 'obsolete' AND task_id IS NULL "
+                    f"AND id IN ({','.join('?' * len(chunk))})",
+                    chunk,
+                ).fetchone()[0]
+                if unlocked_count > BULK_REPLACE_MAX_ROWS:
+                    raise HTTPException(
+                        400,
+                        f"bulk replace exceeds maximum of {BULK_REPLACE_MAX_ROWS} rows; narrow your filter",
+                    )
 
         def _iter_ids() -> Iterator[list[sqlite3.Row]]:
             for i in range(0, len(clean_ids), BULK_WRITE_CHUNK):
@@ -2216,25 +2230,70 @@ def _select_bulk_units(
             include_obsolete=include_obsolete,
         )
         sql_where = " AND ".join(where) or "1=1"
-        if norm_sort == "risk":
+        if action == "replace":
+            exceeds_cap = p.conn.execute(
+                f"SELECT 1 FROM {from_sql} WHERE {sql_where} AND u.task_id IS NULL LIMIT 1 OFFSET ?",
+                (*params, BULK_REPLACE_MAX_ROWS),
+            ).fetchone()
+            if exceeds_cap is not None:
+                raise HTTPException(
+                    400,
+                    f"bulk replace exceeds maximum of {BULK_REPLACE_MAX_ROWS} rows; narrow your filter",
+                )
+        # Mutating actions always paginate by u.id ASC so updates to status/risk/updated_at
+        # never skip or re-visit rows across pages. Dry-run preserves requested sort order.
+        eff_sort = norm_sort if dry_run else ""
+        select_cols = (
+            "u.id, u.uid, u.kind, u.status, u.source, u.source_hash, u.target, u.target_f, "
+            "u.origin, u.task_id, u.flags, u.risk, u.updated_at, u.grp, u.ord"
+        )
+        if eff_sort == "risk":
             order = "u.risk DESC, u.id ASC"
-        elif norm_sort == "updated_desc":
+            keyset_pred = "(u.risk < ? OR (u.risk = ? AND u.id > ?))"
+            key_fn = lambda r: (r["risk"], r["risk"], r["id"])
+        elif eff_sort == "updated_desc":
             order = "coalesce(u.updated_at, '') DESC, u.id ASC"
-        elif norm_sort == "updated_asc":
+            keyset_pred = "(coalesce(u.updated_at, '') < ? OR (coalesce(u.updated_at, '') = ? AND u.id > ?))"
+            key_fn = lambda r: (r["updated_at"] or "", r["updated_at"] or "", r["id"])
+        elif eff_sort == "updated_asc":
             order = "(u.updated_at IS NULL OR u.updated_at = '') ASC, coalesce(u.updated_at, '') ASC, u.id ASC"
-        elif norm_sort == "grp_ord":
+            keyset_pred = "((u.updated_at IS NULL OR u.updated_at = ''), coalesce(u.updated_at, ''), u.id) > (?, ?, ?)"
+            key_fn = lambda r: (1 if not r["updated_at"] else 0, r["updated_at"] or "", r["id"])
+        elif eff_sort == "grp_ord":
             order = "(u.grp IS NULL OR u.grp = '') ASC, coalesce(u.grp, '') ASC, (u.ord IS NULL) ASC, coalesce(u.ord, 0) ASC, u.id ASC"
+            keyset_pred = "((u.grp IS NULL OR u.grp = ''), coalesce(u.grp, ''), (u.ord IS NULL), coalesce(u.ord, 0), u.id) > (?, ?, ?, ?, ?)"
+            key_fn = lambda r: (
+                1 if not r["grp"] else 0,
+                r["grp"] or "",
+                1 if r["ord"] is None else 0,
+                r["ord"] if r["ord"] is not None else 0,
+                r["id"],
+            )
         else:
             order = "u.id ASC"
-        all_rows = p.conn.execute(
-            f"SELECT u.id, u.uid, u.kind, u.status, u.source, u.source_hash, u.target, u.target_f, u.origin, u.task_id, u.flags FROM {from_sql} "
-            f"WHERE {sql_where} ORDER BY {order}",
-            params,
-        ).fetchall()
+            keyset_pred = "u.id > ?"
+            key_fn = lambda r: (r["id"],)
 
         def _iter_filter() -> Iterator[list[sqlite3.Row]]:
-            for i in range(0, len(all_rows), BULK_PAGE_SIZE):
-                yield all_rows[i:i + BULK_PAGE_SIZE]
+            cursor_params: tuple | None = None
+            page_size = BULK_PAGE_SIZE
+            while True:
+                if cursor_params is None:
+                    page = p.conn.execute(
+                        f"SELECT {select_cols} FROM {from_sql} WHERE {sql_where} ORDER BY {order} LIMIT ?",
+                        (*params, page_size),
+                    ).fetchall()
+                else:
+                    page = p.conn.execute(
+                        f"SELECT {select_cols} FROM {from_sql} WHERE {sql_where} AND {keyset_pred} ORDER BY {order} LIMIT ?",
+                        (*params, *cursor_params, page_size),
+                    ).fetchall()
+                if not page:
+                    break
+                yield page
+                if len(page) < page_size:
+                    break
+                cursor_params = key_fn(page[-1])
 
         return _iter_filter()
     raise HTTPException(400, "either ids or filter is required")
@@ -2242,40 +2301,51 @@ def _select_bulk_units(
 
 def _commit_replace_chunk(
     conn: sqlite3.Connection,
-    chunk: list[tuple[int, str, str | None]],
+    chunk: list[tuple[int, str, list[dict]]],
     stamp: str,
 ) -> tuple[int, int]:
-    """Commit one chunk of bulk replace updates and matching history rows atomically.
+    """Commit one chunk of bulk replace updates, dismissed_flags cleanup, and matching history rows atomically.
 
     Returns ``(updated, skipped_locked)`` based on actual SQLite rowcount so concurrent
-    task claims that set ``task_id`` between chunks never write orphan history rows.
+    task claims that set ``task_id`` between chunks never write orphan history rows or
+    modify dismissed_flags for locked units.
     """
     if not chunk:
         return 0, 0
     with db.Tx(conn):
+        update_params = []
+        for uid, new_t, issues in chunk:
+            active_issues, _ = _partition_unit_issues(conn, uid, new_t, issues)
+            flags_json = json.dumps(active_issues, ensure_ascii=False) if active_issues else None
+            update_params.append((new_t, flags_json, stamp, uid))
         cur = conn.executemany(
             "UPDATE units SET target=?, origin='human', flags=?, risk=0, updated_at=? "
             "WHERE id=? AND task_id IS NULL",
-            [(new_t, flags_json, stamp, uid) for uid, new_t, flags_json in chunk],
+            update_params,
         )
         updated = cur.rowcount
         skipped_locked = len(chunk) - updated
         if updated == len(chunk):
-            conn.executemany(
-                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                [(uid, new_t, "human", stamp) for uid, new_t, _flags in chunk],
-            )
+            committed = chunk
         elif updated > 0:
-            chunk_ids = [uid for uid, _t, _f in chunk]
+            chunk_ids = [uid for uid, _t, _i in chunk]
             unlocked_ids = {
                 row[0] for row in conn.execute(
                     f"SELECT id FROM units WHERE task_id IS NULL AND id IN ({','.join('?' * len(chunk_ids))})",
                     chunk_ids,
                 )
             }
+            committed = [item for item in chunk if item[0] in unlocked_ids]
+        else:
+            committed = []
+        if committed:
+            conn.executemany(
+                "DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?",
+                [(uid, db.target_hash(new_t)) for uid, new_t, _issues in committed],
+            )
             conn.executemany(
                 "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                [(uid, new_t, "human", stamp) for uid, new_t, _flags in chunk if uid in unlocked_ids],
+                [(uid, new_t, "human", stamp) for uid, new_t, _issues in committed],
             )
     return updated, skipped_locked
 
@@ -2307,138 +2377,6 @@ def units_bulk(slug: str, body: dict = Body(...)):
     if not isinstance(action, str) or action not in ("approve", "reset", "skip", "unskip", "replace", "pretranslate", "dismiss_warnings", "restore_warnings"):
         raise HTTPException(400, f"unknown action {action}")
 
-    if action == "replace":
-        raw_find = body.get("find")
-        if raw_find is not None and not isinstance(raw_find, str):
-            raise HTTPException(400, "find must be a string")
-        raw_replace = body.get("replace")
-        if raw_replace is not None and not isinstance(raw_replace, str):
-            raise HTTPException(400, "replace must be a string")
-        raw_exclude = body.get("exclude_ids")
-        exclude_ids = set(_parse_int_id_list(raw_exclude, "exclude_ids")) if raw_exclude is not None else set()
-        replacer = _make_replacer(
-            raw_find or "",
-            raw_replace or "",
-            case_sensitive=bool(body.get("case_sensitive", True)),
-            regex=bool(body.get("regex", False)),
-            row_timeout=BULK_REGEX_ROW_TIMEOUT,
-        )
-        dry_run = bool(body.get("dry_run", False))
-        force = bool(body.get("force", False))
-        skip_errors = bool(body.get("skip_errors", False))
-
-        # Snapshot rows and validation metadata, then release the pooled SQLite connection
-        # before running user-supplied regex replacements and validation checks.
-        with opened(slug) as p:
-            rows = [r for page in _select_bulk_units(p, body) for r in page]
-            locked_count = sum(1 for r in rows if r["task_id"] is not None)
-            unlocked = [dict(r) for r in rows if r["task_id"] is None]
-            if len(unlocked) > BULK_REPLACE_MAX_ROWS:
-                raise HTTPException(
-                    400,
-                    f"bulk replace exceeds maximum of {BULK_REPLACE_MAX_ROWS} rows; narrow your filter",
-                )
-            keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
-            vocab = p.vocab()
-            matcher = glossary.matcher(p.conn, vocab)
-
-        deadline = time.monotonic() + BULK_REPLACE_DEADLINE
-        candidates = []
-        for r in unlocked:
-            if r["id"] in exclude_ids:
-                continue
-            old_target = r["target"]
-            if not old_target:
-                continue
-            if time.monotonic() > deadline:
-                raise HTTPException(408, "bulk replace timed out; narrow your selection or simplify the pattern")
-            try:
-                replaced = replacer(old_target)
-            except TimeoutError as e:
-                raise HTTPException(408, "regular expression timed out; simplify the pattern") from e
-            except (_regex.error, re.error, IndexError) as e:
-                raise HTTPException(400, f"invalid replacement template: {e}") from e
-            new_target = _trim_breaks(replaced, r["source"])
-            if new_target == old_target:
-                continue
-            issues = _validate(
-                p, r["source"], new_target, r["kind"], uid=r["uid"], keep=keep, matcher=matcher, vocab=vocab
-            )
-            has_err = markup.has_errors(issues)
-            candidates.append((r, old_target, new_target, issues, has_err))
-
-        error_rows = [c for c in candidates if c[4]]
-        warning_rows = [c for c in candidates if not c[4] and c[3]]
-
-        if dry_run:
-            preview_limit = 200
-            preview = [
-                {
-                    "id": r["id"],
-                    "uid": r["uid"],
-                    "source": r["source"],
-                    "before": old_t,
-                    "after": new_t,
-                    "issues": issues,
-                    "has_error": has_err,
-                }
-                for r, old_t, new_t, issues, has_err in candidates[:preview_limit]
-            ]
-            return {
-                "ok": True,
-                "action": "replace",
-                "dry_run": True,
-                "matched": len(candidates),
-                "skipped_locked": locked_count,
-                "error_count": len(error_rows),
-                "warning_count": len(warning_rows),
-                "preview_truncated": len(candidates) > preview_limit,
-                "rows": preview,
-            }
-
-        if error_rows and not force and not skip_errors:
-            return {
-                "ok": False,
-                "action": "replace",
-                "updated": 0,
-                "skipped_locked": locked_count,
-                "error_count": len(error_rows),
-                "errors": [
-                    {"id": r["id"], "uid": r["uid"], "issues": issues}
-                    for r, _o, _n, issues, _e in error_rows[:50]
-                ],
-            }
-
-        to_commit = [c for c in candidates if not c[4]] if (skip_errors and not force) else candidates
-        skipped_errors = len(candidates) - len(to_commit)
-
-        updated = 0
-        if to_commit:
-            stamp = db.now()
-            with opened(slug) as p:
-                with db.Tx(p.conn):
-                    for r, _old_t, new_t, issues, _has_err in to_commit:
-                        flags_json = json.dumps(issues, ensure_ascii=False) if issues else None
-                        cur = p.conn.execute(
-                            "UPDATE units SET target=?, origin='human', flags=?, risk=0, updated_at=? "
-                            "WHERE id=? AND task_id IS NULL",
-                            (new_t, flags_json, stamp, r["id"]),
-                        )
-                        if cur.rowcount:
-                            p.conn.execute(
-                                "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                                (r["id"], new_t, "human", stamp),
-                            )
-                            updated += 1
-        return {
-            "ok": True,
-            "action": "replace",
-            "updated": updated,
-            "skipped_locked": locked_count,
-            "skipped_errors": skipped_errors,
-            "error_count": len(error_rows),
-        }
-
     with opened(slug) as p:
         dry_run = bool(body.get("dry_run", False)) if action == "replace" else False
         pages = _select_bulk_units(p, body, action=action, dry_run=dry_run)
@@ -2461,15 +2399,23 @@ def units_bulk(slug: str, body: dict = Body(...)):
             )
 
         if action == "replace":
+            raw_find = body.get("find")
+            if raw_find is not None and not isinstance(raw_find, str):
+                raise HTTPException(400, "find must be a string")
+            raw_replace = body.get("replace")
+            if raw_replace is not None and not isinstance(raw_replace, str):
+                raise HTTPException(400, "replace must be a string")
+            raw_exclude = body.get("exclude_ids")
+            exclude_ids = set(_parse_int_id_list(raw_exclude, "exclude_ids")) if raw_exclude is not None else set()
             replacer = _make_replacer(
-                str(body.get("find") or ""),
-                str(body.get("replace") or ""),
+                raw_find or "",
+                raw_replace or "",
                 case_sensitive=bool(body.get("case_sensitive", True)),
                 regex=bool(body.get("regex", False)),
+                row_timeout=BULK_REGEX_ROW_TIMEOUT,
             )
             force = bool(body.get("force", False))
             skip_errors = bool(body.get("skip_errors", False))
-            exclude_ids = set(_parse_int_id_list(body.get("exclude_ids") or [], "exclude_ids"))
 
             vocab = p.vocab()
             keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
@@ -2477,6 +2423,8 @@ def units_bulk(slug: str, body: dict = Body(...)):
             matcher = glossary.matcher(p.conn, vocab)
             stored_as = getattr(p.adapter, "stored_as", None)
 
+            deadline = time.monotonic() + BULK_REPLACE_DEADLINE
+            unlocked_seen = 0
             skipped_locked = 0
             matched = 0
             error_count = 0
@@ -2487,7 +2435,7 @@ def units_bulk(slug: str, body: dict = Body(...)):
             preview: list[dict] = []
             errors_sample: list[dict] = []
             atomic_gate = not dry_run and not force and not skip_errors
-            pending_commits: list[tuple[int, str, str | None]] = []
+            pending_commits: list[tuple[int, str, list[dict]]] = []
 
             for page in pages:
                 page_candidates: list[tuple[sqlite3.Row, str, str, list[dict]]] = []
@@ -2496,14 +2444,24 @@ def units_bulk(slug: str, body: dict = Body(...)):
                     if r["task_id"] is not None:
                         skipped_locked += 1
                         continue
+                    unlocked_seen += 1
+                    if unlocked_seen > BULK_REPLACE_MAX_ROWS:
+                        raise HTTPException(
+                            400,
+                            f"bulk replace exceeds maximum of {BULK_REPLACE_MAX_ROWS} rows; narrow your filter",
+                        )
                     if r["id"] in exclude_ids:
                         continue
                     old_target = r["target"]
                     if not old_target:
                         continue
+                    if time.monotonic() > deadline:
+                        raise HTTPException(408, "bulk replace timed out; narrow your selection or simplify the pattern")
                     try:
                         replaced = replacer(old_target)
-                    except re.error as e:
+                    except TimeoutError as e:
+                        raise HTTPException(408, "regular expression timed out; simplify the pattern") from e
+                    except (_regex.error, re.error, IndexError) as e:
                         raise HTTPException(400, f"invalid replacement template: {e}") from e
                     new_target = _trim_breaks(replaced, r["source"])
                     if new_target == old_target:
@@ -2524,7 +2482,7 @@ def units_bulk(slug: str, body: dict = Body(...)):
                             if uid in stored_texts and uid in differ:
                                 issues.append(markup.format_issue(differ[uid]))
 
-                page_commits: list[tuple[int, str, str | None]] = []
+                page_commits: list[tuple[int, str, list[dict]]] = []
                 for r, old_t, new_t, issues in page_candidates:
                     has_err = markup.has_errors(issues)
                     matched += 1
@@ -2550,14 +2508,12 @@ def units_bulk(slug: str, body: dict = Body(...)):
                             if len(errors_sample) < 50:
                                 errors_sample.append({"id": r["id"], "uid": r["uid"], "issues": issues})
                         elif error_count == 0:
-                            flags_json = json.dumps(issues, ensure_ascii=False) if issues else None
-                            pending_commits.append((r["id"], new_t, flags_json))
+                            pending_commits.append((r["id"], new_t, issues))
                     else:
                         if has_err and skip_errors and not force:
                             skipped_errors += 1
                             continue
-                        flags_json = json.dumps(issues, ensure_ascii=False) if issues else None
-                        page_commits.append((r["id"], new_t, flags_json))
+                        page_commits.append((r["id"], new_t, issues))
 
                 if not dry_run and not atomic_gate and page_commits:
                     for i in range(0, len(page_commits), write_chunk):
@@ -2593,24 +2549,6 @@ def units_bulk(slug: str, body: dict = Body(...)):
                     updated += u_cnt
                     skipped_locked += l_cnt
 
-            to_commit = [c for c in candidates if not c[4]] if (skip_errors and not force) else candidates
-            skipped_errors = len(candidates) - len(to_commit)
-
-            with db.Tx(p.conn):
-                for r, _old_t, new_t, issues, _has_err in to_commit:
-                    th = db.target_hash(new_t)
-                    p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (r["id"], th))
-                    active_issues, _ = _partition_unit_issues(p.conn, r["id"], new_t, issues)
-                    flags_json = json.dumps(active_issues, ensure_ascii=False) if active_issues else None
-                    p.conn.execute(
-                        "UPDATE units SET target=?, origin='human', flags=?, risk=0, updated_at=? "
-                        "WHERE id=? AND task_id IS NULL",
-                        (new_t, flags_json, stamp, r["id"]),
-                    )
-                    p.conn.execute(
-                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                        (r["id"], new_t, "human", stamp),
-                    )
             return {
                 "ok": True,
                 "action": "replace",
@@ -2742,6 +2680,7 @@ def units_bulk(slug: str, body: dict = Body(...)):
         skipped_locked = 0
         skipped_untranslated = 0
         updated = 0
+        share_tm = bool(p.settings.get("share_tm", True)) if action == "approve" else False
         for page in pages:
             unlocked = []
             for r in page:
@@ -2754,13 +2693,49 @@ def units_bulk(slug: str, body: dict = Body(...)):
 
             if action == "approve":
                 eligible = [r for r in unlocked if r["target"] and r["target"].strip()]
-                skipped_untranslated = len(unlocked) - len(eligible)
-                p.conn.executemany(
-                    "UPDATE units SET status='reviewed', risk=0, previous_source=NULL, source_changed_at=NULL, "
-                    "updated_at=? WHERE id=? AND task_id IS NULL",
-                    [(stamp, r["id"]) for r in eligible],
-                )
-                updated = len(eligible)
+                skipped_untranslated += len(unlocked) - len(eligible)
+                page_approved: list[sqlite3.Row] = []
+                for i in range(0, len(eligible), write_chunk):
+                    chunk = eligible[i:i + write_chunk]
+                    with db.Tx(p.conn):
+                        cur = p.conn.executemany(
+                            "UPDATE units SET status='reviewed', risk=0, previous_source=NULL, source_changed_at=NULL, "
+                            "updated_at=? WHERE id=? AND task_id IS NULL",
+                            [(stamp, r["id"]) for r in chunk],
+                        )
+                        chunk_updated = cur.rowcount
+                        updated += chunk_updated
+                        skipped_locked += len(chunk) - chunk_updated
+                        if share_tm and chunk_updated > 0:
+                            if chunk_updated == len(chunk):
+                                page_approved.extend(chunk)
+                            else:
+                                chunk_ids = [r["id"] for r in chunk]
+                                unlocked_ids = {
+                                    row[0] for row in p.conn.execute(
+                                        f"SELECT id FROM units WHERE task_id IS NULL AND id IN ({','.join('?' * len(chunk_ids))})",
+                                        chunk_ids,
+                                    )
+                                }
+                                page_approved.extend(r for r in chunk if r["id"] in unlocked_ids)
+                if share_tm and page_approved:
+                    try:
+                        tm.sync_units(
+                            p,
+                            [
+                                {
+                                    "source": r["source"],
+                                    "source_hash": r["source_hash"],
+                                    "target": r["target"],
+                                    "status": "reviewed",
+                                    "origin": r["origin"] or "human",
+                                    "updated_at": stamp,
+                                }
+                                for r in page_approved
+                            ],
+                        )
+                    except Exception:
+                        pass
             elif action == "reset":
                 for i in range(0, len(unlocked), write_chunk):
                     chunk = unlocked[i:i + write_chunk]
@@ -2795,24 +2770,6 @@ def units_bulk(slug: str, body: dict = Body(...)):
         res = {"ok": True, "action": action, "updated": updated, "skipped_locked": skipped_locked}
         if action == "approve":
             res["skipped_untranslated"] = skipped_untranslated
-            if updated > 0 and p.settings.get("share_tm", True):
-                try:
-                    tm.sync_units(
-                        p,
-                        [
-                            {
-                                "source": r["source"],
-                                "source_hash": r["source_hash"],
-                                "target": r["target"],
-                                "status": "reviewed",
-                                "origin": r["origin"] or "human",
-                                "updated_at": stamp,
-                            }
-                            for r in eligible
-                        ],
-                    )
-                except Exception:
-                    pass
         return res
 
 
