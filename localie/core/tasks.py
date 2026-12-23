@@ -1732,14 +1732,17 @@ _REPLY_LINE = re.compile(r"^\s*(?:[-*]\s*)?(\d+)(\.f)?\s*\|[ \t]?(.*?)\s*$")
 _TERM_LINE = re.compile(r"^\s*\+\s*(.+?)\s*\|\s*(.+?)\s*(?:\|\s*([^|]*?)\s*)?(?:\|\s*([^|]*?)\s*)?(?:\|\s*(.*?))?\s*$")
 
 
-def parse_reply(text: str, allowed: set[int] | None = None) -> tuple[dict[int, dict], list[dict]]:
+def parse_reply(text: str, allowed: set[int] | None = None, *, truncated: bool = False) -> tuple[dict[int, dict], list[dict]]:
     """Lines 'N| text' / 'N.f| text' and new terms '+ term | translation | type | gender | note'
-    from a model's reply. Code fences and chatter around them are ignored."""
+    from a model's reply. Code fences and chatter around them are ignored.
+    When ``truncated`` is True, the last non-empty line is discarded because it may be cut off."""
     updates: dict[int, dict] = {}
     terms: list[dict] = []
-    for raw in (text or "").splitlines():
-        line = raw.rstrip()
-        if not line.strip() or line.strip().startswith("```"):
+    lines = [raw.rstrip() for raw in (text or "").splitlines() if raw.strip()]
+    if truncated and lines:
+        lines.pop()
+    for line in lines:
+        if line.strip().startswith("```"):
             continue
         t = _TERM_LINE.match(line)
         if t and not _REPLY_LINE.match(line):

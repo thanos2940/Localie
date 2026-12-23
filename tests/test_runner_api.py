@@ -1502,6 +1502,198 @@ def test_unpriced_api_call_without_usd_cap_tracks_unpriced_tokens_and_flags_unkn
     assert "cannot be verified" in status_capped["reason"]
 
 
+def test_parse_reply_truncated_drops_trailing_line_and_incomplete_term():
+    from localie.core import tasks as core_tasks
+
+    updates, terms = core_tasks.parse_reply(
+        "1| Ο ιππότης σηκώνει το σπαθί.\n2| Ο ιππότης τραβάει το σπα",
+        allowed={1, 2},
+        truncated=True,
+    )
+    assert updates == {1: {"text": "Ο ιππότης σηκώνει το σπαθί."}}
+    assert terms == []
+
+    # Single-line truncated reply yields nothing
+    updates_one, terms_one = core_tasks.parse_reply("1| Ο ιππότης τραβάει το σπα", allowed={1}, truncated=True)
+    assert updates_one == {}
+    assert terms_one == []
+
+    # Truncated mid-glossary-term drops the trailing term and preserves complete lines and earlier terms
+    updates_term, terms_term = core_tasks.parse_reply(
+        "1| Γραμμή ένα.\n2| Γραμμή δύο.\n+ Sword | Σπαθί | item | n | A blade\n+ Shield | Ασπ",
+        allowed={1, 2},
+        truncated=True,
+    )
+    assert updates_term == {1: {"text": "Γραμμή ένα."}, 2: {"text": "Γραμμή δύο."}}
+    assert terms_term == [{"term": "Sword", "translation": "Σπαθί", "type": "item", "gender": "n", "note": "A blade"}]
+
+
+def test_runner_batch_truncated_two_line_reply_drops_trailing_line(tmp_path, monkeypatch):
+    strings = [
+        ("h0001", "The knight raises his sword."),
+        ("h0002", "The knight draws his sword from the scabbard."),
+    ]
+    p = _make_batch_project(tmp_path, monkeypatch, strings, "TruncTwo")
+    try:
+        from localie.core import tasks as core_tasks
+
+        def fake_api_call(model, prompt, stop=None, timeout=600.0):
+            return ApiReply(
+                text="1| Ο ιππότης σηκώνει το σπαθί του.\n2| Ο ιππότης τραβάει το σπα",
+                tokens_in=80,
+                tokens_out=16000,
+                truncated=True,
+                finish_reason="MAX_TOKENS",
+            )
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda model: True)
+        p.update_settings({"antigravity_fallbacks": "", "api_fallbacks": ""})
+
+        info = core_tasks.claim(p, kind="translate", agent="test", max_units=2, commands=False)
+        task = p.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.lanes[0] = {}
+        r.config.update(engine="antigravity", model=API, fallback_models=[], fix_rounds=0)
+        r._batch(p, 0, task, "translate", API)
+
+        rows = p.conn.execute("SELECT status, target FROM units ORDER BY uid").fetchall()
+        assert rows[0]["status"] == "translated"
+        assert rows[0]["target"] == "Ο ιππότης σηκώνει το σπαθί του."
+        assert rows[1]["status"] == "new"
+        assert not rows[1]["target"]
+        warns = [e["text"] for e in r.log_lines if e.get("level") == "warn"]
+        assert any("truncated" in w.lower() and "MAX_TOKENS" in w for w in warns)
+    finally:
+        p.close()
+
+
+def test_runner_batch_truncated_single_line_reply_saves_zero_lines(tmp_path, monkeypatch):
+    p = _make_batch_project(tmp_path, monkeypatch, [("h0001", "The knight draws his sword.")], "TruncOne")
+    try:
+        from localie.core import tasks as core_tasks
+
+        def fake_api_call(model, prompt, stop=None, timeout=600.0):
+            return ApiReply(
+                text="1| Ο ιππότης τραβάει το σπα",
+                tokens_in=40,
+                tokens_out=16000,
+                truncated=True,
+                finish_reason="length",
+            )
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda model: True)
+        p.update_settings({"antigravity_fallbacks": "", "api_fallbacks": ""})
+
+        info = core_tasks.claim(p, kind="translate", agent="test", max_units=1, commands=False)
+        task = p.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.lanes[0] = {}
+        r.config.update(engine="antigravity", model="api:openai:gpt-4o-mini", fallback_models=[], fix_rounds=0)
+        r._batch(p, 0, task, "translate", "api:openai:gpt-4o-mini")
+
+        row = p.conn.execute("SELECT status, target FROM units").fetchone()
+        assert row["status"] == "new"
+        assert not row["target"]
+        warns = [e["text"] for e in r.log_lines if e.get("level") == "warn"]
+        assert any("truncated" in w.lower() and "length" in w for w in warns)
+    finally:
+        p.close()
+
+
+@pytest.mark.parametrize(
+    "provider_model,payload",
+    [
+        (
+            "api:openai:gpt-4o-mini",
+            {
+                "choices": [
+                    {
+                        "message": {"content": None, "refusal": "I cannot translate this content."},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 8},
+            },
+        ),
+        (
+            "api:gemini:gemini-2.5-flash",
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": [{"text": "1| Μερική γραμμή\n2| Κομμέν"}]},
+                        "finishReason": "PROHIBITED_CONTENT",
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 12},
+            },
+        ),
+    ],
+)
+def test_runner_batch_invokes_after_block_on_openai_refusal_and_partial_gemini_block(
+    tmp_path, monkeypatch, provider_model, payload
+):
+    from localie.core import tasks as core_tasks
+    from localie.engines import api as api_mod
+
+    strings = [
+        ("h0001", "We walk into the quiet tavern."),
+        ("h0002", "We sit beside the warm fireplace."),
+    ]
+    p = _make_batch_project(tmp_path, monkeypatch, strings, "RefusalBlock")
+    try:
+        provider, _ = api_mod.parse(provider_model)
+        parsed_block = api_mod._parse_response(provider, payload)
+        assert parsed_block.failure == "blocked"
+
+        after_block_calls: list[list[int]] = []
+
+        def fake_api_call(model, prompt, stop=None, timeout=600.0):
+            return parsed_block
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda model: True)
+        p.update_settings({"antigravity_fallbacks": "", "api_fallbacks": ""})
+
+        info = core_tasks.claim(p, kind="translate", agent="test", max_units=2, commands=False)
+        task = p.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.lanes[0] = {}
+        r.config.update(engine="antigravity", model=provider_model, fallback_models=[], fix_rounds=0)
+
+        orig_after_block = r._after_block
+
+        def spy_after_block(ch, models, lane, srcs, project=None, ctx=None, salvaged=False):
+            after_block_calls.append(list(ch["items"]))
+            return orig_after_block(ch, models, lane, srcs, project=project, ctx=ctx, salvaged=salvaged)
+
+        monkeypatch.setattr(r, "_after_block", spy_after_block)
+        r._batch(p, 0, task, "translate", provider_model)
+
+        assert after_block_calls, "_after_block should be invoked for blocked API replies"
+        rows = p.conn.execute("SELECT status, target FROM units ORDER BY uid").fetchall()
+        assert all(row["status"] == "new" and not row["target"] for row in rows)
+    finally:
+        p.close()
+
+
+def test_adapt_batch_size_does_not_count_truncated_batch_as_clean(project):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(batch_units=200)
+    r.batch_sizes[API] = {"size": 100, "clean": runner_mod.BATCH_CLEAN - 1}
+
+    # Even with only 1 line dropped (99/100 >= 95%), truncated=True must reset clean instead of growing
+    r._adapt_batch_size(API, sent=100, back=99, slipped=False, truncated=True)
+    assert r.batch_sizes[API]["size"] == 100
+    assert r.batch_sizes[API]["clean"] == 0
+
+    # Severe shortfall from truncation halves batch size as usual
+    r._adapt_batch_size(API, sent=100, back=60, slipped=False, truncated=True)
+    assert r.batch_sizes[API]["size"] == 50
+    assert r.batch_sizes[API]["clean"] == 0
+
+
 def test_call_single_releases_reservation_on_error_and_exception(project, monkeypatch):
     priced = "api:gemini:gemini-2.5-flash"
     project.update_settings({
