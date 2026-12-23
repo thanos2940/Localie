@@ -1,5 +1,5 @@
 import {
-  api, apiDownload, apiUpload, confirmDialog, fail, field, fill, fmt, h, head, main, modal, pill, rich, runJob, select, sleep, state, toast,
+  api, apiDownload, apiUpload, confirmDialog, fail, field, fill, fmt, h, head, main, modal, pill, registerDirtyGuard, rich, runJob, select, sleep, state, toast,
 } from './core.js';
 
 const DEFAULT_GLOSSARY_TYPES = [
@@ -82,6 +82,29 @@ export async function glossaryPage(params = {}) {
   const status = h('span', { class: 'progress-msgs' });
   let meta = { types: [], genders: [] }, selected = new Set(), rowsCache = [];
   let activePropJob = null;
+  const pendingPatches = new Set();
+
+  registerDirtyGuard({
+    isDirty: () => false,
+    isSaving: () => pendingPatches.size > 0,
+    title: 'Wait for glossary save?',
+    message: 'A glossary edit is still being saved. Leaving this page now could interrupt it.',
+    confirmLabel: 'Leave anyway',
+    cancelLabel: 'Stay on page',
+  });
+
+  async function awaitPendingPatches() {
+    while (pendingPatches.size > 0) {
+      await Promise.allSettled([...pendingPatches]);
+    }
+  }
+
+  async function reloadAfterPatches() {
+    await awaitPendingPatches();
+    if (document.body.contains(status)) {
+      await load().catch(fail);
+    }
+  }
 
   async function watchPropagation(jobId) {
     if (!jobId || activePropJob === jobId) return;
@@ -98,9 +121,11 @@ export async function glossaryPage(params = {}) {
       if (document.body.contains(status)) {
         status.textContent = '';
         if (tbody.contains(document.activeElement)) {
-          tbody.addEventListener('focusout', () => load().catch(fail), { once: true });
+          tbody.addEventListener('focusout', () => {
+            setTimeout(() => { reloadAfterPatches(); }, 0);
+          }, { once: true });
         } else {
-          await load().catch(fail);
+          await reloadAfterPatches();
         }
       }
     } catch {
@@ -212,12 +237,17 @@ export async function glossaryPage(params = {}) {
       }, 'Next ›'));
   }
 
-  async function patch(id, body) {
-    try {
-      const res = await api(`/p/${state.slug}/glossary/${id}`, { method: 'PUT', body });
-      if (res?.propagation_job) watchPropagation(res.propagation_job);
-      return res;
-    } catch (e) { fail(e); }
+  function patch(id, body) {
+    const req = (async () => {
+      try {
+        const res = await api(`/p/${state.slug}/glossary/${id}`, { method: 'PUT', body });
+        if (res?.propagation_job) watchPropagation(res.propagation_job);
+        return res;
+      } catch (e) { fail(e); }
+    })();
+    pendingPatches.add(req);
+    req.finally(() => pendingPatches.delete(req));
+    return req;
   }
 
   function row(t) {

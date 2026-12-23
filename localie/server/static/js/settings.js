@@ -1,5 +1,5 @@
 import {
-  antigravityModelSelect, api, confirmDialog, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, runJob, state, toast,
+  antigravityModelSelect, api, clearDirtyGuard, confirmDialog, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, registerDirtyGuard, runJob, state, toast,
 } from './core.js';
 import { createProvidersSummaryCard } from './providers.js';
 
@@ -12,10 +12,12 @@ export async function settings(params = {}) {
   const defaultEntry = agyModels.find((m) => m.id === defaultAgy);
   const defaultAgyLabel = defaultEntry ? `${defaultEntry.name}` : (defaultAgy || 'the CLI default model');
 
+  let syncDirtyUI = () => {};
   const agyPicker = antigravityModelSelect({
     value: s.antigravity_model || '',
     defaultLabel: defaultAgy,
     includeDefaultOption: true,
+    onChange: () => syncDirtyUI(),
   });
 
   const inputs = {
@@ -49,14 +51,14 @@ export async function settings(params = {}) {
     fill(presetHost, batchPresets.map((n) => h('button', {
       type: 'button',
       class: `preset-btn${cur === n ? ' active' : ''}`,
-      onclick: () => { inputs.batch_units.value = String(n); renderPresets(); },
+      onclick: () => { inputs.batch_units.value = String(n); renderPresets(); syncDirtyUI(); },
     }, String(n))));
   };
   inputs.batch_units.addEventListener('input', renderPresets);
   renderPresets();
 
   const reviewRange = h('input', { type: 'range', min: 0, max: 100, value: s.review_share ?? 20, style: { flex: 1 } });
-  reviewRange.addEventListener('input', () => { inputs.review_share.value = reviewRange.value; });
+  reviewRange.addEventListener('input', () => { inputs.review_share.value = reviewRange.value; syncDirtyUI(); });
   inputs.review_share.addEventListener('input', () => { reviewRange.value = inputs.review_share.value || 0; });
 
   // Antigravity fallback chips
@@ -79,6 +81,7 @@ export async function settings(params = {}) {
         const next = current.has(c.id) ? list.filter((x) => x !== c.id) : [...list, c.id];
         inputs.antigravity_fallbacks.value = next.join(', ');
         renderFbChips();
+        syncDirtyUI();
       },
     }, current.has(c.id) ? `✓ ${c.label}` : `+ ${c.label}`)));
   };
@@ -167,6 +170,44 @@ export async function settings(params = {}) {
   refreshEstimate();
 
   const budgetKeys = new Set(['budget_tokens_day', 'budget_tokens_project', 'budget_cost_project']);
+  const tabKeys = {
+    batches: [
+      'batch_units', 'batch_chars', 'review_units', 'glossary_units',
+      'tm_examples', 'tm_example_chars', 'include_reference', 'stage_notes', 'review_share',
+    ],
+    models: [
+      'claude_model', 'antigravity_fallbacks', 'gemini_model', 'api_fallbacks',
+      'cli_only', 'budget_tokens_day', 'budget_tokens_project', 'budget_cost_project',
+      'antigravity_model',
+    ],
+    storage: ['keep_work_days', 'keep_history', 'keep_builds'],
+  };
+
+  const readFieldValue = (k) => {
+    if (k === 'antigravity_model') return agyPicker.value() || '';
+    const el = inputs[k];
+    if (!el) return '';
+    if (el.type === 'checkbox') return Boolean(el.checked);
+    if (budgetKeys.has(k) && el.value === '') return '0';
+    return String(el.value ?? '');
+  };
+
+  const snapshotForm = () => {
+    const snap = {};
+    for (const k of Object.keys(inputs)) snap[k] = readFieldValue(k);
+    snap.antigravity_model = readFieldValue('antigravity_model');
+    return snap;
+  };
+
+  let baseline = snapshotForm();
+  const isTabDirty = (tabId) => (tabKeys[tabId] || []).some((k) => readFieldValue(k) !== baseline[k]);
+  const isAnyDirty = () => Object.keys(tabKeys).some((tid) => isTabDirty(tid));
+
+  const unsavedLabel = h('span', {
+    class: 'pill unsaved-badge hidden',
+    'data-purpose': 'settings-unsaved',
+  }, 'Unsaved changes');
+
   const save = async () => {
     const body = Object.fromEntries(Object.entries(inputs).map(([k, el]) => {
       if (el.type === 'checkbox') return [k, el.checked];
@@ -177,6 +218,8 @@ export async function settings(params = {}) {
     try {
       const updated = await api(`/p/${slug}/settings`, { method: 'PUT', body });
       state.info.settings = updated;
+      baseline = snapshotForm();
+      syncDirtyUI();
       refreshEstimate();
       toast('Settings saved.', 'ok');
     } catch (e) { fail(e); }
@@ -198,6 +241,8 @@ export async function settings(params = {}) {
           state.info.settings = updated;
           state.info.legacy_model = null;
           agyPicker.setValue(updated.antigravity_model || defaultAgy);
+          baseline.antigravity_model = readFieldValue('antigravity_model');
+          syncDirtyUI();
           renderBanner();
           toast(`Switched project model to ${defaultAgyLabel}.`, 'ok');
         } catch (e) {
@@ -366,7 +411,7 @@ export async function settings(params = {}) {
           h('span', { class: 'small muted' }, 'Permanently remove this project folder, database, glossary, and builds from Localie.')),
         h('button', {
           class: 'danger',
-          onclick: () => openDeleteProjectModal(state.info, () => { location.hash = '#/'; }),
+          onclick: () => openDeleteProjectModal(state.info, () => { clearDirtyGuard(); location.hash = '#/'; }),
         }, 'Delete project'))),
   };
 
@@ -378,21 +423,59 @@ export async function settings(params = {}) {
   ];
   let activeTab = panels[params.tab] ? params.tab : 'batches';
   const tabsBar = h('div', { class: 'tabs' });
+  const tabBtns = new Map();
+  const tabDots = new Map();
+  for (const [tid, label] of tabDefs) {
+    const dot = h('span', {
+      class: 'tab-dirty-dot',
+      title: 'Unsaved changes',
+      'aria-label': 'Unsaved changes',
+      style: { display: 'none' },
+    });
+    const btn = h('button', {
+      type: 'button',
+      'data-tab': tid,
+      onclick: () => showTab(tid),
+    }, label, dot);
+    tabBtns.set(tid, btn);
+    tabDots.set(tid, dot);
+    tabsBar.append(btn);
+  }
   const showTab = (id) => {
     activeTab = id;
-    fill(tabsBar, tabDefs.map(([tid, label]) => h('button', {
-      type: 'button',
-      class: tid === activeTab ? 'active' : '',
-      onclick: () => showTab(tid),
-    }, label)));
+    for (const [tid, btn] of tabBtns.entries()) {
+      btn.classList.toggle('active', tid === activeTab);
+    }
     for (const [tid, el] of Object.entries(panels)) {
       el.style.display = tid === activeTab ? '' : 'none';
     }
   };
+  syncDirtyUI = () => {
+    const dirty = isAnyDirty();
+    unsavedLabel.classList.toggle('hidden', !dirty);
+    for (const [tid, dot] of tabDots.entries()) {
+      const tabDirty = isTabDirty(tid);
+      dot.style.display = tabDirty ? '' : 'none';
+      tabBtns.get(tid)?.classList.toggle('has-unsaved', tabDirty);
+    }
+  };
+  for (const el of Object.values(inputs)) {
+    el.addEventListener('input', syncDirtyUI);
+    el.addEventListener('change', syncDirtyUI);
+  }
   showTab(activeTab);
+  syncDirtyUI();
+
+  registerDirtyGuard({
+    isDirty: () => isAnyDirty(),
+    title: 'Discard unsaved changes?',
+    message: 'You have unsaved settings changes. Leaving this page will discard them.',
+    confirmLabel: 'Discard changes',
+    cancelLabel: 'Stay on page',
+  });
 
   main.append(
-    head('Settings', state.info.name, h('button', { class: 'primary', onclick: save }, 'Save')),
+    head('Settings', state.info.name, unsavedLabel, h('button', { class: 'primary', onclick: save }, 'Save')),
     bannerHost,
     tabsBar,
     panels.batches,

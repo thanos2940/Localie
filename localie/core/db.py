@@ -689,37 +689,8 @@ MIGRATIONS = [
     _facets_and_saved_filters,
     _export_file_state,
     _source_diff_columns,
-    _unit_labels,
-]
-SCHEMA_VERSION = len(MIGRATIONS)
-
-
-def _glossary_attempts_and_flags(conn: sqlite3.Connection) -> None:
-    _add_column(conn, "glossary", "attempts", "INTEGER NOT NULL DEFAULT 0")
-    _add_column(conn, "glossary", "flags", "TEXT")
-
-
-# Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
-# created from it and walks the same steps as an old one. Every step can run twice without harm (databases
-# made before versions were recorded already have the columns of steps 1-3).
-MIGRATIONS = [
-    lambda conn: _add_column(conn, "units", "attempts", "INTEGER NOT NULL DEFAULT 0"),
-    lambda conn: _add_column(conn, "units", "context", "TEXT"),
-    lambda conn: _add_column(conn, "glossary", "sense", "TEXT"),   # the sense in which an ambiguous word is this term
-    _risk,
-    _unit_flags,
-    lambda conn: _add_column(conn, "usage", "cached_in", "INTEGER NOT NULL DEFAULT 0"),
-    _indexes_and_fts_guard,
-    _claim_indexes,
-    _folded_fts,
-    _usage_cost,
-    _usage_unpriced,
-    _dismissed_flags,
-    _history_metadata,
-    _facets_and_saved_filters,
-    _export_file_state,
-    _source_diff_columns,
     _glossary_attempts_and_flags,
+    _unit_labels,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

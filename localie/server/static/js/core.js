@@ -17,6 +17,72 @@ export const state = {
   onSidebarDoctorRefresh: null,
 };
 
+// ---- Shared dirty-state guard registry -------------------------------------------------------
+let activeDirtyGuard = null;
+let pendingDiscardConfirm = null;
+
+function normalizeDirtyGuard(guard) {
+  if (!guard) return null;
+  if (typeof guard === 'function') return { isDirty: guard };
+  return guard;
+}
+
+export function registerDirtyGuard(guard) {
+  const normalized = normalizeDirtyGuard(guard);
+  activeDirtyGuard = normalized;
+  return () => {
+    if (activeDirtyGuard === normalized) {
+      activeDirtyGuard = null;
+    }
+  };
+}
+
+export function clearDirtyGuard(guard) {
+  if (!guard || activeDirtyGuard === guard) {
+    activeDirtyGuard = null;
+  }
+}
+
+export function hasUnsavedChanges() {
+  if (!activeDirtyGuard) return false;
+  try {
+    if (typeof activeDirtyGuard.isDirty === 'function' && activeDirtyGuard.isDirty()) return true;
+    if (typeof activeDirtyGuard.isSaving === 'function' && activeDirtyGuard.isSaving()) return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+export function confirmDiscardChanges(opts = {}) {
+  const dirty = opts.forcePrompt ? true : hasUnsavedChanges();
+  if (!dirty) return Promise.resolve(true);
+  if (pendingDiscardConfirm) return pendingDiscardConfirm;
+
+  const guard = activeDirtyGuard || {};
+  const rawMessage = opts.message ?? guard.message ?? 'You have unsaved changes. Leaving this page will discard them.';
+  const message = typeof rawMessage === 'function' ? rawMessage() : rawMessage;
+
+  pendingDiscardConfirm = confirmDialog({
+    title: opts.title ?? guard.title ?? 'Discard unsaved changes?',
+    message,
+    confirmLabel: opts.confirmLabel ?? guard.confirmLabel ?? 'Discard changes',
+    cancelLabel: opts.cancelLabel ?? guard.cancelLabel ?? 'Stay',
+    danger: true,
+  }).finally(() => {
+    pendingDiscardConfirm = null;
+  });
+  return pendingDiscardConfirm;
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('beforeunload', (e) => {
+    if (!hasUnsavedChanges()) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
+}
+
 export const isBrokenProject = (p) => Boolean(p && (p.status === 'error' || p.error));
 
 export const fmt = (n) => (n ?? 0).toLocaleString();

@@ -1,5 +1,5 @@
 import {
-  api, confirmDialog, fail, field, fill, fmt, h, head, main, modal, pill, renderDiff, rich, select, state, toast,
+  api, confirmDialog, confirmDiscardChanges, fail, field, fill, fmt, h, head, main, modal, pill, registerDirtyGuard, renderDiff, rich, select, state, toast,
 } from './core.js';
 import { openAddTermModal } from './glossary.js';
 
@@ -19,6 +19,30 @@ function svgIcon(pathD, size = 14) {
   p.setAttribute('d', pathD);
   svg.append(p);
   return svg;
+}
+
+function formatHistoryTime(iso) {
+  if (!iso) return { label: '', title: '' };
+  const raw = String(iso).trim();
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw)
+    ? raw.replace(' ', 'T') + 'Z'
+    : raw;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return { label: raw, title: raw };
+  const title = d.toLocaleString();
+  const diffSec = Math.round((Date.now() - d.getTime()) / 1000);
+  let label;
+  if (diffSec < 45) label = 'Just now';
+  else if (diffSec < 3600) label = `${Math.max(1, Math.round(diffSec / 60))}m ago`;
+  else if (diffSec < 86400) label = `${Math.max(1, Math.round(diffSec / 3600))}h ago`;
+  else if (diffSec < 7 * 86400) label = `${Math.max(1, Math.round(diffSec / 86400))}d ago`;
+  else {
+    const sameYear = d.getFullYear() === new Date().getFullYear();
+    label = d.toLocaleDateString(undefined, sameYear
+      ? { month: 'short', day: 'numeric' }
+      : { month: 'short', day: 'numeric', year: 'numeric' });
+  }
+  return { label, title };
 }
 
 export async function strings(params = {}) {
@@ -156,6 +180,26 @@ export async function strings(params = {}) {
     return frag;
   }
   let nav = { cursor: params.cursor || '', direction: params.direction === 'prev' ? 'prev' : 'next', page: parsedPage };
+  let editorDirtyCheck = () => false;
+  let resetEditorDraft = () => {};
+
+  registerDirtyGuard({
+    isDirty: () => editorDirtyCheck(),
+    title: 'Discard unsaved changes?',
+    message: 'You have unsaved edits to this translation. Leaving this page will discard them.',
+    confirmLabel: 'Discard changes',
+    cancelLabel: 'Stay on string',
+  });
+
+  async function confirmDiscardEditor(actionDesc = 'Switching strings will discard them.') {
+    if (!editorDirtyCheck()) return true;
+    return confirmDiscardChanges({
+      title: 'Discard unsaved changes?',
+      message: `You have unsaved edits to this translation. ${actionDesc}`,
+      confirmLabel: 'Discard changes',
+      cancelLabel: 'Stay on string',
+    });
+  }
   let nextCursor = null, prevCursor = null;
   let savedViews = [];
   let activeViewId = null;
@@ -392,7 +436,9 @@ export async function strings(params = {}) {
         h('button', {
           type: 'button',
           'aria-label': `Remove ${label} filter`,
-          onclick: () => {
+          onclick: async () => {
+            if (!(await confirmDiscardEditor('Changing filters will discard them.'))) return;
+            resetEditorDraft();
             onRemove();
             activeViewId = null;
             renderSavedViewsSelect();
@@ -425,7 +471,9 @@ export async function strings(params = {}) {
       chips.push(h('button', {
         type: 'button',
         class: 'filter-clear',
-        onclick: () => {
+        onclick: async () => {
+          if (!(await confirmDiscardEditor('Clearing filters will discard them.'))) return;
+          resetEditorDraft();
           const hadObs = f.include_obsolete;
           Object.assign(f, {
             q: '',
@@ -1141,9 +1189,15 @@ export async function strings(params = {}) {
     }
   }
 
-  function closeDrawer() {
+  async function closeDrawer(force = false) {
+    if (!force && editor.classList.contains('drawer-open') && editorDirtyCheck()) {
+      const ok = await confirmDiscardEditor('Closing the editor will discard them.');
+      if (!ok) return false;
+      resetEditorDraft();
+    }
     editor.classList.remove('drawer-open');
     backdrop.classList.remove('drawer-open');
+    return true;
   }
 
   function isTextInput(el) {
@@ -1220,7 +1274,7 @@ export async function strings(params = {}) {
       return;
     }
     if (window.innerWidth > 1200 && editor.classList.contains('drawer-open')) {
-      closeDrawer();
+      closeDrawer(true);
     }
   };
 
@@ -1352,7 +1406,9 @@ export async function strings(params = {}) {
       h('span', { class: 'muted small' }, `Page ${nav.page} of ${fmt(pages)}`),
       h('button', {
         disabled: !prevCursor,
-        onclick: () => {
+        onclick: async () => {
+          if (!(await confirmDiscardEditor('Changing pages will discard them.'))) return;
+          resetEditorDraft();
           nav = { cursor: prevCursor, direction: 'prev', page: Math.max(1, nav.page - 1) };
           f.offset = 0;
           load(false).catch(fail);
@@ -1360,7 +1416,9 @@ export async function strings(params = {}) {
       }, '‹ Prev'),
       h('button', {
         disabled: !nextCursor,
-        onclick: () => {
+        onclick: async () => {
+          if (!(await confirmDiscardEditor('Changing pages will discard them.'))) return;
+          resetEditorDraft();
           nav = { cursor: nextCursor, direction: 'next', page: nav.page + 1 };
           f.offset = 0;
           load(false).catch(fail);
@@ -1368,19 +1426,27 @@ export async function strings(params = {}) {
       }, 'Next ›'));
   }
 
-  async function open(id) {
+  async function open(id, { force = false } = {}) {
+    if (!force && id === selected && editor.querySelector('textarea.target')) {
+      openDrawer();
+      return false;
+    }
+    if (!force && !(await confirmDiscardEditor('Switching strings will discard them.'))) {
+      return false;
+    }
     selected = id;
     syncHash();
     [...tbody.children].forEach((tr, idx) => tr.classList.toggle('selected', rows[idx]?.id === id));
     const u = await api(`/p/${state.slug}/units/${id}`);
     renderEditor(u);
     openDrawer();
+    return true;
   }
 
-  function move(delta) {
+  function move(delta, opts) {
     const idx = rows.findIndex((r) => r.id === selected);
     const next = rows[idx + delta];
-    if (next) open(next.id).catch(fail);
+    if (next) open(next.id, opts).catch(fail);
   }
 
   function renderEditor(u) {
@@ -1388,19 +1454,22 @@ export async function strings(params = {}) {
     cleanupSourceSelection = null;
     const renderSeq = ++editorRenderSeq;
 
+    let origTarget = u.target || '';
+    let origTargetF = u.target_f || '';
+    let origNote = u.note || '';
+
     const ta = h('textarea', {
       class: 'target',
-      value: u.target || '',
+      value: origTarget,
       placeholder: u.ref ? 'Reference: ' + u.ref : `Translation in ${i.target_lang}…`,
     });
     const taF = h('textarea', {
-      value: u.target_f || '',
+      value: origTargetF,
       placeholder: 'Feminine form (only when the line must change for a female player character)',
       rows: 2,
     });
     const aiSuggestWrap = h('div', { class: 'ai-suggest-slot' });
     const issuesEl = h('div', { class: 'issues' });
-    const note = h('input', { value: u.note || '', placeholder: 'Note for yourself / reviewers' });
     let currentLabels = [...(u.labels || [])];
     const editorLabelsEl = h('div', { class: 'editor-labels', 'data-purpose': 'editor-labels' });
     const labelInput = h('input', {
@@ -1526,6 +1595,27 @@ export async function strings(params = {}) {
       if (editorLabelsEl.isConnected) renderLabelSuggestions();
     };
     renderEditorLabels();
+
+    const note = h('input', { value: origNote, placeholder: 'Note for yourself / reviewers' });
+    const unsavedBadge = h('span', {
+      class: 'pill unsaved-badge hidden',
+      'data-purpose': 'unsaved-badge',
+    }, 'Unsaved changes');
+
+    const isEditorDirty = () => ta.value !== origTarget || taF.value !== origTargetF || note.value !== origNote;
+    const syncDirtyUI = () => {
+      unsavedBadge.classList.toggle('hidden', !isEditorDirty());
+    };
+    editorDirtyCheck = isEditorDirty;
+    resetEditorDraft = () => {
+      ta.value = origTarget;
+      taF.value = origTargetF;
+      note.value = origNote;
+      syncDirtyUI();
+    };
+    ta.addEventListener('input', syncDirtyUI);
+    taF.addEventListener('input', syncDirtyUI);
+    note.addEventListener('input', syncDirtyUI);
 
     let ignoredOpen = true;
     let currentDismissed = u.dismissed_issues || [];
@@ -1736,6 +1826,7 @@ export async function strings(params = {}) {
             onclick: () => {
               ta.value = res.suggestion;
               if (res.suggestion_f && !taF.value) taF.value = res.suggestion_f;
+              syncDirtyUI();
               fill(aiSuggestWrap);
               showIssues(resIssues);
               validate();
@@ -1798,6 +1889,13 @@ export async function strings(params = {}) {
           return;
         }
         const savedId = u.id;
+        origTarget = ta.value;
+        origTargetF = taF.value;
+        origNote = note.value;
+        u.target = ta.value;
+        u.target_f = taF.value;
+        u.note = note.value;
+        syncDirtyUI();
         const msg = `Saved${r.propagated ? ` (+${r.propagated} identical strings)` : ''}.`;
         const toastOpts = r.history_id
           ? {
@@ -1819,7 +1917,7 @@ export async function strings(params = {}) {
                     const suffix = parts.length ? ` (${parts.join('; ')})` : '';
                     toast(`Restored previous version${suffix}.`, res.skipped_locked_twins > 0 ? 'warn' : 'ok');
                     await load();
-                    await open(savedId);
+                    await open(savedId, { force: true });
                   } catch (e) { fail(e); }
                 },
               },
@@ -1827,15 +1925,16 @@ export async function strings(params = {}) {
           : null;
         toast(msg, 'ok', toastOpts);
         await load();
-        move(1);
+        move(1, { force: true });
       } catch (e) { fail(e); }
     }
 
-    async function act(action) {
+    async function act(action, { force = false } = {}) {
+      if (!force && !(await confirmDiscardEditor('This action will discard them.'))) return;
       try {
         await api(`/p/${state.slug}/units/${u.id}`, { method: 'PUT', body: { action } });
         await load();
-        open(u.id);
+        open(u.id, { force: true });
       } catch (e) { fail(e); }
     }
 
@@ -1912,12 +2011,12 @@ export async function strings(params = {}) {
               type: 'button',
               class: 'small history-restore',
               onclick: async () => {
-                const isDirty = ta.value !== (u.target || '') || taF.value !== (u.target_f || '');
-                if (isDirty) {
+                if (isEditorDirty()) {
                   const ok = await confirmDialog({
-                    title: 'Discard unsaved edits?',
-                    message: 'You have unsaved changes in the editor. Restoring this version will replace your current draft.',
+                    title: 'Discard unsaved changes?',
+                    message: 'You have unsaved edits to this translation. Restoring this version will replace your current draft.',
                     confirmLabel: 'Restore version',
+                    cancelLabel: 'Stay on string',
                     danger: true,
                   });
                   if (!ok) return;
@@ -1941,7 +2040,7 @@ export async function strings(params = {}) {
                               });
                               toast('Restored previous version.', 'ok');
                               await load();
-                              await open(restoreUnitId);
+                              await open(restoreUnitId, { force: true });
                             } catch (e) { fail(e); }
                           },
                         },
@@ -1949,7 +2048,7 @@ export async function strings(params = {}) {
                     : null;
                   toast('Restored previous version.', 'ok', restoreToastOpts);
                   await load();
-                  await open(u.id);
+                  await open(u.id, { force: true });
                 } catch (e) {
                   fail(e);
                   restoreBtn.disabled = false;
@@ -2067,6 +2166,7 @@ export async function strings(params = {}) {
           ta.selectionStart = ta.selectionEnd = pos;
         }
         ta.focus();
+        syncDirtyUI();
         validate();
       }
 
@@ -2266,11 +2366,12 @@ export async function strings(params = {}) {
       h('div', { class: 'row between' },
         h('div', { class: 'row' },
           pill(u.status),
+          unsavedBadge,
           h('span', { class: 'muted small' }, `${i.kind_labels[u.kind] || u.kind}${u.speaker ? ' · ' + u.speaker : ''} · ${u.uid}`)),
         h('div', { class: 'row' },
           h('button', { class: 'small', onclick: () => move(-1) }, '↑'),
           h('button', { class: 'small', onclick: () => move(1) }, '↓'),
-          h('button', { type: 'button', class: 'small editor-close', 'aria-label': 'Close editor', title: 'Close (Esc)', onclick: closeDrawer }, '✕'))),
+          h('button', { type: 'button', class: 'small editor-close', 'aria-label': 'Close editor', title: 'Close (Esc)', onclick: () => closeDrawer() }, '✕'))),
       sourceHeader,
       h('div', { class: 'source-block-wrap' }, sourceBlock, selectionGlossaryBtn),
       u.twins > 1 ? h('div', { class: 'small muted', style: { marginTop: '4px' } }, `Identical text appears ${u.twins}× in the game — saving updates the untranslated copies too.`) : null,
@@ -2300,7 +2401,7 @@ export async function strings(params = {}) {
                   message: 'Clear this translation and send it back to the queue?',
                   confirmLabel: 'Reset',
                   danger: true,
-                })) act('reset');
+                })) act('reset', { force: true });
               },
             }, 'Reset')
           : null),
@@ -2357,7 +2458,15 @@ export async function strings(params = {}) {
     ta.focus();
   }
 
-  const go = (keepView = false) => {
+  const go = async (keepView = false, { skipDirtyCheck = false } = {}) => {
+    if (!skipDirtyCheck) {
+      if (!(await confirmDiscardEditor('Reloading strings will discard them.'))) {
+        syncAllControls();
+        renderSavedViewsSelect();
+        return false;
+      }
+      resetEditorDraft();
+    }
     if (!keepView && activeViewId !== null) {
       activeViewId = null;
       renderSavedViewsSelect();
@@ -2367,6 +2476,7 @@ export async function strings(params = {}) {
     total = null;
     clearSelection();
     load(true).catch(fail);
+    return true;
   };
   q.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
   [fieldSel, statusSel, sortSel].forEach((el) => el.addEventListener('change', () => go()));
@@ -2376,7 +2486,12 @@ export async function strings(params = {}) {
     setPopoverOpen(!popoverOpen);
   });
 
-  const applyPopover = () => {
+  const applyPopover = async () => {
+    if (!(await confirmDiscardEditor('Applying filters will discard them.'))) {
+      syncPopoverControls();
+      return;
+    }
+    resetEditorDraft();
     const obsChanged = f.include_obsolete !== includeObsoleteCb.checked;
     f.grp = grpSel.value;
     f.speaker = speakerSel.value;
@@ -2388,10 +2503,15 @@ export async function strings(params = {}) {
     f.include_obsolete = includeObsoleteCb.checked;
     setPopoverOpen(false);
     if (obsChanged) loadFacets(true);
-    go();
+    go(false, { skipDirtyCheck: true });
   };
 
-  const resetPopover = () => {
+  const resetPopover = async () => {
+    if (!(await confirmDiscardEditor('Resetting filters will discard them.'))) {
+      syncPopoverControls();
+      return;
+    }
+    resetEditorDraft();
     const hadObs = f.include_obsolete;
     f.grp = '';
     f.speaker = '';
@@ -2404,7 +2524,7 @@ export async function strings(params = {}) {
     syncPopoverControls();
     setPopoverOpen(false);
     if (hadObs) loadFacets(true);
-    go();
+    go(false, { skipDirtyCheck: true });
   };
 
   popoverEl = h('div', {
@@ -2427,7 +2547,7 @@ export async function strings(params = {}) {
     h('button', { type: 'button', class: 'small', onclick: resetPopover }, 'Reset'),
     h('button', { type: 'button', class: 'primary small', onclick: applyPopover }, 'Apply')));
 
-  savedViewsSel.addEventListener('change', () => {
+  savedViewsSel.addEventListener('change', async () => {
     const id = Number(savedViewsSel.value);
     if (!id) {
       activeViewId = null;
@@ -2436,6 +2556,11 @@ export async function strings(params = {}) {
     }
     const view = savedViews.find((v) => v.id === id);
     if (!view) return;
+    if (!(await confirmDiscardEditor('Loading a saved view will discard them.'))) {
+      renderSavedViewsSelect();
+      return;
+    }
+    resetEditorDraft();
     const vf = view.filters || {};
     const prevObs = f.include_obsolete;
     Object.assign(f, {
@@ -2458,7 +2583,7 @@ export async function strings(params = {}) {
     deleteViewBtn.disabled = false;
     syncAllControls();
     if (prevObs !== f.include_obsolete) loadFacets(true);
-    go(true);
+    go(true, { skipDirtyCheck: true });
   });
 
   saveViewBtn.addEventListener('click', () => {

@@ -1,5 +1,5 @@
 // Global provider credentials, custom base URLs, and CLI agent auth readiness.
-import { api, fail, fill, h, head, main, toast } from './core.js';
+import { api, fail, fill, h, head, main, registerDirtyGuard, toast } from './core.js';
 
 export function apiStatusInfo(p, { testing = false } = {}) {
   if (testing) return { cls: 'muted', text: 'Testing connection…' };
@@ -94,6 +94,15 @@ export async function providersPage() {
     const urlDirty = !isEnvUrl && d.baseUrl !== undefined && d.baseUrl.trim() !== (p.base_url || '');
     return keyDirty || urlDirty;
   };
+
+  registerDirtyGuard({
+    isDirty: () => providerData.api.some(hasUnsavedDraft),
+    isSaving: () => savingIds.size > 0,
+    title: 'Discard unsaved changes?',
+    message: 'You have unsaved provider credentials. Leaving this page will discard them.',
+    confirmLabel: 'Discard changes',
+    cancelLabel: 'Stay on page',
+  });
 
   const setDraft = (id, patch) => {
     const prev = drafts.get(id) || {};

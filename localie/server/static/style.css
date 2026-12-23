@@ -738,6 +738,23 @@ button.link-btn:hover { border-color: transparent; text-decoration: underline; }
 .patch-pager { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 4px; }
 .patch-footer-hint { font-size: 12px; }
 .pill.source-changed { background: var(--warn-bg); color: var(--warn); }
+.pill.unsaved-badge {
+  display: inline-flex;
+  align-items: center;
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid color-mix(in srgb, var(--warn) 30%, transparent);
+}
+.pill.unsaved-badge.hidden { display: none; }
+.tabs button .tab-dirty-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  margin-left: 6px;
+  vertical-align: middle;
+}
 .source-changed-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 14px 0 6px; }
 
 /* in-editor concordance search */
