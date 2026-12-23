@@ -33,6 +33,7 @@ _UID_HEADERS = {"uid", "id", "key", "string_id", "stringid", "handle", "contentu
 _SOURCE_HEADERS = {"source", "original", "english", "en", "msgid"}
 _TARGET_HEADERS = {"target", "translation", "translated", "msgstr"}
 _NOTE_HEADERS = {"note", "notes", "comment", "comments"}
+_TAG_HEADERS = {"tags", "tag", "labels", "label"}
 
 
 def _xml_clean(text: str | None) -> str:
@@ -158,14 +159,15 @@ def _iter_units_for_export(project: Project, scope: str, page_size: int = PAGE_S
         last_id = page[-1]["id"]
 
 
-def _stream_strings_csv(pages: Iterator[list]) -> Iterator[bytes]:
+def _stream_strings_csv(conn, pages: Iterator[list]) -> Iterator[bytes]:
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(["uid", "source", "target", "status", "note"])
+    writer.writerow(["uid", "source", "target", "status", "note", "tags"])
     yield buf.getvalue().encode("utf-8")
     for page in pages:
         buf = io.StringIO(newline="")
         writer = csv.writer(buf, lineterminator="\n")
+        labels_by_id = db.load_unit_labels(conn, [r["id"] for r in page])
         for r in page:
             writer.writerow([
                 _csv_safe(r["uid"]),
@@ -173,6 +175,7 @@ def _stream_strings_csv(pages: Iterator[list]) -> Iterator[bytes]:
                 _csv_safe(r["target"]),
                 _csv_safe(r["status"]),
                 _csv_safe(r["note"]),
+                _csv_safe(", ".join(labels_by_id.get(r["id"], ()))),
             ])
         yield buf.getvalue().encode("utf-8")
 
@@ -374,7 +377,7 @@ def _prepare_string_stream(
     pages = _counting_pages(_iter_units_for_export(project, norm_scope, page_size=page_size), counter)
     suffix = f"-{norm_scope}" if norm_scope != "active" else ""
     if norm_fmt == "csv":
-        return _stream_strings_csv(pages), f"{project.slug}{suffix}.csv", "text/csv; charset=utf-8", counter
+        return _stream_strings_csv(project.conn, pages), f"{project.slug}{suffix}.csv", "text/csv; charset=utf-8", counter
     if norm_fmt == "xliff":
         return (
             _stream_strings_xliff(project, pages),
@@ -481,6 +484,7 @@ def _parse_csv_import(data: bytes, filename: str, target_code: str, target_lang:
     tgt_col = next((i for i, h in enumerate(low) if h in tgt_aliases), None)
     src_col = next((i for i, h in enumerate(low) if h in _SOURCE_HEADERS), None)
     note_col = next((i for i, h in enumerate(low) if h in _NOTE_HEADERS), None)
+    tags_col = next((i for i, h in enumerate(low) if h in _TAG_HEADERS), None)
     if uid_col is None:
         raise ValueError("CSV must contain a 'uid' (or 'id'/'key') column")
     if tgt_col is None:
@@ -493,7 +497,12 @@ def _parse_csv_import(data: bytes, filename: str, target_code: str, target_lang:
         target = row[tgt_col].value.replace("\r\n", "\n") if tgt_col < len(row) else ""
         source = row[src_col].value.replace("\r\n", "\n") if src_col is not None and src_col < len(row) else ""
         note = row[note_col].value.strip() if note_col is not None and note_col < len(row) else ""
-        records.append({"uid": uid, "target": target, "source": source, "note": note})
+        raw_tags = row[tags_col].value.strip() if tags_col is not None and tags_col < len(row) else ""
+        tags = [t.strip() for t in raw_tags.split(",") if t.strip()] if raw_tags else []
+        rec = {"uid": uid, "target": target, "source": source, "note": note}
+        if tags:
+            rec["tags"] = tags
+        records.append(rec)
     return records
 
 
@@ -906,6 +915,7 @@ def import_strings(
     preview: list[dict] = []
     errors: list[dict] = []
     to_apply: list[tuple] = []  # (unit_row, target, note, warns)
+    labels_to_apply: list[tuple[int, list[str]]] = []
     seen_uids: set[str] = set()
     events: list[tuple] = []
     stored_batch: dict[str, str] = {}
@@ -948,18 +958,45 @@ def import_strings(
             seen_uids.add(uid)
             matched += 1
 
+            raw_tags = rec.get("tags") or []
+            norm_tags: list[str] = []
+            if raw_tags:
+                try:
+                    norm_tags = db.normalize_labels(raw_tags)
+                except ValueError as exc:
+                    invalid += 1
+                    skipped += 1
+                    err_entry = {"uid": uid, "errors": [str(exc)]}
+                    if len(errors) < preview_limit:
+                        errors.append(err_entry)
+                    _add_preview({
+                        "uid": uid,
+                        "source": unit["source"],
+                        "old_target": (unit["target"] or "").replace("\r\n", "\n"),
+                        "new_target": (rec.get("target") or "").replace("\r\n", "\n"),
+                        "action": "invalid",
+                        "reason": str(exc),
+                    })
+                    continue
+
             new_target = (rec.get("target") or "").replace("\r\n", "\n")
             if not new_target.strip():
+                if norm_tags:
+                    labels_to_apply.append((unit["id"], norm_tags))
                 skipped += 1
                 continue
 
             old_target = (unit["target"] or "").replace("\r\n", "\n")
             if new_target == old_target:
+                if norm_tags:
+                    labels_to_apply.append((unit["id"], norm_tags))
                 unchanged += 1
                 skipped += 1
                 continue
 
             if unit["task_id"]:
+                if norm_tags:
+                    labels_to_apply.append((unit["id"], norm_tags))
                 skipped += 1
                 _add_preview({
                     "uid": uid,
@@ -974,6 +1011,8 @@ def import_strings(
             status = unit["status"]
             if conflict_mode == "fill_empty":
                 if old_target.strip() or status == "reviewed":
+                    if norm_tags:
+                        labels_to_apply.append((unit["id"], norm_tags))
                     skipped += 1
                     _add_preview({
                         "uid": uid,
@@ -986,6 +1025,8 @@ def import_strings(
                     continue
             elif conflict_mode == "overwrite_unapproved":
                 if status == "reviewed":
+                    if norm_tags:
+                        labels_to_apply.append((unit["id"], norm_tags))
                     skipped += 1
                     _add_preview({
                         "uid": uid,
@@ -1020,6 +1061,8 @@ def import_strings(
             if rec.get("note") and not (unit["note"] or "").strip():
                 new_note = rec["note"]
             to_apply.append((unit, new_target, new_note, warns))
+            if norm_tags:
+                labels_to_apply.append((unit["id"], norm_tags))
             updated += 1
             _add_preview({
                 "uid": uid,
@@ -1031,7 +1074,8 @@ def import_strings(
                 **({"warnings": [w["msg"] for w in warns]} if warns else {}),
             })
 
-    if not dry_run and to_apply:
+    labels_added = 0
+    if not dry_run and (to_apply or labels_to_apply):
         stamp = db.now()
         origin = f"import:{detected_fmt}"
         updates = [
@@ -1050,6 +1094,10 @@ def import_strings(
                     conn, chunk, origin=origin, stamp=stamp,
                     with_note=True, expansion=project.lang.expansion,
                 )
+        for i in range(0, len(labels_to_apply), WRITE_CHUNK):
+            with db.Tx(conn):
+                for unit_id, norm_tags in labels_to_apply[i : i + WRITE_CHUNK]:
+                    labels_added += db.add_unit_labels(conn, [unit_id], norm_tags, stamp=stamp)[1]
         clear_caches(project.folder)
 
     return {
@@ -1059,6 +1107,7 @@ def import_strings(
         "total": len(records),
         "matched": matched,
         "updated": updated,
+        "labels_added": labels_added,
         "skipped": skipped,
         "unchanged": unchanged,
         "unknown_uids": unknown_uids,

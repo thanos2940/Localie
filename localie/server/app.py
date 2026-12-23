@@ -1171,7 +1171,7 @@ def _decode_cursor(cursor: str, expected_len: int) -> list | None:
 _VALID_UNIT_SORTS = {"", "default", "risk", "updated_desc", "updated_asc", "grp_ord"}
 _SAVED_FILTER_KEYS = (
     "q", "field", "status", "kind", "flagged", "code",
-    "grp", "speaker", "origin", "has_note", "include_obsolete", "sort",
+    "grp", "speaker", "origin", "label", "has_note", "include_obsolete", "sort",
 )
 
 
@@ -1183,7 +1183,7 @@ def _as_bool(raw) -> bool:
 
 def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "both",
                  flagged: bool = False, ignored: bool = False, code: str = "", sort: str = "",
-                 grp: str = "", speaker: str = "", origin: str = "",
+                 grp: str = "", speaker: str = "", origin: str = "", label: str = "",
                  has_note: bool = False, include_obsolete: bool = False) -> tuple[str, list[str], list]:
     where: list[str] = []
     params: list = []
@@ -1214,6 +1214,9 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
     if origin:
         where.append("u.origin = ?")
         params.append(origin)
+    if label:
+        where.append("u.id IN (SELECT unit_id FROM unit_labels WHERE label = ?)")
+        params.append(label)
     if has_note:
         where.append("u.note IS NOT NULL AND u.note != ''")
     if ignored:
@@ -1261,7 +1264,7 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
 @app.get("/api/p/{slug}/units")
 def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str = "both", flagged: bool = False,
           ignored: bool = False,
-          code: str = "", grp: str = "", speaker: str = "", origin: str = "",
+          code: str = "", grp: str = "", speaker: str = "", origin: str = "", label: str = "",
           has_note: bool = False, include_obsolete: bool = False,
           offset: int = 0, limit: int = 50, sort: str = "",
           cursor: str = "", direction: str = "next", include_total: bool = True):
@@ -1272,7 +1275,7 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
     norm_sort = "" if sort == "default" else sort
     from_sql, where, params = _units_query(
         status=status, kind=kind, q=q, field=field, flagged=flagged, ignored=ignored, code=code, sort=norm_sort,
-        grp=grp, speaker=speaker, origin=origin, has_note=has_note, include_obsolete=include_obsolete,
+        grp=grp, speaker=speaker, origin=origin, label=label, has_note=has_note, include_obsolete=include_obsolete,
     )
     page_limit = max(1, min(limit, 500))
     base_where = " AND ".join(where) or "1=1"
@@ -1394,9 +1397,10 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
             prev_cursor = _encode_cursor(key_fn(rows[0])) if (offset > 0 and rows) else None
             next_cursor = _encode_cursor(key_fn(rows[-1])) if (has_extra and rows) else None
             has_more = has_extra
+        labels_by_id = db.load_unit_labels(p.conn, [r["id"] for r in rows])
         return {
             "total": total,
-            "rows": [_row(r) for r in rows],
+            "rows": [{**_row(r), "labels": labels_by_id.get(r["id"], [])} for r in rows],
             "next_cursor": next_cursor,
             "prev_cursor": prev_cursor,
             "has_more": has_more,
@@ -1406,6 +1410,7 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
 @app.get("/api/p/{slug}/units/facets")
 def unit_facets(slug: str, include_obsolete: bool = False):
     obs_sql = "" if include_obsolete else "status != 'obsolete' AND "
+    label_obs_sql = "" if include_obsolete else "WHERE u.status != 'obsolete' "
     with opened(slug) as p:
         def _facet(col: str) -> list[dict]:
             rows = p.conn.execute(
@@ -1415,10 +1420,18 @@ def unit_facets(slug: str, include_obsolete: bool = False):
             ).fetchall()
             return [{"value": r["value"], "count": r["count"]} for r in rows]
 
+        label_rows = p.conn.execute(
+            f"SELECT ul.label AS value, count(*) AS count "
+            f"FROM unit_labels ul JOIN units u ON u.id = ul.unit_id "
+            f"{label_obs_sql}"
+            f"GROUP BY ul.label ORDER BY count DESC, ul.label ASC LIMIT 500"
+        ).fetchall()
+
         return {
             "grp": _facet("grp"),
             "speaker": _facet("speaker"),
             "origin": _facet("origin"),
+            "label": [{"value": r["value"], "count": r["count"]} for r in label_rows],
         }
 
 
@@ -1577,7 +1590,8 @@ def unit_detail(slug: str, uid: int):
                 (r["grp"], r["ord"] or 0)).fetchall()
             conversation = {"group": r["grp"], "synopsis": d["synopsis"] if d else None, "trigger": d["trigger"] if d else None,
                             "lines": sorted((dict(x) for x in around), key=lambda x: (x["ord"] or 0, x["id"]))}
-        return {**_row(r), "glossary": m, "history": hist_list, "twins": twins,
+        unit_labels = db.load_unit_labels(p.conn, [uid]).get(uid, [])
+        return {**_row(r), "labels": unit_labels, "glossary": m, "history": hist_list, "twins": twins,
                 "similar": similar, "issues": issues, "dismissed_issues": dismissed_issues, "conversation": conversation}
 
 
@@ -1858,6 +1872,56 @@ def suggest_unit(slug: str, uid: int):
     return out
 
 
+def _parse_labels_payload(body: dict | None, *, allow_empty: bool = False) -> list[str]:
+    if not isinstance(body, dict):
+        raise HTTPException(400, "request body must be an object")
+    if "labels" in body:
+        raw = body["labels"]
+    elif "label" in body:
+        raw = [body["label"]]
+    else:
+        raise HTTPException(400, "label or labels is required")
+    try:
+        norm = db.normalize_labels(raw)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    if not norm and not allow_empty:
+        raise HTTPException(400, "at least one label is required")
+    return norm
+
+
+@app.post("/api/p/{slug}/units/{uid}/labels")
+def add_unit_label_endpoint(slug: str, uid: int, body: dict = Body(...)):
+    labels = _parse_labels_payload(body)
+    with opened(slug) as p:
+        r = p.conn.execute("SELECT id FROM units WHERE id=?", (uid,)).fetchone()
+        if r is None:
+            raise HTTPException(404)
+        with db.Tx(p.conn):
+            db.add_unit_labels(p.conn, [uid], labels, stamp=db.now())
+        current = db.load_unit_labels(p.conn, [uid]).get(uid, [])
+        return {"ok": True, "labels": current}
+
+
+@app.delete("/api/p/{slug}/units/{uid}/labels")
+def remove_unit_label_endpoint(slug: str, uid: int, label: str = "", body: dict | None = Body(default=None)):
+    if label:
+        try:
+            labels = [db.normalize_label(label)]
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+    else:
+        labels = _parse_labels_payload(body)
+    with opened(slug) as p:
+        r = p.conn.execute("SELECT id FROM units WHERE id=?", (uid,)).fetchone()
+        if r is None:
+            raise HTTPException(404)
+        with db.Tx(p.conn):
+            db.remove_unit_labels(p.conn, [uid], labels)
+        current = db.load_unit_labels(p.conn, [uid]).get(uid, [])
+        return {"ok": True, "labels": current}
+
+
 @app.put("/api/p/{slug}/units/{uid}")
 def save_unit(slug: str, uid: int, body: dict = Body(...)):
     with opened(slug) as p:
@@ -1866,6 +1930,11 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
             raise HTTPException(404)
         action = body.get("action", "save")
         stamp = db.now()
+        if action in ("set_labels", "labels"):
+            labels = _parse_labels_payload(body, allow_empty=True)
+            with db.Tx(p.conn):
+                updated_labels = db.set_unit_labels(p.conn, uid, labels, stamp=stamp)
+            return {"ok": True, "status": r["status"], "labels": updated_labels}
         if action == "dismiss_diff":
             with db.Tx(p.conn):
                 p.conn.execute(
@@ -1883,6 +1952,13 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                                (status, action, action, stamp, uid))
                 p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=?", (uid,))
             return {"ok": True, "status": status}
+        raw_labels = body.get("labels") if "labels" in body else None
+        norm_labels: list[str] | None = None
+        if raw_labels is not None:
+            try:
+                norm_labels = db.normalize_labels(raw_labels)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
         target = _trim_breaks(body.get("target", ""), r["source"])
         if body.get("target_f"):
             body["target_f"] = _trim_breaks(body["target_f"], r["source"])
@@ -1968,6 +2044,8 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                 "INSERT INTO history(unit_id, target, target_f, status, origin, at) VALUES (?,?,?,?,?,?)",
                 (uid, target, target_f, status, "human", stamp),
             )
+            if norm_labels is not None:
+                db.set_unit_labels(p.conn, uid, norm_labels, stamp=stamp)
             propagated = 0
             if twin_rows:
                 twin_ids = [t["id"] for t in twin_rows]
@@ -1996,8 +2074,11 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                 }])
             except Exception:
                 pass
-        return {"ok": True, "status": status, "issues": issues, "dismissed_issues": dismissed_issues,
-                "propagated": propagated, "history_id": prev_history_id}
+        res = {"ok": True, "status": status, "issues": issues, "dismissed_issues": dismissed_issues,
+               "propagated": propagated, "history_id": prev_history_id}
+        if norm_labels is not None:
+            res["labels"] = sorted(norm_labels)
+        return res
 
 
 @app.post("/api/p/{slug}/units/{uid}/history/{hid}/restore")
@@ -2161,7 +2242,7 @@ def _parse_bulk_filter(flt) -> dict:
     if not isinstance(flt, dict):
         raise HTTPException(400, "filter must be an object")
     parsed: dict = {}
-    for key in ("status", "kind", "q", "field", "code", "sort"):
+    for key in ("status", "kind", "q", "field", "code", "sort", "label"):
         val = flt.get(key)
         if val is not None and not isinstance(val, str):
             raise HTTPException(400, f"filter.{key} must be a string")
@@ -2239,6 +2320,7 @@ def _select_bulk_units(
             grp=flt.get("grp") or "",
             speaker=flt.get("speaker") or "",
             origin=flt.get("origin") or "",
+            label=pf["label"],
             has_note=has_note,
             include_obsolete=include_obsolete,
         )
@@ -2331,7 +2413,10 @@ def _make_replacer(find: str, replace: str, *, case_sensitive: bool = True, rege
 @app.post("/api/p/{slug}/units/bulk")
 def units_bulk(slug: str, body: dict = Body(...)):
     action = body.get("action")
-    if not isinstance(action, str) or action not in ("approve", "reset", "skip", "unskip", "replace", "pretranslate", "dismiss_warnings", "restore_warnings"):
+    if not isinstance(action, str) or action not in (
+        "approve", "reset", "skip", "unskip", "replace", "pretranslate",
+        "dismiss_warnings", "restore_warnings", "add_labels", "remove_labels",
+    ):
         raise HTTPException(400, f"unknown action {action}")
 
     if action == "replace":
@@ -2471,6 +2556,33 @@ def units_bulk(slug: str, body: dict = Body(...)):
         pages = _select_bulk_units(p, body, action=action, dry_run=dry_run)
         stamp = db.now()
         write_chunk = BULK_WRITE_CHUNK
+
+        if action in ("add_labels", "remove_labels"):
+            norm_labels = _parse_labels_payload(body)
+            matched = 0
+            updated = 0
+            total_ops = 0
+            for page in pages:
+                page_ids = [r["id"] for r in page]
+                matched += len(page_ids)
+                for i in range(0, len(page_ids), write_chunk):
+                    chunk_ids = page_ids[i:i + write_chunk]
+                    with db.Tx(p.conn):
+                        if action == "add_labels":
+                            u_cnt, op_cnt = db.add_unit_labels(p.conn, chunk_ids, norm_labels, stamp=stamp)
+                        else:
+                            u_cnt, op_cnt = db.remove_unit_labels(p.conn, chunk_ids, norm_labels)
+                    updated += u_cnt
+                    total_ops += op_cnt
+            return {
+                "ok": True,
+                "action": action,
+                "labels": norm_labels,
+                "matched": matched,
+                "updated": updated,
+                ("added" if action == "add_labels" else "removed"): total_ops,
+                "skipped_locked": 0,
+            }
 
         if action == "pretranslate":
             rows = [r for page in pages for r in page]
