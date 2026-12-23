@@ -255,8 +255,21 @@ def test_delete_broken_projects_and_reject_invalid_slugs(tmp_path: Path, monkeyp
     assert json.loads(body) == {"ok": True, "deleted": "bad-json", "restored": None}
     assert not bad_json.exists()
 
-    # Delete project with future schema_version (even if restore=true is passed)
+    # Delete project with future schema_version:
+    # restore=1 fails closed with 409 restore_failed until force_delete_without_restore=1 is passed
     status, body = _call("DELETE", "/api/p/future-schema", query="restore=1", headers=AUTH)
+    assert status == 409
+    payload = json.loads(body)
+    assert payload["code"] == "restore_failed"
+    assert payload["can_force_delete"] is True
+    assert future.exists()
+
+    status, body = _call(
+        "DELETE",
+        "/api/p/future-schema",
+        query="restore=1&force_delete_without_restore=1",
+        headers=AUTH,
+    )
     assert status == 200
     assert json.loads(body) == {"ok": True, "deleted": "future-schema", "restored": None}
     assert not future.exists()

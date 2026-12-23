@@ -393,8 +393,9 @@ def test_delete_waits_for_non_cancellable_job_and_returns_409_on_timeout(tmp_pat
 
     try:
         # Delete times out waiting for non-cancellable import -> HTTP 409, project.json intact
-        status, _ = _call("DELETE", f"/api/p/{slug}", headers=AUTH)
+        status, body = _call("DELETE", f"/api/p/{slug}", headers=AUTH)
         assert status == 409
+        assert json.loads(body)["code"] == "jobs_running"
         assert (folder / "project.json").is_file()
         assert slug not in server._DELETING_SLUGS
 
@@ -435,8 +436,9 @@ def test_delete_permission_error_returns_409_and_preserves_project_json(tmp_path
     monkeypatch.setattr(proj_mod.shutil, "rmtree", failing_rmtree)
     monkeypatch.setattr(proj_mod.time, "sleep", lambda _: None)
 
-    status, _ = _call("DELETE", f"/api/p/{slug}", headers=AUTH)
+    status, body = _call("DELETE", f"/api/p/{slug}", headers=AUTH)
     assert status == 409
+    assert json.loads(body)["code"] == "file_in_use"
     assert (folder / "project.json").is_file()
     assert slug not in server._DELETING_SLUGS
 
@@ -490,3 +492,89 @@ def test_deleting_slugs_gates_concurrent_readers(tmp_path: Path, monkeypatch):
     assert json.loads(body_get)["slug"] == slug
     runner.drop(slug)
     db.close_all_pools()
+
+
+def test_delete_concurrent_returns_409_delete_in_progress(tmp_path: Path, monkeypatch):
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    slug, folder, _ = _make_generic_project(tmp_path, projects_dir, name="Concurrent Delete")
+    runner.drop(slug)
+    db.close_all_pools()
+
+    with server._DELETING_LOCK:
+        server._DELETING_SLUGS.add(slug)
+    try:
+        # Both restore=0 and restore=1 must report delete_in_progress (never restore_failed)
+        for query in ("", "restore=1"):
+            status, body = _call("DELETE", f"/api/p/{slug}", query=query, headers=AUTH)
+            assert status == 409
+            payload = json.loads(body)
+            assert payload["code"] == "delete_in_progress"
+            assert "can_force_delete" not in payload
+            assert slug in server._DELETING_SLUGS
+            assert (folder / "project.json").is_file()
+    finally:
+        with server._DELETING_LOCK:
+            server._DELETING_SLUGS.discard(slug)
+        db.close_all_pools()
+
+
+def test_delete_cancels_and_joins_active_rescan_job_before_deleting(tmp_path: Path, monkeypatch):
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    slug, folder, _ = _make_generic_project(tmp_path, projects_dir, name="Rescan Drain")
+
+    rescan_started = threading.Event()
+    rescan_release = threading.Event()
+    rescan_exited = threading.Event()
+    events: list[str] = []
+
+    def fake_refresh(_p, progress, **_kw):
+        rescan_started.set()
+        rescan_release.wait(5)
+        try:
+            progress("still rescanning")
+            events.append("rescan_not_cancelled")
+            return {"ok": True}
+        finally:
+            events.append("rescan_exited")
+            rescan_exited.set()
+
+    real_delete_project = server.delete_project
+
+    def tracked_delete_project(target_folder: Path):
+        assert rescan_exited.is_set(), "rescan worker must exit before delete_project runs"
+        events.append("delete_project")
+        return real_delete_project(target_folder)
+
+    monkeypatch.setattr(gamefolder, "refresh", fake_refresh)
+    monkeypatch.setattr(server, "delete_project", tracked_delete_project)
+
+    status, body = _call(
+        "POST",
+        f"/api/p/{slug}/game/rescan",
+        headers=JSON_AUTH,
+        body=json.dumps({}).encode("utf-8"),
+    )
+    assert status == 200, body
+    job_id = json.loads(body)["job"]
+    assert rescan_started.wait(3)
+
+    # Confirm the rescan job is tracked under project=slug
+    with jobs._LOCK:
+        assert jobs._JOBS[job_id]["_project"] == slug
+
+    def _release_soon():
+        time.sleep(0.05)
+        rescan_release.set()
+
+    releaser = threading.Thread(target=_release_soon, daemon=True)
+    releaser.start()
+
+    del_status, del_body = _call("DELETE", f"/api/p/{slug}", headers=AUTH)
+    releaser.join(timeout=2)
+
+    assert del_status == 200, del_body
+    assert json.loads(del_body) == {"ok": True, "deleted": slug, "restored": None}
+    assert not folder.exists()
+    assert jobs.get(job_id)["status"] == "cancelled"
+    assert events == ["rescan_exited", "delete_project"]
+    assert slug not in server._DELETING_SLUGS
