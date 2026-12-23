@@ -206,7 +206,11 @@ def status(project: Project) -> dict:
         return gamefolder.status(project)
     s = project.settings
     detected = project.adapter.detect_game_dirs() if hasattr(project.adapter, "detect_game_dirs") else []
-    p = paths(project)
+    problem = ""
+    try:
+        p = paths(project)
+    except ValueError as exc:        # e.g. a work folder saved before its place was restricted: still show the page
+        p, problem = {}, str(exc)
     out = {"game_dir": s.get("game_dir", ""), "detected": detected, "configured": bool(p),
            "export_mode": s.get("export_mode"), "export_min_gap": s.get("export_min_gap"),
            "export_interval": s.get("export_interval"),
@@ -215,6 +219,8 @@ def status(project: Project) -> dict:
            "qa_hard_errors": hard_qa_error_counts(project),
            "project_source": project.config.get("source_path", ""),
            "last_export": db.get_meta(project.conn, "last_export"), "context": db.get_meta(project.conn, "context_mined")}
+    if problem:
+        out["problem"] = f"{problem}. Correct or clear it under “Other files and work folder”, then save."
     if not p:
         return out
     src, backup = _file_info(project, p["source"]), _file_info(project, p["backup"])

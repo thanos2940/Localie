@@ -19,7 +19,6 @@ import logging
 import math
 import os
 import re
-import shlex
 import subprocess
 import tempfile
 import threading
@@ -30,7 +29,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
-from ..core import align, db, estimate, fontfix, guides, prompts, risk, tasks
+from ..core import align, db, fontfix, guides, prompts, risk, tasks
 from ..core.project import STUCK_AFTER as MAX_ATTEMPTS  # failed batches before a string is left to a person
 from ..core.project import Project
 from ..engines import api as api_engine

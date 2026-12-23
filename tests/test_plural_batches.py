@@ -164,3 +164,32 @@ def test_a_changed_plural_alone_counts_as_a_source_change(tmp_path, monkeypatch)
         assert _sword(p)["status"] == "new"
     finally:
         p.close()
+
+
+def test_bulk_replace_changes_every_plural_form(po, monkeypatch):
+    from localie.server import app as server
+
+    from .test_units_bulk import _post_bulk
+
+    monkeypatch.setattr(server, "PROJECTS_DIR", proj_mod.PROJECTS_DIR)
+    forms = {"one": "%d παλιό σπαθί", "other": "%d παλιά σπαθιά"}
+    unit = _sword(po)
+    with db.Tx(po.conn):
+        po.conn.execute("UPDATE units SET target=?, plural_forms=?, status='translated' WHERE id=?",
+                        (forms["one"], json.dumps(forms, ensure_ascii=False), unit["id"]))
+    change = {"ids": [unit["id"]], "action": "replace", "find": "σπαθί", "replace": "ξίφος"}
+
+    status, dry = _post_bulk(po.slug, {**change, "dry_run": True})
+    assert status == 200 and dry["matched"] == 1
+    assert json.loads(_sword(po)["plural_forms"]) == forms
+
+    status, res = _post_bulk(po.slug, {**change, "dry_run": False})
+    assert status == 200 and res["updated"] == 1
+    status, res = _post_bulk(po.slug, {**change, "find": "σπαθιά", "replace": "ξίφη", "dry_run": False})
+    assert status == 200 and res["updated"] == 1          # the text is only in the form for several
+
+    row = _sword(po)
+    assert json.loads(row["plural_forms"]) == {"one": "%d παλιό ξίφος", "other": "%d παλιά ξίφη"}
+    assert row["target"] in ("%d παλιό ξίφος", "%d παλιά ξίφη")
+    last = po.conn.execute("SELECT plural_forms FROM history ORDER BY id DESC LIMIT 1").fetchone()[0]
+    assert json.loads(last)["other"] == "%d παλιά ξίφη"

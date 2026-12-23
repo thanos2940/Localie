@@ -323,15 +323,16 @@ export async function buildPage() {
     const detected = (g.detected || []).filter((d) => d.toLowerCase() !== (g.game_dir || '').toLowerCase());
     const folderCard = h('div', { class: 'card' },
       h('h2', {}, 'Game folder'),
+      g.problem ? h('div', { class: 'issue error' }, g.problem) : null,
       field('Where the game is installed', dir.el),
       detected.length ? h('div', { class: 'row small', style: { marginTop: '6px' } }, h('span', { class: 'muted' }, 'Found:'),
         detected.map((d) => h('button', { class: 'small', onclick: () => { dir.input.value = d; } }, d))) : null,
-      h('details', { style: { marginTop: '8px' } },
-        h('summary', { class: 'small muted', style: { cursor: 'pointer' } }, 'Use files from other places'),
+      h('details', { open: Boolean(g.problem), style: { marginTop: '8px' } },
+        h('summary', { class: 'small muted', style: { cursor: 'pointer' } }, 'Other files and work folder'),
         h('div', { class: 'stack', style: { marginTop: '8px' } },
-          field('Localization file', srcOverride, 'Leave empty to use the one inside the game folder.'),
-          field('Data files with conversations', ctxOverride, 'Separate several files with ;'),
-          field('Work folder (temporary files, on the game\'s disk)', workDir))),
+          field('Localization file', srcOverride, 'Inside the game folder. Leave empty to use the usual one.'),
+          field('Data files with conversations', ctxOverride, 'Inside the game folder. Separate several files with ;'),
+          field('Work folder (temporary files)', workDir, 'Inside the game folder or this project\'s folder. Leave empty for the usual one next to the game.'))),
       h('div', { class: 'row', style: { marginTop: '10px' } }, saveDir));
 
     if (!g.configured) {

@@ -264,6 +264,7 @@ globalThis.document = {{
   body: bodyEl,
   activeElement: null,
   querySelector: (s) => (s === '#main' ? mainEl : s === '#toasts' ? toastsEl : bodyEl.querySelector(s)),
+  querySelectorAll: () => [],
   createElement: (tag) => new FakeNode(tag),
   createTextNode: (t) => String(t),
   createDocumentFragment: () => new FakeNode('#frag'),

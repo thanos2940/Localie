@@ -169,15 +169,15 @@ def test_environment_modal_toast_top_layer_dismiss_escape_and_verify_navigation(
     assert page.locator("#toasts .toast").count() == 1
     page.locator("#toasts .toast-close").first.click()
 
-    # Re-open Environment modal -> Verify in Settings closes dialog and navigates to project Settings
+    # Re-open Environment modal -> the Providers & Keys link closes the dialog and opens that page
     page.locator(".env-pill").click()
     dlg = page.locator("dialog.modal[open]")
     dlg.wait_for(state="visible")
-    verify_link = dlg.locator("a.verify-link", has_text="Verify in Settings")
+    verify_link = dlg.locator("a.verify-link", has_text="Providers & Keys")
     verify_link.wait_for(state="visible")
     verify_link.click()
 
-    page.wait_for_function(f"() => location.hash.startsWith('#/p/{proj.slug}/settings')")
+    page.wait_for_function("() => location.hash.startsWith('#/providers')")
     assert page.locator("dialog.modal[open]").count() == 0
 
 

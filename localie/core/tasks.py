@@ -19,7 +19,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import align, db, glossary, langs, markup, plurals, qa, retention, risk
-from .project import STUCK_AFTER, TRANSLATED, Project, text_hash
+from .project import STUCK_AFTER, Project, text_hash
 
 _BLOCKED_FLAG = {
     "level": "warning",

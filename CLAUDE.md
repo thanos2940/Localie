@@ -41,3 +41,13 @@
 - `core/guides.py` + `Runner._prepare`: a new project's context guide / style rules are written once by the model.
 - Edit code containing `\r`/`\n` escapes with the Edit tool, not shell heredocs (they turn escapes into
   real line breaks).
+- Shared helpers, use them instead of new ones: `core/atomic.py` (every file write: `atomic_write_text`,
+  `staged_file`, `snapshot_file`), `core/pathguard.py` (paths from settings, manifests or the API must stay in their
+  folder), `core/subprocess_supervisor.py` (every child process), `server/schemas.py` (request bodies; a bulk filter
+  refuses unknown keys, so a change never widens). `jobs.start(..., project=slug)` is required.
+- Plurals (`core/plurals.py`, categories in `lang/data/*.json`): a string with a plural is one unit with
+  `source_plural` and `plural_forms` (JSON); `target` holds the primary form. Write both together and check every form
+  with `plurals.check_forms`.
+- The shared glossary (`core/workspace_glossary.py`) spans projects: pass `project=` to `glossary.usable_rows` and
+  `glossary.matcher`, and `expansion=` to the `core/risk.py` functions.
+- Browser tests (`tests/test_*_ui.py`) are skipped without Python's Playwright.

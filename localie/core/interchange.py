@@ -14,9 +14,9 @@ from xml.sax.saxutils import quoteattr as xml_quoteattr
 
 from .. import formats
 from ..formats import csvtable, gettext as po_fmt
-from ..formats.base import FormatError, decode
+from ..formats.base import decode
 from . import db, glossary, langs, markup, plurals, risk, tm
-from .project import TRANSLATED, Project, clear_caches, slugify, unit_hash
+from .project import Project, clear_caches, slugify, unit_hash
 
 STRING_EXPORT_FORMATS = ("csv", "xliff", "po", "tmx")
 STRING_EXPORT_SCOPES = ("active", "untranslated", "translated", "flagged")
@@ -821,7 +821,7 @@ def apply_imported_units(
             "INSERT INTO history(unit_id, target, plural_forms, origin, at) VALUES (?,?,?,?,?)",
             hist_rows,
         )
-        risk.rescore(conn, ids=updated_ids)
+        risk.rescore(conn, ids=updated_ids, expansion=expansion)
         return updated_ids
     if with_note:
         conn.executemany(

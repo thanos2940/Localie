@@ -415,6 +415,10 @@ def test_gamefiles_settings_and_paths_containment(setup, tmp_path, monkeypatch):
             p.settings["work_dir"] = bad_work
             with pytest.raises(ValueError):
                 gamefiles.paths(p)
+            # ... but the game page still opens, says why, and so lets the user correct the setting.
+            st = gamefiles.status(p)
+            assert st["configured"] is False
+            assert "work directory" in st["problem"]
 
         # Symlinked default Localie-work pointing outside must also be rejected
         p.settings.update(orig_settings)
