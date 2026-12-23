@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from localie.archives import ueaes
-from localie.archives.base import ArchiveError
+from localie.archives.base import ArchiveCorruptError, ArchiveError
 from localie.archives.uepak import MAGIC, PakEntry, UnrealPak, write_patch_pak
 
 
@@ -528,6 +528,131 @@ def test_encrypted_iostore(tmp_path: Path, monkeypatch):
         assert io.names == {0: "PkgA.uasset", 1: "PkgB.uasset"}
         assert io.read(0) == first
         assert io.read(1) == second
+
+
+def test_encrypted_signed_iostore(tmp_path: Path, monkeypatch):
+    from localie.archives import iostore
+
+    monkeypatch.delenv("LOCALIE_UE_AES", raising=False)
+    monkeypatch.setattr(ueaes, "_CANDIDATES", {})
+    monkeypatch.setattr(ueaes, "_DUMPSTER_TRIED", set())
+
+    first = bytes(range(256)) * 4
+    second = b"second signed encrypted package " * 40
+    block = 4096
+
+    def _pack_fstring(s: str) -> bytes:
+        raw = s.encode("ascii")
+        return struct.pack("<i", len(raw) + 1) + raw + b"\0"
+
+    dir_buf = bytearray(_pack_fstring("../../../"))
+    dir_buf += struct.pack("<I", 0)
+    dir_buf += struct.pack("<I", 2)
+    dir_buf += struct.pack("<III", 0, 0, 0)
+    dir_buf += struct.pack("<III", 1, 0, 1)
+    dir_buf += struct.pack("<I", 2)
+    dir_buf += _pack_fstring("PkgA.uasset") + _pack_fstring("PkgB.uasset")
+    dir_size = len(dir_buf)
+    dir_pad = (dir_size + 15) & ~15
+    enc_dir = ueaes.encrypt(bytes(dir_buf).ljust(dir_pad, b"\0"), KEY_BYTES)
+
+    chunks = [(1, first), (1, second)]
+    body = bytearray()
+    places = []
+    blocks = bytearray()
+    for _, data in chunks:
+        while len(body) % block:
+            body += b"\0"
+        places.append((len(body), len(data)))
+        enc_chunk = ueaes.encrypt(data.ljust((len(data) + 15) & ~15, b"\0"), KEY_BYTES)
+        body += enc_chunk
+        blocks += (len(body) - len(enc_chunk)).to_bytes(5, "little") + len(data).to_bytes(3, "little") + len(data).to_bytes(3, "little") + b"\0"
+        while len(body) % block:
+            body += b"\0"
+
+    num_blocks = len(blocks) // 12
+    hash_size = 32
+    sig_blob = (
+        struct.pack("<i", hash_size)
+        + b"\xaa" * hash_size
+        + b"\xbb" * hash_size
+        + b"\xcc" * (20 * num_blocks)
+    )
+
+    head = bytearray(b"-==--==--==--==-" + struct.pack("<B3xIIIIIIIII", 5, 144, len(chunks), num_blocks, 12, 0, 32, block, dir_size, 1))
+    head += b"\0" * 8 + b"\0" * 16 + b"\0" * 4 + struct.pack("<IQI", 0, 0, 0)
+    head += b"\0" * (144 - len(head))
+    head[80] = iostore._ENCRYPTED | iostore._SIGNED | iostore._INDEXED
+    ids = b"".join(i.to_bytes(8, "little") + b"\0\0\0" + bytes([kind]) for i, (kind, _) in enumerate(chunks))
+    where = b"".join(o.to_bytes(5, "big") + n.to_bytes(5, "big") for o, n in places)
+
+    utoc_path = tmp_path / "Game" / "Content" / "Paks" / "Game-Signed-Windows.utoc"
+    utoc_path.parent.mkdir(parents=True)
+    utoc_path.write_bytes(bytes(head) + ids + where + bytes(blocks) + sig_blob + enc_dir)
+    utoc_path.with_suffix(".ucas").write_bytes(bytes(body))
+
+    # 1. Without a key, raises ArchiveError
+    with pytest.raises(ArchiveError, match="the container is encrypted"):
+        iostore.IoStore(utoc_path)
+
+    # 2. With explicit key, skips signatures, reads names, and decrypts chunks
+    with iostore.IoStore(utoc_path, key=KEY_BYTES) as io:
+        assert io.signed is True
+        assert io.names == {0: "PkgA.uasset", 1: "PkgB.uasset"}
+        assert io.read(0) == first
+        assert io.read(1) == second
+
+    # 3. With game_dir executable containing key schedule, auto-discovers key
+    game_dir = tmp_path / "Game"
+    bin_dir = game_dir / "Binaries" / "Win64"
+    bin_dir.mkdir(parents=True)
+    run = _make_run(KEY_BYTES, kind="c7_45", start_disp=0x10, step=4)
+    (bin_dir / "Game-Win64-Shipping.exe").write_bytes(b"\x90" * 32 + run + b"\x90" * 32)
+    with iostore.IoStore(utoc_path, game_dir=game_dir) as io:
+        assert io.signed is True
+        assert io.names == {0: "PkgA.uasset", 1: "PkgB.uasset"}
+        assert io.read(0) == first
+        assert io.read(1) == second
+
+
+def test_encrypted_iostore_small_directory_validates_key_and_truncation(tmp_path: Path, monkeypatch):
+    from localie.archives import iostore
+
+    monkeypatch.delenv("LOCALIE_UE_AES", raising=False)
+    monkeypatch.setattr(ueaes, "_CANDIDATES", {})
+    monkeypatch.setattr(ueaes, "_DUMPSTER_TRIED", set())
+
+    # Plaintext directory index with 0 < dir_size < 16: valid mount "/" (6 bytes) + 6 zero bytes = 12 bytes
+    # Decrypting with KEY_BYTES passes ueaes.key_fits(), then _directory_full() rejects it as truncated.
+    small_dir = struct.pack("<i", 2) + b"/\0" + b"\x00" * 6
+    assert len(small_dir) == 12
+    enc_block = ueaes.encrypt(small_dir.ljust(16, b"\0"), KEY_BYTES)
+
+    head = bytearray(b"-==--==--==--==-" + struct.pack("<B3xIIIIIIIII", 5, 144, 0, 0, 12, 0, 32, 4096, len(small_dir), 1))
+    head += b"\0" * (144 - len(head))
+    head[80] = iostore._ENCRYPTED | iostore._INDEXED
+
+    utoc_path = tmp_path / "SmallDir.utoc"
+    utoc_path.write_bytes(bytes(head) + enc_block)
+
+    # 1. Missing key must raise ArchiveError
+    with pytest.raises(ArchiveError, match="the container is encrypted"):
+        iostore.IoStore(utoc_path)
+
+    # 2. Wrong key must raise ArchiveError instead of silently returning empty paths
+    wrong_key = bytes(b ^ 0xFF for b in KEY_BYTES)
+    with pytest.raises(ArchiveError, match="the container is encrypted"):
+        iostore.IoStore(utoc_path, key=wrong_key)
+
+    # 3. Valid key decrypts and validates directory structure (raising ArchiveCorruptError on truncated dir)
+    with pytest.raises(ArchiveCorruptError):
+        iostore.IoStore(utoc_path, key=KEY_BYTES)
+
+    # 4. Truncated encrypted directory (< 16 bytes on disk) raises ArchiveCorruptError
+    trunc_path = tmp_path / "SmallDirTrunc.utoc"
+    trunc_path.write_bytes(bytes(head) + enc_block[:12])
+    with pytest.raises(ArchiveCorruptError):
+        iostore.IoStore(trunc_path, key=KEY_BYTES)
 
 
 def test_missing_cryptography_raises_missing_codec_error(tmp_path: Path, monkeypatch):

@@ -18,7 +18,7 @@ from .base import (LZ4_INSTALL_HINT, ZSTD_INSTALL_HINT, Archive, ArchiveCorruptE
 
 MAGIC = b"-==--==--==--==-"
 PACKAGE = 1               # chunk kind: export bundle data (UE 5.0+)
-_ENCRYPTED, _INDEXED = 2, 8
+_ENCRYPTED, _SIGNED, _INDEXED = 2, 4, 8
 _TOC_VERSIONS = {
     2: "DirectoryIndex",
     3: "PartitionSize",
@@ -55,6 +55,7 @@ class IoStore:
                 f"{self.path.name}: unsupported IoStore TOC version {self.version}"
             )
         self.encrypted = bool(flags & _ENCRYPTED)
+        self.signed = bool(flags & _SIGNED)
         if block_entry != 12 or not self.block_size:
             raise ArchiveCorruptError(f"{self.path.name}: unknown container layout")
         r.seek(header)
@@ -77,11 +78,16 @@ class IoStore:
             methods_raw[i * method_len:(i + 1) * method_len].split(b"\0")[0].decode("ascii", "replace")
             for i in range(methods)
         ]
+        if self.signed:
+            (hash_size,) = r.unpack("<i", "TOC signature hash size")
+            if hash_size < 0:
+                raise ArchiveCorruptError(f"{self.path.name}: negative TOC signature hash size ({hash_size})")
+            r.skip(2 * hash_size + 20 * blocks, "TOC signatures")
         self.mount = ""
         self.names: dict[int, str] = {}
         self.paths: dict[int, str] = {}
         if self.encrypted:
-            if flags & _INDEXED and dir_size >= 16:
+            if flags & _INDEXED and dir_size:
                 pos = r.tell()
                 first_block = r.read_at(pos, 16, "encrypted directory header")
                 if self.key is None and self.game_dir is not None:
