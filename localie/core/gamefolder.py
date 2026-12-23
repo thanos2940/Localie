@@ -157,8 +157,18 @@ def _patch_pak_fonts(font_map: dict, rel: str, problems: list[str]) -> tuple[dic
     return pak_files, applied
 
 
+def _unity_font_patch_target(patch: dict) -> tuple[int, int] | None:
+    action = patch.get("action")
+    if action == "replace_font":
+        return (int(patch.get("file_idx", 0)), int(patch["path_id"]))
+    if action == "tmp_global_fallback":
+        default_fidx = int(patch.get("file_idx", 0))
+        return (int(patch.get("font_file_idx", default_fidx)), int(patch["font_path_id"]))
+    return None
+
+
 def _unity_font_patches(font_map: dict, problems: list[str]) -> dict[str, list[dict]]:
-    by_file: dict[str, list[dict]] = {}
+    raw_by_file: dict[str, list[dict]] = {}
     for fentry in font_map.values():
         if fentry.get("install") != "unity-font" or not fentry.get("path"):
             continue
@@ -172,7 +182,7 @@ def _unity_font_patches(font_map: dict, problems: list[str]) -> dict[str, list[d
                 }
                 if fentry.get("file_idx") is not None:
                     patch["file_idx"] = int(fentry["file_idx"])
-                by_file.setdefault(rel, []).append(patch)
+                raw_by_file.setdefault(rel, []).append(patch)
             elif action == "tmp_global_fallback":
                 patch = {
                     "action": "tmp_global_fallback",
@@ -184,7 +194,7 @@ def _unity_font_patches(font_map: dict, problems: list[str]) -> dict[str, list[d
                 for key in ("file_idx", "settings_file_idx", "fallback_file_idx", "font_file_idx"):
                     if fentry.get(key) is not None:
                         patch[key] = int(fentry[key])
-                by_file.setdefault(rel, []).append(patch)
+                raw_by_file.setdefault(rel, []).append(patch)
             else:
                 patch = {
                     "action": "replace_font",
@@ -193,9 +203,49 @@ def _unity_font_patches(font_map: dict, problems: list[str]) -> dict[str, list[d
                 }
                 if fentry.get("file_idx") is not None:
                     patch["file_idx"] = int(fentry["file_idx"])
-                by_file.setdefault(rel, []).append(patch)
+                raw_by_file.setdefault(rel, []).append(patch)
         except (KeyError, TypeError, ValueError, OSError) as exc:
             problems.append(f"font {fentry.get('member') or rel}: {exc}")
+
+    by_file: dict[str, list[dict]] = {}
+    for rel, patches in raw_by_file.items():
+        payloads_by_target: dict[tuple[int, int], list[bytes]] = {}
+        has_fallback_target: set[tuple[int, int]] = set()
+        for patch in patches:
+            target = _unity_font_patch_target(patch)
+            if target is None:
+                continue
+            payloads_by_target.setdefault(target, []).append(patch["data"])
+            if patch.get("action") == "tmp_global_fallback":
+                has_fallback_target.add(target)
+
+        conflicting_targets: set[tuple[int, int]] = set()
+        for target, payloads in payloads_by_target.items():
+            if len(set(payloads)) > 1:
+                conflicting_targets.add(target)
+                problems.append(
+                    f"font {rel}: conflicting font replacements target Font {target[1]} "
+                    f"(file_idx={target[0]}) — re-scan fonts or remove the conflicting replacement"
+                )
+
+        deduped: list[dict] = []
+        emitted_targets: set[tuple[int, int]] = set()
+        for patch in patches:
+            target = _unity_font_patch_target(patch)
+            if target is None:
+                deduped.append(patch)
+                continue
+            if target in conflicting_targets:
+                continue
+            if target in emitted_targets:
+                continue
+            if target in has_fallback_target and patch.get("action") != "tmp_global_fallback":
+                continue
+            emitted_targets.add(target)
+            deduped.append(patch)
+
+        if deduped:
+            by_file[rel] = deduped
     return by_file
 
 

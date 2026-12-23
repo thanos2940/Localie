@@ -772,6 +772,26 @@ class UnityAssets(Archive):
         """Apply font and TextMeshPro patches to objects in this file."""
         if not patches:
             return 0
+        font_payloads: dict[tuple[int, int], bytes] = {}
+        for p in patches:
+            action = p.get("action")
+            if action == "replace_font":
+                fidx = int(p["file_idx"]) if p.get("file_idx") is not None else 0
+                key = (fidx, int(p["path_id"]))
+                data = p["data"]
+            elif action == "tmp_global_fallback":
+                default_fidx = int(p["file_idx"]) if p.get("file_idx") is not None else 0
+                fidx = int(p["font_file_idx"]) if p.get("font_file_idx") is not None else default_fidx
+                key = (fidx, int(p["font_path_id"]))
+                data = p["data"]
+            else:
+                continue
+            prev = font_payloads.get(key)
+            if prev is not None and prev != data:
+                raise ArchiveError(
+                    f"Conflicting font patches for Font {key[1]} (file_idx={key[0]}) in {self.path.name}"
+                )
+            font_payloads[key] = data
         objs: dict[tuple[int, int], object] = {}
         file_by_name: dict[str, int] = {}
         name_by_file: dict[int, str] = {}
