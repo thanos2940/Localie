@@ -47,6 +47,19 @@ def _config_lock(folder: Path) -> threading.RLock:
         return lock
 
 
+def read_project_config(folder: Path, known: tuple | None = None) -> tuple[tuple, dict | None]:
+    """``project.json`` and its stamp; the content is None when the stamp is still ``known``.
+
+    Under the writer's lock: Windows refuses to replace a file while another thread has it open, and agents
+    look at this file constantly."""
+    path = Path(folder) / "project.json"
+    with _config_lock(folder):
+        st = path.stat()
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        text = None if stamp == known else path.read_text(encoding="utf-8")
+    return stamp, None if text is None else json.loads(text)
+
+
 def _write_project_config_atomic(config_path: Path, config: dict) -> None:
     """Replace ``project.json`` in one step, so that a reader never sees half of it."""
     atomic_write_text(config_path, json.dumps(config, indent=2, ensure_ascii=False))
@@ -437,7 +450,7 @@ class Project:
         self.config_path = self.folder / "project.json"
         if not self.config_path.is_file():
             raise FileNotFoundError(f"no project at {self.folder}")
-        self.config = json.loads(self.config_path.read_text(encoding="utf-8"))
+        _, self.config = read_project_config(self.folder)
         self.config["settings"] = {**DEFAULT_SETTINGS, **self.config.get("settings", {})}
         self._config_snapshot = copy.deepcopy(self.config)
         self.adapter = adapters.for_project(self.config, self.folder)

@@ -31,7 +31,7 @@ from typing import Literal
 
 from ..core import align, db, fontfix, guides, prompts, risk, tasks
 from ..core.project import STUCK_AFTER as MAX_ATTEMPTS  # failed batches before a string is left to a person
-from ..core.project import Project
+from ..core.project import Project, read_project_config
 from ..engines import api as api_engine
 from ..paths import PROJECTS_DIR, antigravity_cli, claude_cli, gemini_cli
 from . import subprocess_supervisor
@@ -1208,7 +1208,7 @@ class Runner:
         self.wake_event = threading.Event()
         self._wake_cond = threading.Condition()
         self._wake_seq = 0
-        self._settings_cache: tuple[float, dict] | None = None
+        self._settings_cache: tuple[tuple, dict] | None = None
         self._model_warnings: set[tuple] = set()
         self.started = 0                    # batches taken this session (for "stop after N batches")
         self.threads: list[threading.Thread] = []
@@ -1494,13 +1494,11 @@ class Runner:
     def _settings(self) -> dict:
         """The project's settings. Lanes ask constantly, so project.json is parsed again only when the file
         has changed (modification time, size, or inode); a setting saved in the GUI applies at the next question."""
-        path = self.folder / "project.json"
         cached = self._settings_cache
         try:
-            st = path.stat()
-            stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
-            if cached is None or cached[0] != stamp:
-                data = json.loads(path.read_text(encoding="utf-8")).get("settings", {})
+            stamp, config = read_project_config(self.folder, cached[0] if cached else None)
+            if config is not None:
+                data = config.get("settings", {})
                 if cached is not None:
                     with self.lock:
                         self._model_warnings.clear()
