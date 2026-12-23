@@ -3,6 +3,24 @@ import {
 } from './core.js';
 import { openAddTermModal } from './glossary.js';
 
+function svgIcon(pathD, size = 14) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS(ns, 'path');
+  p.setAttribute('stroke-linecap', 'round');
+  p.setAttribute('stroke-linejoin', 'round');
+  p.setAttribute('d', pathD);
+  svg.append(p);
+  return svg;
+}
+
 export async function strings(params = {}) {
   const i = state.info;
   const parsedOffset = Math.max(0, Number.parseInt(params.offset, 10) || 0);
@@ -309,6 +327,7 @@ export async function strings(params = {}) {
     if (f.include_obsolete) addChip('Include obsolete', () => { f.include_obsolete = false; loadFacets(true); });
     if (f.code) addChip(`issue: ${f.code}`, () => { f.code = ''; });
     if (f.flagged) addChip('With issues', () => { f.flagged = false; });
+    if (f.ignored) addChip('Ignored warnings', () => { f.ignored = false; });
     if (f.sort) addChip(`sort: ${labelFor(SORT_OPTS, f.sort).replace(/^Sort:\s*/i, '')}`, () => { f.sort = ''; });
     if (f.status) addChip(`status: ${labelFor(STATUS_OPTS, f.status)}`, () => { f.status = ''; });
     if (f.kind) addChip(`kind: ${labelFor(KIND_OPTS, f.kind)}`, () => { f.kind = ''; });
@@ -327,6 +346,7 @@ export async function strings(params = {}) {
             status: '',
             kind: '',
             flagged: false,
+            ignored: false,
             code: '',
             grp: '',
             speaker: '',
@@ -491,7 +511,7 @@ export async function strings(params = {}) {
         h('button', { type: 'button', onclick: () => closeFn() }, 'Cancel'),
         confirmBtn));
 
-    closeFn = modal('Ignore warnings', body, { narrow: true });
+    closeFn = modal('Ignore warnings', body, [], { narrow: true });
   }
 
   async function runBulkRestoreWarnings() {
@@ -949,7 +969,8 @@ export async function strings(params = {}) {
       filtersBtn.focus();
       return;
     }
-    if (e.key === 'Escape' && editor.classList.contains('drawer-open') && !document.querySelector('dialog[open], .modal-back')) {
+    const hasModal = Boolean(document.querySelector('dialog[open], .modal-back'));
+    if (e.key === 'Escape' && editor.classList.contains('drawer-open') && !hasModal) {
       e.preventDefault();
       closeDrawer();
       return;
@@ -1026,6 +1047,7 @@ export async function strings(params = {}) {
       status: f.status,
       kind: f.kind,
       flagged: f.flagged,
+      ignored: f.ignored,
       code: f.code,
       grp: f.grp,
       speaker: f.speaker,
@@ -1271,7 +1293,7 @@ export async function strings(params = {}) {
     ta.addEventListener('input', validate);
     taF.addEventListener('input', validate);
 
-    const sourceBlock = h('div', { class: 'text-block' }, rich(u.source));
+    const sourceBlock = h('div', { class: 'text-block' });
     let lastSelectedPhrase = '';
 
     function getSelectedSourcePhrase() {
@@ -1602,8 +1624,9 @@ export async function strings(params = {}) {
     }
 
     let showSourceDiff = Boolean(u.previous_source);
-    const sourceBlock = h('div', { class: 'text-block' });
     const renderSourceBlock = () => {
+      lastSelectedPhrase = '';
+      selectionGlossaryBtn.classList.add('hidden');
       fill(sourceBlock, showSourceDiff && u.previous_source ? renderDiff(u.previous_source, u.source) : rich(u.source));
     };
     renderSourceBlock();
@@ -1646,7 +1669,7 @@ export async function strings(params = {}) {
           h('button', { class: 'small', onclick: () => move(1) }, '↓'),
           h('button', { type: 'button', class: 'small editor-close', 'aria-label': 'Close editor', title: 'Close (Esc)', onclick: closeDrawer }, '✕'))),
       sourceHeader,
-      sourceBlock,
+      h('div', { class: 'source-block-wrap' }, sourceBlock, selectionGlossaryBtn),
       u.twins > 1 ? h('div', { class: 'small muted', style: { marginTop: '4px' } }, `Identical text appears ${u.twins}× in the game — saving updates the untranslated copies too.`) : null,
       u.ref ? h('details', {},
         h('summary', { class: 'small muted', style: { cursor: 'pointer', marginTop: '8px' } }, 'Reference translation'),
@@ -1810,6 +1833,7 @@ export async function strings(params = {}) {
       status: vf.status || '',
       kind: vf.kind || '',
       flagged: Boolean(vf.flagged),
+      ignored: Boolean(vf.ignored),
       code: vf.code || '',
       grp: vf.grp || '',
       speaker: vf.speaker || '',
