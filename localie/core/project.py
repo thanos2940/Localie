@@ -183,6 +183,7 @@ DEFAULT_SETTINGS = {
     "stage_notes": True,         # include the game's stage directions for dialogue lines (more tokens, better tone)
     "tm_examples": 18,           # similar already-translated lines shown in each brief
     "tm_example_chars": 4000,    # max total source+target characters across those examples
+    "around_chars": 8000,        # max total characters across surrounding neighbor lines per batch
     "share_tm": True,            # sync approved/reviewed strings into the workspace shared TM
     "auto_pretranslate_tm": True,  # fill 100% exact TM matches automatically during source import
     "build_fallback": "reference",  # untranslated strings in a build: reference | source
