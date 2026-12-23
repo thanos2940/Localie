@@ -486,13 +486,19 @@ msgstr ""
 
 
 def test_po_with_context_plurals_and_continuations():
-    entries, out, _ = roundtrip("po", "en.po", PO.encode())
+    entries, out, opts = roundtrip("po", "en.po", PO.encode())
     by = {e.key: e for e in entries}
     assert by["Start"].note.startswith("Main menu button")
-    assert "verb|Open" in by and "%d apple#plural" in by
+    assert "verb|Open" in by and "%d apple" in by and "%d apple#plural" not in by
+    assert by["%d apple"].plural == "%d apples"
     assert by["A long line that continues"].text == "A long line that continues"
-    text = out.decode()
-    assert 'msgstr[0] "Ελ %d apple"' in text and 'msgstr[1] "Ελ %d apples"' in text
+    fmt = formats.get("po")
+    plural_out = fmt.write(
+        PO.encode(),
+        {"%d apple": {"one": "Ελ %d apple", "other": "Ελ %d apples"}},
+        opts,
+    ).decode()
+    assert 'msgstr[0] "Ελ %d apple"' in plural_out and 'msgstr[1] "Ελ %d apples"' in plural_out
 
 
 def test_po_keyed_godot_style_and_mo():
@@ -1226,26 +1232,27 @@ def test_mo_plural_only_and_empty_msgstr_updates():
     fmt = formats.get("mo")
 
     # Plural-only update on an already-translated entry keeps its singular form
-    out1 = fmt.write(mo, {"%d sword#plural": "%d σπαθιά"})
+    out1 = fmt.write(mo, {"%d sword": {"other": "%d σπαθιά"}})
     assert out1 != mo
-    back1 = {e.key: e.text for e in fmt.read(out1, {"view": "written"})}
-    assert back1["%d sword"] == "%d Schwert"
-    assert back1["%d sword#plural"] == "%d σπαθιά"
-    assert back1["Untouched"] == "Untouched"
+    back1 = {e.key: e for e in fmt.read(out1, {"view": "written"})}
+    assert back1["%d sword"].text == "%d Schwert"
+    assert back1["%d sword"].plural == "%d swords"
+    assert back1["%d sword"].plural_forms == {"one": "%d Schwert", "other": "%d σπαθιά"}
+    assert back1["Untouched"].text == "Untouched"
 
     # Untranslated empty-msgstr entry keeps both singular and plural translations
-    out2 = fmt.write(mo, {"%d apple": "%d μήλο", "%d apple#plural": "%d μήλα"})
-    back2 = {e.key: e.text for e in fmt.read(out2, {"view": "written"})}
-    assert back2["%d apple"] == "%d μήλο"
-    assert back2["%d apple#plural"] == "%d μήλα"
-    assert back2["Untouched"] == "Untouched"
+    out2 = fmt.write(mo, {"%d apple": {"one": "%d μήλο", "other": "%d μήλα"}})
+    back2 = {e.key: e for e in fmt.read(out2, {"view": "written"})}
+    assert back2["%d apple"].text == "%d μήλο"
+    assert back2["%d apple"].plural_forms == {"one": "%d μήλο", "other": "%d μήλα"}
+    assert back2["Untouched"].text == "Untouched"
 
     # Plural-only update on an untranslated empty-msgstr entry stores the plural
-    out3 = fmt.write(mo, {"%d apple#plural": "%d μήλα"})
-    back3 = {e.key: e.text for e in fmt.read(out3, {"view": "written"})}
-    assert back3["%d apple"] == "%d apple"
-    assert back3["%d apple#plural"] == "%d μήλα"
-    assert back3["Untouched"] == "Untouched"
+    out3 = fmt.write(mo, {"%d apple": {"other": "%d μήλα"}})
+    back3 = {e.key: e for e in fmt.read(out3, {"view": "written"})}
+    assert back3["%d apple"].text == "%d apple"
+    assert back3["%d apple"].plural_forms == {"one": "", "other": "%d μήλα"}
+    assert back3["Untouched"].text == "Untouched"
 
 
 def test_base_decode_strict_and_utf16_detection():

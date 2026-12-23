@@ -139,5 +139,14 @@
   ],
   "punctuation_checks": [],
   "cased": true,
-  "expansion": 1.1
+  "expansion": 1.1,
+  "plural_categories": [
+    "one",
+    "other"
+  ],
+  "plural_examples": {
+    "one": "1",
+    "other": "0, 2+"
+  },
+  "plural_forms_header": "nplurals=2; plural=(n != 1);"
 }

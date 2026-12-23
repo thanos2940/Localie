@@ -93,5 +93,12 @@
     ]
   ],
   "cased": false,
-  "expansion": 0.45
+  "expansion": 0.45,
+  "plural_categories": [
+    "other"
+  ],
+  "plural_examples": {
+    "other": "0, 1, 2…"
+  },
+  "plural_forms_header": "nplurals=1; plural=0;"
 }

@@ -47,11 +47,12 @@ _KEY_KIND = [(re.compile(r"(desc|description|tooltip|lore|info|body|text_long|su
 
 class Unit:
     """What ``extract`` returns: one string with the context the reader found."""
-    __slots__ = ("uid", "version", "text", "note", "kind", "group", "order", "speaker")
+    __slots__ = ("uid", "version", "text", "note", "kind", "group", "order", "speaker", "plural", "plural_forms")
 
-    def __init__(self, uid, text, note="", kind="", group="", order=None, speaker=""):
+    def __init__(self, uid, text, note="", kind="", group="", order=None, speaker="", plural=None, plural_forms=None):
         self.uid, self.version, self.text = uid, 1, text
         self.note, self.kind, self.group, self.order, self.speaker = note, kind, group, order, speaker
+        self.plural, self.plural_forms = plural, plural_forms
 
 
 def sha1(data: bytes) -> str:
@@ -264,6 +265,8 @@ class GenericAdapter:
         for r in man["resources"]:
             fmt = formats.get(r["format"])
             opts = dict(r.get("options") or {})
+            if self.config.get("target_code") and "target_code" not in opts:
+                opts["target_code"] = self.config["target_code"]
             if use_written:
                 opts["view"] = "written"
             if r["format"] == "renpy":
@@ -276,7 +279,10 @@ class GenericAdapter:
                 raise fbase.FormatError(f"{r.get('member') or r['path']} ({r['format']}): {exc}") from exc
             for e, (scene, order) in zip(entries, sequence.assign(entries)):
                 group = f"{r['id']}:{scene}" if scene else ""
-                out.append(Unit(f"{r['id']}:{e.key}", e.text, e.note, self._kind(e), group, order, e.speaker))
+                out.append(Unit(
+                    f"{r['id']}:{e.key}", e.text, e.note, self._kind(e), group, order, e.speaker,
+                    plural=getattr(e, "plural", None), plural_forms=getattr(e, "plural_forms", None),
+                ))
         return out
 
     GROUP_LABEL = "Section"   # what a group of lines is called in briefs and prompts
@@ -328,8 +334,17 @@ class GenericAdapter:
         return uid.split(":", 1)[0] in self._free_breaks
 
     @staticmethod
-    def _norm(text: str) -> str:
+    def _norm(text: str | dict[str, str]):
+        if isinstance(text, dict):
+            return {k: v.replace("\r\n", "\n") for k, v in text.items() if v}
         return text.replace("\r\n", "\n")
+
+    @classmethod
+    def _entry_val(cls, e, want=None):
+        if isinstance(want, dict):
+            pf = getattr(e, "plural_forms", None)
+            return cls._norm(pf) if isinstance(pf, dict) else {}
+        return cls._norm(e.text)
 
     @staticmethod
     def _group_texts_by_resource(texts: dict[str, str], resources: list[dict] | None = None) -> dict[str, dict[str, str]]:
@@ -370,14 +385,21 @@ class GenericAdapter:
         except Exception:
             return False, {}, None, None
 
-        back_list = [(e.key, self._norm(e.text)) for e in back_entries]
-        expected = [(k, self._norm(subset[k]) if k in subset else t) for k, t in baseline]
+        back_by_key_entries: dict[str, list] = {}
+        for e in back_entries:
+            back_by_key_entries.setdefault(e.key, []).append(e)
+
+        back_list = [(e.key, self._entry_val(e, subset.get(e.key))) for e in back_entries]
+        expected = [
+            (k, self._norm(subset[k]) if k in subset else t)
+            for k, t in baseline
+        ]
 
         baseline_counts: dict[str, int] = {}
         for k, _ in baseline:
             baseline_counts[k] = baseline_counts.get(k, 0) + 1
 
-        back_values: dict[str, list[str]] = {}
+        back_values: dict[str, list] = {}
         for k, t in back_list:
             back_values.setdefault(k, []).append(t)
 
@@ -395,7 +417,7 @@ class GenericAdapter:
                 want = self._norm(text)
                 mismatch = next((v for v in vals if v != want), None)
                 if mismatch is not None:
-                    direct_bad[key] = mismatch
+                    direct_bad[key] = json.dumps(mismatch, ensure_ascii=False) if isinstance(mismatch, dict) else mismatch
 
         valid_syntax = True
         if baseline_valid:
@@ -441,6 +463,8 @@ class GenericAdapter:
 
         fmt = formats.get(r["format"])
         opts = dict(r.get("options") or {})
+        if self.config.get("target_code") and "target_code" not in opts:
+            opts["target_code"] = self.config["target_code"]
         read_opts = {**opts, "view": "written"}
         try:
             baseline = [(e.key, self._norm(e.text)) for e in fmt.read(orig_data, read_opts)]
@@ -588,7 +612,10 @@ class GenericAdapter:
         else:
             own = _own
         data = self._resource_data(base, r)
-        return formats.get(r["format"]).write(data, own, r.get("options") or {}) if own else data
+        opts = dict(r.get("options") or {})
+        if self.config.get("target_code") and "target_code" not in opts:
+            opts["target_code"] = self.config["target_code"]
+        return formats.get(r["format"]).write(data, own, opts) if own else data
 
     def build(self, source_path, out_path, texts: dict[str, str], fast: bool = False) -> dict:
         """Translated copies of every resource in ``<out dir>/files/`` and a manifest at ``out_path``

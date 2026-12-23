@@ -147,7 +147,7 @@ def _export_units_where(scope: str) -> str:
 def _iter_units_for_export(project: Project, scope: str, page_size: int = PAGE_SIZE) -> Iterator[list]:
     where = _export_units_where(scope)
     sql = (
-        f"SELECT id, uid, source, target, status, note, context "
+        f"SELECT id, uid, source, source_plural, target, plural_forms, status, note, context "
         f"FROM units WHERE id > ? AND ({where}) ORDER BY id LIMIT ?"
     )
     last_id = 0
@@ -223,6 +223,15 @@ def _stream_strings_xliff(project: Project, pages: Iterator[list]) -> Iterator[b
     yield b"    </body>\n  </file>\n</xliff>\n"
 
 
+def _plural_map(raw: str | None) -> dict[str, str]:
+    """The filled-in plural forms stored with a string ({} if there are none)."""
+    try:
+        parsed = json.loads(raw) if raw else None
+    except ValueError:
+        return {}
+    return {str(k): str(v) for k, v in parsed.items() if v} if isinstance(parsed, dict) else {}
+
+
 def _stream_strings_po(project: Project, pages: Iterator[list]) -> Iterator[bytes]:
     proj_name = (project.name or "").replace("\r\n", "\n").replace("\r", "\n")
     tgt_lang = (project.config.get("target_code") or "el").replace("\r\n", "\n").replace("\r", "\n")
@@ -232,6 +241,7 @@ def _stream_strings_po(project: Project, pages: Iterator[list]) -> Iterator[byte
         "MIME-Version: 1.0\n",
         "Content-Type: text/plain; charset=UTF-8\n",
         "Content-Transfer-Encoding: 8bit\n",
+        f"Plural-Forms: {project.lang.plural_forms_header}\n",
     ]
     header_block = 'msgid ""\nmsgstr ""\n' + "\n".join(po_fmt._q(line) for line in header_lines) + "\n"
     yield header_block.encode("utf-8")
@@ -250,7 +260,13 @@ def _stream_strings_po(project: Project, pages: Iterator[list]) -> Iterator[byte
             entry_lines.append(f"#: {uid}")
             entry_lines.append(f"msgctxt {po_fmt._q(uid)}")
             entry_lines.append(f"msgid {po_fmt._q(source)}")
-            entry_lines.append(f"msgstr {po_fmt._q(target)}")
+            if r["source_plural"]:
+                entry_lines.append(f"msgid_plural {po_fmt._q(r['source_plural'])}")
+                forms = _plural_map(r["plural_forms"]) or ({project.lang.primary_plural_category: target} if target else {})
+                for idx, cat in enumerate(project.lang.plural_categories):
+                    entry_lines.append(f"msgstr[{idx}] {po_fmt._q(forms.get(cat, ''))}")
+            else:
+                entry_lines.append(f"msgstr {po_fmt._q(target)}")
             chunks.append("\n" + "\n".join(entry_lines) + "\n")
         if chunks:
             yield "".join(chunks).encode("utf-8")
@@ -566,11 +582,14 @@ def _parse_xliff_import(data: bytes) -> list[dict]:
     return records
 
 
-def _parse_po_import(data: bytes) -> list[dict]:
+def _parse_po_import(data: bytes, target_code: str = "") -> list[dict]:
     doc = decode(data)
     entries = po_fmt._parse_po(doc.text)
     if not entries:
         raise ValueError("no entries found in PO file")
+    hdr = next((e for e in entries if e.fields["msgid"][0] == "" and "msgstr" in e.fields), None)
+    hdr_text = hdr.fields["msgstr"][0] if hdr is not None else ""
+    opts = {"target_code": target_code} if target_code else None
     records = []
     for e in entries:
         msgid = e.fields["msgid"][0]
@@ -579,11 +598,27 @@ def _parse_po_import(data: bytes) -> list[dict]:
         ctx = (e.fields.get("msgctxt", [""])[0] or "").strip()
         refs = [c[2:].strip() for c in e.comments if c.startswith("#:") and c[2:].strip()]
         uid = ctx or (refs[0].split()[0] if refs else "")
-        if "msgid_plural" in e.fields or ("msgstr" not in e.fields and "msgstr[0]" in e.fields):
-            raw_target = e.fields.get("msgstr[0]", [""])[0] or ""
+        slots = po_fmt._po_msgstr_slots(e)
+        plural_forms: dict[str, str] | None = None
+        source_plural: str | None = None
+        if "msgid_plural" in e.fields or ("msgstr" not in e.fields and slots):
+            if "msgid_plural" in e.fields:
+                source_plural = (e.fields["msgid_plural"][0] or "").replace("\r\n", "\n") or None
+            max_n = (slots[-1][0] + 1) if slots else 0
+            cats, _ = po_fmt._resolve_plural_spec(opts, hdr_text, slot_count=max_n)
+            mapped: dict[str, str] = {}
+            for idx, _, val in slots:
+                if idx < len(cats):
+                    cleaned = (val or "").replace("\r\n", "\n")
+                    if cleaned:
+                        mapped[cats[idx]] = cleaned
+            if mapped:
+                plural_forms = mapped
+                target = langs.primary_plural_text(mapped, cats)
+            else:
+                target = (e.fields.get("msgstr[0]", [""])[0] or "").replace("\r\n", "\n")
         else:
-            raw_target = e.fields.get("msgstr", [""])[0] or ""
-        target = raw_target.replace("\r\n", "\n")
+            target = (e.fields.get("msgstr", [""])[0] or "").replace("\r\n", "\n")
         note_lines = []
         for c in e.comments:
             if c.startswith("#."):
@@ -594,7 +629,17 @@ def _parse_po_import(data: bytes) -> list[dict]:
                     body = body[5:].strip()
                 if body:
                     note_lines.append(body)
-        records.append({"uid": uid, "target": target, "source": msgid.replace("\r\n", "\n"), "note": "\n".join(note_lines)})
+        rec = {
+            "uid": uid,
+            "target": target,
+            "source": msgid.replace("\r\n", "\n"),
+            "note": "\n".join(note_lines),
+        }
+        if source_plural is not None:
+            rec["source_plural"] = source_plural
+        if plural_forms is not None:
+            rec["plural_forms"] = plural_forms
+        records.append(rec)
     return records
 
 
@@ -703,7 +748,7 @@ def parse_string_import(project: Project, data: bytes, filename: str = "", fmt: 
         return detected, _parse_xliff_import(data)
     if detected == "tmx":
         return detected, parse_tmx(data, _source_lang_code(project), project.config["target_code"])
-    return detected, _parse_po_import(data)
+    return detected, _parse_po_import(data, target_code=project.config.get("target_code") or "")
 
 
 class BulkImportValidator:
@@ -745,16 +790,32 @@ def apply_imported_units(
     stamp: str,
     with_note: bool = False,
     expansion: float = 1.0,
+    with_plural_forms: bool = False,
 ) -> list[int]:
     """Persist validated bulk-imported translations, history rows, and recomputed risk scores.
 
     Caller must own the SQLite transaction (``with db.Tx(conn):``).
     Each entry in ``updates`` is:
+    - ``(unit_id, target, flags_json, note, plural_forms_json)`` when ``with_note=True`` and ``with_plural_forms=True``
     - ``(unit_id, target, flags_json, note)`` when ``with_note=True``
     - ``(unit_id, target, flags_json)`` when ``with_note=False``
     """
     if not updates:
         return []
+    if with_note and with_plural_forms:
+        conn.executemany(
+            "UPDATE units SET target=?, plural_forms=?, status='translated', origin=?, flags=?, note=?, "
+            "updated_at=?, attempts=0 WHERE id=?",
+            [(target, pf_json, origin, flags_json, note, stamp, uid_id) for uid_id, target, flags_json, note, pf_json in updates],
+        )
+        hist_rows = [(uid_id, target, pf_json, origin, stamp) for uid_id, target, _, _, pf_json in updates]
+        updated_ids = [uid_id for uid_id, _, _, _, _ in updates]
+        conn.executemany(
+            "INSERT INTO history(unit_id, target, plural_forms, origin, at) VALUES (?,?,?,?,?)",
+            hist_rows,
+        )
+        risk.rescore(conn, ids=updated_ids)
+        return updated_ids
     if with_note:
         conn.executemany(
             "UPDATE units SET target=?, status='translated', origin=?, flags=?, note=?, "
@@ -875,7 +936,7 @@ def import_strings(
         chunk = uids[i : i + WRITE_CHUNK]
         placeholders = ",".join("?" * len(chunk))
         for r in conn.execute(
-            f"SELECT id, uid, source, target, status, kind, task_id, note "
+            f"SELECT id, uid, source, source_plural, target, plural_forms, status, kind, task_id, note "
             f"FROM units WHERE status != 'obsolete' AND uid IN ({placeholders})",
             chunk,
         ):
@@ -896,7 +957,7 @@ def import_strings(
             chunk = hashes[i : i + WRITE_CHUNK]
             placeholders = ",".join("?" * len(chunk))
             for r in conn.execute(
-                f"SELECT id, uid, source, target, status, kind, task_id, note "
+                f"SELECT id, uid, source, source_plural, target, plural_forms, status, kind, task_id, note "
                 f"FROM units WHERE status != 'obsolete' AND source_hash IN ({placeholders})",
                 chunk,
             ):
@@ -979,7 +1040,14 @@ def import_strings(
                     })
                     continue
 
-            new_target = (rec.get("target") or "").replace("\r\n", "\n")
+            new_pf = rec.get("plural_forms")
+            if isinstance(new_pf, dict) and unit["source_plural"]:
+                cleaned_pf = {str(k): str(v).replace("\r\n", "\n") for k, v in new_pf.items() if str(v).strip()}
+                new_pf_json = json.dumps(cleaned_pf, ensure_ascii=False) if cleaned_pf else None
+                new_target = langs.primary_plural_text(cleaned_pf, project.lang.plural_categories) or (rec.get("target") or "").replace("\r\n", "\n")
+            else:
+                new_pf_json = unit["plural_forms"]
+                new_target = (rec.get("target") or "").replace("\r\n", "\n")
             if not new_target.strip():
                 if norm_tags:
                     labels_to_apply.append((unit["id"], norm_tags))
@@ -987,7 +1055,7 @@ def import_strings(
                 continue
 
             old_target = (unit["target"] or "").replace("\r\n", "\n")
-            if new_target == old_target:
+            if new_target == old_target and new_pf_json == unit["plural_forms"]:
                 if norm_tags:
                     labels_to_apply.append((unit["id"], norm_tags))
                 unchanged += 1
@@ -1060,7 +1128,7 @@ def import_strings(
             new_note = unit["note"]
             if rec.get("note") and not (unit["note"] or "").strip():
                 new_note = rec["note"]
-            to_apply.append((unit, new_target, new_note, warns))
+            to_apply.append((unit, new_target, new_note, warns, new_pf_json))
             if norm_tags:
                 labels_to_apply.append((unit["id"], norm_tags))
             updated += 1
@@ -1084,15 +1152,16 @@ def import_strings(
                 new_target,
                 json.dumps(warns, ensure_ascii=False) if warns else None,
                 new_note,
+                new_pf_json,
             )
-            for unit, new_target, new_note, warns in to_apply
+            for unit, new_target, new_note, warns, new_pf_json in to_apply
         ]
         for i in range(0, len(updates), WRITE_CHUNK):
             chunk = updates[i : i + WRITE_CHUNK]
             with db.Tx(conn):
                 apply_imported_units(
                     conn, chunk, origin=origin, stamp=stamp,
-                    with_note=True, expansion=project.lang.expansion,
+                    with_note=True, with_plural_forms=True, expansion=project.lang.expansion,
                 )
         for i in range(0, len(labels_to_apply), WRITE_CHUNK):
             with db.Tx(conn):

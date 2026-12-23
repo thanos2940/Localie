@@ -5,7 +5,17 @@ import re
 import unicodedata
 from functools import lru_cache
 
-from ..lang import ALIASES, PROFILES as LANGUAGES, Language, all_profiles, get, target_languages  # noqa: F401
+from ..lang import (  # noqa: F401
+    ALIASES,
+    CLDR_PLURAL_ORDER,
+    PROFILES as LANGUAGES,
+    Language,
+    all_profiles,
+    categories_for_nplurals,
+    get,
+    primary_plural_text,
+    target_languages,
+)
 
 # Precomputed Unicode general categories Mn (Nonspacing_Mark) and Mc (Spacing_Mark)
 # across all Unicode planes so module import avoids scanning all 1,114,112 code points.

@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import db, qa
+from . import db, langs, qa
 from .project import EXPORT_MIN_STATUSES, EXPORT_QA_GATES, TRANSLATED, Project
 
 _STATUS_RANK = {name: idx for idx, name in enumerate(EXPORT_MIN_STATUSES)}
@@ -103,20 +103,40 @@ def hard_qa_error_counts(project: Project, min_status: str | None = None) -> dic
     }
 
 
+def parse_plural_forms(raw: str | None) -> dict[str, str]:
+    """The filled-in plural forms stored with a string ({} if there are none)."""
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    return {str(k): str(v) for k, v in parsed.items() if v} if isinstance(parsed, dict) else {}
+
+
+def complete_plural_forms(forms: dict[str, str], lang) -> dict[str, str]:
+    """``forms`` with every category of the language: a game must never show an empty plural form, so a
+    missing one gets the closest that is there."""
+    spare = next((forms[c] for c in ("other", "many", "few") if forms.get(c)), None) or langs.primary_plural_text(
+        forms, lang.plural_categories)
+    return {**forms, **{c: spare for c in lang.plural_categories if not forms.get(c)}}
+
+
 def collect_texts(
     project: Project,
     fallback: str | None = None,
     min_status: str | None = None,
     qa_gate: str | None = None,
-) -> tuple[dict[str, str], dict]:
-    """uid -> text for a build: translations (filtered by approval status and QA gate), else reference/original."""
+) -> tuple[dict[str, str | dict[str, str]], dict]:
+    """uid -> text (or plural forms dict) for a build: translations (filtered by approval status and QA
+    gate), else reference/original."""
     fallback = fallback or project.settings["build_fallback"]
     min_status = min_status or project.settings.get("export_min_status") or "translated"
     qa_gate = qa_gate or project.settings.get("export_qa_gate") or "off"
     allowed = allowed_statuses(min_status)
     _validate_qa_gate(qa_gate)
 
-    texts: dict[str, str] = {}
+    texts: dict[str, str | dict[str, str]] = {}
     counts = {
         "translated": 0,
         "reference": 0,
@@ -138,8 +158,9 @@ def collect_texts(
         else:
             counts["source"] += 1
 
-    for r in project.conn.execute("SELECT uid, status, target, target_f, ref, flags FROM units WHERE status != 'obsolete'"):
-        if r["status"] in TRANSLATED and r["target"]:
+    for r in project.conn.execute(
+            "SELECT uid, status, target, target_f, plural_forms, ref, flags FROM units WHERE status != 'obsolete'"):
+        if r["status"] in TRANSLATED and (r["target"] or r["plural_forms"]):
             if r["status"] not in allowed:
                 counts["skipped_status"] += 1
                 _apply_fallback(r)
@@ -155,7 +176,8 @@ def collect_texts(
                     counts["skipped_qa"] += 1
                     _apply_fallback(r)
                     continue
-            texts[r["uid"]] = r["target"]
+            forms = parse_plural_forms(r["plural_forms"])
+            texts[r["uid"]] = complete_plural_forms(forms, project.lang) if forms else r["target"]
             counts["translated"] += 1
             if r["target_f"]:
                 counts["feminine_variants"] += 1
@@ -168,18 +190,31 @@ def collect_texts(
     return texts, counts
 
 
-def _norm_nl(text: str) -> str:
+def _norm_nl(text: str | dict[str, str]):
+    if isinstance(text, dict):
+        return {k: v.replace("\r\n", "\n") for k, v in text.items() if v}
     return text.replace("\r\n", "\n")
 
 
-def verify_entries(orig_entries, back_entries, texts: dict[str, str]) -> int:
+def _entry_actual(e, want):
+    if isinstance(want, dict):
+        pf = getattr(e, "plural_forms", None)
+        if isinstance(pf, dict):
+            return _norm_nl(pf)
+        if isinstance(e.text, dict):
+            return _norm_nl(e.text)
+        return {}
+    return _norm_nl(e.text)
+
+
+def verify_entries(orig_entries, back_entries, texts: dict[str, str | dict[str, str]]) -> int:
     """Count mismatches between ``back_entries`` and ``orig_entries`` with ``texts`` applied.
 
     Verifies total entry count, entry order/keys, duplicate keys, translated entries, and
     untranslated entries using CRLF-normalized text comparison.
     """
     expected = [(e.uid, _norm_nl(texts[e.uid] if e.uid in texts else e.text)) for e in orig_entries]
-    actual = [(e.uid, _norm_nl(e.text)) for e in back_entries]
+    actual = [(e.uid, _entry_actual(e, texts.get(e.uid))) for e in back_entries]
     if actual == expected:
         exp_keys = {k for k, _ in expected}
         return sum(1 for uid in texts if uid not in exp_keys)

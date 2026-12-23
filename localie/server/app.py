@@ -1523,7 +1523,7 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
 
     sql_page_where = " AND ".join(page_where) or "1=1"
     select_cols = (
-        "u.id, u.uid, u.kind, u.status, u.source, u.target, u.ref, u.flags, "
+        "u.id, u.uid, u.kind, u.status, u.source, u.source_plural, u.target, u.plural_forms, u.ref, u.flags, "
         "u.origin, u.task_id, u.risk, u.grp, u.ord, u.speaker, u.note, u.updated_at, "
         "u.previous_source, u.source_changed_at"
     )
@@ -1669,10 +1669,24 @@ def delete_saved_filter(slug: str, view_id: int):
         return {"ok": True, "id": view_id}
 
 
+def _parse_plural_forms_json(raw: str | None) -> dict[str, str] | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return {str(k): str(v) for k, v in parsed.items() if v is not None}
+    except ValueError:
+        pass
+    return None
+
+
 def _row(r) -> dict:
     d = dict(r)
     if "flags" in d:
         d["flags"] = json.loads(d["flags"]) if d["flags"] else []
+    if "plural_forms" in d:
+        d["plural_forms"] = _parse_plural_forms_json(d["plural_forms"])
     return d
 
 
@@ -1720,10 +1734,14 @@ def unit_detail(slug: str, uid: int):
             raise HTTPException(404)
         m = glossary.matcher(p.conn, p.vocab()).find(r["source"])
         hist = p.conn.execute(
-            "SELECT id, target, target_f, status, origin, at, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
+            "SELECT id, target, target_f, plural_forms, status, origin, at, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
             (uid,),
         ).fetchall()
-        hist_list = [dict(h) for h in hist]
+        hist_list = []
+        for h_row in hist:
+            item = dict(h_row)
+            item["plural_forms"] = _parse_plural_forms_json(item.get("plural_forms"))
+            hist_list.append(item)
         batch_ids = list({h["batch_id"] for h in hist_list if h["batch_id"]})
         twin_counts: dict[str, int] = {}
         if batch_ids:
@@ -1749,7 +1767,7 @@ def unit_detail(slug: str, uid: int):
             conversation = {"group": r["grp"], "synopsis": d["synopsis"] if d else None, "trigger": d["trigger"] if d else None,
                             "lines": sorted((dict(x) for x in around), key=lambda x: (x["ord"] or 0, x["id"]))}
         unit_labels = db.load_unit_labels(p.conn, [uid]).get(uid, [])
-        return {**_row(r), "labels": unit_labels, "glossary": m, "history": hist_list, "twins": twins,
+        return {**_row(r), "plural_categories": p.lang.plural_defs(), "labels": unit_labels, "glossary": m, "history": hist_list, "twins": twins,
                 "similar": similar, "issues": issues, "dismissed_issues": dismissed_issues, "conversation": conversation}
 
 
@@ -1865,10 +1883,15 @@ def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid
 @app.post("/api/p/{slug}/units/{uid}/validate")
 def validate_unit(slug: str, uid: int, body: dict = Body(...)):
     with opened(slug) as p:
-        r = p.conn.execute("SELECT uid, source, kind FROM units WHERE id=?", (uid,)).fetchone()
+        r = p.conn.execute("SELECT uid, source, source_plural, kind FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
             raise HTTPException(404, f"unit {uid} not found")
         target = body.get("target", "")
+        raw_pf = body.get("plural_forms")
+        if r["source_plural"] and isinstance(raw_pf, dict):
+            cleaned_pf = {str(k): str(v) for k, v in raw_pf.items() if isinstance(v, str) and v.strip()}
+            if not target and cleaned_pf:
+                target = langs.primary_plural_text(cleaned_pf, p.lang.plural_categories)
         raw_issues = _validate(p, r["source"], target, r["kind"], uid=r["uid"])
         if body.get("target_f"):
             raw_issues += [dict(i, msg="feminine: " + i["msg"]) for i in
@@ -2175,8 +2198,10 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                 raise ValueError(f"this string is part of open task {r['task_id']}; release the task first")
             with db.Tx(p.conn):
                 p.conn.execute("UPDATE units SET status=?, target=CASE WHEN ?='reset' THEN NULL ELSE target END, "
-                               "target_f=CASE WHEN ?='reset' THEN NULL ELSE target_f END, flags=NULL, risk=0, updated_at=? WHERE id=?",
-                               (status, action, action, stamp, uid))
+                               "target_f=CASE WHEN ?='reset' THEN NULL ELSE target_f END, "
+                               "plural_forms=CASE WHEN ?='reset' THEN NULL ELSE plural_forms END, "
+                               "flags=NULL, risk=0, updated_at=? WHERE id=?",
+                               (status, action, action, action, stamp, uid))
                 p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=?", (uid,))
             return {"ok": True, "status": status}
         raw_labels = body.get("labels") if "labels" in body else None
@@ -2186,7 +2211,25 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                 norm_labels = db.normalize_labels(raw_labels)
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from None
-        target = _trim_breaks(body.get("target", ""), r["source"])
+        cleaned_plurals: dict[str, str] | None = None
+        plural_forms_json: str | None = None
+        if r["source_plural"] and isinstance(body.get("plural_forms"), dict):
+            trimmed: dict[str, str] = {}
+            for cat, raw_val in body["plural_forms"].items():
+                if not isinstance(raw_val, str):
+                    continue
+                ref_src = r["source"] if cat == "one" else (r["source_plural"] or r["source"])
+                val = _trim_breaks(raw_val, ref_src)
+                if val.strip():
+                    trimmed[str(cat)] = val
+            if trimmed:
+                cleaned_plurals = trimmed
+                plural_forms_json = json.dumps(cleaned_plurals, ensure_ascii=False)
+                target = langs.primary_plural_text(cleaned_plurals, p.lang.plural_categories)
+            else:
+                target = _trim_breaks(body.get("target", ""), r["source"])
+        else:
+            target = _trim_breaks(body.get("target", ""), r["source"])
         if body.get("target_f"):
             body["target_f"] = _trim_breaks(body["target_f"], r["source"])
         target_f = body.get("target_f") or None
@@ -2206,10 +2249,10 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
             twin_rows = []
             if body.get("propagate", True):
                 twin_rows = p.conn.execute(
-                    "SELECT id, target, target_f, status, origin, updated_at FROM units "
-                    "WHERE source_hash=? AND id != ? AND task_id IS NULL "
+                    "SELECT id, target, target_f, plural_forms, status, origin, updated_at FROM units "
+                    "WHERE source_hash=? AND coalesce(source_plural, '') = coalesce(?, '') AND id != ? AND task_id IS NULL "
                     "AND (status='new' OR origin='propagated')",
-                    (r["source_hash"], uid),
+                    (r["source_hash"], r["source_plural"], uid),
                 ).fetchall()
             batch_id = secrets.token_hex(8)
             prev_history_id = None
@@ -2217,12 +2260,13 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
             changed = (
                 (r["target"] != target)
                 or ((r["target_f"] or None) != target_f)
+                or ((r["plural_forms"] or None) != plural_forms_json)
                 or (r["status"] != status)
                 or bool(twin_rows)
             )
             if (has_prev_target and changed) or (not has_prev_target and twin_rows):
                 prev_row = p.conn.execute(
-                    "SELECT id, target, target_f, status, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1",
+                    "SELECT id, target, target_f, plural_forms, status, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1",
                     (uid,),
                 ).fetchone()
                 if (
@@ -2230,6 +2274,7 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                     and prev_row
                     and prev_row["target"] == r["target"]
                     and (prev_row["target_f"] or None) == (r["target_f"] or None)
+                    and (prev_row["plural_forms"] or None) == (r["plural_forms"] or None)
                     and prev_row["batch_id"] is None
                     and (prev_row["status"] is None or prev_row["status"] == r["status"])
                 ):
@@ -2240,11 +2285,12 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                     )
                 else:
                     cur = p.conn.execute(
-                        "INSERT INTO history(unit_id, target, target_f, status, origin, at, batch_id) VALUES (?,?,?,?,?,?,?)",
+                        "INSERT INTO history(unit_id, target, target_f, plural_forms, status, origin, at, batch_id) VALUES (?,?,?,?,?,?,?,?)",
                         (
                             uid,
                             r["target"],
                             r["target_f"],
+                            r["plural_forms"],
                             r["status"],
                             r["origin"] or ("human" if has_prev_target else None),
                             r["updated_at"] or stamp,
@@ -2255,40 +2301,38 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
             p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (uid, th))
             if approved:
                 p.conn.execute(
-                    "UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
+                    "UPDATE units SET target=?, target_f=?, plural_forms=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
                     "attempts=0, risk=0, previous_source=NULL, source_changed_at=NULL WHERE id=?",
-                    (target, target_f, status, json.dumps(warns, ensure_ascii=False) if warns else None,
+                    (target, target_f, plural_forms_json, status, json.dumps(warns, ensure_ascii=False) if warns else None,
                      body.get("note", r["note"]), stamp, uid),
                 )
             else:
                 p.conn.execute(
-                    "UPDATE units SET target=?, target_f=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
+                    "UPDATE units SET target=?, target_f=?, plural_forms=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
                     "attempts=0, risk=0 WHERE id=?",
-                    (target, target_f, status, json.dumps(warns, ensure_ascii=False) if warns else None,
+                    (target, target_f, plural_forms_json, status, json.dumps(warns, ensure_ascii=False) if warns else None,
                      body.get("note", r["note"]), stamp, uid),
                 )
             p.conn.execute(
-                "INSERT INTO history(unit_id, target, target_f, status, origin, at) VALUES (?,?,?,?,?,?)",
-                (uid, target, target_f, status, "human", stamp),
+                "INSERT INTO history(unit_id, target, target_f, plural_forms, status, origin, at) VALUES (?,?,?,?,?,?,?)",
+                (uid, target, target_f, plural_forms_json, status, "human", stamp),
             )
             if norm_labels is not None:
                 db.set_unit_labels(p.conn, uid, norm_labels, stamp=stamp)
             propagated = 0
             if twin_rows:
-                twin_ids = [t["id"] for t in twin_rows]
                 p.conn.executemany(
-                    "INSERT INTO history(unit_id, target, target_f, status, origin, at, batch_id) VALUES (?,?,?,?,?,?,?)",
+                    "INSERT INTO history(unit_id, target, target_f, plural_forms, status, origin, at, batch_id) VALUES (?,?,?,?,?,?,?,?)",
                     [
-                        (t["id"], t["target"], t["target_f"], t["status"], t["origin"], t["updated_at"] or stamp, batch_id)
+                        (t["id"], t["target"], t["target_f"], t["plural_forms"], t["status"], t["origin"], t["updated_at"] or stamp, batch_id)
                         for t in twin_rows
                     ],
                 )
-                placeholders = ",".join("?" * len(twin_ids))
                 propagated = p.conn.execute(
-                    "UPDATE units SET target=?, target_f=?, status=CASE WHEN status='new' THEN 'translated' ELSE status END, "
-                    "origin='propagated', updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
-                    "AND (status='new' OR origin='propagated')",
-                    (target, target_f, stamp, r["source_hash"], uid)).rowcount
+                    "UPDATE units SET target=?, target_f=?, plural_forms=?, status=CASE WHEN status='new' THEN 'translated' ELSE status END, "
+                    "origin='propagated', updated_at=? WHERE source_hash=? AND coalesce(source_plural, '') = coalesce(?, '') "
+                    "AND id != ? AND task_id IS NULL AND (status='new' OR origin='propagated')",
+                    (target, target_f, plural_forms_json, stamp, r["source_hash"], r["source_plural"], uid)).rowcount
         if status == "reviewed" and target.strip() and p.settings.get("share_tm", True):
             try:
                 tm.sync_units(p, [{
@@ -2302,7 +2346,7 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
             except Exception:
                 pass
         res = {"ok": True, "status": status, "issues": issues, "dismissed_issues": dismissed_issues,
-               "propagated": propagated, "history_id": prev_history_id}
+               "propagated": propagated, "history_id": prev_history_id, "plural_forms": cleaned_plurals}
         if norm_labels is not None:
             res["labels"] = sorted(norm_labels)
         return res
@@ -2315,7 +2359,7 @@ def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body
         if r is None:
             raise HTTPException(404)
         hist = p.conn.execute(
-            "SELECT id, target, target_f, status, origin, at, batch_id FROM history WHERE id=? AND unit_id=?",
+            "SELECT id, target, target_f, plural_forms, status, origin, at, batch_id FROM history WHERE id=? AND unit_id=?",
             (hid, uid),
         ).fetchone()
         if hist is None:
@@ -2332,6 +2376,7 @@ def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body
             restored_target = hist["target"] or ""
             restored_str = restored_target
         restored_f = hist["target_f"] or None
+        restored_plurals = hist["plural_forms"] or None
         restored_origin = hist["origin"] if (restored_target is None and restored_status == "new") else "human"
         raw_issues = _validate(p, r["source"], restored_str, r["kind"], uid=r["uid"]) if restored_str else []
         issues, dismissed_issues = _partition_unit_issues(p.conn, uid, restored_str, raw_issues)
@@ -2346,17 +2391,19 @@ def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body
             state_changed = (
                 (r["target"] != restored_target)
                 or ((r["target_f"] or None) != restored_f)
+                or ((r["plural_forms"] or None) != restored_plurals)
                 or (r["status"] != restored_status)
             )
             if has_curr_target and state_changed:
                 latest = p.conn.execute(
-                    "SELECT id, target, target_f, status, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1",
+                    "SELECT id, target, target_f, plural_forms, status, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 1",
                     (uid,),
                 ).fetchone()
                 if (
                     latest
                     and latest["target"] == r["target"]
                     and (latest["target_f"] or None) == (r["target_f"] or None)
+                    and (latest["plural_forms"] or None) == (r["plural_forms"] or None)
                     and latest["batch_id"] is None
                     and (latest["status"] is None or latest["status"] == r["status"])
                 ):
@@ -2365,16 +2412,17 @@ def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body
                         p.conn.execute("UPDATE history SET status=? WHERE id=?", (r["status"], undo_history_id))
                 else:
                     snap_cur = p.conn.execute(
-                        "INSERT INTO history(unit_id, target, target_f, status, origin, at) VALUES (?,?,?,?,?,?)",
-                        (uid, r["target"], r["target_f"], r["status"], r["origin"] or "human", r["updated_at"] or stamp),
+                        "INSERT INTO history(unit_id, target, target_f, plural_forms, status, origin, at) VALUES (?,?,?,?,?,?,?)",
+                        (uid, r["target"], r["target_f"], r["plural_forms"], r["status"], r["origin"] or "human", r["updated_at"] or stamp),
                     )
                     undo_history_id = snap_cur.lastrowid
             p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (uid, th))
             p.conn.execute(
-                "UPDATE units SET target=?, target_f=?, status=?, origin=?, flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
+                "UPDATE units SET target=?, target_f=?, plural_forms=?, status=?, origin=?, flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
                 (
                     restored_target,
                     restored_f,
+                    restored_plurals,
                     restored_status,
                     restored_origin,
                     json.dumps(issues, ensure_ascii=False) if issues else None,
@@ -2383,12 +2431,12 @@ def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body
                 ),
             )
             cur = p.conn.execute(
-                "INSERT INTO history(unit_id, target, target_f, status, origin, at) VALUES (?,?,?,?,?,?)",
-                (uid, restored_target, restored_f, restored_status, restored_origin, stamp),
+                "INSERT INTO history(unit_id, target, target_f, plural_forms, status, origin, at) VALUES (?,?,?,?,?,?,?)",
+                (uid, restored_target, restored_f, restored_plurals, restored_status, restored_origin, stamp),
             )
             if revert_batch and hist["batch_id"]:
                 twin_hist_rows = p.conn.execute(
-                    "SELECT id, unit_id, target, target_f, status, origin FROM history "
+                    "SELECT id, unit_id, target, target_f, plural_forms, status, origin FROM history "
                     "WHERE batch_id=? AND unit_id != ? ORDER BY id ASC",
                     (hist["batch_id"], uid),
                 ).fetchall()
@@ -2407,19 +2455,21 @@ def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body
                         continue
                     t_target = th["target"]
                     t_target_f = th["target_f"] or None
+                    t_plurals = th["plural_forms"] or None
                     t_status = th["status"] or ("new" if not t_target else "translated")
                     t_origin = th["origin"]
                     t_issues = _validate(p, twin["source"], t_target, twin["kind"], uid=twin["uid"]) if t_target else []
                     if undo_batch_id is not None:
                         p.conn.execute(
-                            "INSERT INTO history(unit_id, target, target_f, status, origin, at, batch_id) VALUES (?,?,?,?,?,?,?)",
-                            (tid, twin["target"], twin["target_f"], twin["status"], twin["origin"], twin["updated_at"] or stamp, undo_batch_id),
+                            "INSERT INTO history(unit_id, target, target_f, plural_forms, status, origin, at, batch_id) VALUES (?,?,?,?,?,?,?,?)",
+                            (tid, twin["target"], twin["target_f"], twin["plural_forms"], twin["status"], twin["origin"], twin["updated_at"] or stamp, undo_batch_id),
                         )
                     p.conn.execute(
-                        "UPDATE units SET target=?, target_f=?, status=?, origin=?, flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
+                        "UPDATE units SET target=?, target_f=?, plural_forms=?, status=?, origin=?, flags=?, updated_at=?, attempts=0, risk=0 WHERE id=?",
                         (
                             t_target,
                             t_target_f,
+                            t_plurals,
                             t_status,
                             t_origin,
                             json.dumps(t_issues, ensure_ascii=False) if t_issues else None,
@@ -2437,6 +2487,7 @@ def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body
             "ok": True,
             "target": restored_str,
             "target_f": restored_f,
+            "plural_forms": _parse_plural_forms_json(restored_plurals),
             "status": restored_status,
             "issues": issues,
             "history_id": cur.lastrowid,

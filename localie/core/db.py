@@ -680,6 +680,12 @@ def _source_diff_columns(conn: sqlite3.Connection) -> None:
     )
 
 
+def _plural_columns(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "units", "source_plural", "TEXT")
+    _add_column(conn, "units", "plural_forms", "TEXT")
+    _add_column(conn, "history", "plural_forms", "TEXT")
+
+
 def _dismissed_flags_target_clear(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TRIGGER IF EXISTS dismissed_flags_au_clear")
     conn.execute(
@@ -750,6 +756,7 @@ MIGRATIONS = [
     _facets_and_saved_filters,
     _export_file_state,
     _source_diff_columns,
+    _plural_columns,
     _dismissed_flags_target_clear,
     _glossary_attempts_and_flags,
     _unit_labels,

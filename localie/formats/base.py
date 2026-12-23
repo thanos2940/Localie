@@ -24,6 +24,8 @@ class Entry:
     group: str = ""           # scene / conversation id: lines of a group are batched together, in order
     order: int | None = None  # position inside the group
     speaker: str = ""
+    plural: str | None = None                    # source plural text (e.g. msgid_plural or Android 'other')
+    plural_forms: dict[str, str] | None = None   # CLDR plural forms map when present
 
 
 class FormatError(ValueError):

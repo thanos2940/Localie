@@ -99,5 +99,12 @@
   ],
   "punctuation_checks": [],
   "cased": true,
-  "expansion": 1.1
+  "expansion": 1.1,
+  "plural_categories": [
+    "other"
+  ],
+  "plural_examples": {
+    "other": "0, 1, 2…"
+  },
+  "plural_forms_header": "nplurals=1; plural=0;"
 }
