@@ -3015,6 +3015,7 @@ class Runner:
                 phase == "review"
                 and round_no == 0
                 and not manifest.get("reviewed_round")
+                and reviewed_items
                 and (set(items_all) - blocked) <= reviewed_items
             ):
                 manifest["reviewed_round"] = True
