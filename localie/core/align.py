@@ -272,6 +272,8 @@ def default_model(source_lang: langs.Language | None = None,
     tgt = target_lang or langs.get("el")
     src_exp = src.expansion if src.expansion > 0 else 1.0
     tgt_exp = tgt.expansion if tgt.expansion > 0 else 1.0
+    if (src.code, tgt.code) == ("en", "el"):      # what the shipped model was trained on
+        return _default
     key = (src.code, src.cased, src_exp, tgt.code, tgt.cased, tgt_exp)
     m = _default_adapted.get(key)
     if m is None:
