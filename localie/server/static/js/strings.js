@@ -79,9 +79,81 @@ export async function strings(params = {}) {
 
   const parsedPage = Math.max(1, Number.parseInt(params.page, 10) || (parsedOffset > 0 ? Math.floor(parsedOffset / f.limit) + 1 : 1));
   let rows = [], total = null, selected = params.id ? Number(params.id) : null, historyOpen = false, showDiff = false;
+  let concordanceOpen = false;
+  let concordanceQuery = '';
+  let concordanceField = 'both';
+  let concordanceTranslatedOnly = true;
+  let concordanceRows = [];
+  let concordanceHasMore = false;
+  let concordanceSearched = false;
+  let concordanceReqSeq = 0;
   let editorRenderSeq = 0;
   let activeEditorActions = null;
   let cleanupSourceSelection = null;
+
+  const foldConcordanceChar = (ch) => ch
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/ς/g, 'σ');
+
+  function highlightConcordanceText(text, query) {
+    const raw = String(text || '');
+    const trimmed = (query || '').trim();
+    if (!raw || !trimmed) return raw;
+    const rawTerms = trimmed.split(/\s+/).filter(Boolean);
+    const foldedTerms = [...new Set(rawTerms.map((t) => [...t].map(foldConcordanceChar).join('')).filter(Boolean))]
+      .sort((a, b) => b.length - a.length);
+    if (!foldedTerms.length) return raw;
+
+    let folded = '';
+    const mapStart = [];
+    const mapEnd = [];
+    for (let idx = 0; idx < raw.length; ) {
+      const cp = raw.codePointAt(idx);
+      const ch = String.fromCodePoint(cp);
+      const nextIdx = idx + ch.length;
+      const fch = foldConcordanceChar(ch);
+      for (let k = 0; k < fch.length; k++) {
+        folded += fch[k];
+        mapStart.push(idx);
+        mapEnd.push(nextIdx);
+      }
+      idx = nextIdx;
+    }
+
+    const ranges = [];
+    for (const term of foldedTerms) {
+      let pos = 0;
+      while (pos <= folded.length - term.length) {
+        const hit = folded.indexOf(term, pos);
+        if (hit === -1) break;
+        ranges.push([mapStart[hit], mapEnd[hit + term.length - 1]]);
+        pos = hit + term.length;
+      }
+    }
+    if (!ranges.length) return raw;
+    ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+    const merged = [ranges[0]];
+    for (let idx = 1; idx < ranges.length; idx++) {
+      const prev = merged[merged.length - 1];
+      if (ranges[idx][0] <= prev[1]) {
+        prev[1] = Math.max(prev[1], ranges[idx][1]);
+      } else {
+        merged.push(ranges[idx]);
+      }
+    }
+
+    const frag = document.createDocumentFragment();
+    let cursor = 0;
+    for (const [start, end] of merged) {
+      if (start > cursor) frag.append(document.createTextNode(raw.slice(cursor, start)));
+      frag.append(h('mark', { class: 'concordance-hit' }, raw.slice(start, end)));
+      cursor = end;
+    }
+    if (cursor < raw.length) frag.append(document.createTextNode(raw.slice(cursor)));
+    return frag;
+  }
   let nav = { cursor: params.cursor || '', direction: params.direction === 'prev' ? 'prev' : 'next', page: parsedPage };
   let nextCursor = null, prevCursor = null;
   let savedViews = [];
@@ -942,7 +1014,8 @@ export async function strings(params = {}) {
       [['Ctrl', 'S'], 'Save translation without approving'],
       [['Alt', 'A'], 'Request an AI suggestion for the open string'],
       [['Alt', '↑ / ↓'], 'Move to the previous or next string'],
-      [['Ctrl', 'G'], 'Add selected source phrase (or new term) to glossary'],
+      [['Ctrl', 'G'], 'Open in-editor concordance search (seeds with selected text)'],
+      [['Ctrl', 'Shift', 'G'], 'Add selected source phrase (or new term) to glossary'],
       [['Ctrl', 'H'], 'Open Find & Replace'],
       [['?'], 'Show this keyboard shortcuts list'],
       [['Esc'], 'Close modal or narrow-screen editor drawer'],
@@ -980,7 +1053,10 @@ export async function strings(params = {}) {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 'h') {
       e.preventDefault();
       openFindReplaceModal();
-    } else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 'g' && activeEditorActions) {
+    } else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && key === 'g' && activeEditorActions) {
+      e.preventDefault();
+      activeEditorActions.concordance();
+    } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.shiftKey && key === 'g' && activeEditorActions) {
       e.preventDefault();
       activeEditorActions.addTerm();
     } else if (e.altKey && !e.ctrlKey && !e.metaKey && (key === 'a' || e.code === 'KeyA') && activeEditorActions) {
@@ -1304,6 +1380,19 @@ export async function strings(params = {}) {
       return phrase.length > 120 ? phrase.slice(0, 120).trim() : phrase;
     }
 
+    function getSelectedEditorPhrase() {
+      if (document.activeElement === ta && ta.selectionStart !== ta.selectionEnd) {
+        const phrase = ta.value.slice(ta.selectionStart, ta.selectionEnd).replace(/\s+/g, ' ').trim();
+        if (phrase) return phrase.length > 120 ? phrase.slice(0, 120).trim() : phrase;
+      }
+      const sel = window.getSelection?.();
+      if (sel && !sel.isCollapsed && editor.contains(sel.anchorNode) && editor.contains(sel.focusNode)) {
+        const phrase = sel.toString().replace(/\s+/g, ' ').trim();
+        if (phrase) return phrase.length > 120 ? phrase.slice(0, 120).trim() : phrase;
+      }
+      return '';
+    }
+
     function openEditorAddTerm(explicitTerm = '') {
       const phrase = (explicitTerm || getSelectedSourcePhrase() || '').trim();
       openAddTermModal({
@@ -1315,14 +1404,14 @@ export async function strings(params = {}) {
     const selectionGlossaryBtn = h('button', {
       type: 'button',
       class: 'source-glossary-btn hidden',
-      title: 'Add highlighted phrase to glossary (Ctrl+G)',
+      title: 'Add highlighted phrase to glossary (Ctrl+Shift+G)',
       onmousedown: (e) => e.preventDefault(),
       onclick: () => {
         const phrase = getSelectedSourcePhrase() || lastSelectedPhrase;
         selectionGlossaryBtn.classList.add('hidden');
         openEditorAddTerm(phrase);
       },
-    }, '+ Add to glossary (Ctrl+G)');
+    }, '+ Add to glossary (Ctrl+Shift+G)');
 
     const syncSourceSelection = () => {
       if (!sourceBlock.isConnected) return;
@@ -1408,9 +1497,12 @@ export async function strings(params = {}) {
       }
     }
 
+    let openConcordanceFromShortcut = () => {};
+
     activeEditorActions = {
       suggest: requestAiSuggestion,
       addTerm: () => openEditorAddTerm(),
+      concordance: () => openConcordanceFromShortcut(),
     };
 
     async function save(approve, force = false) {
@@ -1476,7 +1568,8 @@ export async function strings(params = {}) {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); save(true); }
       else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 's') { e.preventDefault(); save(undefined); }
       else if (e.altKey && !e.ctrlKey && !e.metaKey && (key === 'a' || e.code === 'KeyA')) { e.preventDefault(); e.stopPropagation(); requestAiSuggestion(); }
-      else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 'g') { e.preventDefault(); e.stopPropagation(); openEditorAddTerm(); }
+      else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && key === 'g') { e.preventDefault(); e.stopPropagation(); openConcordanceFromShortcut(); }
+      else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.shiftKey && key === 'g') { e.preventDefault(); e.stopPropagation(); openEditorAddTerm(); }
       else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 'h') { e.preventDefault(); e.stopPropagation(); openFindReplaceModal(); }
       else if (e.altKey && e.key === 'ArrowDown') { e.preventDefault(); move(1); }
       else if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
@@ -1630,6 +1723,240 @@ export async function strings(params = {}) {
       fill(sourceBlock, showSourceDiff && u.previous_source ? renderDiff(u.previous_source, u.source) : rich(u.source));
     };
     renderSourceBlock();
+    function buildConcordance() {
+      const CONC_FIELDS = [
+        ['both', 'Both'],
+        ['source', 'Source'],
+        ['target', 'Translation'],
+      ];
+      const arrow = h('span', { class: 'history-arrow' }, concordanceOpen ? '▼' : '▶');
+      const titleLabel = h('span', {});
+      const bodyEl = h('div', { class: 'concordance-body' });
+      const listEl = h('div', { class: 'concordance-list', 'data-purpose': 'concordance-results' });
+
+      const concInput = h('input', {
+        type: 'text',
+        value: concordanceQuery,
+        placeholder: 'Search phrase…',
+        'aria-label': 'Concordance search query',
+      });
+      const concFieldSel = select(CONC_FIELDS, concordanceField, {
+        'aria-label': 'Concordance search scope',
+      });
+      const concTranslatedCb = h('input', {
+        type: 'checkbox',
+        checked: concordanceTranslatedOnly,
+      });
+      const concSearchBtn = h('button', {
+        type: 'button',
+        class: 'small',
+      }, 'Search');
+
+      function updateHeader() {
+        const visibleCount = concordanceRows.filter((r) => r.id !== u.id).length;
+        if (concordanceSearched && concordanceQuery.trim()) {
+          titleLabel.textContent = `Concordance (${visibleCount}${concordanceHasMore ? '+' : ''})`;
+        } else {
+          titleLabel.textContent = 'Concordance';
+        }
+      }
+
+      function setOpen(nextOpen) {
+        concordanceOpen = Boolean(nextOpen);
+        arrow.textContent = concordanceOpen ? '▼' : '▶';
+        toggleBtn.setAttribute('aria-expanded', String(concordanceOpen));
+        bodyEl.style.display = concordanceOpen ? '' : 'none';
+      }
+
+      const toggleBtn = h('button', {
+        type: 'button',
+        class: 'concordance-toggle-btn',
+        'aria-expanded': String(concordanceOpen),
+        onclick: () => {
+          setOpen(!concordanceOpen);
+          if (concordanceOpen) concInput.focus();
+        },
+      }, arrow, titleLabel);
+
+      function insertIntoEditor(text) {
+        if (!text) return;
+        if (!ta.value) {
+          ta.value = text;
+          ta.selectionStart = ta.selectionEnd = text.length;
+        } else {
+          const start = ta.selectionStart ?? ta.value.length;
+          const end = ta.selectionEnd ?? ta.value.length;
+          ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
+          const pos = start + text.length;
+          ta.selectionStart = ta.selectionEnd = pos;
+        }
+        ta.focus();
+        validate();
+      }
+
+      async function copyText(text) {
+        if (!text) return;
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+          } else {
+            const tmp = h('textarea', { value: text, style: { position: 'fixed', opacity: '0' } });
+            document.body.append(tmp);
+            tmp.select();
+            document.execCommand('copy');
+            tmp.remove();
+          }
+          toast('Copied to clipboard.', 'ok');
+        } catch (e) {
+          fail(e);
+        }
+      }
+
+      function renderResults({ loading = false, error = '' } = {}) {
+        updateHeader();
+        if (loading) {
+          fill(listEl, h('div', { class: 'concordance-empty' }, 'Searching…'));
+          return;
+        }
+        if (error) {
+          fill(listEl, h('div', { class: 'concordance-empty' }, error));
+          return;
+        }
+        const trimmed = concordanceQuery.trim();
+        if (!trimmed || !concordanceSearched) {
+          fill(listEl, h('div', { class: 'concordance-empty' }, 'Search any word or phrase across the project, or press Ctrl+G with text selected.'));
+          return;
+        }
+        const visibleRows = concordanceRows.filter((r) => r.id !== u.id);
+        if (!visibleRows.length) {
+          fill(listEl, h('div', { class: 'concordance-empty' }, 'No matching lines found.'));
+          return;
+        }
+        const nodes = visibleRows.map((hit) => {
+          const insertText = hit.target || hit.source || '';
+          const metaLabel = `${i.kind_labels[hit.kind] || hit.kind}${hit.speaker ? ' · ' + hit.speaker : ''} · ${hit.uid}`;
+          const showSourceHighlight = concordanceField === 'both' || concordanceField === 'source';
+          const showTargetHighlight = concordanceField === 'both' || concordanceField === 'target';
+          return h('div', { class: 'concordance-row' },
+            h('div', { class: 'concordance-row-head' },
+              h('div', { class: 'concordance-row-meta' },
+                pill(hit.status),
+                h('span', { class: 'small muted' }, metaLabel)),
+              h('div', { class: 'concordance-row-actions' },
+                h('button', {
+                  type: 'button',
+                  class: 'small',
+                  disabled: !insertText,
+                  title: hit.target ? 'Insert translation into editor' : 'Insert source text into editor',
+                  onclick: () => insertIntoEditor(insertText),
+                }, 'Insert'),
+                h('button', {
+                  type: 'button',
+                  class: 'small',
+                  disabled: !insertText,
+                  title: 'Copy text to clipboard',
+                  onclick: () => copyText(insertText),
+                }, 'Copy'))),
+            h('div', { class: 'concordance-source' },
+              showSourceHighlight ? highlightConcordanceText(hit.source, trimmed) : hit.source),
+            h('div', { class: 'concordance-target' },
+              hit.target
+                ? (showTargetHighlight ? highlightConcordanceText(hit.target, trimmed) : hit.target)
+                : h('span', { class: 'muted', style: { fontStyle: 'italic' } }, '(untranslated)')));
+        });
+        if (concordanceHasMore) {
+          nodes.push(h('div', { class: 'concordance-more' }, `Showing first ${visibleRows.length} matches — narrow your query to see more.`));
+        }
+        fill(listEl, nodes);
+      }
+
+      async function runConcordanceSearch() {
+        concordanceQuery = concInput.value;
+        concordanceField = concFieldSel.value;
+        concordanceTranslatedOnly = concTranslatedCb.checked;
+        const trimmed = concordanceQuery.trim();
+        const reqId = ++concordanceReqSeq;
+        if (!trimmed) {
+          concordanceRows = [];
+          concordanceHasMore = false;
+          concordanceSearched = false;
+          renderResults();
+          return;
+        }
+        renderResults({ loading: true });
+        try {
+          const qs = new URLSearchParams({
+            q: trimmed,
+            field: concordanceField,
+            exclude_id: String(u.id),
+            translated_only: String(concordanceTranslatedOnly),
+            limit: '20',
+          });
+          const res = await api(`/p/${state.slug}/concordance?${qs.toString()}`);
+          if (reqId !== concordanceReqSeq || renderSeq !== editorRenderSeq || !editor.isConnected) return;
+          concordanceRows = res.rows || [];
+          concordanceHasMore = Boolean(res.has_more);
+          concordanceSearched = true;
+          renderResults();
+        } catch (e) {
+          if (reqId !== concordanceReqSeq || renderSeq !== editorRenderSeq || !editor.isConnected) return;
+          renderResults({ error: e?.message || 'Concordance search failed.' });
+        }
+      }
+
+      concInput.addEventListener('input', () => { concordanceQuery = concInput.value; });
+      concInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          runConcordanceSearch();
+        }
+      });
+      concFieldSel.addEventListener('change', () => {
+        concordanceField = concFieldSel.value;
+        if (concInput.value.trim()) runConcordanceSearch();
+      });
+      concTranslatedCb.addEventListener('change', () => {
+        concordanceTranslatedOnly = concTranslatedCb.checked;
+        if (concInput.value.trim()) runConcordanceSearch();
+      });
+      concSearchBtn.addEventListener('click', () => runConcordanceSearch());
+
+      const sectionEl = h('section', { class: 'concordance-section', 'data-purpose': 'concordance-section' },
+        h('div', { class: 'concordance-head' },
+          toggleBtn,
+          h('span', { class: 'small muted' }, 'Ctrl+G')),
+        bodyEl);
+
+      fill(bodyEl,
+        h('div', { class: 'concordance-controls' },
+          concInput,
+          concFieldSel,
+          h('label', { class: 'check' }, concTranslatedCb, 'Translated only'),
+          concSearchBtn),
+        listEl);
+
+      openConcordanceFromShortcut = () => {
+        const phrase = getSelectedEditorPhrase();
+        setOpen(true);
+        if (phrase) {
+          concordanceQuery = phrase;
+          concInput.value = phrase;
+        }
+        concInput.focus();
+        concInput.select();
+        sectionEl.scrollIntoView?.({ block: 'nearest' });
+        if (concInput.value.trim()) {
+          runConcordanceSearch();
+        } else {
+          renderResults();
+        }
+      };
+
+      bodyEl.style.display = concordanceOpen ? '' : 'none';
+      renderResults();
+      return sectionEl;
+    }
 
     const sourceDiffToggle = u.previous_source
       ? h('input', {
@@ -1705,7 +2032,8 @@ export async function strings(params = {}) {
         h('span', {}, h('kbd', {}, 'Ctrl+Enter')),
         h('span', {}, h('kbd', {}, 'Ctrl+S')),
         h('span', {}, h('kbd', {}, 'Alt+A'), ' AI suggest'),
-        h('span', {}, h('kbd', {}, 'Ctrl+G'), ' Glossary'),
+        h('span', {}, h('kbd', {}, 'Ctrl+G'), ' concordance'),
+        h('span', {}, h('kbd', {}, 'Ctrl+Shift+G'), ' Glossary'),
         h('span', {}, h('kbd', {}, 'Ctrl+H'), ' Replace'),
         h('span', {}, h('kbd', {}, '?'), ' Shortcuts')),
       field('Note', note),
@@ -1732,7 +2060,7 @@ export async function strings(params = {}) {
           h('button', {
             type: 'button',
             class: 'ghost small glossary-add-btn',
-            title: 'Add a glossary term (Ctrl+G)',
+            title: 'Add a glossary term (Ctrl+Shift+G)',
             onclick: () => openEditorAddTerm(),
           }, '+ Add term')),
         u.glossary.length
@@ -1740,6 +2068,7 @@ export async function strings(params = {}) {
               h('b', {}, g.term), '→', g.keep_original ? g.term : g.translation,
               g.status === 'proposed' ? h('span', { class: 'muted' }, '(proposed)') : null)))
           : h('div', { class: 'small muted' }, 'No matching glossary terms yet.')),
+      buildConcordance(),
       u.similar.length
         ? h('div', {},
             h('h3', {}, 'Similar translated lines'),

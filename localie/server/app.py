@@ -1143,6 +1143,11 @@ _UNIT_FTS_COLS = {
     "target": ("target",),
     "ref": ("ref",),
 }
+_CONCORDANCE_FTS_COLS = {
+    "both": ("source", "target"),
+    "source": ("source",),
+    "target": ("target",),
+}
 
 
 def _encode_cursor(values: list) -> str:
@@ -1574,6 +1579,77 @@ def unit_detail(slug: str, uid: int):
                             "lines": sorted((dict(x) for x in around), key=lambda x: (x["ord"] or 0, x["id"]))}
         return {**_row(r), "glossary": m, "history": hist_list, "twins": twins,
                 "similar": similar, "issues": issues, "dismissed_issues": dismissed_issues, "conversation": conversation}
+
+
+def _escape_like(s: str) -> str:
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+@app.get("/api/p/{slug}/concordance")
+def concordance(slug: str, q: str = "", field: str = "both",
+                exclude_id: int | None = None, translated_only: bool = True,
+                limit: int = 20):
+    q = (q or "").strip()
+    page_limit = max(1, min(limit, 50))
+    cols = _CONCORDANCE_FTS_COLS.get(field, ("source", "target"))
+    with opened(slug) as p:
+        if not q:
+            return {"rows": [], "has_more": False}
+        where: list[str] = ["u.status != 'obsolete'"]
+        params: list = []
+        if exclude_id is not None:
+            where.append("u.id != ?")
+            params.append(exclude_id)
+        if translated_only:
+            where.append("u.target IS NOT NULL AND trim(u.target) != ''")
+        status_rank = (
+            "CASE u.status "
+            "WHEN 'reviewed' THEN 0 "
+            "WHEN 'checked' THEN 1 "
+            "WHEN 'translated' THEN 2 "
+            "ELSE 3 END"
+        )
+        match_expr = db.fts_query(q, cols)
+        if match_expr is not None:
+            from_sql = "units_fts f JOIN units u ON u.id = f.rowid"
+            where.insert(0, "units_fts MATCH ?")
+            params.insert(0, match_expr)
+            order_sql = f"{status_rank}, bm25(units_fts), u.id"
+        else:
+            folded_q = langs.fold(q)
+            if not folded_q:
+                return {"rows": [], "has_more": False}
+            like = f"%{_escape_like(folded_q)}%"
+            parts: list[str] = []
+            if "source" in cols:
+                parts.append("fold(u.source) LIKE ? ESCAPE '\\'")
+                params.append(like)
+            if "target" in cols:
+                parts.append("fold(coalesce(u.target, '')) LIKE ? ESCAPE '\\'")
+                params.append(like)
+            where.append("(" + " OR ".join(parts) + ")")
+            from_sql = "units u"
+            order_sql = f"{status_rank}, u.id"
+        sql = (
+            "SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.speaker "
+            f"FROM {from_sql} WHERE {' AND '.join(where)} "
+            f"ORDER BY {order_sql} LIMIT ?"
+        )
+        fetched = p.conn.execute(sql, (*params, page_limit + 1)).fetchall()
+        has_more = len(fetched) > page_limit
+        rows = [
+            {
+                "id": r["id"],
+                "uid": r["uid"],
+                "kind": r["kind"],
+                "status": r["status"],
+                "source": r["source"],
+                "target": r["target"],
+                "speaker": r["speaker"],
+            }
+            for r in fetched[:page_limit]
+        ]
+        return {"rows": rows, "has_more": has_more}
 
 
 def _trim_breaks(text: str, source: str) -> str:

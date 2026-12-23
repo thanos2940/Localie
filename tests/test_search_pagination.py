@@ -356,3 +356,94 @@ def test_similar_examples_and_term_usage_with_folded_fts(project):
     assert st == 200
     assert usage["total"] == 1
     assert usage["counts"]["used"] == 1
+
+
+def test_concordance_fts_ranking_field_and_filters(project):
+    with db.Tx(project.conn):
+        # Add a name unit, an obsolete unit, and extra status variants for ranking checks
+        project.conn.execute(
+            "INSERT INTO units(uid, source, source_hash, kind, speaker, target, status, origin) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("u_name", "Emerald Grove", "h_name", "name", None, "Σμαραγδένιο Άλσος", "reviewed", "human"),
+        )
+        project.conn.execute(
+            "INSERT INTO units(uid, source, source_hash, kind, speaker, target, status, origin) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("u_obs", "Obsolete Emerald Grove line", "h_obs", "dialogue", "Halsin", "Παλιό Άλσος", "obsolete", "human"),
+        )
+        project.conn.execute(
+            "INSERT INTO units(uid, source, source_hash, kind, speaker, target, status, origin) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("u_chk", "Path to the Emerald Grove", "h_chk", "dialogue", "Shadowheart", "Μονοπάτι προς το Άλσος", "checked", "agent:test"),
+        )
+
+    # FTS5 query matches English source, includes name unit, excludes obsolete, ranks reviewed > checked > translated
+    st, res = api_get(f"/api/p/{project.slug}/concordance", q="Emerald Grove")
+    assert st == 200
+    assert res["has_more"] is False
+    assert [r["uid"] for r in res["rows"]] == ["u_name", "u_chk", "u001"]
+    assert set(res["rows"][0].keys()) == {"id", "uid", "kind", "status", "source", "target", "speaker"}
+    assert res["rows"][0]["kind"] == "name"
+    assert res["rows"][1]["speaker"] == "Shadowheart"
+
+    # Unaccented Greek query matches accented target via folded FTS5
+    st, res_el = api_get(f"/api/p/{project.slug}/concordance", q="αλσος", field="target")
+    assert st == 200
+    assert {r["uid"] for r in res_el["rows"]} == {"u_name", "u_chk", "u001", "u008"}
+    assert res_el["rows"][0]["status"] == "reviewed"
+
+    # Field scoping: source-only does not match target-only query; ref is never matched by concordance
+    st, res_src = api_get(f"/api/p/{project.slug}/concordance", q="αλσος", field="source")
+    assert st == 200
+    assert res_src["rows"] == []
+
+    st, res_ref = api_get(f"/api/p/{project.slug}/concordance", q="δασους", field="both")
+    assert st == 200
+    assert res_ref["rows"] == []
+
+    # exclude_id omits the active unit
+    u_name_id = project.conn.execute("SELECT id FROM units WHERE uid='u_name'").fetchone()[0]
+    st, res_excl = api_get(f"/api/p/{project.slug}/concordance", q="Emerald Grove", exclude_id=u_name_id)
+    assert st == 200
+    assert [r["uid"] for r in res_excl["rows"]] == ["u_chk", "u001"]
+
+    # translated_only defaults to true (excludes untranslated u009); false includes u009
+    st, res_tr = api_get(f"/api/p/{project.slug}/concordance", q="Baldur")
+    assert st == 200
+    assert res_tr["rows"] == []
+
+    st, res_all = api_get(f"/api/p/{project.slug}/concordance", q="Baldur", translated_only="false")
+    assert st == 200
+    assert [r["uid"] for r in res_all["rows"]] == ["u009"]
+    assert res_all["rows"][0]["target"] is None
+
+    # limit & has_more
+    st, res_lim = api_get(f"/api/p/{project.slug}/concordance", q="Emerald Grove", limit=2)
+    assert st == 200
+    assert len(res_lim["rows"]) == 2
+    assert res_lim["has_more"] is True
+
+
+def test_concordance_like_fallback_and_edge_queries(project):
+    # Empty and whitespace-only queries return empty without error
+    for empty in ("", "   "):
+        st, res = api_get(f"/api/p/{project.slug}/concordance", q=empty)
+        assert st == 200
+        assert res == {"rows": [], "has_more": False}
+
+    # Punctuation-only query falls back to folded LIKE
+    st, res = api_get(f"/api/p/{project.slug}/concordance", q="...")
+    assert st == 200
+    assert [r["uid"] for r in res["rows"]] == ["u003"]
+
+    # Single-character query falls back to folded LIKE with field scoping
+    st, res = api_get(f"/api/p/{project.slug}/concordance", q="ω", field="target")
+    assert st == 200
+    assert {r["uid"] for r in res["rows"]} == {"u004", "u007"}
+
+    # FTS5 syntax characters never raise 500
+    for nasty in ['"unterminated', 'OR NOT (foo*) : ^ - +', 'AND NEAR/3 "x"', '***', '():^', '%_\\']:
+        st, res = api_get(f"/api/p/{project.slug}/concordance", q=nasty)
+        assert st == 200, nasty
+        assert "rows" in res and "has_more" in res
+
