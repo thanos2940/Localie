@@ -4380,7 +4380,7 @@ def tm_export(slug: str):
     return Response(
         content=data,
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": _content_disposition(filename)},
     )
 
 
@@ -4390,7 +4390,7 @@ async def tm_import(
     file: UploadFile = File(...),
     dry_run: bool = Form(True),
 ):
-    data = await file.read()
+    data = await _read_upload_bounded(file)
     with opened(slug) as p:
         try:
             result = interchange.import_workspace_tm_tmx(
@@ -4418,7 +4418,8 @@ def tm_pretranslate(slug: str, body: dict = Body(default={})):
     if conflict_mode not in tm.PRETRANSLATE_CONFLICT_MODES:
         raise HTTPException(400, f"invalid conflict_mode: {conflict_mode}")
     dry_run = bool(body.get("dry_run", True))
-    exclude_ids = {int(i) for i in (body.get("exclude_ids") or [])}
+    raw_exclude = body.get("exclude_ids")
+    exclude_ids = set(_parse_int_id_list(raw_exclude, "exclude_ids")) if raw_exclude is not None else set()
     with opened(slug) as p:
         return tm.pretranslate_project(
             p,

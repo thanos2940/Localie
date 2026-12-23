@@ -132,6 +132,15 @@ def test_api_upload_size_limit_returns_413(tmp_path, isolated_projects, client, 
     )
     assert r_s.status_code == 413
 
+    oversized_tmx = b'<?xml version="1.0"?><tmx version="1.4"><body>' + (b" " * 100) + b"</body></tmx>"
+    r_tm = client.post(
+        f"/api/p/{slug}/tm/import",
+        headers=_headers(),
+        files={"file": ("big.tmx", oversized_tmx, "application/x-tmx+xml")},
+        data={"dry_run": "true"},
+    )
+    assert r_tm.status_code == 413
+
     # Under the cap still works
     small_glossary = b"term,translation\nHi,Hey\n"
     r_ok = client.post(
@@ -421,6 +430,28 @@ def test_glossary_export_status_allowlist_and_content_disposition(tmp_path, isol
     cd_clean = server._content_disposition('foo"bar/baz\\qux\r\nX-Evil: 1;.csv')
     assert cd_clean == 'attachment; filename="foobarbazquxX-Evil: 1.csv"'
     assert "\r" not in cd_clean and "\n" not in cd_clean and "/" not in cd_clean and "\\" not in cd_clean
+
+
+def test_tm_export_content_disposition_sanitized(tmp_path, isolated_projects, client, monkeypatch):
+    slug, _ = _seed_generic_project(tmp_path, isolated_projects)
+
+    # Normal ASCII filename preserves standard attachment header
+    r_ok = client.get(f"/api/p/{slug}/tm/export", headers=_headers())
+    assert r_ok.status_code == 200
+    assert r_ok.headers["content-disposition"] == 'attachment; filename="workspace-tm-en-el.tmx"'
+
+    # Unsafe / non-ASCII filename is sanitized and RFC 5987 encoded via _content_disposition
+    monkeypatch.setattr(
+        interchange,
+        "export_workspace_tm_tmx",
+        lambda _p: (b'<tmx version="1.4"><header/><body/></tmx>', 'tm"bad/έλλην\r\nX-Inject: 1;.tmx', "application/x-tmx+xml; charset=utf-8", 0),
+    )
+    r_sanitized = client.get(f"/api/p/{slug}/tm/export", headers=_headers())
+    assert r_sanitized.status_code == 200
+    cd = r_sanitized.headers["content-disposition"]
+    assert "\r" not in cd and "\n" not in cd and "/" not in cd and "\\" not in cd
+    assert "filename*=UTF-8''" in cd
+    assert cd == server._content_disposition('tm"bad/έλλην\r\nX-Inject: 1;.tmx')
 
 
 # ---- Requirement 7: CSV/TSV formula neutralization & PO header escaping ----------------------
