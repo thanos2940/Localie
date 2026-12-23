@@ -65,7 +65,8 @@ def partition_issues(
     active: list[dict] = []
     dismissed: list[dict] = []
     for item in issues:
-        if item.get("level") == markup.WARNING and item.get("code") in dismissed_codes:
+        code = item.get("code")
+        if item.get("level") == markup.WARNING and code not in ERROR_CODES and code in dismissed_codes:
             dismissed.append(item)
         else:
             active.append(item)

@@ -365,3 +365,276 @@ def test_bulk_dismiss_and_restore_warnings(tmp_path: Path, monkeypatch):
     finally:
         runner.drop(slug)
         db.close_all_pools()
+
+
+def test_glossary_propagate_keeps_dismissed_warning_suppressed_and_risk_zero(tmp_path: Path, monkeypatch):
+    from localie.core import glossary
+
+    slug, ids = _seed_project(tmp_path, monkeypatch)
+    try:
+        uid = ids["u_clean"]  # source: "Open the ancient door.", target: "Άνοιξε την παλιά πόρτα."
+        with server.opened(slug) as p:
+            with db.Tx(p.conn):
+                p.conn.execute(
+                    "INSERT INTO glossary(term, translation, type, status) VALUES ('door', 'πύλη', 'item', 'approved')"
+                )
+                gid = p.conn.execute("SELECT id FROM glossary WHERE term='door'").fetchone()[0]
+            glossary.propagate(p.conn, p.lang, ordinary=p.vocab(), terms=["door"])
+            row = p.conn.execute("SELECT flags, risk FROM units WHERE id=?", (uid,)).fetchone()
+            assert any(f["code"] == "glossary" for f in json.loads(row["flags"]))
+            assert row["risk"] > 0
+            assert glossary.get_stale_counts(p.conn).get(str(gid)) == 1
+
+        # Dismiss the glossary warning
+        status, res = _api("POST", f"/api/p/{slug}/units/{uid}/dismissals", {"code": "glossary"})
+        assert status == 200
+        assert res["issues"] == []
+        assert res["risk"] == 0
+
+        # Re-run glossary propagation (e.g. glossary edit / approval / import)
+        with server.opened(slug) as p:
+            with db.Tx(p.conn):
+                p.conn.execute("UPDATE glossary SET translation='μεγάλη πύλη' WHERE term='door'")
+            glossary.propagate(p.conn, p.lang, ordinary=p.vocab(), terms=["door"])
+            row = p.conn.execute("SELECT flags, risk FROM units WHERE id=?", (uid,)).fetchone()
+            assert row["flags"] is None
+            assert row["risk"] == 0
+            assert str(gid) not in glossary.get_stale_counts(p.conn)
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_tasks_check_and_submit_suppress_dismissed_warnings_including_twins(tmp_path: Path, monkeypatch):
+    from localie.core import glossary, tasks
+
+    slug, ids = _seed_project(tmp_path, monkeypatch)
+    try:
+        uid = ids["u_clean"]
+        with server.opened(slug) as p:
+            # Create two propagated twins with identical source and target
+            src_row = p.conn.execute(
+                "SELECT source, source_hash, kind, target FROM units WHERE id=?", (uid,)
+            ).fetchone()
+            with db.Tx(p.conn):
+                cur = p.conn.execute(
+                    "INSERT INTO units(uid, source, source_hash, kind, target, status, origin, updated_at) "
+                    "VALUES ('r01:u_clean_twin', ?, ?, ?, ?, 'translated', 'propagated', ?)",
+                    (src_row["source"], src_row["source_hash"], src_row["kind"], src_row["target"], db.now()),
+                )
+                twin_id = cur.lastrowid
+                cur2 = p.conn.execute(
+                    "INSERT INTO units(uid, source, source_hash, kind, target, status, origin, updated_at) "
+                    "VALUES ('r01:u_clean_twin_undismissed', ?, ?, ?, ?, 'translated', 'propagated', ?)",
+                    (src_row["source"], src_row["source_hash"], src_row["kind"], src_row["target"], db.now()),
+                )
+                twin_undismissed_id = cur2.lastrowid
+                p.conn.execute(
+                    "INSERT INTO glossary(term, translation, type, status) VALUES ('door', 'πύλη', 'item', 'approved')"
+                )
+            glossary.propagate(p.conn, p.lang, ordinary=p.vocab(), terms=["door"])
+
+        # Dismiss glossary warning on primary unit and on twin_id (NOT on twin_undismissed_id)
+        assert _api("POST", f"/api/p/{slug}/units/{uid}/dismissals", {"code": "glossary"})[0] == 200
+        assert _api("POST", f"/api/p/{slug}/units/{twin_id}/dismissals", {"code": "glossary"})[0] == 200
+
+        with server.opened(slug) as p:
+            # Mark other translated units reviewed and equalize risk so review claim picks primary u_clean (lowest id)
+            with db.Tx(p.conn):
+                p.conn.execute(
+                    "UPDATE units SET status='reviewed' WHERE id NOT IN (?, ?, ?)",
+                    (uid, twin_id, twin_undismissed_id),
+                )
+                p.conn.execute(
+                    "UPDATE units SET status='translated', risk=0 WHERE id IN (?, ?, ?)",
+                    (uid, twin_id, twin_undismissed_id),
+                )
+                p.conn.execute("UPDATE units SET origin='agent:gemini' WHERE id=?", (uid,))
+            info = tasks.claim(p, kind="review", max_units=1, agent="human", commands=False)
+            task_id = info["id"]
+
+            # 1) Unchanged review check & submit: dismissed warning stays out of report, flags, and risk
+            report = tasks.check(p, task_id)
+            assert report["warnings"] == {}
+            sub = tasks.submit(p, task_id, agent="human")
+            assert sub["ok"] is True, sub
+            assert sub["warnings"] == {}
+
+            prim = p.conn.execute("SELECT flags, risk FROM units WHERE id=?", (uid,)).fetchone()
+            assert prim["flags"] is None
+            assert prim["risk"] == 0
+
+            twin_row = p.conn.execute("SELECT flags, risk FROM units WHERE id=?", (twin_id,)).fetchone()
+            assert twin_row["flags"] is None
+            assert twin_row["risk"] == 0
+
+            # Undismissed twin still receives the glossary warning and non-zero risk
+            twin_u = p.conn.execute("SELECT flags, risk FROM units WHERE id=?", (twin_undismissed_id,)).fetchone()
+            assert twin_u["flags"] is not None
+            assert any(f["code"] == "glossary" for f in json.loads(twin_u["flags"]))
+            assert twin_u["risk"] > 0
+
+            # 2) Changed review submit: changing target clears old dismissal and resurfaces warning
+            with db.Tx(p.conn):
+                p.conn.execute("UPDATE units SET status='translated', origin='agent:gemini' WHERE id=?", (uid,))
+            info2 = tasks.claim(p, kind="review", max_units=1, agent="human", commands=False)
+            task_id2 = info2["id"]
+            work = p.path("work", task_id2) / tasks.WORK
+            work.write_text("1| Άνοιξε τώρα την παλιά πόρτα.\n", encoding="utf-8")
+
+            report2 = tasks.check(p, task_id2)
+            assert 1 in report2["warnings"]
+            assert any(w["code"] == "glossary" for w in report2["warnings"][1])
+            sub2 = tasks.submit(p, task_id2, agent="human")
+            assert sub2["ok"] is True, sub2
+
+            assert p.conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (uid,)).fetchone()[0] == 0
+            assert p.conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (twin_id,)).fetchone()[0] == 0
+            prim2 = p.conn.execute("SELECT flags, risk FROM units WHERE id=?", (uid,)).fetchone()
+            assert any(f["code"] == "glossary" for f in json.loads(prim2["flags"]))
+            assert prim2["risk"] > 0
+            twin2 = p.conn.execute("SELECT flags FROM units WHERE id=?", (twin_id,)).fetchone()
+            assert any(f["code"] == "glossary" for f in json.loads(twin2["flags"]))
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_target_rewrites_clear_dismissals_immediately_and_revert_does_not_reactivate(tmp_path: Path, monkeypatch):
+    from localie.core import interchange, tm
+
+    slug, ids = _seed_project(tmp_path, monkeypatch)
+    try:
+        uid_imp = ids["u_latin_only"]
+        uid_bulk = ids["u_latin_punct"]
+        uid_tm = ids["u_kept_phrase"]
+
+        assert _api("POST", f"/api/p/{slug}/units/{uid_imp}/dismissals", {"code": "latin"})[0] == 200
+        assert _api("POST", f"/api/p/{slug}/units/{uid_bulk}/dismissals", {"code": "latin"})[0] == 200
+        assert _api("POST", f"/api/p/{slug}/units/{uid_tm}/dismissals", {"code": "kept"})[0] == 200
+
+        # 1) interchange.apply_imported_units clears stale dismissal immediately and revert does not reactivate
+        with server.opened(slug) as p:
+            old_target = p.conn.execute("SELECT target FROM units WHERE id=?", (uid_imp,)).fetchone()[0]
+            with db.Tx(p.conn):
+                interchange.apply_imported_units(
+                    p.conn,
+                    [(uid_imp, "Πάτησε Tab για έλεγχο.", None)],
+                    origin="import:csv",
+                    stamp=db.now(),
+                    with_note=False,
+                )
+            assert p.conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (uid_imp,)).fetchone()[0] == 0
+            # Reverting back to old_target must NOT reactivate the old dismissal
+            with db.Tx(p.conn):
+                interchange.apply_imported_units(
+                    p.conn,
+                    [(uid_imp, old_target, None)],
+                    origin="import:csv",
+                    stamp=db.now(),
+                    with_note=False,
+                )
+            assert p.conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (uid_imp,)).fetchone()[0] == 0
+            assert qa.active_dismissed_codes(p.conn, uid_imp, old_target) == set()
+
+        # 2) Bulk replace clears stale dismissal immediately
+        status, bulk_res = _api("POST", f"/api/p/{slug}/units/bulk", {
+            "ids": [uid_bulk],
+            "action": "replace",
+            "find": "συσκευή",
+            "replace": "μηχανή",
+            "dry_run": False,
+        })
+        assert status == 200
+        assert bulk_res["updated"] == 1
+        with server.opened(slug) as p:
+            assert p.conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (uid_bulk,)).fetchone()[0] == 0
+
+        # 3) tm.pretranslate_units clears stale dismissal immediately
+        with server.opened(slug) as p:
+            row_tm = p.conn.execute("SELECT * FROM units WHERE id=?", (uid_tm,)).fetchone()
+            tm.sync_units(p, [{
+                "source": row_tm["source"],
+                "source_hash": row_tm["source_hash"],
+                "target": "Άλφα Βήτα Γάμμα Δέλτα",
+                "status": "reviewed",
+                "origin": "human",
+                "updated_at": db.now(),
+            }])
+            res_tm = tm.pretranslate_units(
+                p, [row_tm], conflict_mode="overwrite_unapproved", dry_run=False, exclude_project=""
+            )
+            assert res_tm["updated"] == 1
+            assert p.conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (uid_tm,)).fetchone()[0] == 0
+
+        # 4) Twin propagation via PUT /units/{uid} clears twin's stale dismissal immediately
+        with server.opened(slug) as p:
+            base = p.conn.execute("SELECT source, source_hash, kind, target FROM units WHERE id=?", (ids["u_clean"],)).fetchone()
+            with db.Tx(p.conn):
+                cur = p.conn.execute(
+                    "INSERT INTO units(uid, source, source_hash, kind, target, status, origin, updated_at) "
+                    "VALUES ('r01:u_clean_prop_twin', ?, ?, ?, ?, 'translated', 'propagated', ?)",
+                    (base["source"], base["source_hash"], base["kind"], base["target"], db.now()),
+                )
+                twin_id = cur.lastrowid
+                p.conn.execute(
+                    "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                    (twin_id, "glossary", db.target_hash(base["target"]), db.now()),
+                )
+        status, put_res = _api("PUT", f"/api/p/{slug}/units/{ids['u_clean']}", {
+            "target": "Άνοιξε την αρχαία πόρτα.",
+            "propagate": True,
+        })
+        assert status == 200
+        assert put_res["propagated"] == 1
+        with server.opened(slug) as p:
+            assert p.conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (twin_id,)).fetchone()[0] == 0
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_ignored_filter_matches_dismissed_counts_and_excludes_stale_or_untranslated(tmp_path: Path, monkeypatch):
+    slug, ids = _seed_project(tmp_path, monkeypatch)
+    try:
+        uid_valid = ids["u_latin_only"]
+        uid_stale = ids["u_latin_punct"]
+        uid_untranslated = ids["u_clean"]
+
+        assert _api("POST", f"/api/p/{slug}/units/{uid_valid}/dismissals", {"code": "latin"})[0] == 200
+
+        # Manually inject a stale hash row and a non-translated row into dismissed_flags
+        with server.opened(slug) as p:
+            with db.Tx(p.conn):
+                p.conn.execute(
+                    "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                    (uid_stale, "latin", db.target_hash("outdated text"), db.now()),
+                )
+                p.conn.execute("UPDATE units SET status='skip' WHERE id=?", (uid_untranslated,))
+                p.conn.execute(
+                    "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                    (uid_untranslated, "latin", db.target_hash("Άνοιξε την παλιά πόρτα."), db.now()),
+                )
+            counts = qa.dismissed_counts(p.conn)
+            assert counts == {"latin": 1}
+
+        ignored_all = server.units(slug, ignored=True)
+        assert [r["id"] for r in ignored_all["rows"]] == [uid_valid]
+        ignored_latin = server.units(slug, ignored=True, code="latin")
+        assert [r["id"] for r in ignored_latin["rows"]] == [uid_valid]
+        assert len(ignored_latin["rows"]) == counts["latin"]
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_partition_issues_never_dismisses_error_codes():
+    issues = [
+        {"level": "warning", "code": "markup", "msg": "broken tag"},
+        {"level": "error", "code": "empty", "msg": "empty"},
+        {"level": "warning", "code": "glossary", "msg": "missing term"},
+    ]
+    active, dismissed = qa.partition_issues(issues, {"markup", "empty", "glossary"})
+    assert [i["code"] for i in active] == ["markup", "empty"]
+    assert [i["code"] for i in dismissed] == ["glossary"]
+

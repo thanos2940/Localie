@@ -11,6 +11,7 @@ from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Iterable
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS units (
@@ -318,6 +319,33 @@ def target_hash(text: str | None) -> str:
     if not text:
         return ""
     return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+def active_dismissed_codes_batch(
+    conn: sqlite3.Connection,
+    unit_targets: Iterable[tuple[int, str | None]],
+) -> dict[int, set[str]]:
+    """Return active dismissed warning codes per unit_id matching each unit's target hash."""
+    want: dict[int, str] = {}
+    for unit_id, target in unit_targets:
+        th = target_hash(target)
+        if th:
+            want[int(unit_id)] = th
+    if not want:
+        return {}
+    out: dict[int, set[str]] = {}
+    ids = list(want.keys())
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        placeholders = ",".join("?" * len(chunk))
+        for r in conn.execute(
+            f"SELECT unit_id, code, target_hash FROM dismissed_flags WHERE unit_id IN ({placeholders})",
+            chunk,
+        ):
+            uid = r[0]
+            if r[2] == want.get(uid):
+                out.setdefault(uid, set()).add(r[1])
+    return out
 
 
 def connect(path: str | Path) -> sqlite3.Connection:
@@ -652,6 +680,30 @@ def _source_diff_columns(conn: sqlite3.Connection) -> None:
     )
 
 
+def _dismissed_flags_target_clear(conn: sqlite3.Connection) -> None:
+    conn.execute("DROP TRIGGER IF EXISTS dismissed_flags_au_clear")
+    conn.execute(
+        "CREATE TRIGGER dismissed_flags_au_clear AFTER UPDATE OF status, target ON units "
+        "WHEN new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL OR old.target IS NOT new.target "
+        "BEGIN "
+        "DELETE FROM dismissed_flags "
+        "WHERE unit_id = new.id "
+        "AND (new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL OR target_hash != target_hash(new.target)); "
+        "END"
+    )
+    conn.execute(
+        "DELETE FROM dismissed_flags WHERE NOT EXISTS ("
+        "SELECT 1 FROM units u WHERE u.id = dismissed_flags.unit_id "
+        "AND u.status IN ('translated','checked','reviewed') AND u.target IS NOT NULL "
+        "AND dismissed_flags.target_hash = target_hash(u.target))"
+    )
+
+
+def _glossary_attempts_and_flags(conn: sqlite3.Connection) -> None:
+    _add_column(conn, "glossary", "attempts", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(conn, "glossary", "flags", "TEXT")
+
+
 def _unit_labels(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE TABLE IF NOT EXISTS unit_labels ("
@@ -689,6 +741,7 @@ MIGRATIONS = [
     _facets_and_saved_filters,
     _export_file_state,
     _source_diff_columns,
+    _dismissed_flags_target_clear,
     _glossary_attempts_and_flags,
     _unit_labels,
 ]
