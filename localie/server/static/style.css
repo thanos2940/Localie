@@ -718,6 +718,15 @@ button.link-btn:hover { border-color: transparent; text-decoration: underline; }
 .patch-diff-table tbody tr:last-child td { border-bottom: none; }
 .patch-diff-table tbody tr:hover td { background: var(--panel-2); }
 .patch-col-keep { text-align: center; }
+
+/* export QA gate warning banner */
+.export-qa-banner-slot { margin-top: 10px; }
+.export-qa-banner-slot:empty { display: none; }
+.export-qa-banner { align-items: flex-start; line-height: 1.45; }
+.export-qa-banner .issue-main { align-items: flex-start; }
+.export-qa-banner .issue-icon { margin-top: 2px; }
+.export-qa-link { color: var(--accent); font-weight: 600; white-space: nowrap; text-decoration: none; }
+.export-qa-link:hover { text-decoration: underline; }
 .patch-col-handle { font-weight: 600; color: var(--text); }
 .patch-col-diff, .patch-col-target { white-space: pre-wrap; word-break: break-word; }
 .patch-pager { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 4px; }

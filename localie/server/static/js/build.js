@@ -3,6 +3,74 @@ import {
 } from './core.js';
 import { runPatchFlow } from './patch.js';
 
+const MIN_STATUS_OPTS = [
+  ['translated', 'All translated strings'],
+  ['checked', 'Checked & reviewed'],
+  ['reviewed', 'Reviewed only'],
+];
+const MIN_STATUS_LABEL = Object.fromEntries(MIN_STATUS_OPTS);
+
+const QA_GATE_OPTS = [
+  ['off', 'Allow export (off)'],
+  ['skip', 'Skip flagged strings (fall back)'],
+  ['block', 'Block export'],
+];
+const QA_GATE_LABEL = Object.fromEntries(QA_GATE_OPTS);
+
+function qaErrorInfo(qaHardErrors, minStatus) {
+  if (!qaHardErrors) return { total: 0, by_code: {} };
+  const scoped = qaHardErrors.by_min_status?.[minStatus];
+  if (scoped) return scoped;
+  return { total: qaHardErrors.total || 0, by_code: qaHardErrors.by_code || {} };
+}
+
+function formatLastExportCounts(c) {
+  if (!c) return '';
+  const parts = [
+    `${fmt(c.translated || 0)} translated`,
+    `${fmt(c.reference || 0)} from the reference`,
+    `${fmt(c.source || 0)} original`,
+  ];
+  if (c.skipped_status) parts.push(`${fmt(c.skipped_status)} skipped by status filter`);
+  if (c.skipped_qa) parts.push(`${fmt(c.skipped_qa)} skipped by QA gate`);
+  return parts.join(', ');
+}
+
+function renderQaWarningBanner(slot, slug, qaHardErrors, minStatusVal, qaGateVal, exportBtn) {
+  const info = qaErrorInfo(qaHardErrors, minStatusVal);
+  const total = info.total || 0;
+  if (exportBtn) {
+    const blocked = qaGateVal === 'block' && total > 0;
+    exportBtn.disabled = blocked;
+    exportBtn.title = blocked ? `Resolve ${fmt(total)} hard QA error${total === 1 ? '' : 's'} to enable export` : '';
+  }
+  if (total <= 0) {
+    fill(slot);
+    return;
+  }
+  const entries = Object.entries(info.by_code || {}).filter(([, n]) => n > 0);
+  const breakdown = entries.length ? ` (${entries.map(([code, n]) => `${fmt(n)} ${code}`).join(', ')})` : '';
+  const noun = total === 1 ? 'hard QA error' : 'hard QA errors';
+  const scopeText = minStatusVal === 'reviewed'
+    ? 'reviewed strings'
+    : minStatusVal === 'checked'
+      ? 'checked & reviewed strings'
+      : 'translated strings';
+  const actionText = qaGateVal === 'block'
+    ? 'Export is blocked until resolved.'
+    : qaGateVal === 'skip'
+      ? 'Flagged strings will fall back to the reference/original on export.'
+      : 'These strings will be exported unless you change Hard QA errors.';
+  fill(slot,
+    h('div', { class: 'issue warning export-qa-banner', role: 'status' },
+      h('div', { class: 'issue-main' },
+        h('span', { class: 'issue-icon', 'aria-hidden': 'true' }, '⚠'),
+        h('span', { class: 'issue-msg' },
+          h('strong', {}, fmt(total)),
+          ` ${noun} in ${scopeText}${breakdown}. ${actionText} `,
+          h('a', { class: 'export-qa-link', href: `#/p/${slug}/qa` }, 'Open Quality checks')))));
+}
+
 function formatBuildDate(iso) {
   if (!iso) return '—';
   const s = iso.replace('T', ' ');
@@ -321,7 +389,7 @@ function sharedTmCard(slug, onApplied) {
   return card;
 }
 
-function interchangeCard(slug, getFallback, onApplied) {
+function interchangeCard(slug, getExportOpts, onApplied) {
   let activeFmt = 'xliff';
   const fmtDefs = [['csv', 'CSV'], ['xliff', 'XLIFF 1.2'], ['po', 'PO'], ['tmx', 'TMX']];
   const fmtSeg = h('div', { class: 'format-seg', role: 'group', 'aria-label': 'Interchange format' });
@@ -529,10 +597,18 @@ function interchangeCard(slug, getFallback, onApplied) {
     onclick: async () => {
       createBuildBtn.disabled = true;
       try {
-        const j = await api(`/p/${slug}/build`, { method: 'POST', body: { fallback: getFallback() } });
+        const opts = typeof getExportOpts === 'function' ? getExportOpts() : {};
+        const payload = typeof opts === 'string'
+          ? { fallback: opts }
+          : { fallback: opts.fallback, min_status: opts.min_status, qa_gate: opts.qa_gate };
+        const j = await api(`/p/${slug}/build`, { method: 'POST', body: payload });
         const r = await runJob(j.job, buildStatus);
         buildStatus.textContent = '';
-        toast(`Standalone build created (${fmt(r.counts?.translated || 0)} translated strings).`, 'ok');
+        const extra = [];
+        if (r.counts?.skipped_status) extra.push(`${fmt(r.counts.skipped_status)} skipped by status`);
+        if (r.counts?.skipped_qa) extra.push(`${fmt(r.counts.skipped_qa)} skipped by QA`);
+        const suffix = extra.length ? `, ${extra.join(', ')}` : '';
+        toast(`Standalone build created (${fmt(r.counts?.translated || 0)} translated strings${suffix}).`, 'ok');
         await loadBuilds();
       } catch (e) {
         fail(e);
@@ -634,7 +710,11 @@ export async function buildPage() {
     };
 
     if (!g.configured) {
-      fill(body, folderCard, sharedTmCard(slug, refreshInfo), interchangeCard(slug, () => i.settings.build_fallback || 'reference', refreshInfo));
+      fill(body, folderCard, sharedTmCard(slug, refreshInfo), interchangeCard(slug, () => ({
+        fallback: i.settings.build_fallback || 'reference',
+        min_status: g.export_min_status || i.settings.export_min_status || 'translated',
+        qa_gate: g.export_qa_gate || i.settings.export_qa_gate || 'off',
+      }), refreshInfo));
       return;
     }
 
@@ -694,53 +774,79 @@ export async function buildPage() {
     const gap = h('input', { type: 'number', min: 1, value: g.export_min_gap || 3, style: { width: '80px' } });
     const interval = h('input', { type: 'number', min: 1, value: g.export_interval || 15, style: { width: '80px' } });
     const fallback = select([['reference', 'the reference translation, then the original'], ['source', 'the original text']], i.settings.build_fallback);
+    const minStatus = select(MIN_STATUS_OPTS, g.export_min_status || i.settings.export_min_status || 'translated');
+    const qaGate = select(QA_GATE_OPTS, g.export_qa_gate || i.settings.export_qa_gate || 'off');
+    const qaBannerSlot = h('div', { class: 'export-qa-banner-slot' });
     const exportStatus = h('span', { class: 'progress-msgs' });
     const last = g.last_export;
+    const exportNowBtn = h('button', {
+      type: 'button',
+      class: 'primary',
+      onclick: async (e) => {
+        const btn = e.currentTarget;
+        const targetPath = g.source?.path || g.game_dir || '—';
+        const ok = await confirmDialog({
+          title: 'Export to the game?',
+          message: h('div', { class: 'stack', style: { gap: '6px' } },
+            h('p', { style: { margin: 0 } }, 'Write the translated localization file into your game folder?'),
+            h('div', { class: 'small' }, h('b', {}, 'Target path: '), h('span', { class: 'mono' }, targetPath)),
+            h('div', { class: 'small' }, h('b', {}, 'Files: '), '1 file'),
+            h('div', { class: 'small' }, h('b', {}, 'Install mode: '), `replace — ${INSTALL_LABEL.replace}`),
+            h('div', { class: 'small' }, h('b', {}, 'Include translations: '), MIN_STATUS_LABEL[minStatus.value] || minStatus.value),
+            h('div', { class: 'small' }, h('b', {}, 'Hard QA errors: '), QA_GATE_LABEL[qaGate.value] || qaGate.value)),
+          confirmLabel: 'Export to game',
+        });
+        if (!ok) return;
+        runAction(btn, async () => {
+          const j = await api(`/p/${slug}/game/export`, {
+            method: 'POST',
+            body: { fallback: fallback.value, min_status: minStatus.value, qa_gate: qaGate.value },
+          });
+          const r = await runJob(j.job, exportStatus);
+          toast(`Exported ${fmt(r.counts.translated)} translated strings into the game.${r.game_updated ? ' The game had been updated: source re-imported.' : ''}`, 'ok');
+          exportStatus.textContent = '';
+          g = await api(`/p/${slug}/game`);
+          render();
+        });
+      },
+    }, 'Export to the game now');
+    const syncQaBanner = () => renderQaWarningBanner(qaBannerSlot, slug, g.qa_hard_errors, minStatus.value, qaGate.value, exportNowBtn);
+    minStatus.addEventListener('change', syncQaBanner);
+    qaGate.addEventListener('change', syncQaBanner);
+    syncQaBanner();
+
     const exportCard = h('div', { class: 'card' },
       h('h2', {}, 'Export into the game'),
-      h('div', { class: 'stack', style: { gap: '10px' } }, field('Export automatically', mode), field('Untranslated strings use', fallback)),
+      h('div', { class: 'stack', style: { gap: '10px' } },
+        field('Export automatically', mode),
+        field('Untranslated strings use', fallback),
+        field('Include translations', minStatus),
+        field('Hard QA errors', qaGate)),
       h('div', { class: 'row', style: { marginTop: '8px' } }, field('At most every (minutes, after batches)', gap), field('Every (minutes, timed)', interval)),
+      qaBannerSlot,
       h('div', { class: 'row', style: { marginTop: '10px' } },
         h('button', {
           onclick: (e) => runAction(e.target, async () => {
             g = await api(`/p/${slug}/game`, {
               method: 'PUT',
-              body: { export_mode: mode.value, export_min_gap: Number(gap.value) || 3, export_interval: Number(interval.value) || 15, build_fallback: fallback.value },
+              body: {
+                export_mode: mode.value,
+                export_min_gap: Number(gap.value) || 3,
+                export_interval: Number(interval.value) || 15,
+                build_fallback: fallback.value,
+                export_min_status: minStatus.value,
+                export_qa_gate: qaGate.value,
+              },
             });
             state.info = await api(`/p/${slug}`);
             toast('Export settings saved.', 'ok');
             render();
           }),
         }, 'Save settings'),
-        h('button', {
-          type: 'button',
-          class: 'primary',
-          onclick: async (e) => {
-            const btn = e.currentTarget;
-            const targetPath = g.source?.path || g.game_dir || '—';
-            const ok = await confirmDialog({
-              title: 'Export to the game?',
-              message: h('div', { class: 'stack', style: { gap: '6px' } },
-                h('p', { style: { margin: 0 } }, 'Write the translated localization file into your game folder?'),
-                h('div', { class: 'small' }, h('b', {}, 'Target path: '), h('span', { class: 'mono' }, targetPath)),
-                h('div', { class: 'small' }, h('b', {}, 'Files: '), '1 file'),
-                h('div', { class: 'small' }, h('b', {}, 'Install mode: '), `replace — ${INSTALL_LABEL.replace}`)),
-              confirmLabel: 'Export to game',
-            });
-            if (!ok) return;
-            runAction(btn, async () => {
-              const j = await api(`/p/${slug}/game/export`, { method: 'POST', body: { fallback: fallback.value } });
-              const r = await runJob(j.job, exportStatus);
-              toast(`Exported ${fmt(r.counts.translated)} translated strings into the game.${r.game_updated ? ' The game had been updated: source re-imported.' : ''}`, 'ok');
-              exportStatus.textContent = '';
-              g = await api(`/p/${slug}/game`);
-              render();
-            });
-          },
-        }, 'Export to the game now'),
+        exportNowBtn,
         exportStatus),
       h('p', { class: 'small muted', style: { marginTop: '8px' } }, last
-        ? `Last export: ${last.at.replace('T', ' ').slice(0, 19)} — ${fmt(last.counts.translated)} translated, ${fmt(last.counts.reference)} from the reference, ${fmt(last.counts.source)} original (${last.reason}).`
+        ? `Last export: ${last.at.replace('T', ' ').slice(0, 19)} — ${formatLastExportCounts(last.counts)} (${last.reason}).`
         : 'Not exported yet.'),
       h('p', { class: 'small muted' }, 'The new file is written next to the game\'s file, verified, then swapped in. If the game is running (file in use), the export waits for the next chance.'));
 
@@ -766,7 +872,11 @@ export async function buildPage() {
         ctxStatus),
       h('p', { class: 'small muted', style: { marginTop: '8px' } }, 'Read directly from the game\'s data files; only small character files are converted temporarily in the work folder.'));
 
-    fill(body, folderCard, h('div', { class: 'grid g2' }, filesCard, exportCard), sharedTmCard(slug, refreshInfo), interchangeCard(slug, () => fallback.value, refreshInfo), ctxCard);
+    fill(body, folderCard, h('div', { class: 'grid g2' }, filesCard, exportCard), sharedTmCard(slug, refreshInfo), interchangeCard(slug, () => ({
+      fallback: fallback.value,
+      min_status: minStatus.value,
+      qa_gate: qaGate.value,
+    }), refreshInfo), ctxCard);
   }
   render();
 }
@@ -828,55 +938,81 @@ function genericGamePage(g, body) {
     const gap = h('input', { type: 'number', min: 1, value: g.export_min_gap || 3, style: { width: '80px' } });
     const interval = h('input', { type: 'number', min: 1, value: g.export_interval || 15, style: { width: '80px' } });
     const fallback = select([['reference', 'the reference translation, then the original'], ['source', 'the original text']], i.settings.build_fallback);
+    const minStatus = select(MIN_STATUS_OPTS, g.export_min_status || i.settings.export_min_status || 'translated');
+    const qaGate = select(QA_GATE_OPTS, g.export_qa_gate || i.settings.export_qa_gate || 'off');
+    const qaBannerSlot = h('div', { class: 'export-qa-banner-slot' });
     const exportStatus = h('span', { class: 'progress-msgs' });
     const last = g.last_export;
+    const exportNowBtn = h('button', {
+      type: 'button',
+      class: 'primary',
+      onclick: async (e) => {
+        const btn = e.currentTarget;
+        const fileCount = (g.files || []).length;
+        const modes = [...new Set((g.files || []).map((f) => f.install).filter(Boolean))];
+        const modeText = modes.length
+          ? modes.map((m) => (INSTALL_LABEL[m] ? `${m} — ${INSTALL_LABEL[m]}` : m)).join('; ')
+          : 'default';
+        const ok = await confirmDialog({
+          title: 'Export to the game?',
+          message: h('div', { class: 'stack', style: { gap: '6px' } },
+            h('p', { style: { margin: 0 } }, 'Write translated files into your game folder?'),
+            h('div', { class: 'small' }, h('b', {}, 'Target game folder: '), h('span', { class: 'mono' }, g.game_dir || '—')),
+            h('div', { class: 'small' }, h('b', {}, 'Files: '), `${fmt(fileCount)} file${fileCount === 1 ? '' : 's'}`),
+            h('div', { class: 'small' }, h('b', {}, 'Install mode: '), modeText),
+            h('div', { class: 'small' }, h('b', {}, 'Include translations: '), MIN_STATUS_LABEL[minStatus.value] || minStatus.value),
+            h('div', { class: 'small' }, h('b', {}, 'Hard QA errors: '), QA_GATE_LABEL[qaGate.value] || qaGate.value)),
+          confirmLabel: 'Export to game',
+        });
+        if (!ok) return;
+        runAction(btn, async () => {
+          const j = await api(`/p/${slug}/game/export`, {
+            method: 'POST',
+            body: { fallback: fallback.value, min_status: minStatus.value, qa_gate: qaGate.value },
+          });
+          const r = await runJob(j.job, exportStatus);
+          exportStatus.textContent = '';
+          if (r.problems?.length) r.problems.forEach((p) => toast(p, 'error'));
+          const fnote = r.fonts_applied ? ` (+ ${r.fonts_applied} font replacement${r.fonts_applied > 1 ? 's' : ''})` : '';
+          toast(`Exported ${fmt(r.counts.translated)} translated strings${fnote} into the game.`, 'ok');
+          await reload();
+        });
+      },
+    }, 'Export to the game now');
+    const syncQaBanner = () => renderQaWarningBanner(qaBannerSlot, slug, g.qa_hard_errors, minStatus.value, qaGate.value, exportNowBtn);
+    minStatus.addEventListener('change', syncQaBanner);
+    qaGate.addEventListener('change', syncQaBanner);
+    syncQaBanner();
+
     const exportCard = h('div', { class: 'card' },
       h('h2', {}, 'Export into the game'),
-      h('div', { class: 'stack', style: { gap: '10px' } }, field('Export automatically', mode), field('Untranslated strings use', fallback)),
+      h('div', { class: 'stack', style: { gap: '10px' } },
+        field('Export automatically', mode),
+        field('Untranslated strings use', fallback),
+        field('Include translations', minStatus),
+        field('Hard QA errors', qaGate)),
       h('div', { class: 'row', style: { marginTop: '8px' } }, field('At most every (minutes, after batches)', gap), field('Every (minutes, timed)', interval)),
+      qaBannerSlot,
       h('div', { class: 'row', style: { marginTop: '10px' } },
         h('button', {
           onclick: (e) => runAction(e.target, async () => {
             await api(`/p/${slug}/game`, {
               method: 'PUT',
-              body: { export_mode: mode.value, export_min_gap: Number(gap.value) || 3, export_interval: Number(interval.value) || 15, build_fallback: fallback.value },
+              body: {
+                export_mode: mode.value,
+                export_min_gap: Number(gap.value) || 3,
+                export_interval: Number(interval.value) || 15,
+                build_fallback: fallback.value,
+                export_min_status: minStatus.value,
+                export_qa_gate: qaGate.value,
+              },
             });
             state.info = await api(`/p/${slug}`);
             toast('Export settings saved.', 'ok');
             await reload();
           }),
         }, 'Save settings'),
-        h('button', {
-          type: 'button',
-          class: 'primary',
-          onclick: async (e) => {
-            const btn = e.currentTarget;
-            const fileCount = (g.files || []).length;
-            const modes = [...new Set((g.files || []).map((f) => f.install).filter(Boolean))];
-            const modeText = modes.length
-              ? modes.map((m) => (INSTALL_LABEL[m] ? `${m} — ${INSTALL_LABEL[m]}` : m)).join('; ')
-              : 'default';
-            const ok = await confirmDialog({
-              title: 'Export to the game?',
-              message: h('div', { class: 'stack', style: { gap: '6px' } },
-                h('p', { style: { margin: 0 } }, 'Write translated files into your game folder?'),
-                h('div', { class: 'small' }, h('b', {}, 'Target game folder: '), h('span', { class: 'mono' }, g.game_dir || '—')),
-                h('div', { class: 'small' }, h('b', {}, 'Files: '), `${fmt(fileCount)} file${fileCount === 1 ? '' : 's'}`),
-                h('div', { class: 'small' }, h('b', {}, 'Install mode: '), modeText)),
-              confirmLabel: 'Export to game',
-            });
-            if (!ok) return;
-            runAction(btn, async () => {
-              const j = await api(`/p/${slug}/game/export`, { method: 'POST', body: { fallback: fallback.value } });
-              const r = await runJob(j.job, exportStatus);
-              exportStatus.textContent = '';
-              if (r.problems?.length) r.problems.forEach((p) => toast(p, 'error'));
-              const fnote = r.fonts_applied ? ` (+ ${r.fonts_applied} font replacement${r.fonts_applied > 1 ? 's' : ''})` : '';
-              toast(`Exported ${fmt(r.counts.translated)} translated strings${fnote} into the game.`, 'ok');
-              await reload();
-            });
-          },
-        }, 'Export to the game now'),
+        exportNowBtn,
         h('button', {
           class: 'danger',
           onclick: async (e) => {
@@ -897,7 +1033,7 @@ function genericGamePage(g, body) {
         exportStatus),
       last?.problems?.length ? h('div', { class: 'stack', style: { marginTop: '8px' } }, last.problems.map((p) => h('div', { class: 'issue warning' }, p))) : null,
       h('p', { class: 'small muted', style: { marginTop: '8px' } }, last
-        ? `Last export: ${last.at.replace('T', ' ').slice(0, 19)} — ${fmt(last.counts.translated)} translated, ${fmt(last.counts.reference)} from the reference, ${fmt(last.counts.source)} original (${last.reason})${last.fonts_applied ? ` · ${last.fonts_applied} font(s) patched` : ''}.`
+        ? `Last export: ${last.at.replace('T', ' ').slice(0, 19)} — ${formatLastExportCounts(last.counts)} (${last.reason})${last.fonts_applied ? ` · ${last.fonts_applied} font(s) patched` : ''}.`
         : 'Not exported yet.'),
       h('p', { class: 'small muted' }, 'Each file is written, read back and checked before it replaces the game\'s copy. Set the game to its original language (usually English) to see the translation. If the game is running, the export waits for the next chance.'));
 
@@ -985,7 +1121,11 @@ function genericGamePage(g, body) {
       state.info = await api(`/p/${slug}`);
       await reload();
     };
-    fill(body, h('div', { class: 'grid g2' }, folderCard, exportCard), sharedTmCard(slug, refreshGeneric), interchangeCard(slug, () => fallback.value, refreshGeneric), fontsCard, filesCard);
+    fill(body, h('div', { class: 'grid g2' }, folderCard, exportCard), sharedTmCard(slug, refreshGeneric), interchangeCard(slug, () => ({
+      fallback: fallback.value,
+      min_status: minStatus.value,
+      qa_gate: qaGate.value,
+    }), refreshGeneric), fontsCard, filesCard);
   }
   render();
 }

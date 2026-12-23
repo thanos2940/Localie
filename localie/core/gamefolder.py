@@ -22,7 +22,7 @@ from typing import Callable
 from .. import archives, formats
 from ..adapters import generic
 from . import db, fontfix, markup
-from .build import collect_texts
+from .build import collect_texts, hard_qa_error_counts
 from .gamefiles import GameLocked, _acquire_lock, atomic_copy  # noqa: F401  (the runner waits and retries on it)
 from .project import Project
 
@@ -298,7 +298,10 @@ def status(p: Project) -> dict:
     return {"generic": True, "game_dir": str(game_dir), "game_exists": game_dir.is_dir(), "files": files,
             "engine": p.config.get("engine") or p.adapter.manifest.get("engine"), "last_export": last or None,
             "export_mode": p.settings.get("export_mode"), "export_min_gap": p.settings.get("export_min_gap"),
-            "export_interval": p.settings.get("export_interval")}
+            "export_interval": p.settings.get("export_interval"),
+            "export_min_status": p.settings.get("export_min_status", "translated"),
+            "export_qa_gate": p.settings.get("export_qa_gate", "off"),
+            "qa_hard_errors": hard_qa_error_counts(p)}
 
 
 # ---- export ----------------------------------------------------------------------------------------
@@ -352,13 +355,14 @@ def _flag_not_stored(p: Project, not_stored: dict[str, str | None]) -> None:
 
 
 def export(p: Project, fallback: str | None = None, reason: str = "manual",
-           progress: Callable[[str], None] = lambda m: None) -> dict:
+           progress: Callable[[str], None] = lambda m: None,
+           min_status: str | None = None, qa_gate: str | None = None) -> dict:
     game_dir = Path(p.settings.get("game_dir") or "")
     if not game_dir.is_dir():
         raise ValueError("set the game folder first")
     man = p.adapter.manifest
     base = p.adapter.manifest_path.parent
-    texts, counts = collect_texts(p, fallback)
+    texts, counts = collect_texts(p, fallback, min_status=min_status, qa_gate=qa_gate)
     last = db.get_meta(p.conn, "game_export") or {}
     written: dict[str, str] = dict(last.get("files") or {})
     pending: dict[str, str] = dict(last.get("pending") or {})

@@ -2519,6 +2519,10 @@ class Runner:
                 self.log("Export: " + "; ".join(res["problems"][:3]), "warn")
             self.log(f"Exported to the game: {c['translated']:,} translated strings → {where}"
                      f"{' (the game had been updated; source re-imported)' if res.get('game_updated') else ''}.", "ok")
+        except gamefiles.ExportBlockedError as exc:
+            with self.lock:
+                self.last_export = time.time()
+            self.log(f"Automatic export skipped: {exc}", "warn")
         except (gamefiles.GameLocked, gamefiles.GameBusy) as exc:
             self.log(f"Export postponed: {exc}", "warn")
         except Exception as exc:

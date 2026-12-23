@@ -1,33 +1,170 @@
 """Write translations back into the game's file format."""
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import zipfile
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import db
-from .project import TRANSLATED, Project
+from . import db, qa
+from .project import EXPORT_MIN_STATUSES, EXPORT_QA_GATES, TRANSLATED, Project
+
+_STATUS_RANK = {name: idx for idx, name in enumerate(EXPORT_MIN_STATUSES)}
 
 
-def collect_texts(project: Project, fallback: str | None = None) -> tuple[dict[str, str], dict]:
-    """uid -> text for a build: translations, else the reference (if chosen), else the original."""
+class ExportBlockedError(Exception):
+    """Raised when export_qa_gate='block' and eligible translated rows have hard QA errors."""
+
+    def __init__(self, total: int, by_code: dict[str, int], min_status: str = "translated") -> None:
+        self.total = int(total)
+        self.by_code = dict(by_code)
+        self.min_status = min_status
+        breakdown = ", ".join(f"{count:,} {code}" for code, count in self.by_code.items())
+        noun = "string" if self.total == 1 else "strings"
+        detail = f" ({breakdown})" if breakdown else ""
+        super().__init__(
+            f"Export blocked: {self.total:,} translated {noun} with hard QA errors{detail}. "
+            f"Resolve them in Quality checks or change the Hard QA errors setting."
+        )
+
+
+def allowed_statuses(min_status: str) -> tuple[str, ...]:
+    """Return the tuple of unit statuses eligible for export at or above ``min_status``."""
+    if min_status not in _STATUS_RANK:
+        raise ValueError(f"export_min_status must be one of {', '.join(EXPORT_MIN_STATUSES)}")
+    rank = _STATUS_RANK[min_status]
+    return EXPORT_MIN_STATUSES[rank:]
+
+
+def _validate_qa_gate(qa_gate: str) -> str:
+    if qa_gate not in EXPORT_QA_GATES:
+        raise ValueError(f"export_qa_gate must be one of {', '.join(EXPORT_QA_GATES)}")
+    return qa_gate
+
+
+def _hard_error_codes(raw_flags: str | None) -> tuple[str, ...]:
+    """Return unique hard QA error codes present in a unit's JSON flags column."""
+    if not raw_flags:
+        return ()
+    try:
+        parsed = json.loads(raw_flags)
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    seen: list[str] = []
+    for item in parsed:
+        if isinstance(item, dict):
+            code = item.get("code")
+            if code in qa.ERROR_CODES and code not in seen:
+                seen.append(code)
+    return tuple(seen)
+
+
+def _sorted_code_counts(counter: Counter[str]) -> dict[str, int]:
+    return dict(sorted(counter.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def hard_qa_error_counts(project: Project, min_status: str | None = None) -> dict:
+    """Count active hard QA errors across translated units for the project's status filter."""
+    selected = min_status or project.settings.get("export_min_status") or "translated"
+    if selected not in _STATUS_RANK:
+        selected = "translated"
+    totals: dict[str, int] = {ms: 0 for ms in EXPORT_MIN_STATUSES}
+    by_code: dict[str, Counter[str]] = {ms: Counter() for ms in EXPORT_MIN_STATUSES}
+    rows = project.conn.execute(
+        "SELECT status, flags FROM units "
+        "WHERE status IN ('translated','checked','reviewed') "
+        "AND target IS NOT NULL AND target != '' "
+        "AND flags IS NOT NULL AND flags != ''"
+    )
+    for r in rows:
+        codes = _hard_error_codes(r["flags"])
+        if not codes:
+            continue
+        row_rank = _STATUS_RANK.get(r["status"], -1)
+        for ms, ms_rank in _STATUS_RANK.items():
+            if row_rank >= ms_rank:
+                totals[ms] += 1
+                for code in codes:
+                    by_code[ms][code] += 1
+    return {
+        "total": totals[selected],
+        "by_code": _sorted_code_counts(by_code[selected]),
+        "min_status": selected,
+        "by_min_status": {
+            ms: {"total": totals[ms], "by_code": _sorted_code_counts(by_code[ms])}
+            for ms in EXPORT_MIN_STATUSES
+        },
+    }
+
+
+def collect_texts(
+    project: Project,
+    fallback: str | None = None,
+    min_status: str | None = None,
+    qa_gate: str | None = None,
+) -> tuple[dict[str, str], dict]:
+    """uid -> text for a build: translations (filtered by approval status and QA gate), else reference/original."""
     fallback = fallback or project.settings["build_fallback"]
+    min_status = min_status or project.settings.get("export_min_status") or "translated"
+    qa_gate = qa_gate or project.settings.get("export_qa_gate") or "off"
+    allowed = allowed_statuses(min_status)
+    _validate_qa_gate(qa_gate)
+
     texts: dict[str, str] = {}
-    counts = {"translated": 0, "reference": 0, "source": 0, "feminine_variants": 0, "fallback": fallback}
-    for r in project.conn.execute("SELECT uid, status, target, target_f, ref FROM units WHERE status != 'obsolete'"):
+    counts = {
+        "translated": 0,
+        "reference": 0,
+        "source": 0,
+        "feminine_variants": 0,
+        "fallback": fallback,
+        "min_status": min_status,
+        "qa_gate": qa_gate,
+        "skipped_status": 0,
+        "skipped_qa": 0,
+    }
+    blocked_units = 0
+    blocked_by_code: Counter[str] = Counter()
+
+    def _apply_fallback(row) -> None:
+        if fallback == "reference" and row["ref"] and row["status"] != "skip":
+            texts[row["uid"]] = row["ref"]
+            counts["reference"] += 1
+        else:
+            counts["source"] += 1
+
+    for r in project.conn.execute("SELECT uid, status, target, target_f, ref, flags FROM units WHERE status != 'obsolete'"):
         if r["status"] in TRANSLATED and r["target"]:
+            if r["status"] not in allowed:
+                counts["skipped_status"] += 1
+                _apply_fallback(r)
+                continue
+            if qa_gate != "off":
+                hard_codes = _hard_error_codes(r["flags"])
+                if hard_codes:
+                    if qa_gate == "block":
+                        blocked_units += 1
+                        for code in hard_codes:
+                            blocked_by_code[code] += 1
+                        continue
+                    counts["skipped_qa"] += 1
+                    _apply_fallback(r)
+                    continue
             texts[r["uid"]] = r["target"]
             counts["translated"] += 1
             if r["target_f"]:
                 counts["feminine_variants"] += 1
-        elif fallback == "reference" and r["ref"] and r["status"] != "skip":
-            texts[r["uid"]] = r["ref"]
-            counts["reference"] += 1
         else:
-            counts["source"] += 1
+            _apply_fallback(r)
+
+    if qa_gate == "block" and blocked_units > 0:
+        raise ExportBlockedError(blocked_units, _sorted_code_counts(blocked_by_code), min_status=min_status)
+
     return texts, counts
 
 
@@ -54,11 +191,12 @@ def verify_entries(orig_entries, back_entries, texts: dict[str, str]) -> int:
 
 
 def build(project: Project, fallback: str | None = None, verify_lslib: bool = True,
-          progress: Callable[[str], None] = lambda m: None) -> dict:
+          progress: Callable[[str], None] = lambda m: None,
+          min_status: str | None = None, qa_gate: str | None = None) -> dict:
     source = project.resolve_source_path()
     if not source or not source.is_file():
         raise FileNotFoundError(f"source file not found: {source}")
-    texts, counts = collect_texts(project, fallback)
+    texts, counts = collect_texts(project, fallback, min_status=min_status, qa_gate=qa_gate)
     fallback = counts["fallback"]
     not_stored: dict[str, str | None] = {}
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -91,7 +229,8 @@ def build(project: Project, fallback: str | None = None, verify_lslib: bool = Tr
         )
         gamefolder._flag_not_stored(project, not_stored)
     report.update(counts=counts, path=str(out), size=out.stat().st_size, verified=mismatches == 0,
-                  mismatches=mismatches, fallback=fallback, at=db.now(),
+                  mismatches=mismatches, fallback=fallback, min_status=counts["min_status"],
+                  qa_gate=counts["qa_gate"], at=db.now(),
                   not_stored=sorted(not_stored)[:500], problems=problems)
     verify = getattr(project.adapter, "verify_build", None)
     if verify_lslib and callable(verify):

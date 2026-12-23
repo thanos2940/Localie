@@ -90,6 +90,8 @@ DEFAULT_SETTINGS = {
     "share_tm": True,            # sync approved/reviewed strings into the workspace shared TM
     "auto_pretranslate_tm": True,  # fill 100% exact TM matches automatically during source import
     "build_fallback": "reference",  # untranslated strings in a build: reference | source
+    "export_min_status": "translated",  # minimum approval status for export: translated | checked | reviewed
+    "export_qa_gate": "off",     # hard QA errors on export: off | skip | block
     "game_dir": "",              # the game's install folder; its files are read and written in place
     "game_source_file": "",      # override: the game's localization file (default: from the game folder)
     "game_context_files": "",    # override: ';'-separated data files with conversations
@@ -111,6 +113,8 @@ DEFAULT_SETTINGS = {
     "gemini_model": "",
 }
 TRANSLATED = ("translated", "checked", "reviewed")
+EXPORT_MIN_STATUSES = ("translated", "checked", "reviewed")
+EXPORT_QA_GATES = ("off", "skip", "block")
 SKIP_KINDS = ("dev", "empty")
 LEGACY_ANTIGRAVITY_MODELS = ("gemini-3.8-flash-low", "gemini-hydrogen-low")
 
@@ -361,6 +365,10 @@ class Project:
                     raise ValueError(f"{k} must be a non-negative number")
             else:
                 v = str(v)
+                if k == "export_min_status" and v not in EXPORT_MIN_STATUSES:
+                    raise ValueError(f"export_min_status must be one of {', '.join(EXPORT_MIN_STATUSES)}")
+                if k == "export_qa_gate" and v not in EXPORT_QA_GATES:
+                    raise ValueError(f"export_qa_gate must be one of {', '.join(EXPORT_QA_GATES)}")
             self.settings[k] = v
         self.save_config()
         return self.settings
