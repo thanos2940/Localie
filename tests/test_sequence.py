@@ -203,17 +203,17 @@ def test_a_json_file_of_dialogue_is_batched_as_one_section(tmp_path, monkeypatch
         rows = p.conn.execute("SELECT uid, grp, ord FROM units WHERE grp IS NOT NULL ORDER BY ord").fetchall()
         assert [r["uid"] for r in rows] == [f"r1:attic_{i:02}" for i in range(1, 6)]
         assert {r["grp"] for r in rows} == {"r1:attic"}
-        first = tasks.claim(p, kind="translate", agent="test", commands=False)     # the two menu names
-        assert first["unit_count"] == 2
-        info = tasks.claim(p, kind="translate", agent="test", commands=False)
-        assert info["unit_count"] == 5
+        info = tasks.claim(p, kind="translate", agent="test", commands=False)     # 2 menu names + 5 attic lines packed together
+        assert info["unit_count"] == 7
+        assert info["id"].endswith("-mixed")
+        assert tasks.claim(p, kind="translate", agent="test", commands=False) is None
         folder = p.path("work", info["id"])
         work = (folder / tasks.WORK).read_text(encoding="utf-8")
         assert "# === Section: attic (en.json) ===" in work and "Conversation" not in work
-        assert work.index("Did you hear") < work.index("It came from") < work.index("The stairs are rotten")
+        assert work.index("New Game") < work.index("Did you hear") < work.index("It came from") < work.index("The stairs are rotten")
         ctx = tasks.batch_context({"path": str(folder)})
         sources = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))["sources"]
-        prompt = prompts.translate_prompt(p, ctx, list(range(1, 6)), {int(k): v for k, v in sources.items()})
+        prompt = prompts.translate_prompt(p, ctx, list(range(1, 8)), {int(k): v for k, v in sources.items()})
         assert "## Sections" in prompt and "# === Section: attic (en.json) ===" in prompt
     finally:
         p.close()
