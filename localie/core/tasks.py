@@ -698,9 +698,6 @@ def _select_candidates(
 
     active_page = max(64, min(max_units * 4, 1500))
     probe_page = 32
-    picked: list = []
-    hashes: set[str] = set()
-    chars = 0
     lane_rows: list = []
     seen_hashes: set[str] = set()
     first_kind: str | None = None
@@ -760,13 +757,16 @@ def _select_candidates(
         grp_header_chars, grp_neighbors = _prefetch_review_context(conn, lane_rows)
 
     total = len(lane_rows)
+    # If remaining eligible lines in this lane would leave a tail smaller than 20% of
+    # max_units, split them evenly across the final two batches.
     limit = (total + 1) // 2 if max_units < total < max_units * 1.2 else max_units
-    picked, hashes, chars = [], set(), 0
+    picked: list = []
+    hashes: set[str] = set()
+    chars = 0
     cur_grp: str | None = None
     picked_ids: set[int] = set()
     picked_ords_by_grp: dict[str, set[int]] = {}
     counted_neighbors: dict[int, int] = {}
-
     for idx, r in enumerate(lane_rows):
         if kind == "review":
             size, new_nbs = _review_row_delta(
@@ -778,6 +778,9 @@ def _select_candidates(
             same_grp = bool(r["grp"] and r["grp"] == picked[-1]["grp"])
             over_review_chars = kind == "review" and chars + size > max_chars
             if over_review_chars or not same_grp or len(picked) >= max_units * 1.5:
+                # If finishing a conversation group pushed us past limit and only a tiny tail
+                # (<= 10% over max_units, < 20% of max_units remaining) is left, absorb it if
+                # it stays within max_chars.
                 rem = total - idx
                 tail_fits = False
                 if not over_review_chars and not same_grp and total <= max_units * 1.1 and rem < max_units * 0.2:
