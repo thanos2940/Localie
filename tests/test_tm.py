@@ -485,6 +485,266 @@ def test_similar_examples_includes_cross_project_tm_prioritizing_local_reviewed(
         p_cur.close()
 
 
+def test_sync_project_chunked_commits_and_source_hash_precedence(tmp_path, isolated_projects, monkeypatch):
+    monkeypatch.setattr(tm, "TM_PAGE_SIZE", 2)
+    monkeypatch.setattr(tm, "TM_WRITE_CHUNK", 2)
+
+    p = _create_project(tmp_path, "Precedence Game", [
+        ("u1", "Shared phrase A."),
+        ("u2", "Shared phrase A."),
+        ("u3", "Shared phrase B."),
+        ("u4", "Shared phrase B."),
+        ("u5", "Shared phrase C."),
+        ("u6", "Shared phrase C."),
+        ("u7", "Unique phrase D."),
+    ])
+    try:
+        with db.Tx(p.conn):
+            # A: checked (newer) comes before reviewed (older) -> reviewed must win
+            p.conn.execute(
+                "UPDATE units SET target='Ελεγμένο Α.', status='checked', updated_at='2026-12-31T00:00:00Z' WHERE uid='u1'"
+            )
+            p.conn.execute(
+                "UPDATE units SET target='Εγκεκριμένο Α.', status='reviewed', updated_at='2026-01-01T00:00:00Z' WHERE uid='u2'"
+            )
+            # B: reviewed (older) comes before checked (newer) -> reviewed must still win
+            p.conn.execute(
+                "UPDATE units SET target='Εγκεκριμένο Β.', status='reviewed', updated_at='2026-01-01T00:00:00Z' WHERE uid='u3'"
+            )
+            p.conn.execute(
+                "UPDATE units SET target='Ελεγμένο Β.', status='checked', updated_at='2026-12-31T00:00:00Z' WHERE uid='u4'"
+            )
+            # C: reviewed (newer) comes before reviewed (older) -> newer updated_at must win
+            p.conn.execute(
+                "UPDATE units SET target='Νεότερο Γ.', status='reviewed', updated_at='2026-06-01T00:00:00Z' WHERE uid='u5'"
+            )
+            p.conn.execute(
+                "UPDATE units SET target='Παλαιότερο Γ.', status='reviewed', updated_at='2026-01-01T00:00:00Z' WHERE uid='u6'"
+            )
+            # D: unique reviewed entry
+            p.conn.execute(
+                "UPDATE units SET target='Μοναδικό Δ.', status='reviewed', updated_at='2026-03-01T00:00:00Z' WHERE uid='u7'"
+            )
+
+        orig_tx = db.Tx
+        tx_count = 0
+
+        class CountingTx(orig_tx):
+            def __enter__(self):
+                nonlocal tx_count
+                tx_count += 1
+                return super().__enter__()
+
+        monkeypatch.setattr(db, "Tx", CountingTx)
+        synced = tm.sync_project(p)
+        assert synced == 7
+        # 1 tx in init_tm + 4 chunked upsert txs (2+2+2+1)
+        assert tx_count >= 4
+
+        tm_path = tm.tm_db_path(p)
+        with db.pooled(tm_path, initialize=False) as conn:
+            rows = {
+                r["source"]: (r["target"], r["status"], r["updated_at"])
+                for r in conn.execute("SELECT source, target, status, updated_at FROM tm_entries").fetchall()
+            }
+        assert rows["Shared phrase A."] == ("Εγκεκριμένο Α.", "reviewed", "2026-01-01T00:00:00Z")
+        assert rows["Shared phrase B."] == ("Εγκεκριμένο Β.", "reviewed", "2026-01-01T00:00:00Z")
+        assert rows["Shared phrase C."] == ("Νεότερο Γ.", "reviewed", "2026-06-01T00:00:00Z")
+        assert rows["Unique phrase D."] == ("Μοναδικό Δ.", "reviewed", "2026-03-01T00:00:00Z")
+    finally:
+        p.close()
+
+
+def test_pretranslate_project_chunked_commits_and_exact_counts(tmp_path, isolated_projects, monkeypatch):
+    monkeypatch.setattr(tm, "TM_PAGE_SIZE", 2)
+    monkeypatch.setattr(tm, "TM_WRITE_CHUNK", 2)
+
+    p_src = _create_project(tmp_path, "Chunk Donor", [
+        ("d1", "Line one."),
+        ("d2", "Line two."),
+        ("d3", "Line three."),
+        ("d4", "Line four."),
+        ("d5", "Take [1] hit."),
+        ("d6", "Already translated."),
+        ("d7", "Locked line."),
+        ("d8", "Reviewed line."),
+        ("d9", "Excluded line."),
+    ])
+    p_dst = _create_project(tmp_path, "Chunk Target", [
+        ("t1", "Line one."),
+        ("t2", "Line two."),
+        ("t3", "Line three."),
+        ("t4", "Line four."),
+        ("t5", "Take [1] hit."),
+        ("t6", "Already translated."),
+        ("t7", "Locked line."),
+        ("t8", "Reviewed line."),
+        ("t9", "Excluded line."),
+        ("t10", "Unmatched line."),
+    ])
+    try:
+        stamp = db.now()
+        with db.Tx(p_src.conn):
+            for uid, tgt in [
+                ("d1", "Γραμμή ένα."),
+                ("d2", "Γραμμή δύο."),
+                ("d3", "Γραμμή τρία."),
+                ("d4", "Γραμμή τέσσερα."),
+                ("d5", "Πάρε χτύπημα."),  # missing [1] -> invalid
+                ("d6", "Νέα μετάφραση."),
+                ("d7", "Κλειδωμένη γραμμή."),
+                ("d8", "Εγκεκριμένη γραμμή."),
+                ("d9", "Εξαιρούμενη γραμμή."),
+            ]:
+                p_src.conn.execute(
+                    "UPDATE units SET target=?, status='reviewed', updated_at=? WHERE uid=?",
+                    (tgt, stamp, uid),
+                )
+        assert tm.sync_project(p_src) == 9
+
+        ids = {r["uid"]: r["id"] for r in p_dst.conn.execute("SELECT id, uid FROM units").fetchall()}
+        with db.Tx(p_dst.conn):
+            p_dst.conn.execute("UPDATE units SET target='Υπάρχουσα.', status='translated', updated_at=? WHERE id=?", (stamp, ids["t6"]))
+            p_dst.conn.execute("UPDATE units SET task_id='task-1' WHERE id=?", (ids["t7"],))
+            p_dst.conn.execute("UPDATE units SET target='Εγκεκριμένη.', status='reviewed', updated_at=? WHERE id=?", (stamp, ids["t8"]))
+
+        orig_tx = db.Tx
+        tx_count = 0
+
+        class CountingTx(orig_tx):
+            def __enter__(self):
+                nonlocal tx_count
+                tx_count += 1
+                return super().__enter__()
+
+        monkeypatch.setattr(db, "Tx", CountingTx)
+
+        # Dry run: 0 write transactions, exact counts and preview truncation
+        dry = tm.pretranslate_project(
+            p_dst,
+            conflict_mode="fill_empty",
+            dry_run=True,
+            exclude_ids={ids["t9"]},
+            preview_limit=2,
+        )
+        assert tx_count == 0
+        assert dry["matched"] == 5
+        assert dry["valid"] == 4
+        assert dry["updated"] == 4
+        assert dry["invalid"] == 1
+        assert dry["skipped_locked"] == 1
+        assert dry["skipped_conflict"] == 2  # t6 (translated) + t8 (reviewed)
+        assert dry["skipped_no_match"] == 1  # t10
+        assert dry["preview_truncated"] is True
+        assert len(dry["rows"]) == 2
+
+        # Apply: commits in 2-row chunks -> >= 2 transactions, atomic units + history
+        applied = tm.pretranslate_project(
+            p_dst,
+            conflict_mode="fill_empty",
+            dry_run=False,
+            exclude_ids={ids["t9"]},
+            preview_limit=2,
+        )
+        assert tx_count >= 2
+        assert applied["updated"] == 4
+        assert applied["valid"] == 4
+        assert applied["invalid"] == 1
+        assert applied["skipped_locked"] == 1
+        assert applied["skipped_conflict"] == 2
+        assert applied["skipped_no_match"] == 1
+        assert p_dst.conn.execute("SELECT count(*) FROM history WHERE origin=?", (f"tm:{p_src.slug}",)).fetchone()[0] == 4
+        assert p_dst.conn.execute("SELECT target FROM units WHERE id=?", (ids["t9"],)).fetchone()["target"] is None
+    finally:
+        p_src.close()
+        p_dst.close()
+
+
+def test_pretranslate_batched_stored_as_generic_json_and_bulk_filter_stream(tmp_path, isolated_projects, monkeypatch, client):
+    import json as _json
+    from localie.adapters.generic import GenericAdapter
+
+    monkeypatch.setattr(tm, "TM_PAGE_SIZE", 3)
+    monkeypatch.setattr(tm, "TM_WRITE_CHUNK", 3)
+    monkeypatch.setattr(server, "BULK_PAGE_SIZE", 3)
+
+    # Create generic JSON project with 6 strings
+    src_dir = tmp_path / "generic_src"
+    (src_dir / "originals").mkdir(parents=True)
+    entries = {f"k{i}": f"Generic string {i}." for i in range(1, 7)}
+    (src_dir / "originals" / "en.json").write_text(_json.dumps(entries), encoding="utf-8")
+    manifest = {
+        "title": "Generic JSON Game",
+        "resources": [{
+            "id": "r1",
+            "path": "text/en.json",
+            "format": "json",
+            "original": "originals/en.json",
+            "options": {},
+        }],
+    }
+    (src_dir / "manifest.json").write_text(_json.dumps(manifest), encoding="utf-8")
+
+    # Donor project with matching translations
+    p_src = _create_project(tmp_path, "Generic Donor", [
+        (f"d{i}", f"Generic string {i}.") for i in range(1, 7)
+    ])
+    p_gen = Project.create("Generic JSON Game", "generic", "Greek", "el", source_path=str(src_dir / "manifest.json"))
+    try:
+        p_gen.update_settings({"auto_pretranslate_tm": False})
+        p_gen.import_source()
+
+        stamp = db.now()
+        with db.Tx(p_src.conn):
+            for i in range(1, 7):
+                p_src.conn.execute(
+                    "UPDATE units SET target=?, status='reviewed', updated_at=? WHERE uid=?",
+                    (f"Γενική συμβολοσειρά {i}.", stamp, f"d{i}"),
+                )
+        assert tm.sync_project(p_src) == 6
+
+        bad_uid = "r1:k4"
+        calls: list[list[str]] = []
+
+        def fake_stored_as(self, texts: dict[str, str]) -> dict[str, str | None]:
+            calls.append(sorted(texts.keys()))
+            if bad_uid in texts:
+                return {bad_uid: None}
+            return {}
+
+        monkeypatch.setattr(GenericAdapter, "stored_as", fake_stored_as)
+
+        # 1) pretranslate_project dry_run batches stored_as once per 3-unit chunk (2 calls, not 6)
+        dry = tm.pretranslate_project(p_gen, conflict_mode="fill_empty", dry_run=True)
+        assert dry["matched"] == 6
+        assert dry["valid"] == 5
+        assert dry["invalid"] == 1
+        assert len(calls) == 2
+        assert calls[0] == ["r1:k1", "r1:k2", "r1:k3"]
+        assert calls[1] == ["r1:k4", "r1:k5", "r1:k6"]
+        bad_row = next(r for r in dry["rows"] if r["uid"] == bad_uid)
+        assert bad_row["has_error"] is True
+        assert any(i["code"] == "format" for i in bad_row["issues"])
+
+        # 2) POST /api/p/{slug}/units/bulk with action='pretranslate' & filter={} streams pages and batches stored_as
+        calls.clear()
+        resp = client.post(
+            f"/api/p/{p_gen.slug}/units/bulk",
+            json={"action": "pretranslate", "filter": {}, "conflict_mode": "fill_empty", "dry_run": False},
+            headers=_headers(),
+        )
+        assert resp.status_code == 200
+        out = resp.json()
+        assert out["updated"] == 5
+        assert out["invalid"] == 1
+        assert len(calls) == 2
+        assert p_gen.conn.execute("SELECT target FROM units WHERE uid=?", (bad_uid,)).fetchone()["target"] is None
+        assert p_gen.conn.execute("SELECT count(*) FROM history WHERE origin=?", (f"tm:{p_src.slug}",)).fetchone()[0] == 5
+    finally:
+        p_src.close()
+        p_gen.close()
+
+
 def test_claim_time_pretranslate_sibling_sync_twins_invalid_and_runner_next(tmp_path, isolated_projects):
     p_a = _create_project(tmp_path, "Sibling A", [
         ("a1", "Open the iron door."),
