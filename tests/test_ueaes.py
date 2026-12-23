@@ -400,17 +400,21 @@ def test_aesdumpster_keys_parsing_and_dedup(tmp_path: Path, monkeypatch):
     calls = []
 
     def fake_run(cmd, **kwargs):
-        calls.append((cmd, kwargs.get("input")))
+        calls.append((cmd, kwargs.get("stdin_text")))
         return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(ueaes.subprocess_supervisor, "run_captured", fake_run)
     keys = ueaes.aesdumpster_keys(exe, tool_path=tool)
     assert keys == [other_key, KEY_BYTES]
     assert calls == [([str(tool), str(exe)], "\n")]
 
     # Missing tool or subprocess error returns []
     assert ueaes.aesdumpster_keys(exe, tool_path=tmp_path / "missing.exe") == []
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("x", 60)))
+    monkeypatch.setattr(
+        ueaes.subprocess_supervisor,
+        "run_captured",
+        lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("x", 60)),
+    )
     assert ueaes.aesdumpster_keys(exe, tool_path=tool) == []
 
 
@@ -440,7 +444,7 @@ def test_find_key_aesdumpster_fallback(tmp_path: Path, monkeypatch):
         calls.append(cmd)
         return SimpleNamespace(returncode=0, stdout=f"Key: {KEY_HEX_0X} | Key Entropy: 3.77\n", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(ueaes.subprocess_supervisor, "run_captured", fake_run)
 
     # First call triggers AESDumpster fallback and finds KEY_BYTES
     assert ueaes.find_key(game_dir, enc_block) == KEY_BYTES

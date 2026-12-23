@@ -181,10 +181,11 @@ def coalesce(
                "_stop": False, "_done": 0.0, "_project": project, "_thread": None}
 
         def progress(msg: str) -> None:
-            if job["_stop"]:
-                raise Cancelled()
-            job["messages"].append(msg)
-            del job["messages"][:-MAX_MESSAGES]
+            with _LOCK:
+                if job["_stop"]:
+                    raise Cancelled()
+                job["messages"].append(msg)
+                del job["messages"][:-MAX_MESSAGES]
 
         def runner():
             acc = None
@@ -211,21 +212,28 @@ def coalesce(
                         acc = merged
                     else:
                         acc = res
-                job["result"] = acc
-                job["status"] = "done"
+                with _LOCK:
+                    job["result"] = acc
+                    job["status"] = "done"
             except Cancelled:
-                job["status"] = "cancelled"
-                job["messages"].append("Stopped.")
+                with _LOCK:
+                    job["status"] = "cancelled"
+                    job["messages"].append("Stopped.")
+                    del job["messages"][:-MAX_MESSAGES]
             except Exception as exc:
-                job["status"] = "error"
-                job["error"] = str(exc)
-                job["trace"] = traceback.format_exc()[-3000:]
+                trace = traceback.format_exc()[-3000:]
+                with _LOCK:
+                    job["status"] = "error"
+                    job["error"] = str(exc)
+                    job["trace"] = trace
             finally:
+                finished_at = db.now()
+                done_mono = time.monotonic()
                 with _LOCK:
                     if slot.get("job_id") == job_id:
                         slot["running"] = False
-                job["finished_at"] = db.now()
-                job["_done"] = time.monotonic()
+                    job["finished_at"] = finished_at
+                    job["_done"] = done_mono
 
         thread = threading.Thread(target=runner, name=f"job-{label}", daemon=True)
         job["_thread"] = thread

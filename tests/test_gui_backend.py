@@ -113,7 +113,7 @@ def test_antigravity_models_parsing_and_cache(monkeypatch):
             stderr="",
         )
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(runner.subprocess_supervisor, "run_captured", fake_run)
     models = runner.antigravity_models()
     assert models == [
         {"id": "gemini-4-hydrogen-low", "name": "Gemini 4 Hydrogen (Low)"},
@@ -153,7 +153,7 @@ def test_antigravity_models_does_not_cache_empty_output(monkeypatch):
         calls.append(cmd)
         return outputs[len(calls) - 1]
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(runner.subprocess_supervisor, "run_captured", fake_run)
 
     # Empty stdout caches only for the short failure TTL (not the 300s success TTL)
     assert runner._MODELS_FAIL_TTL < runner._MODELS_TTL
@@ -201,7 +201,7 @@ def test_antigravity_models_negative_cache_five_consecutive_failures(monkeypatch
             return SimpleNamespace(returncode=1, stdout="", stderr="cli error")
         raise subprocess.TimeoutExpired(cmd, 20)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(runner.subprocess_supervisor, "run_captured", fake_run)
 
     for _ in range(5):
         assert runner.antigravity_models() == []
@@ -230,7 +230,7 @@ def test_antigravity_models_single_flight_concurrent_callers(monkeypatch):
         release.wait(timeout=2.0)
         return SimpleNamespace(returncode=0, stdout="live-flash-1\tLive Flash 1\n", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(runner.subprocess_supervisor, "run_captured", fake_run)
 
     results = [None] * 4
     start_barrier = threading.Barrier(4)
@@ -274,7 +274,7 @@ def test_antigravity_models_stale_fallback_and_force_refresh(monkeypatch):
         calls.append(cmd)
         return responses[len(calls) - 1]
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(runner.subprocess_supervisor, "run_captured", fake_run)
 
     initial = runner.antigravity_models()
     assert initial == [{"id": "m1", "name": "Model 1"}, {"id": "m2", "name": "Model 2"}]
@@ -307,7 +307,7 @@ def test_antigravity_models_cache_isolated_by_exe(monkeypatch):
             return SimpleNamespace(returncode=0, stdout="default-m\tDefault M\n", stderr="")
         return SimpleNamespace(returncode=0, stdout="custom-m\tCustom M\n", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(runner.subprocess_supervisor, "run_captured", fake_run)
 
     assert runner.antigravity_models() == [{"id": "default-m", "name": "Default M"}]
     assert runner.antigravity_models(exe=["custom-agy"]) == [{"id": "custom-m", "name": "Custom M"}]

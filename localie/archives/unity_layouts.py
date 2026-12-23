@@ -11,25 +11,69 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
 from pathlib import Path
 
+from ..core import subprocess_supervisor
+
 MAX_RESTARTS = 25
+START_TIMEOUT = 30.0
+READ_TIMEOUT = 15.0
+CLOSE_GRACE = 5.0
+
+
+def _pump_lines(stream, out_q: queue.Queue[bytes]) -> None:
+    try:
+        while True:
+            line = stream.readline()
+            out_q.put(line)
+            if not line:
+                break
+    except (OSError, ValueError):
+        out_q.put(b"")
 
 
 class Layouts:
     """Client side: ``nodes(assembly, class) -> UnityPy TypeTreeNode | None``, cached."""
 
-    def __init__(self, root: Path, unity_version: str):
+    def __init__(
+        self,
+        root: Path,
+        unity_version: str,
+        *,
+        start_timeout: float | None = None,
+        read_timeout: float | None = None,
+    ):
         self.root, self.version = Path(root), unity_version
+        self._start_timeout = start_timeout
+        self._read_timeout = read_timeout
         self._proc: subprocess.Popen | None = None
+        self._lines: queue.Queue[bytes] | None = None
+        self._reader: threading.Thread | None = None
         self._cache: dict[tuple[str, str], object] = {}
         self._lock = threading.Lock()
+        self._proc_lock = threading.Lock()
         self._restarts = 0
         self.dead = False
         self.error: str = ""
+
+    def _effective_start_timeout(self) -> float:
+        return START_TIMEOUT if self._start_timeout is None else self._start_timeout
+
+    def _effective_read_timeout(self) -> float:
+        return READ_TIMEOUT if self._read_timeout is None else self._read_timeout
+
+    @staticmethod
+    def _readline_bounded(lines: queue.Queue[bytes] | None, timeout: float) -> bytes | None:
+        if lines is None:
+            return b""
+        try:
+            return lines.get(timeout=max(0.01, timeout))
+        except queue.Empty:
+            return None
 
     def _start(self) -> bool:
         if self.dead or self._restarts > MAX_RESTARTS:
@@ -38,17 +82,47 @@ class Layouts:
             self.dead = True
             return False
         self._restarts += 1
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        start_timeout = self._effective_start_timeout()
         start_exc = ""
+        timed_out = False
+        ready: object = {}
         try:
-            self._proc = subprocess.Popen(
+            proc = subprocess_supervisor.spawn(
                 [sys.executable, "-m", "localie.archives.unity_layouts", str(self.root), self.version],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags,
-                cwd=str(Path(__file__).resolve().parents[2]))
-            ready = json.loads(self._proc.stdout.readline() or b"{}")
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=False,
+                cwd=str(Path(__file__).resolve().parents[2]),
+            )
+            lines: queue.Queue[bytes] = queue.Queue()
+            stdout = getattr(proc, "stdout", None)
+            reader: threading.Thread | None = None
+            if stdout is not None:
+                reader = threading.Thread(
+                    target=_pump_lines,
+                    args=(stdout, lines),
+                    name=f"unity-layouts-{getattr(proc, 'pid', 'worker')}",
+                    daemon=True,
+                )
+                reader.start()
+            with self._proc_lock:
+                self._proc = proc
+                self._lines = lines
+                self._reader = reader
+            line = self._readline_bounded(lines, start_timeout)
+            if line is None:
+                timed_out = True
+            else:
+                ready = json.loads(line or b"{}")
         except (OSError, ValueError) as exc:
             ready = {}
             start_exc = str(exc)
+        if timed_out:
+            self.error = f"TypeTreeGenerator worker timed out starting after {start_timeout:g}s"[:300]
+            self.close()
+            self.dead = True
+            return False
         if not isinstance(ready, dict) or not ready.get("ready"):
             ready_err = str(ready.get("error") or "").strip() if isinstance(ready, dict) else ""
             stderr_err = self._read_stderr_snippet()
@@ -62,39 +136,68 @@ class Layouts:
         return True
 
     def _read_stderr_snippet(self, limit: int = 300) -> str:
-        proc = self._proc
+        with self._proc_lock:
+            proc = self._proc
         stderr = getattr(proc, "stderr", None)
         if proc is None or stderr is None:
             return ""
         try:
-            if proc.stdin is not None:
+            stdin = getattr(proc, "stdin", None)
+            if stdin is not None:
                 try:
-                    proc.stdin.close()
-                except OSError:
+                    stdin.close()
+                except (OSError, ValueError):
                     pass
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
+            wait_fn = getattr(proc, "wait", None)
+            if callable(wait_fn):
                 try:
-                    proc.terminate()
-                    proc.wait(timeout=1.0)
-                except (OSError, subprocess.TimeoutExpired):
-                    return ""
-            raw = proc.stderr.read(1024) or b""
+                    wait_fn(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    subprocess_supervisor.terminate_tree(proc, grace=0.2)
+                    try:
+                        wait_fn(timeout=1.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        return ""
+            poll_fn = getattr(proc, "poll", None)
+            if callable(poll_fn) and poll_fn() is None:
+                return ""
+            raw = stderr.read(1024) or b""
             return " ".join(raw.decode("utf-8", "replace").split())[:limit]
-        except OSError:
+        except (OSError, ValueError):
             return ""
 
     def _ask(self, assembly: str, cls: str) -> list | None:
-        if self._proc is None or self._proc.poll() is not None:
+        with self._proc_lock:
+            proc = self._proc
+            lines = self._lines
+        if proc is None or proc.poll() is not None:
+            if proc is not None:
+                self.close()
             if not self._start():
                 return None
+            with self._proc_lock:
+                proc = self._proc
+                lines = self._lines
+        if proc is None:
+            return None
         try:
-            self._proc.stdin.write(json.dumps({"a": assembly, "c": cls}).encode() + b"\n")
-            self._proc.stdin.flush()
-            line = self._proc.stdout.readline()
-            return json.loads(line).get("nodes") if line else None      # no line: the worker died on this class
+            stdin = getattr(proc, "stdin", None)
+            if stdin is None:
+                return None
+            stdin.write(json.dumps({"a": assembly, "c": cls}).encode() + b"\n")
+            stdin.flush()
+            line = self._readline_bounded(lines, self._effective_read_timeout())
+            if line is None:
+                # Worker hung on this class: terminate and reap its process tree; next class gets a fresh worker.
+                self.close()
+                return None
+            if not line:
+                # No line: the worker died on this class; reap it cleanly.
+                self.close()
+                return None
+            return json.loads(line).get("nodes")
         except (OSError, ValueError):
+            self.close()
             return None
 
     def nodes(self, assembly: str, cls: str):
@@ -106,22 +209,23 @@ class Layouts:
             return self._cache[key]
 
     def close(self) -> None:
-        if self._proc is not None:
-            for stream in (
-            getattr(self._proc, "stdin", None),
-            getattr(self._proc, "stdout", None),
-            getattr(self._proc, "stderr", None),
-        ):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            try:
-                self._proc.terminate()
-            except OSError:
-                pass
+        with self._proc_lock:
+            proc = self._proc
+            reader = self._reader
             self._proc = None
+            self._reader = None
+            self._lines = None
+        if proc is not None:
+            stdin = getattr(proc, "stdin", None)
+            if stdin is not None:
+                try:
+                    stdin.close()
+                except (OSError, ValueError):
+                    pass
+            subprocess_supervisor.terminate_tree(proc)
+            subprocess_supervisor.wait_bounded(proc, grace=CLOSE_GRACE)
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=1.0)
 
 
 def _tree(raw: list):

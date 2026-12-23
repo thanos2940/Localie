@@ -20,11 +20,14 @@ the ``TypeTreeGeneratorAPI`` package. Needs ``UnityPy``; both are optional insta
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
 import struct
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 from ..formats import language
@@ -43,7 +46,11 @@ TEXT_WORDS = re.compile(r"text|message|dialog|subtitle|locali[sz]|translat|capti
                         r"|story|quest|lore|hint|tutorial|content|speech|line|note|journal|letter|credit|objective"
                         r"|question|answer|choice|option|prompt|display|header|body|name", re.I)
 _SKIP_FIELDS = {"m_Name", "m_AssemblyName", "m_ClassName", "m_Namespace"}
+_GENERATORS_LOCK = threading.Lock()
 _GENERATORS: dict[str, object] = {}
+_GENERATOR_LAST_USED: dict[str, float] = {}
+_MAX_GENERATORS = 4
+_GENERATOR_IDLE_TTL = 300.0
 
 
 def have_unitypy() -> bool:
@@ -80,15 +87,86 @@ def game_root(path: Path) -> Path | None:
     return None
 
 
+def _close_generator_quietly(gen: object) -> None:
+    close_fn = getattr(gen, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def _evict_generators_locked(now: float, *, keep_key: str | None = None) -> list[object]:
+    to_close: list[object] = []
+    # Prune timestamps for entries removed externally (e.g., in tests)
+    for stale in [k for k in _GENERATOR_LAST_USED if k not in _GENERATORS]:
+        _GENERATOR_LAST_USED.pop(stale, None)
+
+    if _GENERATOR_IDLE_TTL >= 0:
+        expired = [
+            k for k in list(_GENERATORS)
+            if k != keep_key and k in _GENERATOR_LAST_USED and (now - _GENERATOR_LAST_USED[k]) > _GENERATOR_IDLE_TTL
+        ]
+        for k in expired:
+            gen = _GENERATORS.pop(k, None)
+            _GENERATOR_LAST_USED.pop(k, None)
+            if gen is not None:
+                to_close.append(gen)
+
+    max_entries = max(1, int(_MAX_GENERATORS))
+    while len(_GENERATORS) > max_entries:
+        evict_key = next((k for k in _GENERATORS if k != keep_key), None)
+        if evict_key is None:
+            break
+        gen = _GENERATORS.pop(evict_key, None)
+        _GENERATOR_LAST_USED.pop(evict_key, None)
+        if gen is not None:
+            to_close.append(gen)
+
+    return to_close
+
+
+def close_all_generators() -> int:
+    """Close and remove all cached Unity layout workers. Returns the number closed."""
+    with _GENERATORS_LOCK:
+        gens = list(_GENERATORS.values())
+        _GENERATORS.clear()
+        _GENERATOR_LAST_USED.clear()
+    for gen in gens:
+        _close_generator_quietly(gen)
+    return len(gens)
+
+
+def prune_idle_generators() -> int:
+    """Close any cached Unity layout workers that have been idle longer than ``_GENERATOR_IDLE_TTL``."""
+    now = time.monotonic()
+    with _GENERATORS_LOCK:
+        to_close = _evict_generators_locked(now)
+    for gen in to_close:
+        _close_generator_quietly(gen)
+    return len(to_close)
+
+
+atexit.register(close_all_generators)
+
+
 def _generator(root: Path | None, unity_version: str):
-    """The layout source for a game's script classes (cached per game), or None."""
+    """The layout source for a game's script classes (cached per game, bounded & idle-evicted), or None."""
     if root is None:
         return None
     key = str(root).lower()
-    if key not in _GENERATORS:
-        from .unity_layouts import Layouts
-        _GENERATORS[key] = Layouts(root, unity_version)
-    return _GENERATORS[key]
+    now = time.monotonic()
+    with _GENERATORS_LOCK:
+        gen = _GENERATORS.pop(key, None)
+        if gen is None:
+            from .unity_layouts import Layouts
+            gen = Layouts(root, unity_version)
+        _GENERATORS[key] = gen
+        _GENERATOR_LAST_USED[key] = now
+        to_close = _evict_generators_locked(now, keep_key=key)
+    for old in to_close:
+        _close_generator_quietly(old)
+    return gen
 
 
 def _safe(name: str) -> str:
