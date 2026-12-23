@@ -37,6 +37,10 @@ export function agentLabel(name) {
   return AGENT_LABELS[name] || name;
 }
 
+export function agentFallback(name) {
+  return AGENT_FALLBACK[name] || {};
+}
+
 export function extractorLabel(name) {
   return EXTRACTOR_LABELS[name] || name;
 }
@@ -623,19 +627,34 @@ export function createReadinessChecklist({ projectsCount = 0, providersHref = '#
             extFix ? h('div', { class: 'readiness-cmds' }, extFix) : null);
         })));
 
-    const providersRow = providersHref
-      ? h('div', { class: 'doctor-item' },
-          h('div', { class: 'readiness-row' },
-            h('div', { class: 'readiness-row-left' },
-              h('span', { class: 'status-dot muted', 'aria-hidden': 'true' }),
-              h('span', {}, 'API provider keys (optional fallback)')),
-            h('a', { class: 'btn small', href: providersHref, 'data-testid': 'configure-api-keys-link' }, 'Configure API keys')))
+    const configuredApis = Array.isArray(doc.configured_api_providers) ? doc.configured_api_providers : [];
+    const configuredApiCount = typeof doc.api_providers_configured === 'number'
+      ? doc.api_providers_configured
+      : configuredApis.length;
+    const hasApiKeys = configuredApiCount > 0;
+    const apiStatusText = hasApiKeys
+      ? (configuredApis.length ? `${configuredApis.join(', ')} configured` : `${configuredApiCount} configured`)
+      : 'Not configured';
+
+    const optionalFallbackSection = providersHref
+      ? h('div', { class: 'readiness-section optional-fallback-section', 'data-testid': 'optional-fallback-section' },
+          h('div', { class: 'readiness-section-title' }, 'Optional fallback'),
+          h('div', { class: 'stack', style: { gap: '6px' } },
+            h('div', { class: 'doctor-item', 'data-testid': 'api-keys-fallback-row' },
+              h('div', { class: 'readiness-row' },
+                h('div', { class: 'readiness-row-left' },
+                  hasApiKeys ? checkIcon() : h('span', { class: 'status-dot muted', 'aria-hidden': 'true' }),
+                  h('span', {}, 'API provider keys (optional fallback)')),
+                h('div', { class: 'readiness-row-right' },
+                  h('span', { class: 'small muted', 'data-testid': 'api-keys-status' }, apiStatusText),
+                  h('a', { class: 'btn small', href: providersHref, 'data-testid': 'configure-api-keys-link' }, 'Configure API keys'))))))
       : null;
 
     fill(bodyHost,
-      h('div', { class: 'readiness-section' },
+      h('div', { class: 'readiness-section', 'data-testid': 'required-translation-section' },
         h('div', { class: 'readiness-section-title' }, 'Required for translation'),
-        h('div', { class: 'stack', style: { gap: '6px' } }, pyRow, storageRow, agentsRow, providersRow)),
+        h('div', { class: 'stack', style: { gap: '6px' } }, pyRow, storageRow, agentsRow)),
+      optionalFallbackSection,
       optionalSection);
   };
 

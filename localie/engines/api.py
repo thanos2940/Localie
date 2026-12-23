@@ -215,12 +215,17 @@ def key_for(provider: str) -> str:
     return ""
 
 
-def base_url(provider: str) -> str:
+def _configured_base_url(provider: str) -> str:
     """Return the configured base URL for ``provider`` without a trailing slash."""
     p = provider.lower()
     var = _URL_VARS.get(p)
     raw = (setting(var) if var else "") or _DEFAULT_URLS.get(p, "")
     return raw.rstrip("/")
+
+
+def base_url(provider: str) -> str:
+    """Return the configured base URL for ``provider`` without a trailing slash."""
+    return _configured_base_url(provider)
 
 
 def available(model: str) -> bool:
@@ -327,34 +332,68 @@ def _extract_error_detail(body: str) -> str:
     return text
 
 
-def test_connection(provider: str, timeout: float = 8.0) -> dict:
-    """Execute a lightweight, zero-token live check against ``provider`` (timeout <= 10s)."""
+def test_connection(
+    provider: str,
+    timeout: float = 8.0,
+    *,
+    api_key: str | None = None,
+    base_url: str | None = None,
+) -> dict:
+    """Execute a lightweight, zero-token live check against ``provider`` (timeout <= 10s).
+
+    Optional ``api_key`` and ``base_url`` overrides are evaluated strictly in memory without
+    persisting to ``localie.json``. Environment-variable-controlled credentials and base URLs
+    always take precedence and cannot be overridden by draft values.
+    """
     p = (provider or "").strip().lower()
     if p not in PROVIDERS:
         raise ValueError(f"unknown provider: {provider!r} (expected one of {', '.join(PROVIDERS)})")
     limit = max(1.0, min(float(timeout), 10.0))
 
-    key = key_for(p)
-    custom_url = setting(_URL_VARS[p])
-    if not key and not (p == "openai" and custom_url):
-        key_err = _provider_key_error(p)
-        if key_err:
-            return {
-                "provider": p,
-                "kind": "api",
-                "status": "auth_error",
-                "ok": False,
-                "message": key_err,
-            }
-        return {
+    env_key_controlled = any(bool((os.environ.get(v) or "").strip()) for v in _KEY_VARS[p])
+    env_url_controlled = bool((os.environ.get(_URL_VARS[p]) or "").strip())
+
+    has_key_override = isinstance(api_key, str) and bool(api_key.strip()) and not env_key_controlled
+    has_url_override = isinstance(base_url, str) and not env_url_controlled
+    is_draft = has_key_override or has_url_override
+
+    def _result(status: str, ok: bool, message: str, latency_ms: int | None = None) -> dict:
+        out: dict = {
             "provider": p,
             "kind": "api",
-            "status": "not_configured",
-            "ok": False,
-            "message": "Not configured",
+            "status": status,
+            "ok": ok,
+            "message": message,
         }
+        if latency_ms is not None:
+            out["latency_ms"] = latency_ms
+        if is_draft:
+            out["draft"] = True
+        return out
 
-    base = base_url(p)
+    key = api_key.strip() if has_key_override else key_for(p)
+    if has_url_override:
+        cleaned_url = base_url.strip()
+        if cleaned_url:
+            try:
+                validated = validate_base_url(cleaned_url)
+            except ValueError as exc:
+                return _result("unreachable", False, _scrub(str(exc), key)[:260] or "Invalid base URL", 0)
+            custom_url = validated
+            base = validated
+        else:
+            custom_url = ""
+            base = _DEFAULT_URLS[p].rstrip("/")
+    else:
+        custom_url = setting(_URL_VARS[p])
+        base = _configured_base_url(p)
+
+    if not key and not (p == "openai" and custom_url):
+        key_err = None if has_key_override else _provider_key_error(p)
+        if key_err:
+            return _result("auth_error", False, key_err)
+        return _result("not_configured", False, "Not configured")
+
     headers: dict[str, str] = {"Accept": "application/json"}
     if p == "gemini":
         url = f"{base}/v1beta/models?pageSize=1"
@@ -380,50 +419,22 @@ def test_connection(provider: str, timeout: float = 8.0) -> dict:
         latency_ms = int((time.monotonic() - started) * 1000)
         if 200 <= resp.status < 300:
             resp.read(4096)
-            return {
-                "provider": p,
-                "kind": "api",
-                "status": "ok",
-                "ok": True,
-                "message": "Connected",
-                "latency_ms": latency_ms,
-            }
+            return _result("ok", True, "Connected", latency_ms)
         try:
             body = resp.read(4096).decode("utf-8", errors="replace")
         except OSError:
             body = ""
         if 300 <= resp.status < 400:
-            return {
-                "provider": p,
-                "kind": "api",
-                "status": "unreachable",
-                "ok": False,
-                "message": f"HTTP {resp.status}: Redirects are not allowed",
-                "latency_ms": latency_ms,
-            }
+            return _result("unreachable", False, f"HTTP {resp.status}: Redirects are not allowed", latency_ms)
         detail = _scrub(_extract_error_detail(body), key)[:220]
         is_auth = _is_auth_error(resp.status, body)
         status = "auth_error" if is_auth else "unreachable"
         prefix = f"Authentication failed (HTTP {resp.status})" if is_auth else f"HTTP {resp.status}"
         msg = _scrub(f"{prefix}: {detail}" if detail else prefix, key)[:260]
-        return {
-            "provider": p,
-            "kind": "api",
-            "status": status,
-            "ok": False,
-            "message": msg,
-            "latency_ms": latency_ms,
-        }
+        return _result(status, False, msg, latency_ms)
     except (ValueError, urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         latency_ms = int((time.monotonic() - started) * 1000)
-        return {
-            "provider": p,
-            "kind": "api",
-            "status": "unreachable",
-            "ok": False,
-            "message": _scrub(str(exc), key)[:260] or "Connection failed",
-            "latency_ms": latency_ms,
-        }
+        return _result("unreachable", False, _scrub(str(exc), key)[:260] or "Connection failed", latency_ms)
     finally:
         if conn is not None:
             try:

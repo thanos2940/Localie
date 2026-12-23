@@ -66,6 +66,8 @@ class ProviderTestRequest(BaseModel):
     provider: StrictStr | None = None
     kind: StrictStr | None = None
     timeout: float | None = None
+    api_key: StrictStr | None = None        # typed but not saved yet; used for this one test only
+    base_url: StrictStr | None = None
 
     @field_validator("timeout", mode="before")
     @classmethod
