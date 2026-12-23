@@ -221,6 +221,7 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
                 new_risk = risk.score(
                     risk._parse_flags(r["flags"]), r["source"], None,
                     origin=r["origin"], status=r["status"], attempts=r["attempts"], history=hist,
+                    expansion=project.lang.expansion,
                 )
                 bands[risk.band(new_risk)] += 1
                 if new_risk != r["risk"]:
@@ -253,6 +254,7 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
             new_risk = risk.score(
                 issues, r["source"], tgt,
                 origin=r["origin"], status=r["status"], attempts=r["attempts"], history=hist,
+                expansion=project.lang.expansion,
             )
             bands[risk.band(new_risk)] += 1
 
@@ -302,6 +304,7 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
                 old_risk = risk.score(
                     base_issues, r["source"], r["target"],
                     origin=r["origin"], status=r["status"], attempts=r["attempts"], history=hist,
+                    expansion=project.lang.expansion,
                 )
 
                 new_flagged = bool(merged_issues)
@@ -310,6 +313,7 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
                 new_risk = risk.score(
                     merged_issues, r["source"], r["target"],
                     origin=r["origin"], status=r["status"], attempts=r["attempts"], history=hist,
+                    expansion=project.lang.expansion,
                 )
 
                 flagged += int(new_flagged) - int(old_flagged)

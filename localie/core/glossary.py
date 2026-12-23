@@ -751,7 +751,7 @@ def propagate(
 
     def _apply_chunk(chunk: list[tuple[str | None, int]]) -> None:
         conn.executemany("UPDATE units SET flags=? WHERE id=?", chunk)
-        risk.rescore(conn, ids=[uid for _, uid in chunk])
+        risk.rescore(conn, ids=[uid for _, uid in chunk], expansion=lang.expansion)
 
     def _update_stale_meta() -> None:
         stale = get_stale_counts(conn)

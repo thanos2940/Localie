@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from localie.core import db, markup, risk
+from localie.core import db, langs, markup, risk
 
 
 @pytest.fixture()
@@ -136,3 +136,74 @@ def test_summary(conn):
         conn.execute("UPDATE units SET risk=? WHERE id=?", (r, uid))
 
     assert risk.summary(conn) == {"total": 10, "bands": {"high": 3, "medium": 3, "low": 1, "none": 3}}
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_exp", "clean_len", "truncated_len", "bloated_len"),
+    [
+        ("zh-hans", 0.45, 30, 20, 120),  # scaled band [0.225, 1.17]
+        ("zh-hant", 0.45, 30, 20, 120),  # scaled band [0.225, 1.17]
+        ("ja", 0.5, 35, 20, 135),        # scaled band [0.25, 1.30]
+        ("ko", 0.65, 40, 30, 175),       # scaled band [0.325, 1.69]
+        ("el", 1.2, 280, 55, 320),       # scaled band [0.60, 3.12]
+    ],
+)
+def test_score_length_band_scales_by_language_expansion(
+    code: str,
+    expected_exp: float,
+    clean_len: int,
+    truncated_len: int,
+    bloated_len: int,
+):
+    lang = langs.get(code)
+    assert lang.expansion == pytest.approx(expected_exp)
+    src = "a" * 100
+
+    assert risk.score(None, src, "x" * clean_len, expansion=lang.expansion) == 0
+    assert risk.score(None, src, "x" * truncated_len, expansion=lang.expansion) == 25
+    assert risk.score(None, src, "x" * bloated_len, expansion=lang.expansion) == 25
+
+
+def test_score_clamps_invalid_or_zero_expansion():
+    src = "a" * 100
+
+    # Zero or None falls back to 1.0 -> band [0.5, 2.6]
+    for bad in (0, 0.0, None):
+        assert risk.score(None, src, "x" * 30, expansion=bad) == 25
+        assert risk.score(None, src, "x" * 60, expansion=bad) == 0
+
+    # Values below 0.25 (including negative) clamp to 0.25 -> band [0.125, 0.65]
+    for tiny in (0.1, -0.5):
+        assert risk.score(None, src, "x" * 15, expansion=tiny) == 0
+        assert risk.score(None, src, "x" * 10, expansion=tiny) == 25
+        assert risk.score(None, src, "x" * 70, expansion=tiny) == 25
+
+
+def test_rescore_ensure_and_rescore_with_copies_forward_expansion(conn):
+    src = "a" * 100
+    clean_cjk = "汉" * 30   # ratio 0.30: clean for zh-hans (0.45), OFF_LENGTH for default (1.0)
+    short_cjk = "汉" * 15   # ratio 0.15: truncated even for zh-hans (0.45)
+
+    u_clean = _add_unit(conn, "u_clean", source=src, target=clean_cjk)
+    u_short = _add_unit(conn, "u_short", source=src, target=short_cjk)
+    u_twin = conn.execute(
+        "INSERT INTO units(uid, source, source_hash, kind, target, status, origin, attempts, flags) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
+        ("u_twin", src, "u_clean", "dialogue", clean_cjk, "translated", "propagated", 0, None),
+    ).lastrowid
+
+    # ensure() forwards expansion on initial scoring
+    assert risk.ensure(conn, expansion=0.45) is True
+    assert _risk_of(conn, u_clean) == 0
+    assert _risk_of(conn, u_twin) == 0
+    assert _risk_of(conn, u_short) == 25
+
+    # Inflate with default expansion (1.0), then verify rescore_with_copies() restores 0 for both unit and twin
+    risk.rescore(conn)
+    assert _risk_of(conn, u_clean) == 25
+    assert _risk_of(conn, u_twin) == 25
+
+    risk.rescore_with_copies(conn, [u_clean], expansion=0.45)
+    assert _risk_of(conn, u_clean) == 0
+    assert _risk_of(conn, u_twin) == 0
+
