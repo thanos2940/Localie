@@ -95,7 +95,24 @@ export async function settings(params = {}) {
   const tok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(Math.round(n || 0)));
 
   const estimateEl = h('div', { class: 'small' }, 'Estimating…');
+  const budgetWarnEl = h('div');
+  let lastEstimate = null;
+  const renderBudgetWarning = () => {
+    const costCap = Number(inputs.budget_cost_project.value) || 0;
+    const unlisted = (lastEstimate?.models || []).filter((m) => !m.known);
+    if (costCap > 0 && unlisted.length > 0) {
+      const names = unlisted.map((m) => m.model).join(', ');
+      fill(budgetWarnEl, h('div', { class: 'issue warning', style: { marginTop: '6px' } },
+        h('b', {}, 'Unlisted model cannot use a USD budget: '),
+        `${names} ${unlisted.length === 1 ? 'is' : 'are'} not in prices.json. `,
+        'The runner will pause unpriced API models while Project API USD budget is active. Pick a priced model or switch to a token cap instead.'));
+    } else {
+      fill(budgetWarnEl);
+    }
+  };
   const renderEstimate = (est) => {
+    lastEstimate = est;
+    const costCapActive = (Number(inputs.budget_cost_project.value) || 0) > 0;
     const tiles = h('div', { class: 'grid g4' },
       h('div', { class: 'card tile', style: { marginTop: 0, padding: '10px 12px' } },
         h('div', { class: 'label' }, 'Remaining'),
@@ -122,7 +139,9 @@ export async function settings(params = {}) {
           h('tbody', {}, est.models.map((m) => h('tr', {},
             h('td', { class: 'mono' }, m.model),
             h('td', { class: 'num muted' }, m.known && m.rates ? `$${m.rates.in} / $${m.rates.out} / $${m.rates.cached_in}` : 'unlisted'),
-            h('td', { class: 'num' }, m.known ? h('b', {}, usd(m.cost_usd)) : h('span', { class: 'pill' }, 'unknown'))))))
+            h('td', { class: 'num' }, m.known
+              ? h('b', {}, usd(m.cost_usd))
+              : h('span', { class: `pill${costCapActive ? ' warning' : ''}` }, costCapActive ? 'blocked by USD cap' : 'unknown'))))))
       : h('div', { class: 'muted', style: { marginTop: '6px' } },
           'Add an api:<provider>:<model> fallback above to preview USD cost estimates.');
     fill(estimateEl,
@@ -130,6 +149,7 @@ export async function settings(params = {}) {
       modelTable,
       h('div', { class: 'muted', style: { marginTop: '6px' } },
         `Price table updated ${est.prices_updated || '—'}. Estimates assume API fallback translates all remaining strings.`));
+    renderBudgetWarning();
   };
   let estTimer = null;
   const refreshEstimate = () => {
@@ -139,6 +159,10 @@ export async function settings(params = {}) {
   inputs.api_fallbacks.addEventListener('input', () => {
     clearTimeout(estTimer);
     estTimer = setTimeout(refreshEstimate, 300);
+  });
+  inputs.budget_cost_project.addEventListener('input', () => {
+    if (lastEstimate) renderEstimate(lastEstimate);
+    else renderBudgetWarning();
   });
   refreshEstimate();
 
@@ -302,6 +326,7 @@ export async function settings(params = {}) {
           field('Daily API token cap (0 = no limit)', inputs.budget_tokens_day, 'Pauses API models until local midnight once reached. Free CLI models keep running.'),
           field('Project API token cap (0 = no limit)', inputs.budget_tokens_project, 'Pauses API models until you raise this limit.'),
           field('Project API USD budget (0 = no limit)', inputs.budget_cost_project, 'Estimated from the bundled price table; pauses API models once reached.')),
+        budgetWarnEl,
         h('h3', {}, 'Pre-run cost estimate'),
         estimateEl),
       h('div', { class: 'provider-section' },

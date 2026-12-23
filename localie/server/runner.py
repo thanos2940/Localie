@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from ..core import align, db, fontfix, guides, prompts, risk, tasks
+from ..core import align, db, estimate, fontfix, guides, prompts, risk, tasks
 from ..core.project import STUCK_AFTER as MAX_ATTEMPTS  # failed batches before a string is left to a person
 from ..core.project import Project
 from ..engines import api as api_engine
@@ -791,6 +791,43 @@ def _is_priced_api_model(model: str) -> bool:
     return api_engine.price_for(provider, model_name) is not None
 
 
+def _is_unpriced_api_model(model: str | None) -> bool:
+    """Return True when ``model`` is an ``api:`` model without a bundled price entry."""
+    m = (model or "").strip()
+    if not api_engine.is_api(m):
+        return False
+    return not _is_priced_api_model(m)
+
+
+def _parse_api_models_setting(raw: str | list[str] | None) -> list[str]:
+    if raw is None:
+        return []
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    out: list[str] = []
+    for item in items:
+        m = str(item or "").strip()
+        if api_engine.is_api(m) and m not in out:
+            out.append(m)
+    return out
+
+
+def _unpriced_api_models(models: list[str] | tuple[str, ...]) -> list[str]:
+    out: list[str] = []
+    for m in models:
+        if _is_unpriced_api_model(m) and m not in out:
+            out.append(m)
+    return out
+
+
+def _unpriced_budget_reason(models: list[str], lim_proj_cost: float) -> str:
+    label = ", ".join(models)
+    verb = "is" if len(models) == 1 else "are"
+    return (
+        f"Unpriced API model ({label}) {verb} not in prices.json and cannot run with a project USD budget "
+        f"(${lim_proj_cost:.2f}). Pick a priced model or switch to a token cap in Settings."
+    )
+
+
 def _unpriced_cap_message(model: str, lim_proj_cost: float) -> str:
     return (
         f"Blocked unpriced API model {model} while project USD cap (${lim_proj_cost:.2f}) is active — "
@@ -800,33 +837,79 @@ def _unpriced_cap_message(model: str, lim_proj_cost: float) -> str:
 
 def api_spend(conn) -> dict:
     """Daily and cumulative project spend recorded for ``engine = 'api'``."""
-    today = conn.execute(
-        "SELECT COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), COALESCE(SUM(cost_usd), 0.0), "
-        "COALESCE(SUM(unpriced_tokens), 0) "
-        "FROM usage WHERE engine='api' AND day=date('now','localtime')"
-    ).fetchone()
-    proj = conn.execute(
-        "SELECT COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), COALESCE(SUM(cost_usd), 0.0), "
-        "COALESCE(SUM(unpriced_tokens), 0) "
-        "FROM usage WHERE engine='api'"
-    ).fetchone()
+    rows = conn.execute(
+        "SELECT model, "
+        "COALESCE(SUM(CASE WHEN day=date('now','localtime') THEN tokens_in + tokens_out + cached_in ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN day=date('now','localtime') THEN cost_usd ELSE 0.0 END), 0.0), "
+        "COALESCE(SUM(CASE WHEN day=date('now','localtime') THEN unpriced_tokens ELSE 0 END), 0), "
+        "COALESCE(SUM(tokens_in + tokens_out + cached_in), 0), "
+        "COALESCE(SUM(cost_usd), 0.0), "
+        "COALESCE(SUM(unpriced_tokens), 0), "
+        "COALESCE(SUM(CASE WHEN day=date('now','localtime') THEN calls ELSE 0 END), 0), "
+        "COALESCE(SUM(calls), 0) "
+        "FROM usage WHERE engine='api' GROUP BY model"
+    ).fetchall()
+    today_tokens = 0
+    today_cost = 0.0
+    today_unpriced = 0
+    project_tokens = 0
+    project_cost = 0.0
+    project_unpriced = 0
+    has_unknown_cost = False
+    today_has_unknown_cost = False
+    for row in rows:
+        model = str(row[0] or "")
+        t_tok = int(row[1] or 0)
+        t_cost = float(row[2] or 0.0)
+        t_unp = int(row[3] or 0)
+        p_tok = int(row[4] or 0)
+        p_cost = float(row[5] or 0.0)
+        p_unp = int(row[6] or 0)
+        t_calls = int(row[7] or 0)
+        p_calls = int(row[8] or 0)
+        today_tokens += t_tok
+        today_cost += t_cost
+        project_tokens += p_tok
+        project_cost += p_cost
+        model_unpriced = (not api_engine.is_api(model)) or _is_unpriced_api_model(model)
+        eff_p_unp = max(p_unp, p_tok) if model_unpriced else p_unp
+        eff_t_unp = max(t_unp, t_tok) if model_unpriced else t_unp
+        project_unpriced += eff_p_unp
+        today_unpriced += eff_t_unp
+        if eff_p_unp > 0 or (model_unpriced and (p_tok > 0 or p_calls > 0)):
+            has_unknown_cost = True
+        if eff_t_unp > 0 or (model_unpriced and (t_tok > 0 or t_calls > 0)):
+            today_has_unknown_cost = True
     return {
-        "today_tokens": int(today[0] or 0),
-        "today_cost": float(today[1] or 0.0),
-        "today_unpriced_tokens": int(today[2] or 0),
-        "project_tokens": int(proj[0] or 0),
-        "project_cost": float(proj[1] or 0.0),
-        "project_unpriced_tokens": int(proj[2] or 0),
+        "today_tokens": today_tokens,
+        "today_cost": today_cost,
+        "today_unpriced_tokens": today_unpriced,
+        "project_tokens": project_tokens,
+        "project_cost": project_cost,
+        "project_unpriced_tokens": project_unpriced,
+        "has_unknown_cost": has_unknown_cost,
+        "unknown_cost_tokens": project_unpriced,
+        "today_has_unknown_cost": today_has_unknown_cost,
+        "today_unknown_cost_tokens": today_unpriced,
     }
 
 
-def budget_status(conn, settings: dict) -> dict:
+def budget_status(conn, settings: dict, api_models: list[str] | None = None) -> dict:
     """Evaluate API-only daily/project token and USD caps against recorded usage."""
     lim_day = max(0, int(settings.get("budget_tokens_day") or 0))
     lim_proj_tok = max(0, int(settings.get("budget_tokens_project") or 0))
     lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
     spend = api_spend(conn)
-    has_unknown_cost = spend["project_unpriced_tokens"] > 0
+    has_unknown_cost = bool(spend["has_unknown_cost"])
+
+    configured_api = (
+        _parse_api_models_setting(settings.get("api_fallbacks", ""))
+        if api_models is None
+        else list(api_models)
+    )
+    unpriced_models = _unpriced_api_models(configured_api)
+    unpriced_blocked = bool(lim_proj_cost > 0 and unpriced_models)
+    unpriced_reason = _unpriced_budget_reason(unpriced_models, lim_proj_cost) if unpriced_blocked else ""
 
     reasons: list[str] = []
     project_hit = False
@@ -861,6 +944,10 @@ def budget_status(conn, settings: dict) -> dict:
         "reason": reasons[0] if reasons else "",
         "reasons": reasons,
         "has_unknown_cost": has_unknown_cost,
+        "unknown_cost_tokens": spend["unknown_cost_tokens"],
+        "unpriced_models": unpriced_models,
+        "unpriced_blocked": unpriced_blocked,
+        "unpriced_reason": unpriced_reason,
         "limits": {
             "tokens_day": lim_day,
             "tokens_project": lim_proj_tok,
@@ -2825,7 +2912,7 @@ def stop_all() -> None:
             _kill(p)
 
 
-def usage_summary(project: Project) -> dict:
+def usage_summary(project: Project, api_models: list[str] | None = None) -> dict:
     conn = project.conn
     today = []
     for row in conn.execute("SELECT * FROM usage WHERE day=date('now','localtime') ORDER BY tokens_in DESC"):
@@ -2850,7 +2937,7 @@ def usage_summary(project: Project) -> dict:
     per_line_in = (tin + cached) / saved if saved else None
     per_line_out = tout / saved if saved else None
     rate = saved / secs * 3600 if secs else None   # strings per hour of model time (one lane)
-    budget = budget_status(conn, getattr(project, "settings", {}))
+    budget = budget_status(conn, getattr(project, "settings", {}), api_models=api_models)
     today_cost = sum(float(r.get("cost_usd") or 0.0) for r in today)
     cost_per_1000 = (float(cost_w) / saved * 1000.0) if saved and cost_w else None
     return {
