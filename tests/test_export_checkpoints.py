@@ -553,7 +553,7 @@ def test_patch_iostore_staged_verification_preserves_valid_patch_and_checkpoints
 
         assert ucas_out.read_bytes() == valid_ucas_bytes
         assert utoc_out.read_bytes() == valid_utoc_bytes
-        assert not ucas_out.with_name(ucas_out.name + ".localie-prev").exists()
+        assert not list(ucas_out.parent.glob("*prev"))
         assert not [f for f in mods.iterdir() if ".localie-" in f.name]
 
         meta = db.get_meta(p.conn, "game_export")
@@ -1399,7 +1399,7 @@ def test_patch_iostore_rollback_error_persists_pending_in_export_file_state_on_r
             dst_p = Path(dst)
             if dst_p == utoc_out:
                 raise PermissionError("utoc locked")
-            if dst_p == ucas_out and str(src).endswith(".localie-prev"):
+            if dst_p == ucas_out and str(src).endswith(".prev"):
                 raise PermissionError("ucas rollback locked")
             return real_replace(src, dst, *a, **k)
 

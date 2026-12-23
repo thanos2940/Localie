@@ -27,6 +27,7 @@ from urllib.parse import quote, urlsplit
 
 import regex as _regex
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from starlette.concurrency import iterate_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
@@ -2882,8 +2883,6 @@ def units_bulk(slug: str, body: dict = Body(...)):
             new_plurals: dict[int, str] = {}      # all plural forms of the strings that have them
 
             for page in pages:
-                # Release pooled SQLite connection while running user-supplied regex and validation on this page.
-                p.close()
                 page_candidates: list[tuple[sqlite3.Row, str, str, list[dict]]] = []
                 stored_texts: dict[str, str | dict[str, str]] = {}
                 for r in page:
@@ -3813,6 +3812,15 @@ def glossary_bootstrap(slug: str, body: dict = Body(default={})):
     return {"job": jobs.start("glossary", work, project=slug)}
 
 
+async def _closing(chunks: Iterator[bytes]):
+    """Stream ``chunks`` and close the generator at once when the download ends or is broken off."""
+    try:
+        async for chunk in iterate_in_threadpool(chunks):
+            yield chunk
+    finally:
+        chunks.close()
+
+
 @app.get("/api/p/{slug}/glossary/export")
 def glossary_export(slug: str, format: str = "csv", status: str = ""):
     p = proj(slug)
@@ -3832,7 +3840,7 @@ def glossary_export(slug: str, format: str = "csv", status: str = ""):
             p.close()
 
     return StreamingResponse(
-        _body(),
+        _closing(_body()),
         media_type=media_type,
         headers={"Content-Disposition": _content_disposition(filename)},
     )
@@ -4309,7 +4317,7 @@ def interchange_export(slug: str, format: str = "csv", scope: str = "active"):
             p.close()
 
     return StreamingResponse(
-        _body(),
+        _closing(_body()),
         media_type=media_type,
         headers={"Content-Disposition": _content_disposition(filename)},
     )
