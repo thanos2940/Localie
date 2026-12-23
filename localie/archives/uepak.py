@@ -4,7 +4,8 @@ for small patch paks (``<name>_P.pak``) with translated ``.locres`` files.
 The footer at the end of the file names the version and where the index is. Up to version 9 the index
 lists every file with its entry; from version 10 entries are bit-packed and file names live in a
 separate "full directory index". Each file's data is preceded by a copy of its entry. Compressed data
-is split in blocks (zlib, gzip, LZ4; Oodle only through a DLL that is on this computer).
+is split in blocks (zlib, gzip, LZ4; Oodle through ``pyooz`` or a trusted DLL in ``tools/oodle/``
+or ``LOCALIE_OODLE``).
 """
 from __future__ import annotations
 
@@ -284,7 +285,7 @@ class UnrealPak(Archive):
         if e.method == "LZ4":
             return "" if has_lz4() else LZ4_INSTALL_HINT
         if e.method == "Oodle":
-            return "" if oodle.available([self.game_dir] if self.game_dir else None) else oodle.INSTALL_HINT
+            return "" if oodle.available() else oodle.INSTALL_HINT
         return f"{e.method} compression is not supported"
 
     def members(self) -> list[Member]:
@@ -364,7 +365,7 @@ class UnrealPak(Archive):
                 elif e.method == "LZ4":
                     chunk = lz4_block_decompress(raw, want, expected_size=want)
                 else:
-                    chunk = oodle.decompress(raw, want, [self.game_dir] if self.game_dir else None)
+                    chunk = oodle.decompress(raw, want)
                     if len(chunk) != want:
                         raise ArchiveCorruptError(
                             f"{self.path.name}: {name} block decompressed to {len(chunk)} bytes, expected {want}"

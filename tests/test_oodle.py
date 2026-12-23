@@ -182,6 +182,123 @@ def test_find_with_localie_oodle_env(tmp_path: Path, monkeypatch):
     assert oodle.find() == dll_path
 
 
+def test_find_in_tools_oodle_dir(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("LOCALIE_OODLE", raising=False)
+    monkeypatch.setattr(oodle, "ROOT", tmp_path)
+    tools_oodle = tmp_path / "tools" / "oodle"
+    tools_oodle.mkdir(parents=True)
+    older = tools_oodle / "oo2core_8_win64.dll"
+    newer = tools_oodle / "oo2core_9_win64.dll"
+    older.write_bytes(b"MZold")
+    newer.write_bytes(b"MZnew")
+
+    assert oodle.find() == newer
+
+
+def test_find_and_load_ignore_untrusted_game_folder_dlls(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("LOCALIE_OODLE", raising=False)
+    monkeypatch.setattr(oodle, "ROOT", tmp_path / "localie_root")
+    monkeypatch.setitem(sys.modules, "ooz", None)
+    monkeypatch.setattr(oodle, "_is_windows", lambda: True)
+
+    game_dir = tmp_path / "untrusted_game"
+    (game_dir / "Engine" / "Binaries" / "ThirdParty" / "Oodle" / "Win64").mkdir(parents=True)
+    (game_dir / "oo2core_9_win64.dll").write_bytes(b"MZdecoy-root")
+    (game_dir / "Engine" / "Binaries" / "ThirdParty" / "Oodle" / "Win64" / "oo2core_9_win64.dll").write_bytes(
+        b"MZdecoy-engine"
+    )
+    monkeypatch.chdir(game_dir)
+
+    windll_calls: list[str] = []
+    monkeypatch.setattr(ctypes, "WinDLL", lambda path: windll_calls.append(path), raising=False)
+
+    assert oodle.find() is None
+    assert oodle.backend() is None
+    assert oodle.available() is False
+    with pytest.raises(ArchiveMissingCodecError) as exc_info:
+        oodle.decompress(b"compressed_data", 16)
+    assert str(exc_info.value) == oodle.INSTALL_HINT
+    assert "pyooz" in oodle.INSTALL_HINT
+    assert "tools/oodle/" in oodle.INSTALL_HINT
+    assert "LOCALIE_OODLE" in oodle.INSTALL_HINT
+    assert windll_calls == []
+
+
+def test_pyooz_failure_fallback_never_loads_untrusted_game_dll(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("LOCALIE_OODLE", raising=False)
+    monkeypatch.setattr(oodle, "ROOT", tmp_path / "localie_root")
+    monkeypatch.setattr(oodle, "_is_windows", lambda: True)
+
+    game_dir = tmp_path / "untrusted_game"
+    game_dir.mkdir()
+    (game_dir / "oo2core_9_win64.dll").write_bytes(b"MZdecoy")
+    monkeypatch.chdir(game_dir)
+
+    fake_ooz = types.ModuleType("ooz")
+
+    def failing_decompress(data, uncompressed_size):
+        raise RuntimeError("pyooz failed")
+
+    fake_ooz.decompress = failing_decompress
+    monkeypatch.setitem(sys.modules, "ooz", fake_ooz)
+
+    windll_calls: list[str] = []
+    monkeypatch.setattr(ctypes, "WinDLL", lambda path: windll_calls.append(path), raising=False)
+
+    with pytest.raises(ArchiveCorruptError, match="could not decompress"):
+        oodle.decompress(b"compressed_data", 16)
+    assert windll_calls == []
+
+
+def test_load_resolves_and_loads_trusted_dll_via_env_and_tools_dir(tmp_path: Path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "ooz", None)
+    monkeypatch.setattr(oodle, "_is_windows", lambda: True)
+
+    def make_fake_windll(loaded: list[str], payload: bytes):
+        def fake_windll(path: str):
+            loaded.append(path)
+
+            class _FakeLib:
+                @staticmethod
+                def OodleLZ_Decompress(data, dlen, out, size, *args):
+                    ctypes.memmove(out, payload, len(payload))
+                    return len(payload)
+
+            return _FakeLib()
+
+        return fake_windll
+
+    # 1. Via LOCALIE_OODLE
+    env_dll = tmp_path / "custom" / "oo2core_9_win64.dll"
+    env_dll.parent.mkdir(parents=True)
+    env_dll.write_bytes(b"MZtrusted-env")
+    monkeypatch.setenv("LOCALIE_OODLE", str(env_dll))
+    monkeypatch.setattr(oodle, "ROOT", tmp_path / "empty_root")
+    loaded_env: list[str] = []
+    monkeypatch.setattr(ctypes, "WinDLL", make_fake_windll(loaded_env, b"env_decoded!"), raising=False)
+
+    assert oodle.backend() == "dll"
+    assert oodle.available() is True
+    assert oodle.decompress(b"raw", 12) == b"env_decoded!"
+    assert loaded_env == [str(env_dll)]
+
+    # 2. Via ROOT / tools / oodle
+    monkeypatch.delenv("LOCALIE_OODLE", raising=False)
+    monkeypatch.setattr(oodle, "_LIB", None)
+    monkeypatch.setattr(oodle, "_TRIED", set())
+    tools_dll = tmp_path / "localie_root" / "tools" / "oodle" / "oo2core_9_win64.dll"
+    tools_dll.parent.mkdir(parents=True)
+    tools_dll.write_bytes(b"MZtrusted-tools")
+    monkeypatch.setattr(oodle, "ROOT", tmp_path / "localie_root")
+    loaded_tools: list[str] = []
+    monkeypatch.setattr(ctypes, "WinDLL", make_fake_windll(loaded_tools, b"tools_decode"), raising=False)
+
+    assert oodle.backend() == "dll"
+    assert oodle.available() is True
+    assert oodle.decompress(b"raw", 12) == b"tools_decode"
+    assert loaded_tools == [str(tools_dll)]
+
+
 def test_uepak_why_returns_install_hint(monkeypatch):
     monkeypatch.setitem(sys.modules, "ooz", None)
     monkeypatch.setattr(oodle, "_ooz", None)
