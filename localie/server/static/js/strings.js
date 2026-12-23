@@ -2050,7 +2050,7 @@ export async function strings(params = {}) {
         h('div', { class: 'ai-suggestion-head' },
           h('span', { class: 'ai-suggestion-title' }, `AI suggestion · ${res.model}`),
           statusBadge),
-        h('div', { class: 'ai-suggestion-text' }, rich(res.suggestion)),
+        h('div', { class: 'ai-suggestion-text' }, rich(res.plural_forms ? Object.values(res.plural_forms).join(' ¦ ') : res.suggestion)),
         resIssues.length
           ? h('div', { class: 'issues ai-suggestion-issues' },
               resIssues.map((x) => h('div', { class: `issue ${x.level} small` }, x.msg)))
@@ -2060,10 +2060,12 @@ export async function strings(params = {}) {
             type: 'button',
             class: 'primary small',
             onclick: () => {
-              ta.value = res.suggestion;
               if (isPlural) {
-                draftForms[activeCat] = res.suggestion;
+                Object.assign(draftForms, res.plural_forms || { [activeCat]: res.suggestion });
+                ta.value = draftForms[activeCat] || '';
                 syncPluralTabs();
+              } else {
+                ta.value = res.suggestion;
               }
               if (res.suggestion_f && !taF.value) taF.value = res.suggestion_f;
               syncDirtyUI();
@@ -2141,7 +2143,8 @@ export async function strings(params = {}) {
         if (isPlural) origPlurals = pluralState();
         origTargetF = taF.value;
         origNote = note.value;
-        u.target = ta.value;
+        u.target = origTarget;
+        if (isPlural) u.plural_forms = { ...draftForms };
         u.target_f = taF.value;
         u.note = note.value;
         syncDirtyUI();

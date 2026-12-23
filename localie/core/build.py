@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import db, langs, qa
+from . import db, plurals, qa
 from .project import EXPORT_MIN_STATUSES, EXPORT_QA_GATES, TRANSLATED, Project
 
 _STATUS_RANK = {name: idx for idx, name in enumerate(EXPORT_MIN_STATUSES)}
@@ -103,25 +103,6 @@ def hard_qa_error_counts(project: Project, min_status: str | None = None) -> dic
     }
 
 
-def parse_plural_forms(raw: str | None) -> dict[str, str]:
-    """The filled-in plural forms stored with a string ({} if there are none)."""
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-    except ValueError:
-        return {}
-    return {str(k): str(v) for k, v in parsed.items() if v} if isinstance(parsed, dict) else {}
-
-
-def complete_plural_forms(forms: dict[str, str], lang) -> dict[str, str]:
-    """``forms`` with every category of the language: a game must never show an empty plural form, so a
-    missing one gets the closest that is there."""
-    spare = next((forms[c] for c in ("other", "many", "few") if forms.get(c)), None) or langs.primary_plural_text(
-        forms, lang.plural_categories)
-    return {**forms, **{c: spare for c in lang.plural_categories if not forms.get(c)}}
-
-
 def collect_texts(
     project: Project,
     fallback: str | None = None,
@@ -159,7 +140,7 @@ def collect_texts(
             counts["source"] += 1
 
     for r in project.conn.execute(
-            "SELECT uid, status, target, target_f, plural_forms, ref, flags FROM units WHERE status != 'obsolete'"):
+            "SELECT uid, status, target, target_f, source_plural, plural_forms, ref, flags FROM units WHERE status != 'obsolete'"):
         if r["status"] in TRANSLATED and (r["target"] or r["plural_forms"]):
             if r["status"] not in allowed:
                 counts["skipped_status"] += 1
@@ -176,8 +157,10 @@ def collect_texts(
                     counts["skipped_qa"] += 1
                     _apply_fallback(r)
                     continue
-            forms = parse_plural_forms(r["plural_forms"])
-            texts[r["uid"]] = complete_plural_forms(forms, project.lang) if forms else r["target"]
+            forms = plurals.parse(r["plural_forms"])
+            if r["source_plural"] and not forms:      # only the main form is known
+                forms = {project.lang.primary_plural_category: r["target"]}
+            texts[r["uid"]] = plurals.complete(forms, project.lang) if forms else r["target"]
             counts["translated"] += 1
             if r["target_f"]:
                 counts["feminine_variants"] += 1

@@ -303,6 +303,9 @@ def _line_block(ctx: dict, items: list[int], sources: dict[int, str], current: d
         note = at(notes, n)
         if note:
             out.append(f"#   {ctx.get('note_label') or 'context'}: {escape(note)[:300]}")
+        plural = at(ctx.get("plurals") or [], n)
+        if plural:
+            out.append(f"#   {plural}")
         ref = at(refs, n)
         if ref:
             out.append(f"#   old machine translation (often wrong): {escape(ref)}")

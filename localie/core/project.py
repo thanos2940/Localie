@@ -22,7 +22,7 @@ from typing import Callable, Iterable
 
 from .. import adapters
 from ..paths import DEFAULTS_DIR, PROJECTS_DIR
-from . import db, langs
+from . import db, langs, plurals
 
 STUCK_AFTER = 3  # failed batches after which the runner leaves a string to a person
 _VOCAB: dict[tuple, set[str]] = {}
@@ -290,6 +290,11 @@ def slugify(name: str) -> str:
     plain = "".join(c for c in unicodedata.normalize("NFD", name.lower()) if unicodedata.category(c) != "Mn")
     s = re.sub(r"[^a-z0-9]+", "-", plain.translate(_GREEK_LATIN)).strip("-")
     return s or "project-" + hashlib.sha1(name.encode("utf-8")).hexdigest()[:6]
+
+
+def unit_hash(source: str, plural: str | None = None) -> str:
+    """What makes two strings the same: the source text, and its plural when it has one."""
+    return text_hash(f"{source}\x00{plural}" if plural else source)
 
 
 def text_hash(text: str) -> str:
@@ -751,19 +756,20 @@ class Project:
         existing = {
             r["uid"]: r
             for r in conn.execute(
-                "SELECT id, uid, version, source, source_hash, source_plural, target, target_f, status, kind, context, grp, ord, speaker FROM units"
+                "SELECT id, uid, version, source, source_hash, source_plural, target, target_f, plural_forms, status, kind, context, grp, ord, speaker FROM units"
             )
         }
         seen = set()
         stamp = db.now()
         keep_set = set(keep_uids or ())
         exclude_set = set(exclude_uids or ())
-        inserts, changes, versions, reclass, extras = [], [], [], [], []
+        inserts, changes, versions, reclass, extras, adopted = [], [], [], [], [], []
         changed_diffs: list[dict] = []
         kept = 0
         for e in entries:
             seen.add(e.uid)
-            h = text_hash(e.text)
+            source_plural = getattr(e, "plural", None) or None
+            h = unit_hash(e.text, source_plural)
             row = existing.get(e.uid)
             # generic projects: the reader already judged the kind and knows context, group and speaker
             kind = getattr(e, "kind", "") or self.adapter.classify(e.text)
@@ -773,23 +779,16 @@ class Project:
             grp = (e.group or None) if has_extra else None
             ord_val = e.order if has_extra else None
             speaker = (e.speaker or None) if has_extra else None
-            source_plural = (getattr(e, "plural", None) or None)
-            raw_plurals = getattr(e, "plural_forms", None)
-            if isinstance(raw_plurals, dict):
-                cleaned_plurals = {str(k): str(v) for k, v in raw_plurals.items() if str(v)}
-            else:
-                cleaned_plurals = {}
+            same_text = row is not None and row["source_hash"] == h
+            old_forms: dict[str, str] = {}
+            if source_plural and (row is None or (row["source_plural"] is None and row["source"] == e.text)):
+                # plural forms used to be strings of their own: keep what was translated then
+                old_forms = self._legacy_plural_forms(existing, e.uid, row)
             if row is None:
-                init_target = None
-                init_plurals = None
-                init_origin = None
-                init_status = status
-                if source_plural and cleaned_plurals and status != "skip":
-                    init_plurals = json.dumps(cleaned_plurals, ensure_ascii=False)
-                    init_target = langs.primary_plural_text(cleaned_plurals, self.lang.plural_categories) or None
-                    if init_target:
-                        init_status = "translated"
-                        init_origin = "import"
+                init_plurals = plurals.dump(old_forms) if status != "skip" else None
+                init_target = langs.primary_plural_text(old_forms, self.lang.plural_categories) if init_plurals else None
+                init_status = "translated" if init_target else status
+                init_origin = "import" if init_target else None
                 inserts.append((
                     e.uid, e.version, e.text, h, source_plural, init_target, init_plurals,
                     kind, init_status, init_origin, stamp, ctx, grp, ord_val, speaker,
@@ -799,12 +798,15 @@ class Project:
                     row["source_plural"] != source_plural
                 ):
                     extras.append((ctx, grp, ord_val, speaker, source_plural, row["id"]))
-                if row["source_hash"] != h:
+                if source_plural and row["source_plural"] is None and row["source"] == e.text:
+                    adopted.append((h, source_plural, plurals.dump(old_forms), row["id"]))
+                    same_text = True
+                if not same_text:
                     changed_diffs.append({
                         "id": row["id"],
                         "uid": e.uid,
-                        "old_source": row["source"],
-                        "new_source": e.text,
+                        "old_source": plurals.source_line(row),
+                        "new_source": f"{e.text} {plurals.MARK} {source_plural}" if source_plural else e.text,
                         "target": row["target"] or "",
                         "status": row["status"],
                         "kind": kind,
@@ -873,6 +875,8 @@ class Project:
             conn.executemany("UPDATE units SET version=? WHERE id=?", versions)
             conn.executemany("UPDATE units SET kind=?, status=? WHERE id=? AND task_id IS NULL", reclass)
             conn.executemany("UPDATE units SET status='obsolete' WHERE id=?", [(i,) for i in gone])
+            if adopted:
+                conn.executemany("UPDATE units SET source_hash=?, source_plural=?, plural_forms=? WHERE id=?", adopted)
             if extras:
                 conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=?, source_plural=? WHERE id=?", extras)
         if bulk:
@@ -894,6 +898,21 @@ class Project:
                 tm_invalid = pre["invalid"]
         return {"total": len(entries), "added": added, "changed": changed, "kept": kept, "obsolete": len(gone),
                 "reclassified": len(reclass), "pretranslated": pretranslated, "tm_invalid": tm_invalid}
+
+    def _legacy_plural_forms(self, existing: dict, uid: str, row) -> dict[str, str]:
+        """Translations of a plural string from when each of its forms was a string of its own
+        (``key`` + ``key#plural`` in gettext, ``name[one]``, ``name[other]`` in Android files)."""
+        forms: dict[str, str] = {}
+        second = existing.get(f"{uid}#plural")
+        if row is not None and row["target"]:
+            forms[self.lang.primary_plural_category] = row["target"]
+        if second is not None and second["target"]:
+            forms["other"] = second["target"]
+        for cat in langs.CLDR_PLURAL_ORDER:
+            item = existing.get(f"{uid}[{cat}]")
+            if item is not None and item["target"]:
+                forms[cat] = item["target"]
+        return forms
 
     def _extract_reference_texts(self, path: str) -> dict[str, str]:
         """Extract uid -> text from a reference translation file for both BG3 and generic projects."""

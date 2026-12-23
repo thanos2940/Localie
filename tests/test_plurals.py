@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
 import struct
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -64,11 +63,13 @@ def test_all_language_profiles_have_consistent_cldr_plural_metadata():
 
 def test_db_migration_v16_to_v17_adds_plural_columns_and_preserves_rows(tmp_path: Path):
     db_path = tmp_path / "legacy.db"
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+    conn = db.connect(db_path)
     conn.executescript(db.SCHEMA)
+    before = db.MIGRATIONS.index(db._plural_columns)
+    for step in db.MIGRATIONS[:before]:
+        step(conn)
     # Simulate a pre-v17 database with meta schema_version=16
-    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '16')")
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", (str(before),))
     conn.execute(
         "INSERT INTO units(uid, kind, source, source_hash, target, status) VALUES (?, ?, ?, ?, ?, ?)",
         ("u1", "ui", "Continue", "hash-u1", "Kontynuuj", "translated"),

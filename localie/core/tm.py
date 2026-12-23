@@ -225,7 +225,7 @@ def sync_unit_ids(project: project_mod.Project, unit_ids: Iterable[int]) -> int:
         rows.extend(
             project.conn.execute(
                 f"SELECT source, source_hash, target, status, origin, updated_at "
-                f"FROM units WHERE id IN ({placeholders}) AND status IN ('reviewed', 'checked') "
+                f"FROM units WHERE id IN ({placeholders}) AND status IN ('reviewed', 'checked') AND source_plural IS NULL "
                 f"AND target IS NOT NULL AND trim(target) != ''",
                 chunk,
             ).fetchall()
@@ -239,7 +239,7 @@ def sync_project(project: project_mod.Project, *, force: bool = False) -> int:
         return 0
     rows = project.conn.execute(
         "SELECT source, source_hash, target, status, origin, updated_at "
-        "FROM units WHERE status IN ('reviewed', 'checked') "
+        "FROM units WHERE status IN ('reviewed', 'checked') AND source_plural IS NULL "    # the TM holds one text per string
         "AND target IS NOT NULL AND trim(target) != '' "
         "AND coalesce(origin, '') NOT LIKE 'tm:%' "
         "ORDER BY CASE status WHEN 'reviewed' THEN 0 ELSE 1 END, updated_at DESC, id DESC"
@@ -627,7 +627,7 @@ def pretranslate_project(
     """Pre-translate exact 100% TM matches across all eligible units in a project."""
     rows = project.conn.execute(
         "SELECT id, uid, source, source_hash, target, status, kind, task_id "
-        "FROM units WHERE status NOT IN ('skip', 'obsolete') ORDER BY id"
+        "FROM units WHERE status NOT IN ('skip', 'obsolete') AND source_plural IS NULL ORDER BY id"
     ).fetchall()
     return pretranslate_units(
         project,

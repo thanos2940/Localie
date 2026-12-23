@@ -14,8 +14,8 @@ from xml.sax.saxutils import quoteattr as xml_quoteattr
 from .. import formats
 from ..formats import csvtable, gettext as po_fmt
 from ..formats.base import FormatError, decode
-from . import db, glossary, langs, markup, risk, tm
-from .project import TRANSLATED, Project, clear_caches, slugify, text_hash
+from . import db, glossary, langs, markup, plurals, risk, tm
+from .project import TRANSLATED, Project, clear_caches, slugify, unit_hash
 
 STRING_EXPORT_FORMATS = ("csv", "xliff", "po", "tmx")
 STRING_EXPORT_SCOPES = ("active", "untranslated", "translated", "flagged")
@@ -223,15 +223,6 @@ def _stream_strings_xliff(project: Project, pages: Iterator[list]) -> Iterator[b
     yield b"    </body>\n  </file>\n</xliff>\n"
 
 
-def _plural_map(raw: str | None) -> dict[str, str]:
-    """The filled-in plural forms stored with a string ({} if there are none)."""
-    try:
-        parsed = json.loads(raw) if raw else None
-    except ValueError:
-        return {}
-    return {str(k): str(v) for k, v in parsed.items() if v} if isinstance(parsed, dict) else {}
-
-
 def _stream_strings_po(project: Project, pages: Iterator[list]) -> Iterator[bytes]:
     proj_name = (project.name or "").replace("\r\n", "\n").replace("\r", "\n")
     tgt_lang = (project.config.get("target_code") or "el").replace("\r\n", "\n").replace("\r", "\n")
@@ -262,7 +253,7 @@ def _stream_strings_po(project: Project, pages: Iterator[list]) -> Iterator[byte
             entry_lines.append(f"msgid {po_fmt._q(source)}")
             if r["source_plural"]:
                 entry_lines.append(f"msgid_plural {po_fmt._q(r['source_plural'])}")
-                forms = _plural_map(r["plural_forms"]) or ({project.lang.primary_plural_category: target} if target else {})
+                forms = plurals.parse(r["plural_forms"]) or ({project.lang.primary_plural_category: target} if target else {})
                 for idx, cat in enumerate(project.lang.plural_categories):
                     entry_lines.append(f"msgstr[{idx}] {po_fmt._q(forms.get(cat, ''))}")
             else:
@@ -952,7 +943,9 @@ def import_strings(
     )
     if need_sources:
         needed_sources = set(need_sources)
-        hashes = list(dict.fromkeys(text_hash(s) for s in need_sources))
+        plural_of = {rec["source"]: rec["source_plural"] for rec in records if rec.get("source") and rec.get("source_plural")}
+        hashes = list(dict.fromkeys(h for s in need_sources
+                                    for h in {unit_hash(s), unit_hash(s, plural_of.get(s))}))
         for i in range(0, len(hashes), WRITE_CHUNK):
             chunk = hashes[i : i + WRITE_CHUNK]
             placeholders = ",".join("?" * len(chunk))

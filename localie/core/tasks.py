@@ -18,7 +18,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from . import align, db, glossary, langs, markup, qa, retention, risk
+from . import align, db, glossary, langs, markup, plurals, qa, retention, risk
 from .project import STUCK_AFTER, TRANSLATED, Project, text_hash
 
 _BLOCKED_FLAG = {
@@ -469,6 +469,9 @@ def _context_notes(project: Project, u, twins: int) -> list[str]:
     if u["context"]:
         label = getattr(project.adapter, "NOTE_LABEL", "context")
         notes.append(f"#   ({label}: {escape(u['context'])[:300]})")
+    plural = plurals.note(u, project.lang)
+    if plural:
+        notes.append(f"#   ({plural})")
     if twins >= 3:
         notes.append(f"#   (this exact text is used {twins}× in the game)")
     if project.settings.get("include_reference") and u["ref"]:
@@ -1241,7 +1244,7 @@ def _write_workspace(project: Project, task_id: str, kind: str, units: list, twi
         m = glossary.matcher(project.conn, project.vocab())
         matches: dict[int, dict] = {}
         for u in units:
-            for hit in m.find(u["source"]):
+            for hit in m.find(plurals.source_line(u)):
                 matches[hit["id"]] = hit
         around_ids: set[int] = set()
         around = _around(project, units, seen_ids=around_ids)
@@ -1259,6 +1262,7 @@ def _write_workspace(project: Project, task_id: str, kind: str, units: list, twi
             "speakers": [u["speaker"] for u in units],
             "groups": [u["grp"] for u in units],
             "notes": [u["context"] for u in units] if project.settings.get("stage_notes", True) else [],
+            "plurals": [plurals.note(u, project.lang) for u in units],
             "note_label": getattr(project.adapter, "PROMPT_NOTE_LABEL", None) or getattr(project.adapter, "NOTE_LABEL", "context"),
             "dialogs": _dialog_info(project, units),
             "group_label": group_label(project),
@@ -1296,26 +1300,26 @@ def _write_workspace(project: Project, task_id: str, kind: str, units: list, twi
             near = around.get(str(n), {})
             notes = around_lines(near.get("before", [])) + _context_notes(project, u, twins.get(u["source_hash"], 1))
             if kind == "review":
-                notes.append(f"#   EN: {escape(u['source'])}")
-                body = escape(u["target"] or "")
+                notes.append(f"#   EN: {escape(plurals.source_line(u))}")
+                body = escape(plurals.target_line(u, project.lang))
                 if u["target_f"]:
                     body += f"\n{n}.f| {escape(u['target_f'])}"
                 flags = json.loads(u["flags"] or "[]")
                 if flags:
                     notes.append("#   QA: " + "; ".join(f["msg"] for f in flags)[:300])
             else:
-                body = escape(u["source"])
+                body = escape(plurals.source_line(u))
             after = around_lines(near.get("after", []))
             lines += notes + [f"{n}| {body}"] + after
-            src_lines += notes + [f"{n}| {escape(u['source'])}"] + after
+            src_lines += notes + [f"{n}| {escape(plurals.source_line(u))}"] + after
         (staging / WORK).write_text("\n".join(lines) + "\n", encoding="utf-8")
         if kind == "translate":
             (staging / SOURCE).write_text("\n".join(src_lines) + "\n", encoding="utf-8")
         (staging / TERMS).write_text("[]\n", encoding="utf-8")
         manifest = {"task_id": task_id, "kind": kind, "project": project.slug, "created_at": db.now(),
                     "items": {str(n): u["id"] for n, u in enumerate(units, 1)},
-                    "sources": {str(n): u["source"] for n, u in enumerate(units, 1)},
-                    "before": {str(n): (u["target"] or "") for n, u in enumerate(units, 1)} if kind == "review" else {}}
+                    "sources": {str(n): plurals.source_line(u) for n, u in enumerate(units, 1)},
+                    "before": {str(n): plurals.target_line(u, project.lang) for n, u in enumerate(units, 1)} if kind == "review" else {}}
         (staging / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
         _commit_staged_dir(staging, target)
     except BaseException:
@@ -1534,6 +1538,9 @@ def check(project: Project, task_id: str | None = None) -> dict:
         if u is None or not e or "text" not in e:
             continue
         text = e["text"]
+        forms = plurals.split(text, project.lang) if u["source_plural"] else None
+        if forms:
+            text = langs.primary_plural_text(forms, project.lang.plural_categories)
         unit_targets.append((uid, u["source"] if text.strip() == "=" else text))
     dismissed_by_unit = db.active_dismissed_codes_batch(conn, unit_targets)
     dismissed_warnings: dict[int, list[dict]] = {}
@@ -1550,6 +1557,10 @@ def check(project: Project, task_id: str | None = None) -> dict:
         if text.strip() == "=":
             report["done"] += 1
             report["lines"][n] = {"text": u["source"], "f": None, "changed": True, "kept": True}
+            if u["source_plural"]:
+                kept_forms = plurals.source_forms(u, project.lang)
+                report["lines"][n].update(
+                    text=langs.primary_plural_text(kept_forms, project.lang.plural_categories), forms=kept_forms)
             plain = project.adapter.PROTECTED.sub(" ", u["source"])
             if len(plain.split()) >= 3 and langs.looks_like_english(plain, vocab):
                 kept_warns = [markup.issue(markup.WARNING, "kept",
@@ -1560,18 +1571,26 @@ def check(project: Project, task_id: str | None = None) -> dict:
                 if dropped_warns:
                     dismissed_warnings[n] = dropped_warns
             continue
-        if kind == "translate" and text.strip() == u["source"].strip() and u["kind"] not in ("empty",):
+        if kind == "translate" and text.strip() == plurals.source_line(u).strip() and u["kind"] not in ("empty",):
             report["remaining"].append(n)
             continue
         strict = not (free and free(u["uid"]))
-        issues = markup.validate(u["source"], text, project.adapter, project.lang, u["kind"],
-                                 allow_latin=keep, vocab=vocab, strict_breaks=strict)
+        forms = plurals.split(text, project.lang) if u["source_plural"] else None
+        if u["source_plural"] and forms is None:
+            report["errors"][n] = [markup.issue(markup.ERROR, "plural", plurals.note(u, project.lang))]
+            report["lines"][n] = {"text": text, "f": None, "changed": text != before.get(n, None)}
+            continue
+
+        def _validate(source: str, translation: str, kind_: str = u["kind"], strict_: bool = strict) -> list[dict]:
+            return markup.validate(source, translation, project.adapter, project.lang, kind_,
+                                   allow_latin=keep, vocab=vocab, strict_breaks=strict_)
+
+        issues = plurals.check_forms(u, forms, _validate) if forms else _validate(u["source"], text)
         if e.get("f"):
             issues += [dict(i, msg="feminine variant: " + i["msg"]) for i in
-                       markup.validate(u["source"], e["f"], project.adapter, project.lang, u["kind"],
-                                       allow_latin=keep, vocab=vocab, strict_breaks=strict)
+                       _validate(u["source"], e["f"])
                        if i["level"] == markup.ERROR]
-        issues += glossary.check_terms(text, m.find(u["source"]), project.lang)
+        issues += glossary.check_terms(text, m.find(plurals.source_line(u)), project.lang)
         errs = [i for i in issues if i["level"] == markup.ERROR]
         raw_warns = [i for i in issues if i["level"] != markup.ERROR]
         warns, dropped_warns = qa.partition_issues(raw_warns, dismissed_by_unit.get(uid))
@@ -1584,13 +1603,16 @@ def check(project: Project, task_id: str | None = None) -> dict:
         if not errs:
             report["done"] += 1
         report["lines"][n] = {"text": text, "f": e.get("f"), "changed": text != before.get(n, None)}
+        if forms:
+            report["lines"][n].update(
+                text=langs.primary_plural_text(forms, project.lang.plural_categories), forms=forms)
     if dismissed_warnings:
         report["dismissed_warnings"] = dismissed_warnings
     stored_as = getattr(project.adapter, "stored_as", None)
     if stored_as:
         pending = {units[items[n]]["uid"]: n for n, line in report["lines"].items()
                    if n not in report["errors"] and not line.get("kept") and items[n] in units}
-        texts = {uid: report["lines"][n]["text"] for uid, n in pending.items()}
+        texts = {uid: report["lines"][n].get("forms") or report["lines"][n]["text"] for uid, n in pending.items()}
         for uid, stored in (stored_as(texts) if texts else {}).items():
             n = pending[uid]
             report["errors"][n] = [markup.format_issue(stored)]
@@ -1765,7 +1787,7 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
             blocked_updates: list[tuple] = []
             save_updates: list[tuple] = []
             history_inserts: list[tuple] = []
-            prop_candidates: list[tuple[int, str, str | None, list[dict], bool, str]] = []
+            prop_candidates: list[tuple[int, str, str | None, str | None, list[dict], bool, str]] = []
             existing_flags: dict[int, str | None] = {}
             if blocked_set:
                 blocked_uids = [uid for n, uid in items.items() if n in blocked_set]
@@ -1804,11 +1826,16 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                 warns, _ = qa.partition_issues(raw_warns, dismissed_by_unit.get(uid))
                 flags = json.dumps(warns, ensure_ascii=False) if warns else None
                 review_origin = (f"review:{agent}" if line["changed"] else None) if task["kind"] == "review" else origin
-                save_updates.append((line["text"], line.get("f"), new_status, review_origin, flags, stamp, uid))
+                forms_json = plurals.dump(line.get("forms"))
+                save_updates.append((line["text"], line.get("f"), forms_json, new_status, review_origin, flags, stamp, uid))
                 if task["kind"] == "translate" or line["changed"]:
-                    history_inserts.append((uid, line["text"], review_origin or origin, stamp))
+                    history_inserts.append((uid, line["text"], forms_json, review_origin or origin, stamp))
                 before_target = before.get(n) or "" if task["kind"] == "review" else ""
-                prop_candidates.append((uid, line["text"], line.get("f"), raw_warns, bool(line["changed"]), before_target))
+                if line.get("forms"):
+                    before_target = langs.primary_plural_text(
+                        plurals.split(before_target, project.lang), project.lang.plural_categories)
+                prop_candidates.append((uid, line["text"], line.get("f"), forms_json, raw_warns, bool(line["changed"]),
+                                        before_target))
                 saved += 1
                 saved_ids.append(uid)
             hashes: dict[int, str] = {}
@@ -1837,23 +1864,23 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                 )
             if save_updates:
                 conn.executemany(
-                    "UPDATE units SET target=?, target_f=?, status=?, origin=coalesce(?, origin), task_id=NULL, flags=?, "
+                    "UPDATE units SET target=?, target_f=?, plural_forms=?, status=?, origin=coalesce(?, origin), task_id=NULL, flags=?, "
                     "updated_at=? WHERE id=?",
                     save_updates,
                 )
             if history_inserts:
                 conn.executemany(
-                    "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                    "INSERT INTO history(unit_id, target, plural_forms, origin, at) VALUES (?,?,?,?,?)",
                     history_inserts,
                 )
             if prop_candidates:
-                # (unit, text, feminine, warnings, translation before the review, its feminine form)
-                twin_by_hash: dict[str, tuple[tuple[int, str, str | None, list[dict], str, str], bool]] = {}
-                for uid, text, target_f, raw_warns, changed, before_target in prop_candidates:
+                # (unit, text, feminine, plural forms, warnings, translation before the review, its feminine form)
+                twin_by_hash: dict[str, tuple[tuple[int, str, str | None, str | None, list[dict], str, str], bool]] = {}
+                for uid, text, target_f, forms_json, raw_warns, changed, before_target in prop_candidates:
                     sh = hashes.get(uid)
                     if sh is None:
                         continue
-                    entry = (uid, text, target_f, raw_warns, before_target, before_target_fs.get(uid, ""))
+                    entry = (uid, text, target_f, forms_json, raw_warns, before_target, before_target_fs.get(uid, ""))
                     # translate only updates 'new' twins (first saved unit wins);
                     # review also updates propagated and identical non-human translated twins
                     # (last changed unit wins; unchanged never overrides changed)
@@ -1865,7 +1892,7 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                 matched_twins: list[tuple[int, str, str]] = []     # (twin, source hash, its new origin)
                 same_text = ("(status='translated' AND coalesce(origin, '') != 'human' AND ? != '' AND target = ? "
                              "AND (coalesce(target_f, '') = '' OR coalesce(target_f, '') = ?))")
-                for sh, ((src_uid, _t, _f, _w, old, old_f), changed) in twin_by_hash.items():
+                for sh, ((src_uid, _t, _f, _p, _w, old, old_f), changed) in twin_by_hash.items():
                     params: tuple = (sh, src_uid)
                     if task["kind"] != "review":
                         which = "status='new'"
@@ -1886,12 +1913,12 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     )
                     twin_updates: list[tuple] = []
                     for tid, sh, twin_origin in matched_twins:
-                        _uid, text, target_f, raw_warns, _old, _old_f = twin_by_hash[sh][0]
+                        _uid, text, target_f, forms_json, raw_warns, _old, _old_f = twin_by_hash[sh][0]
                         twin_warns, _ = qa.partition_issues(raw_warns, twin_dismissed.get(tid))
                         twin_flags = json.dumps(twin_warns, ensure_ascii=False) if twin_warns else None
-                        twin_updates.append((text, target_f, new_status, twin_origin, twin_flags, stamp, tid))
+                        twin_updates.append((text, target_f, forms_json, new_status, twin_origin, twin_flags, stamp, tid))
                     conn.executemany(
-                        "UPDATE units SET target=?, target_f=?, status=?, origin=?, flags=?, updated_at=? WHERE id=?",
+                        "UPDATE units SET target=?, target_f=?, plural_forms=?, status=?, origin=?, flags=?, updated_at=? WHERE id=?",
                         twin_updates,
                     )
             risk.rescore_with_copies(conn, saved_ids, expansion=project.lang.expansion)

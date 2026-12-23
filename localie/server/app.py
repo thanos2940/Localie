@@ -33,7 +33,7 @@ from starlette.background import BackgroundTask
 from .. import __version__, adapters, paths
 from ..adapters.bg3 import lslib
 from ..core import build as builder
-from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, prompts, qa, retention, risk, sections, tasks, tm
+from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, plurals, prompts, qa, retention, risk, sections, tasks, tm
 from ..formats.base import FormatError
 from ..core.project import (
     DEFAULT_SETTINGS,
@@ -1669,24 +1669,12 @@ def delete_saved_filter(slug: str, view_id: int):
         return {"ok": True, "id": view_id}
 
 
-def _parse_plural_forms_json(raw: str | None) -> dict[str, str] | None:
-    if not raw:
-        return None
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            return {str(k): str(v) for k, v in parsed.items() if v is not None}
-    except ValueError:
-        pass
-    return None
-
-
 def _row(r) -> dict:
     d = dict(r)
     if "flags" in d:
         d["flags"] = json.loads(d["flags"]) if d["flags"] else []
     if "plural_forms" in d:
-        d["plural_forms"] = _parse_plural_forms_json(d["plural_forms"])
+        d["plural_forms"] = plurals.parse(d["plural_forms"]) or None
     return d
 
 
@@ -1740,7 +1728,7 @@ def unit_detail(slug: str, uid: int):
         hist_list = []
         for h_row in hist:
             item = dict(h_row)
-            item["plural_forms"] = _parse_plural_forms_json(item.get("plural_forms"))
+            item["plural_forms"] = plurals.parse(item.get("plural_forms")) or None
             hist_list.append(item)
         batch_ids = list({h["batch_id"] for h in hist_list if h["batch_id"]})
         twin_counts: dict[str, int] = {}
@@ -1880,6 +1868,22 @@ def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid
     return issues + glossary.check_terms(target, matches, p.lang)
 
 
+def _validate_unit_text(p: Project, unit, target: str, forms: dict[str, str] | None = None, matches=None) -> list[dict]:
+    """Issues of a new translation of ``unit``; with plural ``forms``, of each of them."""
+    if not forms or not unit["source_plural"]:
+        return _validate(p, unit["source"], target, unit["kind"], matches, uid=unit["uid"])
+    keep = {g["term"] for g in glossary.usable_rows(p.conn) if g["keep_original"]}
+    vocab = p.vocab()
+    if matches is None:
+        matches = glossary.matcher(p.conn, vocab).find(plurals.source_line(unit))
+    issues = plurals.check_forms(unit, forms, lambda source, text: _validate(
+        p, source, text, unit["kind"], [], uid=unit["uid"], keep=keep, vocab=vocab, check_stored=False))
+    stored_as = getattr(p.adapter, "stored_as", None)
+    if stored_as:
+        issues += [markup.format_issue(x) for x in stored_as({unit["uid"]: plurals.complete(forms, p.lang)}).values()]
+    return issues + glossary.check_terms(" ".join(forms.values()), matches, p.lang)
+
+
 @app.post("/api/p/{slug}/units/{uid}/validate")
 def validate_unit(slug: str, uid: int, body: dict = Body(...)):
     with opened(slug) as p:
@@ -1888,11 +1892,12 @@ def validate_unit(slug: str, uid: int, body: dict = Body(...)):
             raise HTTPException(404, f"unit {uid} not found")
         target = body.get("target", "")
         raw_pf = body.get("plural_forms")
+        cleaned_pf: dict[str, str] | None = None
         if r["source_plural"] and isinstance(raw_pf, dict):
             cleaned_pf = {str(k): str(v) for k, v in raw_pf.items() if isinstance(v, str) and v.strip()}
             if not target and cleaned_pf:
                 target = langs.primary_plural_text(cleaned_pf, p.lang.plural_categories)
-        raw_issues = _validate(p, r["source"], target, r["kind"], uid=r["uid"])
+        raw_issues = _validate_unit_text(p, r, target, cleaned_pf)
         if body.get("target_f"):
             raw_issues += [dict(i, msg="feminine: " + i["msg"]) for i in
                            markup.validate(r["source"], body["target_f"], p.adapter, p.lang, r["kind"]) if i["level"] == "error"]
@@ -2061,7 +2066,7 @@ def suggest_unit(slug: str, uid: int):
         if r is None:
             raise HTTPException(404)
         matches = glossary.matcher(p.conn, p.vocab()).find(r["source"])
-        tm_suggestion = _suggest_from_tm(p, r, matches)
+        tm_suggestion = _suggest_from_tm(p, r, matches) if not r["source_plural"] else None
         if tm_suggestion is not None:
             return tm_suggestion
         around_ids: set[int] = set()
@@ -2078,6 +2083,7 @@ def suggest_unit(slug: str, uid: int):
             "speakers": [r["speaker"]],
             "groups": [r["grp"]],
             "notes": [r["context"]] if p.settings.get("stage_notes", True) else [],
+            "plurals": [plurals.note(r, p.lang)],
             "note_label": getattr(p.adapter, "PROMPT_NOTE_LABEL", None) or getattr(p.adapter, "NOTE_LABEL", "context"),
             "dialogs": tasks._dialog_info(p, [r]),
             "group_label": tasks.group_label(p),
@@ -2086,7 +2092,8 @@ def suggest_unit(slug: str, uid: int):
             "refs": [r["ref"]] if p.settings.get("include_reference") else [],
             "around": around,
         }
-        prompt = prompts.suggest_prompt_parts(p, ctx, r["source"], r["kind"])
+        unit = dict(r)
+        prompt = prompts.suggest_prompt_parts(p, ctx, plurals.source_line(unit), r["kind"])
         folder = p.folder
         settings = dict(p.settings)
         source = r["source"]
@@ -2100,16 +2107,20 @@ def suggest_unit(slug: str, uid: int):
         settings=settings,
         timeout=45.0,
         cwd=folder,
-        max_tokens=_suggest_max_tokens(source),
+        max_tokens=_suggest_max_tokens(plurals.source_line(unit)),
         cache_static=False,
     )
     if reply.failure:
         raise HTTPException(400, reply.message or f"AI suggestion failed ({reply.failure}).")
     reply_text = reply.text
 
-    suggestion, suggestion_f = _extract_suggestion(reply_text, source)
+    suggestion, suggestion_f = _extract_suggestion(reply_text, plurals.source_line(unit))
+    forms: dict[str, str] | None = None
     with opened(slug) as p:
-        issues = _validate(p, source, suggestion, kind, matches, uid=unit_uid)
+        if unit["source_plural"]:
+            forms = plurals.split(suggestion, p.lang) or plurals.complete({"other": suggestion}, p.lang)
+            suggestion = langs.primary_plural_text(forms, p.lang.plural_categories)
+        issues = _validate_unit_text(p, unit, suggestion, forms, matches)
         if suggestion_f:
             issues += [
                 dict(i, msg="feminine: " + i["msg"])
@@ -2117,6 +2128,8 @@ def suggest_unit(slug: str, uid: int):
                 if i["level"] == "error"
             ]
     out = {"suggestion": suggestion, "model": model or "default", "issues": issues}
+    if forms:
+        out["plural_forms"] = forms
     if suggestion_f:
         out["suggestion_f"] = suggestion_f
     return out
@@ -2233,7 +2246,7 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
         if body.get("target_f"):
             body["target_f"] = _trim_breaks(body["target_f"], r["source"])
         target_f = body.get("target_f") or None
-        issues = _validate(p, r["source"], target, r["kind"], uid=r["uid"])
+        issues = _validate_unit_text(p, r, target, cleaned_plurals)
         if markup.has_errors(issues) and not body.get("force"):
             return {"ok": False, "issues": issues}
         approved = bool(body.get("approve"))
@@ -2487,7 +2500,7 @@ def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body
             "ok": True,
             "target": restored_str,
             "target_f": restored_f,
-            "plural_forms": _parse_plural_forms_json(restored_plurals),
+            "plural_forms": plurals.parse(restored_plurals) or None,
             "status": restored_status,
             "issues": issues,
             "history_id": cur.lastrowid,

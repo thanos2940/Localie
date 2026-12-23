@@ -631,9 +631,7 @@ def test_po_keyed_with_msgctxt_plurals_and_notes():
         "verb|PLAY",
         "noun|PLAY",
         "ITEM_COUNT",
-        "ITEM_COUNT#plural",
         "shop|COIN_COUNT",
-        "shop|COIN_COUNT#plural",
     }
     assert by["verb|PLAY"].text == "Play"
     assert by["noun|PLAY"].text == "A play"
@@ -642,15 +640,19 @@ def test_po_keyed_with_msgctxt_plurals_and_notes():
     assert "Main action button" in by["verb|PLAY"].note
     assert "ui/menu.gd:10" in by["verb|PLAY"].note
     assert by["ITEM_COUNT"].text == "1 item"
-    assert by["ITEM_COUNT#plural"].text == "%d items"
+    assert by["ITEM_COUNT"].plural == "%d items"
     assert "key: ITEM_COUNT" in by["ITEM_COUNT"].note
     assert "Inventory counter" in by["ITEM_COUNT"].note
     assert by["shop|COIN_COUNT"].text == "1 coin"
-    assert by["shop|COIN_COUNT#plural"].text == "%d coins"
+    assert by["shop|COIN_COUNT"].plural == "%d coins"
 
     text = out.decode("utf-8")
     assert 'msgctxt "verb"\nmsgid "PLAY"\nmsgstr "Ελ Play"\n' in text
     assert 'msgctxt "noun"\nmsgid "PLAY"\nmsgstr "Ελ A play"\n' in text
+    # a plural entry takes all its forms at once (roundtrip() gives one text per key)
+    text = formats.get("po").write(keyed, {
+        k: {"one": f"Ελ {by[k].text}", "other": f"Ελ {by[k].plural}"} for k in ("ITEM_COUNT", "shop|COIN_COUNT")
+    }, opts).decode("utf-8")
     assert 'msgstr[0] "Ελ 1 item"\nmsgstr[1] "Ελ %d items"\n' in text
     assert 'msgstr[0] "Ελ 1 coin"\nmsgstr[1] "Ελ %d coins"\n' in text
 
@@ -671,9 +673,7 @@ def test_po_keyed_detect_plural_heavy_catalog():
     assert opts["source"] == "msgstr"
     assert [e.key for e in entries] == [
         "ITEM_COUNT",
-        "ITEM_COUNT#plural",
         "GOLD_COUNT",
-        "GOLD_COUNT#plural",
     ]
 
 
