@@ -264,7 +264,7 @@ def _tmx_timestamp(iso: str | None) -> str:
 
 def build_tmx(entries: list[dict], source_lang: str, target_code: str) -> bytes:
     """Serialize translation entries into a standards-compliant TMX 1.4b document."""
-    src_code = tm.normalize_source_lang(source_lang)
+    src_code = tm.source_lang_tag(source_lang)
     tgt_code = tm.normalize_target_code(target_code)
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -312,7 +312,7 @@ def build_tmx(entries: list[dict], source_lang: str, target_code: str) -> bytes:
 
 
 def _stream_strings_tmx(project: Project, pages: Iterator[list]) -> Iterator[bytes]:
-    src_code = tm.normalize_source_lang(_source_lang_code(project))
+    src_code = tm.source_lang_tag(_source_lang_code(project))
     tgt_code = tm.normalize_target_code(project.config.get("target_code") or "el")
     header = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -617,14 +617,14 @@ def parse_tmx(data: bytes, source_code: str, target_code: str, *, include_invali
     if _local_tag(root.tag).lower() != "tmx":
         raise ValueError("not a valid TMX document (missing <tmx> root element)")
 
-    src_wanted = tm.normalize_source_lang(source_code)
+    src_wanted = tm.source_lang_tag(source_code)
     tgt_wanted = tm.normalize_target_code(target_code)
     header_srclang = ""
     for child in root:
         if _local_tag(child.tag).lower() == "header":
             raw_srclang = (child.attrib.get("srclang") or "").strip().lower()
             if raw_srclang and raw_srclang != "*all*":
-                header_srclang = tm.normalize_source_lang(raw_srclang)
+                header_srclang = tm.source_lang_tag(raw_srclang)
             break
     if not src_wanted and header_srclang:
         src_wanted = header_srclang

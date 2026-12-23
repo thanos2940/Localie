@@ -1,13 +1,14 @@
 """Tests for workspace shared Translation Memory (tm.db), TMX 1.4b interchange, and TM pre-translation."""
 from __future__ import annotations
 
+import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from localie.core import db, interchange, tasks, tm
+from localie.core import db, interchange, langs, markup, qa, risk, tasks, tm
 from localie.core.project import Project
 from localie.server import app as server
 
@@ -473,17 +474,238 @@ def test_similar_examples_includes_cross_project_tm_prioritizing_local_reviewed(
         p_cur.close()
 
 
-def test_normalize_source_lang_preserves_bcp47_subtags():
-    assert tm.normalize_source_lang("English") == "en"
-    assert tm.normalize_source_lang("Chinese") == "zh"
+def test_pretranslate_flags_glossary_rescores_risk_and_matches_qa(tmp_path, isolated_projects, client):
+    p_src = _create_project(tmp_path, "Glossary Donor", [
+        ("d1", "Enter the Shadowfell carefully."),
+        ("d2", "Open the iron door."),
+        ("d3", "Close the wooden chest."),
+        ("d4", "Inspect the ancient statue."),
+        ("d5", "Light the bronze brazier."),
+    ])
+    p_dst = _create_project(tmp_path, "Glossary Target", [
+        ("t1", "Enter the Shadowfell carefully."),
+        ("t2", "Open the iron door."),
+        ("t3", "Close the wooden chest."),
+        ("t4", "Inspect the ancient statue."),
+        ("t5", "Light the bronze brazier."),
+    ])
+    try:
+        stamp = db.now()
+        with db.Tx(p_src.conn):
+            # Uses "Σκιότοπο" instead of target project's approved glossary term "Σκοτεινός Κόσμος"
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='d1'",
+                ("Μπες στον Σκιότοπο προσεκτικά.", stamp),
+            )
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='d2'",
+                ("Άνοιξε τη σιδερένια πόρτα.", stamp),
+            )
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='d3'",
+                ("Κλείσε το ξύλινο σεντούκι.", stamp),
+            )
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='d4'",
+                ("Εξέτασε το αρχαίο άγαλμα.", stamp),
+            )
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='d5'",
+                ("Άναψε το χάλκινο μαγκάλι.", stamp),
+            )
+        assert tm.sync_project(p_src) == 5
+
+        with db.Tx(p_dst.conn):
+            p_dst.conn.execute(
+                "INSERT INTO glossary(term, translation, type, status, updated_at) VALUES (?,?,?,?,?)",
+                ("Shadowfell", "Σκοτεινός Κόσμος", "place", "approved", stamp),
+            )
+
+        ids = {r["uid"]: r["id"] for r in p_dst.conn.execute("SELECT id, uid FROM units").fetchall()}
+
+        # 1) Dry-run via POST /api/p/{slug}/tm/pretranslate includes glossary warning without mutating DB
+        r_tm_dry = client.post(
+            f"/api/p/{p_dst.slug}/tm/pretranslate",
+            json={"conflict_mode": "fill_empty", "dry_run": True},
+            headers=_headers(),
+        )
+        assert r_tm_dry.status_code == 200
+        d_tm = r_tm_dry.json()
+        assert d_tm["dry_run"] is True
+        assert d_tm["matched"] == 5
+        assert d_tm["valid"] == 5
+        assert d_tm["invalid"] == 0
+        row_t1 = next(row for row in d_tm["rows"] if row["uid"] == "t1")
+        assert row_t1["has_error"] is False
+        assert any(i["code"] == "glossary" and i["level"] == markup.WARNING for i in row_t1["issues"])
+        assert p_dst.conn.execute("SELECT target FROM units WHERE id=?", (ids["t1"],)).fetchone()["target"] is None
+
+        # 2) Dry-run via POST /api/p/{slug}/units/bulk (action=pretranslate) also includes glossary warning
+        r_bulk_dry = client.post(
+            f"/api/p/{p_dst.slug}/units/bulk",
+            json={"action": "pretranslate", "ids": list(ids.values()), "conflict_mode": "fill_empty", "dry_run": True},
+            headers=_headers(),
+        )
+        assert r_bulk_dry.status_code == 200
+        d_bulk = r_bulk_dry.json()
+        assert d_bulk["dry_run"] is True
+        bulk_t1 = next(row for row in d_bulk["rows"] if row["uid"] == "t1")
+        assert bulk_t1["has_error"] is False
+        assert any(i["code"] == "glossary" and i["level"] == markup.WARNING for i in bulk_t1["issues"])
+        assert p_dst.conn.execute("SELECT target FROM units WHERE id=?", (ids["t1"],)).fetchone()["target"] is None
+
+        # 3) Apply pre-translation: stores glossary flag, computes non-zero risk, includes in review_floor
+        res = tm.pretranslate_project(p_dst, conflict_mode="fill_empty", dry_run=False)
+        assert res["updated"] == 5
+
+        u1_before = p_dst.conn.execute("SELECT target, flags, risk FROM units WHERE id=?", (ids["t1"],)).fetchone()
+        u2_before = p_dst.conn.execute("SELECT target, flags, risk FROM units WHERE id=?", (ids["t2"],)).fetchone()
+        flags1_before = json.loads(u1_before["flags"])
+        codes1_before = [f["code"] for f in flags1_before]
+        assert "glossary" in codes1_before
+        assert u1_before["risk"] > 0
+        assert u2_before["flags"] is None
+        assert u2_before["risk"] == 0
+
+        # review_floor(20%) must include the warned pre-translated unit instead of returning 101
+        floor_before = risk.review_floor(p_dst.conn, 20)
+        assert floor_before < 101
+        assert floor_before <= u1_before["risk"]
+
+        # 4) Running qa.run() immediately produces identical flags and risk (no new glossary flags or risk jump)
+        qa.run(p_dst)
+        u1_after = p_dst.conn.execute("SELECT flags, risk FROM units WHERE id=?", (ids["t1"],)).fetchone()
+        u2_after = p_dst.conn.execute("SELECT flags, risk FROM units WHERE id=?", (ids["t2"],)).fetchone()
+        codes1_after = [f["code"] for f in json.loads(u1_after["flags"])]
+        assert codes1_after == codes1_before
+        assert u1_after["risk"] == u1_before["risk"]
+        assert u2_after["flags"] is None
+        assert u2_after["risk"] == 0
+
+        # 5) Overwriting a risky unit with a clean TM match clears flags and recomputes risk (RETRANSLATED=20)
+        with db.Tx(p_src.conn):
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='d1'",
+                ("Μπες στον Σκοτεινό Κόσμο προσεκτικά.", db.now()),
+            )
+        tm.sync_project(p_src)
+        res_overwrite = tm.pretranslate_project(p_dst, conflict_mode="overwrite_unapproved", dry_run=False)
+        assert res_overwrite["updated"] == 1
+        u1_clean = p_dst.conn.execute("SELECT flags, risk FROM units WHERE id=?", (ids["t1"],)).fetchone()
+        assert u1_clean["flags"] is None
+        assert u1_clean["risk"] < u1_before["risk"]
+        qa.run(p_dst)
+        u1_clean_qa = p_dst.conn.execute("SELECT flags, risk FROM units WHERE id=?", (ids["t1"],)).fetchone()
+        assert u1_clean_qa["flags"] is None
+        assert u1_clean_qa["risk"] == u1_clean["risk"]
+    finally:
+        p_src.close()
+        p_dst.close()
+
+
+def test_auto_pretranslate_on_import_flags_glossary_and_scores_risk(tmp_path, isolated_projects):
+    p_src = _create_project(tmp_path, "Auto Donor", [
+        ("d1", "Enter the Shadowfell carefully."),
+        ("d2", "Open the iron door."),
+        ("d3", "Close the wooden chest."),
+        ("d4", "Inspect the ancient statue."),
+        ("d5", "Light the bronze brazier."),
+    ])
+    xml_dst = _make_bg3_xml(tmp_path / "auto_dst.xml", [
+        ("t1", "Enter the Shadowfell carefully."),
+        ("t2", "Open the iron door."),
+        ("t3", "Close the wooden chest."),
+        ("t4", "Inspect the ancient statue."),
+        ("t5", "Light the bronze brazier."),
+    ])
+    p_dst = Project.create("Auto Target", "bg3", "Greek", "el", source_path=str(xml_dst))
+    try:
+        stamp = db.now()
+        with db.Tx(p_src.conn):
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='d1'",
+                ("Μπες στον Σκιότοπο προσεκτικά.", stamp),
+            )
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='d2'",
+                ("Άνοιξε τη σιδερένια πόρτα.", stamp),
+            )
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='d3'",
+                ("Κλείσε το ξύλινο σεντούκι.", stamp),
+            )
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='d4'",
+                ("Εξέτασε το αρχαίο άγαλμα.", stamp),
+            )
+            p_src.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='d5'",
+                ("Άναψε το χάλκινο μαγκάλι.", stamp),
+            )
+        assert tm.sync_project(p_src) == 5
+
+        with db.Tx(p_dst.conn):
+            p_dst.conn.execute(
+                "INSERT INTO glossary(term, translation, type, status, updated_at) VALUES (?,?,?,?,?)",
+                ("Shadowfell", "Σκοτεινός Κόσμος", "place", "approved", stamp),
+            )
+
+        res = p_dst.import_source()
+        assert res["pretranslated"] == 5
+        row = p_dst.conn.execute("SELECT target, flags, risk FROM units WHERE uid='t1'").fetchone()
+        assert row["target"] == "Μπες στον Σκιότοπο προσεκτικά."
+        flag_codes = [f["code"] for f in json.loads(row["flags"])]
+        assert "glossary" in flag_codes
+        assert row["risk"] > 0
+        assert risk.review_floor(p_dst.conn, 20) <= row["risk"]
+    finally:
+        p_src.close()
+        p_dst.close()
+
+
+def test_normalize_source_lang_covers_all_builtin_profiles_and_aliases():
+    assert len(langs.LANGUAGES) == 30
+    for code, prof in langs.LANGUAGES.items():
+        assert tm.normalize_source_lang(prof.name) == prof.code
+        assert tm.normalize_source_lang(prof.name.upper()) == prof.code
+        assert tm.normalize_source_lang(code) == prof.code
+        assert tm.normalize_source_lang(code.upper()) == prof.code
+
+    # Explicitly verify the 7 profiles that were previously unmapped
+    assert tm.normalize_source_lang("Hebrew") == "he"
+    assert tm.normalize_source_lang("Indonesian") == "id"
+    assert tm.normalize_source_lang("Serbian") == "sr"
+    assert tm.normalize_source_lang("Thai") == "th"
+    assert tm.normalize_source_lang("Vietnamese") == "vi"
+    assert tm.normalize_source_lang("Chinese (Simplified)") == "zh-hans"
+    assert tm.normalize_source_lang("Chinese (Traditional)") == "zh-hant"
+
+    # All profile aliases resolve to their canonical profile code
+    for alias, expected_code in langs.ALIASES.items():
+        assert tm.normalize_source_lang(alias) == expected_code
+        assert tm.normalize_source_lang(alias.replace("-", "_").upper()) == expected_code
+
+    # BCP-47 fallback, defaults, and unknown values
+    assert tm.normalize_source_lang("en-AU") == "en"
+    assert tm.normalize_source_lang("zh-Hans-CN") == "zh-hans"
+    assert tm.normalize_source_lang("zh-Hant-TW") == "zh-hant"
+    assert tm.normalize_source_lang("ca-ES") == "ca"
     assert tm.normalize_source_lang("") == "en"
     assert tm.normalize_source_lang(None) == "en"
-    assert tm.normalize_source_lang("zh-CN") == "zh-cn"
-    assert tm.normalize_source_lang("zh_CN") == "zh-cn"
-    assert tm.normalize_source_lang("zh-Hans-CN") == "zh-hans-cn"
-    assert tm.normalize_source_lang("zh_Hans_CN") == "zh-hans-cn"
-    assert tm.normalize_source_lang("en-US") == "en-us"
-    assert tm.normalize_source_lang("pt-BR") == "pt-br"
+    assert tm.normalize_source_lang("Klingon") == "klingon"
+
+
+def test_source_lang_tag_preserves_bcp47_subtags():
+    assert tm.source_lang_tag("English") == "en"
+    assert tm.source_lang_tag("Chinese") == "zh"
+    assert tm.source_lang_tag("") == "en"
+    assert tm.source_lang_tag(None) == "en"
+    assert tm.source_lang_tag("zh-CN") == "zh-cn"
+    assert tm.source_lang_tag("zh_CN") == "zh-cn"
+    assert tm.source_lang_tag("zh-Hans-CN") == "zh-hans-cn"
+    assert tm.source_lang_tag("zh_Hans_CN") == "zh-hans-cn"
+    assert tm.source_lang_tag("en-US") == "en-us"
+    assert tm.source_lang_tag("pt-BR") == "pt-br"
 
 
 @pytest.mark.parametrize(
