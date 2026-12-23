@@ -30,15 +30,6 @@ def _call(method: str, path: str, query: str = "", headers: dict | None = None, 
     }
     sent: list[dict] = []
     done = False
-    disconnected = asyncio.Event()
-
-    async def receive():
-        nonlocal done
-        if not done:
-            done = True
-            return {"type": "http.request", "body": body, "more_body": False}
-        await disconnected.wait()
-        return {"type": "http.disconnect"}
     finished = asyncio.Event()
 
     async def receive():
@@ -52,7 +43,6 @@ def _call(method: str, path: str, query: str = "", headers: dict | None = None, 
     async def send(message):
         sent.append(message)
         if message["type"] == "http.response.body" and not message.get("more_body", False):
-            disconnected.set()
             finished.set()
 
     asyncio.run(server.app(scope, receive, send))
@@ -816,6 +806,8 @@ def test_restore_history_mismatched_uid_and_task_lock(tmp_path: Path, monkeypatc
             assert cur == "Τρέχουσα"
     finally:
         runner.drop(slug)
+
+
 def test_runner_resume_now_wakes_sleeping_lane(tmp_path: Path, monkeypatch):
     import threading
     import time
@@ -846,6 +838,7 @@ def test_runner_resume_now_wakes_sleeping_lane(tmp_path: Path, monkeypatch):
         assert elapsed < 1.0
     finally:
         runner.drop(slug)
+
 
 def test_budget_settings_validation_and_runner_estimate(tmp_path: Path, monkeypatch):
     slug, folder, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Budget Game")
@@ -1174,6 +1167,8 @@ def test_stats_single_pass_parity_and_write_invalidated_cache(tmp_path: Path, mo
         assert sf_calls == 1
     finally:
         runner.drop(slug)
+
+
 def test_static_css_and_html_layout_a11y_regressions():
     status_css, _ = _call("GET", "/static/style.css", headers={"Host": "127.0.0.1:8765"})
     assert status_css == 200
@@ -1374,5 +1369,4 @@ def test_unit_suggest_missing_model_cli_only_budget_and_404(tmp_path: Path, monk
         assert "Daily API budget cap reached" in (payload.get("detail") or payload.get("error") or "")
     finally:
         runner.drop(slug)
-
 
