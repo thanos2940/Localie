@@ -447,7 +447,7 @@ def _validate_tm_candidate(
         stored_as = getattr(project.adapter, "stored_as", None)
         if stored_as:
             issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
-        active_matcher = matcher if matcher is not None else glossary.matcher(project.conn, vocab)
+        active_matcher = matcher if matcher is not None else glossary.matcher(project.conn, vocab, project=project)
         hits = active_matcher.find(source)
         if hits:
             issues += glossary.check_terms(target, hits, project.lang)
@@ -514,7 +514,7 @@ def pretranslate_units(
         tm_by_hash = lookup_exact(project, hashes, exclude_project=exclude_project)
 
     conn = project.conn
-    usable = glossary.usable_rows(conn)
+    usable = glossary.usable_rows(conn, project=project)
     keep_original = {g["term"] for g in usable if g["keep_original"]}
     vocab = project.vocab()
     val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep_original, vocab=vocab)

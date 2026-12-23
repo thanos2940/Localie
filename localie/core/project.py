@@ -186,6 +186,8 @@ DEFAULT_SETTINGS = {
     "around_chars": 8000,        # max total characters across surrounding neighbor lines per batch
     "share_tm": True,            # sync approved/reviewed strings into the workspace shared TM
     "auto_pretranslate_tm": True,  # fill 100% exact TM matches automatically during source import
+    "share_glossary": True,      # sync approved glossary terms into the workspace shared glossary
+    "use_workspace_glossary": True,  # inherit approved workspace glossary terms in prompts and QA
     "build_fallback": "reference",  # untranslated strings in a build: reference | source
     "export_min_status": "translated",  # minimum approval status for export: translated | checked | reviewed
     "export_qa_gate": "off",     # hard QA errors on export: off | skip | block

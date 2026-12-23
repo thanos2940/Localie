@@ -305,14 +305,29 @@ def _case_ok(term: str, span: list[str]) -> bool:
     return all(a[:1] == b[:1] for a, b in zip(t, span))
 
 
-def usable_rows(conn: sqlite3.Connection) -> list[dict]:
-    return [dict(r) for r in conn.execute(
+def usable_rows(conn: sqlite3.Connection, project=None) -> list[dict]:
+    local_rows = [dict(r) for r in conn.execute(
         "SELECT id, term, translation, type, gender, note, sense, status, case_sensitive, keep_original FROM glossary "
         "WHERE status IN ('approved','proposed') AND (translation IS NOT NULL AND translation != '' OR keep_original=1)")]
+    if project is None or not project.settings.get("use_workspace_glossary", True):
+        return local_rows
+    from . import workspace_glossary
+    ws_rows = workspace_glossary.list_usable_for_project(project)
+    if not ws_rows:
+        return local_rows
+    local_override_keys = {
+        (r[0] or "").strip().lower()
+        for r in conn.execute("SELECT term FROM glossary WHERE status IN ('approved', 'proposed', 'rejected')")
+    }
+    merged = list(local_rows)
+    for w in ws_rows:
+        if (w.get("term") or "").strip().lower() not in local_override_keys:
+            merged.append(w)
+    return merged
 
 
-def matcher(conn: sqlite3.Connection, ordinary: set[str] | None = None) -> Matcher:
-    return Matcher(usable_rows(conn), ordinary)
+def matcher(conn: sqlite3.Connection, ordinary: set[str] | None = None, project=None) -> Matcher:
+    return Matcher(usable_rows(conn, project=project), ordinary)
 
 
 @lru_cache(maxsize=8192)
@@ -719,6 +734,7 @@ def propagate(
     term_ids: Iterable[int] | None = None,
     progress: Callable[[str], None] = lambda m: None,
     chunk_size: int = 500,
+    project=None,
 ) -> dict:
     """Re-evaluate ``glossary`` QA flags and ``units.risk`` for translated strings matching the given terms.
 
@@ -748,13 +764,13 @@ def propagate(
         return {"terms": 0, "checked": 0, "updated": 0, "flagged": 0, "cleared": 0, "stale": {}}
 
     progress(f"Checking translations for {len(term_texts):,} glossary term(s)…")
-    active_rows = usable_rows(conn)
+    active_rows = usable_rows(conn, project=project)
     full_matcher = Matcher(active_rows, ordinary)
 
     target_norms = {_key(_TOKEN.findall(t)) for t in term_texts if _TOKEN.findall(t)}
     active_target_ids = {
         r["id"] for r in active_rows
-        if _TOKEN.findall(r["term"]) and _key(_TOKEN.findall(r["term"])) in target_norms
+        if r["id"] > 0 and _TOKEN.findall(r["term"]) and _key(_TOKEN.findall(r["term"])) in target_norms
     }
     all_matching_ids = {
         r["id"] for r in conn.execute("SELECT id, term FROM glossary")
