@@ -15,7 +15,8 @@ import struct
 import zlib
 
 from .base import Entry, Format, FormatError, parse_json_object, validate_schema
-from .locres import MAGIC, LocresFormat, _fstring, entry_key
+from .locres import MAGIC, LocresFormat, entry_key
+from .uefstring import pack_fstring
 
 MARK = b'{"localie": "uetext"'
 
@@ -47,13 +48,13 @@ def build_locres(rows: list[tuple[str, str, str, str]]) -> bytes:
         by_ns.setdefault(ns, []).append((key, source_hash(source), index[shown]))
     body = bytearray(struct.pack("<I", len(by_ns)))
     for ns, keys in by_ns.items():
-        body += _fstring(ns) + struct.pack("<I", len(keys))
+        body += pack_fstring(ns, fmt_name="uetext") + struct.pack("<I", len(keys))
         for key, crc, i in keys:
-            body += _fstring(key) + struct.pack("<Ii", crc, i)
+            body += pack_fstring(key, fmt_name="uetext") + struct.pack("<Ii", crc, i)
     head = MAGIC + bytes([1])
     table = bytearray(struct.pack("<i", len(strings)))
     for s in strings:
-        table += _fstring(s)
+        table += pack_fstring(s, fmt_name="uetext")
     return bytes(head + struct.pack("<q", len(head) + 8 + len(body)) + body + table)
 
 
@@ -89,10 +90,13 @@ class UnrealAssetTextFormat(Format):
             return LocresFormat().read(data, opts)
         out, seen, place = [], set(), {}
         for t in self._doc(data)["texts"]:
-            key = entry_key(t.get("ns", ""), t["key"])
-            if key in seen or not t["text"].strip():
+            ns = t.get("ns", "")
+            raw_key = t["key"]
+            raw_id = (ns, raw_key)
+            if raw_id in seen or not t["text"].strip():
                 continue
-            seen.add(key)
+            seen.add(raw_id)
+            key = entry_key(ns, raw_key)
             group = t.get("file", "")
             place[group] = place.get(group, 0) + 1
             out.append(Entry(key=key, text=t["text"].replace("\r\n", "\n"), group=group, order=place[group]))
@@ -104,12 +108,14 @@ class UnrealAssetTextFormat(Format):
         rows, seen = [], set()
         for t in self._doc(data)["texts"]:
             ns = t.get("ns", "")
-            key = entry_key(ns, t["key"])
-            if key in seen or not t["text"].strip():
+            raw_key = t["key"]
+            raw_id = (ns, raw_key)
+            if raw_id in seen or not t["text"].strip():
                 continue
-            seen.add(key)
+            seen.add(raw_id)
+            key = entry_key(ns, raw_key)
             shown = texts.get(key, t["text"])
             if "\r\n" in t["text"]:
                 shown = shown.replace("\r\n", "\n").replace("\n", "\r\n")
-            rows.append((ns, t["key"], t["text"], shown))
+            rows.append((ns, raw_key, t["text"], shown))
         return build_locres(rows)

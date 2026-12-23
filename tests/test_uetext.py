@@ -127,3 +127,47 @@ def test_a_game_with_its_own_tables_is_not_read_from_assets(tmp_path):
     root = unreal_like(tmp_path / "game")
     with archives.open_archive(next(root.rglob("*.pak")), "ue_pak", game_dir=root) as ar:
         assert ar.asset_text() is None
+
+
+def test_uetext_colliding_keys_roundtrip_without_drops_or_overwrites():
+    doc = uetext.dump([
+        {"ns": "", "key": "UI::Start", "text": "Root UI Start", "file": "DT_UI"},
+        {"ns": "UI", "key": "Start", "text": "Namespace UI Start", "file": "DT_UI"},
+        {"ns": "A::B", "key": "C", "text": "AB C", "file": "DT_UI"},
+        {"ns": "A", "key": "B::C", "text": "A BC", "file": "DT_UI"},
+        {"ns": "UI", "key": "Start", "text": "Duplicate exact pair", "file": "DT_UI"},
+    ])
+    fmt = formats.get("uetext")
+    entries = fmt.read(doc)
+    assert len(entries) == 4
+    by_key = {e.key: e.text for e in entries}
+    assert by_key == {
+        locres.entry_key("", "UI::Start"): "Root UI Start",
+        locres.entry_key("UI", "Start"): "Namespace UI Start",
+        locres.entry_key("A::B", "C"): "AB C",
+        locres.entry_key("A", "B::C"): "A BC",
+    }
+
+    updates = {
+        locres.entry_key("", "UI::Start"): "Translated Root UI Start",
+        locres.entry_key("UI", "Start"): "Translated Namespace UI Start",
+        locres.entry_key("A::B", "C"): "Translated AB C",
+        locres.entry_key("A", "B::C"): "Translated A BC",
+    }
+    table = fmt.write(doc, updates)
+    back = {e.key: e.text for e in fmt.read(table, {"view": "written"})}
+    assert back == updates
+
+
+def test_uetext_write_rejects_embedded_nul():
+    import pytest
+    from localie.formats.base import FormatError
+
+    doc = uetext.dump([{"ns": "Menu", "key": "Quit", "text": "Quit", "file": "W_Menu"}])
+    fmt = formats.get("uetext")
+    with pytest.raises(FormatError, match=r"embedded NUL"):
+        fmt.write(doc, {"Menu::Quit": "Quit\x00Now"})
+
+    table = fmt.write(doc, {"Menu::Quit": "Exit"})
+    with pytest.raises(FormatError, match=r"embedded NUL"):
+        fmt.write(table, {"Menu::Quit": "Exit\x00Now"})

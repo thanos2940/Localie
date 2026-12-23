@@ -152,6 +152,123 @@ def test_locres_out_of_range_string_index_raises_format_error():
         locres.LocresFormat().read(data)
 
 
+def test_locres_entry_key_legacy_compatibility_and_injectivity():
+    assert locres.entry_key("Menu", "Quit") == "Menu::Quit"
+    assert locres.entry_key("", "A" * 32) == "A" * 32
+    assert locres.entry_key("UI", "Quest:1") == "UI::Quest:1"
+
+    parts = ["", "A", "UI", "Start", ":", "::", ":::", "\\", "\\:", "\\::", "A:", ":A", "UI::Start", "A::B", "B::C"]
+    pairs = [(ns, key) for ns in parts for key in parts]
+    encoded = [locres.entry_key(ns, key) for ns, key in pairs]
+    assert len(set(encoded)) == len(pairs)
+
+
+@pytest.mark.parametrize("version", [0, 1, 2, 3])
+def test_locres_colliding_namespace_and_key_roundtrip(version: int):
+    from .test_formats import _locres
+
+    data = _locres(version, [
+        ("", [("UI::Start", "Root UI Start"), ("A::B::C", "Root ABC")]),
+        ("UI", [("Start", "UI Start")]),
+        ("A::B", [("C", "AB then C")]),
+        ("A", [("B::C", "A then BC")]),
+        ("A:", [("B", "A-colon then B")]),
+        ("A", [(":B", "A then colon-B")]),
+    ])
+    fmt = locres.LocresFormat()
+    entries = fmt.read(data)
+    assert len(entries) == 7
+    by_key = {e.key: e.text for e in entries}
+    assert by_key == {
+        locres.entry_key("", "UI::Start"): "Root UI Start",
+        locres.entry_key("", "A::B::C"): "Root ABC",
+        locres.entry_key("UI", "Start"): "UI Start",
+        locres.entry_key("A::B", "C"): "AB then C",
+        locres.entry_key("A", "B::C"): "A then BC",
+        locres.entry_key("A:", "B"): "A-colon then B",
+        locres.entry_key("A", ":B"): "A then colon-B",
+    }
+
+    updates = {
+        locres.entry_key("", "UI::Start"): "Ρίζα UI Start",
+        locres.entry_key("UI", "Start"): "Μενού Start",
+        locres.entry_key("A::B", "C"): "AB->C",
+        locres.entry_key("A", "B::C"): "A->BC",
+        locres.entry_key("A:", "B"): "A:->B",
+        locres.entry_key("A", ":B"): "A->:B",
+    }
+    patched = fmt.write(data, updates)
+    back = {e.key: e.text for e in fmt.read(patched)}
+    for k, expected in updates.items():
+        assert back[k] == expected
+    assert back[locres.entry_key("", "A::B::C")] == "Root ABC"
+
+
+@pytest.mark.parametrize("version", [0, 1, 2])
+def test_locres_write_rejects_embedded_nul(version: int):
+    from .test_formats import _locres
+
+    data = _locres(version, [("Menu", [("Start", "Start")])])
+    fmt = locres.LocresFormat()
+    with pytest.raises(FormatError, match=r"embedded NUL"):
+        fmt.write(data, {"Menu::Start": "Start\x00Hidden"})
+
+
+def test_locres_read_fstring_rejects_unterminated_ascii_and_utf16():
+    # Unterminated ASCII FString (length 4, no trailing NUL)
+    r_ascii = BinaryReader(struct.pack("<i", 4) + b"abcd", "locres")
+    with pytest.raises(FormatError, match=r"unterminated"):
+        locres._read_fstring(r_ascii, "text")
+
+    # Unterminated UTF-16-LE FString (length -3, trailing bytes not 0x00 0x00)
+    r_utf16 = BinaryReader(struct.pack("<i", -3) + "abc".encode("utf-16-le"), "locres")
+    with pytest.raises(FormatError, match=r"unterminated"):
+        locres._read_fstring(r_utf16, "text")
+
+    # Full legacy locres with unterminated ASCII text
+    bad_ascii_locres = (
+        struct.pack("<I", 1)
+        + struct.pack("<i", 0)
+        + struct.pack("<I", 1)
+        + struct.pack("<i", 2) + b"k\x00"
+        + struct.pack("<I", 0x1234)
+        + struct.pack("<i", 4) + b"abcd"
+    )
+    with pytest.raises(FormatError, match=r"unterminated"):
+        locres.LocresFormat().read(bad_ascii_locres)
+
+    # Full legacy locres with unterminated UTF-16-LE text
+    bad_utf16_locres = (
+        struct.pack("<I", 1)
+        + struct.pack("<i", 0)
+        + struct.pack("<I", 1)
+        + struct.pack("<i", 2) + b"k\x00"
+        + struct.pack("<I", 0x1234)
+        + struct.pack("<i", -3) + "αβγ".encode("utf-16-le")
+    )
+    with pytest.raises(FormatError, match=r"unterminated"):
+        locres.LocresFormat().read(bad_utf16_locres)
+
+
+@pytest.mark.parametrize("payload", [
+    b"\x00\x00\x00\x00NOT_A_LOCRES_FILE_AT_ALL",
+    b"\x00\x00\x00\x00\x01",
+    struct.pack("<I", 1)
+    + struct.pack("<i", 0)
+    + struct.pack("<I", 1)
+    + struct.pack("<i", 2) + b"k\x00"
+    + struct.pack("<I", 0x1234)
+    + struct.pack("<i", 3) + b"hi\x00"
+    + b"EXTRA",
+])
+def test_locres_legacy_v0_rejects_trailing_garbage(payload: bytes):
+    fmt = locres.LocresFormat()
+    with pytest.raises(FormatError, match=r"trailing bytes"):
+        fmt.detect(payload, "fake.locres")
+    with pytest.raises(FormatError, match=r"trailing bytes"):
+        fmt.read(payload)
+
+
 # ---- 3. TotalWarLocFormat ------------------------------------------------------------------------
 @pytest.mark.parametrize("payload, match", [
     (b"BAD", r"not a Total War"),
