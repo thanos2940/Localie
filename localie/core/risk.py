@@ -204,13 +204,13 @@ def ensure(
 
 
 def rescore_with_copies(conn: sqlite3.Connection, ids: list[int], expansion: float = 1.0) -> None:
-    """Score these strings and the copies made from them for identical originals."""
+    """Score these strings and any translated/checked twins sharing their original."""
     ids = list(dict.fromkeys(ids))
     twins: list[int] = []
     for i in range(0, len(ids), 500):
         chunk = ids[i:i + 500]
         twins += [r[0] for r in conn.execute(
-            "SELECT id FROM units WHERE origin='propagated' AND source_hash IN "
+            "SELECT id FROM units WHERE status IN ('translated','checked') AND source_hash IN "
             f"(SELECT source_hash FROM units WHERE id IN ({','.join('?' * len(chunk))}))", chunk)]
     rescore(conn, ids=ids + twins, expansion=expansion)
 

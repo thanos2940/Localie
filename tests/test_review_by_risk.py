@@ -543,6 +543,338 @@ def test_review_floor_ignores_stuck_review_strings(project):
     assert risk.review_floor(conn, 20) == 101
 
 
+def test_review_identical_non_human_twins_complete_in_single_batch(tmp_path, monkeypatch):
+    risky_src = "The quiet road leads to the old harbour town by the sea."
+    origins = [
+        ("t0", "tm:other-game"),
+        ("t1", "import:tmx"),
+        ("t2", "import:reference"),
+        ("t3", "agent:gemini-3.7-flash-low"),
+        ("t4", "tm:other-game"),
+    ]
+    sources = [(uid, risky_src) for uid, _ in origins]
+    short_tgt = "Δρόμος."
+
+    # Part 1: Unchanged review approval completes in 1 batch, preserves origins, and halves risk
+    p1_dir = tmp_path / "p1"
+    p1_dir.mkdir()
+    p1 = _make_project(p1_dir, monkeypatch, "Identical Non-Human Unchanged", sources)
+    try:
+        with db.Tx(p1.conn):
+            for uid, origin in origins:
+                p1.conn.execute(
+                    "UPDATE units SET target=?, status='translated', origin=?, updated_at='2026-01-01' WHERE uid=?",
+                    (short_tgt, origin, uid),
+                )
+            risk.rescore(p1.conn)
+
+        before = {
+            r["uid"]: dict(r)
+            for r in p1.conn.execute("SELECT uid, risk FROM units")
+        }
+        assert all(before[uid]["risk"] > 0 for uid, _ in origins)
+
+        batches = 0
+        while True:
+            info = tasks.claim(p1, kind="review", agent="test", min_risk=1, commands=False)
+            if info is None:
+                break
+            batches += 1
+            rep = tasks.submit(p1, info["id"], agent="test")
+            assert rep["ok"] and rep["saved"] == 1
+        assert batches == 1
+
+        after = {
+            r["uid"]: dict(r)
+            for r in p1.conn.execute("SELECT uid, status, origin, target, flags, risk, updated_at FROM units")
+        }
+        expected_risk = risk.score(
+            json.loads(after["t0"]["flags"]) if after["t0"]["flags"] else None,
+            risky_src,
+            short_tgt,
+            origin="tm:other-game",
+            status="checked",
+        )
+        expected_translated_risk = risk.score(
+            json.loads(after["t0"]["flags"]) if after["t0"]["flags"] else None,
+            risky_src,
+            short_tgt,
+            origin="tm:other-game",
+            status="translated",
+        )
+        assert expected_translated_risk > 0
+        assert expected_risk == round(expected_translated_risk / 2)
+        for uid, expected_origin in origins:
+            assert after[uid]["status"] == "checked"
+            assert after[uid]["origin"] == expected_origin
+            assert after[uid]["target"] == short_tgt
+            assert after[uid]["flags"] == after["t0"]["flags"]
+            assert after[uid]["risk"] == expected_risk
+    finally:
+        p1.close()
+
+    # Part 2: Edited review submission completes in 1 batch, propagates edit, sets origin='propagated', updates risk
+    p2_dir = tmp_path / "p2"
+    p2_dir.mkdir()
+    p2 = _make_project(p2_dir, monkeypatch, "Identical Non-Human Changed", sources)
+    try:
+        new_tgt = "Μικρός δρόμος."
+        new_tgt_f = "Μικρή οδός."
+        with db.Tx(p2.conn):
+            for uid, origin in origins:
+                p2.conn.execute(
+                    "UPDATE units SET target=?, status='translated', origin=?, updated_at='2026-01-01' WHERE uid=?",
+                    (short_tgt, origin, uid),
+                )
+            risk.rescore(p2.conn)
+
+        batches = 0
+        reviewed_uid = None
+        while True:
+            info = tasks.claim(p2, kind="review", agent="test", min_risk=1, commands=False)
+            if info is None:
+                break
+            batches += 1
+            reviewed_uid = claimed_uids(p2, info)[0]
+            folder = p2.path("work", info["id"])
+            (folder / tasks.WORK).write_text(f"1| {new_tgt}\n1.f| {new_tgt_f}\n", encoding="utf-8")
+            rep = tasks.submit(p2, info["id"], agent="test")
+            assert rep["ok"] and rep["saved"] == 1
+        assert batches == 1
+        assert reviewed_uid is not None
+
+        after = {
+            r["uid"]: dict(r)
+            for r in p2.conn.execute("SELECT uid, status, origin, target, target_f, flags, risk FROM units")
+        }
+        expected_checked_risk = risk.score(
+            json.loads(after[reviewed_uid]["flags"]) if after[reviewed_uid]["flags"] else None,
+            risky_src,
+            new_tgt,
+            origin="propagated",
+            status="checked",
+        )
+        assert expected_checked_risk > 0
+        for uid, _ in origins:
+            assert after[uid]["status"] == "checked"
+            assert after[uid]["target"] == new_tgt
+            assert after[uid]["target_f"] == new_tgt_f
+            assert after[uid]["flags"] == after[reviewed_uid]["flags"]
+            assert after[uid]["risk"] == expected_checked_risk
+            if uid == reviewed_uid:
+                assert after[uid]["origin"] == "review:test"
+            else:
+                assert after[uid]["origin"] == "propagated"
+    finally:
+        p2.close()
+
+
+def test_review_identical_twin_propagation_guardrails(tmp_path, monkeypatch):
+    src_a = "The quiet road leads to the old harbour town by the sea."
+    src_b = "The narrow bridge crosses the deep canyon before the gate."
+    suffixes = [
+        "0", "tm_match", "imp_empty_f", "custom_f", "divergent",
+        "human_same", "rev_same", "chk_same", "lock_same",
+    ]
+    sources = [(f"{p}_{s}", src) for p, src in (("a", src_a), ("b", src_b)) for s in suffixes]
+    p = _make_project(tmp_path, monkeypatch, "Identical Twin Guardrails", sources)
+    try:
+        old_tgt = "Δρόμος."
+        old_tgt_f = "Οδός."
+        new_tgt = "Μικρός δρόμος."
+        new_tgt_f = "Μικρή οδός."
+        with db.Tx(p.conn):
+            for prefix in ("a", "b"):
+                p.conn.execute(
+                    "UPDATE units SET target=?, target_f=?, status='translated', origin='tm:other-game', "
+                    "updated_at='2026-01-01' WHERE uid=?",
+                    (old_tgt, old_tgt_f, f"{prefix}_0"),
+                )
+                p.conn.execute(
+                    "UPDATE units SET target=?, target_f=?, status='translated', origin='tm:other-game', "
+                    "updated_at='2026-01-01' WHERE uid=?",
+                    (old_tgt, old_tgt_f, f"{prefix}_tm_match"),
+                )
+                p.conn.execute(
+                    "UPDATE units SET target=?, target_f=NULL, status='translated', origin='import:tmx', "
+                    "updated_at='2026-01-01' WHERE uid=?",
+                    (old_tgt, f"{prefix}_imp_empty_f"),
+                )
+                p.conn.execute(
+                    "UPDATE units SET target=?, target_f=?, status='translated', origin='tm:other-game', "
+                    "updated_at='2026-01-01' WHERE uid=?",
+                    (old_tgt, "Προσαρμοσμένη οδός.", f"{prefix}_custom_f"),
+                )
+                p.conn.execute(
+                    "UPDATE units SET target=?, target_f=NULL, status='translated', origin='import:reference', "
+                    "updated_at='2026-01-01' WHERE uid=?",
+                    ("Διαφορετική μετάφραση.", f"{prefix}_divergent"),
+                )
+                p.conn.execute(
+                    "UPDATE units SET target=?, target_f=?, status='translated', origin='human', "
+                    "updated_at='2026-01-01' WHERE uid=?",
+                    (old_tgt, old_tgt_f, f"{prefix}_human_same"),
+                )
+                p.conn.execute(
+                    "UPDATE units SET target=?, target_f=?, status='reviewed', origin='tm:other-game', "
+                    "updated_at='2026-01-01' WHERE uid=?",
+                    (old_tgt, old_tgt_f, f"{prefix}_rev_same"),
+                )
+                p.conn.execute(
+                    "UPDATE units SET target=?, target_f=?, status='checked', origin='agent:gemini-3.7-flash-low', "
+                    "updated_at='2026-01-01' WHERE uid=?",
+                    (old_tgt, old_tgt_f, f"{prefix}_chk_same"),
+                )
+                p.conn.execute(
+                    "UPDATE units SET target=?, target_f=?, status='translated', origin='import:tmx', "
+                    "task_id='other-open', updated_at='2026-01-01' WHERE uid=?",
+                    (old_tgt, old_tgt_f, f"{prefix}_lock_same"),
+                )
+            risk.rescore(p.conn)
+
+        ids = {r["uid"]: r["id"] for r in p.conn.execute("SELECT id, uid FROM units WHERE uid IN ('a_0','b_0')")}
+        task_id = "manual-identical-guardrails"
+        folder = p.path("work", task_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO tasks(id, kind, status, agent, unit_count, path, created_at) VALUES (?,?,?,?,?,?,?)",
+                (task_id, "review", "open", "test", 2, str(folder), "2026-01-02T00:00:00+00:00"),
+            )
+            p.conn.executemany(
+                "UPDATE units SET task_id=? WHERE id=?",
+                [(task_id, ids["a_0"]), (task_id, ids["b_0"])],
+            )
+        (folder / tasks.MANIFEST).write_text(json.dumps({
+            "task_id": task_id,
+            "kind": "review",
+            "items": {"1": ids["a_0"], "2": ids["b_0"]},
+            "sources": {"1": src_a, "2": src_b},
+            "before": {"1": old_tgt, "2": old_tgt},
+        }), encoding="utf-8")
+        # Line 1 unchanged, line 2 edited
+        (folder / tasks.WORK).write_text(
+            f"1| {old_tgt}\n1.f| {old_tgt_f}\n2| {new_tgt}\n2.f| {new_tgt_f}\n",
+            encoding="utf-8",
+        )
+
+        report = tasks.submit(p, task_id, agent="test")
+        assert report["ok"] and report["saved"] == 2
+
+        rows = {
+            r["uid"]: dict(r)
+            for r in p.conn.execute(
+                "SELECT uid, status, origin, target, target_f, task_id, updated_at FROM units"
+            )
+        }
+        # Unchanged matching twins: marked checked, origin preserved
+        assert rows["a_tm_match"]["status"] == "checked"
+        assert rows["a_tm_match"]["origin"] == "tm:other-game"
+        assert rows["a_imp_empty_f"]["status"] == "checked"
+        assert rows["a_imp_empty_f"]["origin"] == "import:tmx"
+
+        # Changed matching twins: updated target/target_f, status='checked', origin='propagated'
+        for uid in ("b_tm_match", "b_imp_empty_f"):
+            assert rows[uid]["status"] == "checked"
+            assert rows[uid]["origin"] == "propagated"
+            assert rows[uid]["target"] == new_tgt
+            assert rows[uid]["target_f"] == new_tgt_f
+
+        # Protected twins stay completely untouched for both unchanged (a) and changed (b)
+        for prefix in ("a", "b"):
+            assert rows[f"{prefix}_custom_f"]["status"] == "translated"
+            assert rows[f"{prefix}_custom_f"]["origin"] == "tm:other-game"
+            assert rows[f"{prefix}_custom_f"]["target"] == old_tgt
+            assert rows[f"{prefix}_custom_f"]["target_f"] == "Προσαρμοσμένη οδός."
+            assert rows[f"{prefix}_custom_f"]["updated_at"] == "2026-01-01"
+
+            assert rows[f"{prefix}_divergent"]["status"] == "translated"
+            assert rows[f"{prefix}_divergent"]["origin"] == "import:reference"
+            assert rows[f"{prefix}_divergent"]["target"] == "Διαφορετική μετάφραση."
+            assert rows[f"{prefix}_divergent"]["updated_at"] == "2026-01-01"
+
+            assert rows[f"{prefix}_human_same"]["status"] == "translated"
+            assert rows[f"{prefix}_human_same"]["origin"] == "human"
+            assert rows[f"{prefix}_human_same"]["target"] == old_tgt
+            assert rows[f"{prefix}_human_same"]["updated_at"] == "2026-01-01"
+
+            assert rows[f"{prefix}_rev_same"]["status"] == "reviewed"
+            assert rows[f"{prefix}_rev_same"]["origin"] == "tm:other-game"
+            assert rows[f"{prefix}_rev_same"]["target"] == old_tgt
+            assert rows[f"{prefix}_rev_same"]["updated_at"] == "2026-01-01"
+
+            assert rows[f"{prefix}_chk_same"]["status"] == "checked"
+            assert rows[f"{prefix}_chk_same"]["origin"] == "agent:gemini-3.7-flash-low"
+            assert rows[f"{prefix}_chk_same"]["target"] == old_tgt
+            assert rows[f"{prefix}_chk_same"]["updated_at"] == "2026-01-01"
+
+            assert rows[f"{prefix}_lock_same"]["status"] == "translated"
+            assert rows[f"{prefix}_lock_same"]["origin"] == "import:tmx"
+            assert rows[f"{prefix}_lock_same"]["task_id"] == "other-open"
+            assert rows[f"{prefix}_lock_same"]["target"] == old_tgt
+            assert rows[f"{prefix}_lock_same"]["updated_at"] == "2026-01-01"
+    finally:
+        p.close()
+
+
+def test_review_twin_propagation_skips_non_propagated_when_before_empty(tmp_path, monkeypatch):
+    src = "The quiet road leads to the old harbour town by the sea."
+    sources = [("u0", src), ("u_tm", src), ("u_prop", src), ("u_new", src)]
+    p = _make_project(tmp_path, monkeypatch, "Missing Before Guard", sources)
+    try:
+        tgt = "Δρόμος."
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='tm:other-game', updated_at='2026-01-01' WHERE uid='u0'",
+                (tgt,),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='tm:other-game', updated_at='2026-01-01' WHERE uid='u_tm'",
+                (tgt,),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='propagated', updated_at='2026-01-01' WHERE uid='u_prop'",
+                (tgt,),
+            )
+            risk.rescore(p.conn)
+
+        u0_id = p.conn.execute("SELECT id FROM units WHERE uid='u0'").fetchone()[0]
+        task_id = "manual-empty-before"
+        folder = p.path("work", task_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO tasks(id, kind, status, agent, unit_count, path, created_at) VALUES (?,?,?,?,?,?,?)",
+                (task_id, "review", "open", "test", 1, str(folder), "2026-01-02T00:00:00+00:00"),
+            )
+            p.conn.execute("UPDATE units SET task_id=? WHERE id=?", (task_id, u0_id))
+        (folder / tasks.MANIFEST).write_text(json.dumps({
+            "task_id": task_id,
+            "kind": "review",
+            "items": {"1": u0_id},
+            "sources": {"1": src},
+            "before": {"1": ""},
+        }), encoding="utf-8")
+        (folder / tasks.WORK).write_text(f"1| {tgt}\n", encoding="utf-8")
+
+        report = tasks.submit(p, task_id, agent="test")
+        assert report["ok"] and report["saved"] == 1
+
+        rows = {
+            r["uid"]: dict(r)
+            for r in p.conn.execute("SELECT uid, status, origin, target, updated_at FROM units")
+        }
+        # Existing new/propagated twin behavior still works
+        assert rows["u_prop"]["status"] == "checked"
+        assert rows["u_new"]["status"] == "checked" and rows["u_new"]["origin"] == "propagated"
+        # Non-propagated twin is NOT modified when manifest['before'] is empty
+        assert rows["u_tm"]["status"] == "translated"
+        assert rows["u_tm"]["origin"] == "tm:other-game"
+        assert rows["u_tm"]["updated_at"] == "2026-01-01"
+    finally:
+        p.close()
+
+
 def test_cjk_review_floor_stops_after_flagged_strings(tmp_path, monkeypatch):
     monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
     sources = [

@@ -1429,13 +1429,14 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                 )
         else:
             new_status = "checked" if task["kind"] == "review" else "translated"
+            before = {int(k): v for k, v in manifest.get("before", {}).items()}
             saved = released = 0
             saved_ids: list[int] = []
             release_updates: list[tuple] = []
             blocked_updates: list[tuple] = []
             save_updates: list[tuple] = []
             history_inserts: list[tuple] = []
-            prop_candidates: list[tuple[int, str, str | None, str | None, bool]] = []
+            prop_candidates: list[tuple[int, str, str | None, str | None, bool, str]] = []
             existing_flags: dict[int, str | None] = {}
             if blocked_set:
                 blocked_uids = [uid for n, uid in items.items() if n in blocked_set]
@@ -1469,9 +1470,22 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                 save_updates.append((line["text"], line.get("f"), new_status, review_origin, flags, stamp, uid))
                 if task["kind"] == "translate" or line["changed"]:
                     history_inserts.append((uid, line["text"], review_origin or origin, stamp))
-                prop_candidates.append((uid, line["text"], line.get("f"), flags, bool(line["changed"])))
+                before_target = before.get(n) or "" if task["kind"] == "review" else ""
+                prop_candidates.append((uid, line["text"], line.get("f"), flags, bool(line["changed"]), before_target))
                 saved += 1
                 saved_ids.append(uid)
+            hashes: dict[int, str] = {}
+            before_target_fs: dict[int, str] = {}
+            if prop_candidates:
+                prop_ids = list(dict.fromkeys(uid for uid, *_ in prop_candidates))
+                for i in range(0, len(prop_ids), 500):
+                    chunk = prop_ids[i:i + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    for r in conn.execute(
+                        f"SELECT id, source_hash, target_f FROM units WHERE id IN ({placeholders})", chunk
+                    ):
+                        hashes[r["id"]] = r["source_hash"]
+                        before_target_fs[r["id"]] = r["target_f"] or ""
             if release_updates:
                 conn.executemany(
                     "UPDATE units SET task_id=NULL, status=?, attempts=attempts+?, "
@@ -1496,25 +1510,21 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     history_inserts,
                 )
             if prop_candidates:
-                prop_ids = list(dict.fromkeys(uid for uid, *_ in prop_candidates))
-                hashes: dict[int, str] = {}
-                for i in range(0, len(prop_ids), 500):
-                    chunk = prop_ids[i:i + 500]
-                    placeholders = ",".join("?" * len(chunk))
-                    for r in conn.execute(f"SELECT id, source_hash FROM units WHERE id IN ({placeholders})", chunk):
-                        hashes[r["id"]] = r["source_hash"]
                 twin_by_hash: dict[str, tuple[tuple, bool]] = {}
-                for uid, text, target_f, flags, changed in prop_candidates:
+                for uid, text, target_f, flags, changed, before_target in prop_candidates:
                     sh = hashes.get(uid)
                     if sh is None:
                         continue
-                    params = (text, target_f, new_status, flags, stamp, sh, uid)
                     # translate only updates 'new' twins (first saved unit wins);
-                    # review also updates propagated twins (last changed unit wins; unchanged never overrides changed)
+                    # review also updates propagated and identical non-human translated twins
+                    # (last changed unit wins; unchanged never overrides changed)
                     if task["kind"] == "review":
+                        before_f = before_target_fs.get(uid, "")
+                        params = (text, target_f, new_status, flags, stamp, sh, uid, before_target, before_target, before_f)
                         if changed or sh not in twin_by_hash:
                             twin_by_hash[sh] = (params, changed)
                     elif sh not in twin_by_hash:
+                        params = (text, target_f, new_status, flags, stamp, sh, uid)
                         twin_by_hash[sh] = (params, False)
                 if twin_by_hash:
                     if task["kind"] == "review":
@@ -1522,16 +1532,27 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                         changed_rows = [params for params, ch in twin_by_hash.values() if ch]
                         if unchanged_rows:
                             conn.executemany(
-                                "UPDATE units SET target=?, target_f=?, status=?, origin='propagated', flags=?, "
-                                "updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
-                                "AND status IN ('new','translated') AND (status='new' OR origin='propagated')",
+                                "UPDATE units SET target=?, target_f=?, status=?, "
+                                "origin=CASE WHEN status='new' THEN 'propagated' ELSE origin END, "
+                                "flags=?, updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
+                                "AND status IN ('new','translated') AND ("
+                                "status='new' OR origin='propagated' OR ("
+                                "status='translated' AND coalesce(origin, '') != 'human' "
+                                "AND ? != '' AND target = ? "
+                                "AND (coalesce(target_f, '') = '' OR coalesce(target_f, '') = ?)"
+                                "))",
                                 unchanged_rows,
                             )
                         if changed_rows:
                             conn.executemany(
                                 "UPDATE units SET target=?, target_f=?, status=?, origin='propagated', flags=?, "
                                 "updated_at=? WHERE source_hash=? AND id != ? AND task_id IS NULL "
-                                "AND status IN ('new','translated','checked') AND (status='new' OR origin='propagated')",
+                                "AND ("
+                                "status='new' OR (origin='propagated' AND status IN ('translated','checked')) OR ("
+                                "status='translated' AND coalesce(origin, '') != 'human' "
+                                "AND ? != '' AND target = ? "
+                                "AND (coalesce(target_f, '') = '' OR coalesce(target_f, '') = ?)"
+                                "))",
                                 changed_rows,
                             )
                     else:
