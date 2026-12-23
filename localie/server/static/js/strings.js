@@ -1339,6 +1339,8 @@ export async function strings(params = {}) {
 
   const onKeyDown = (e) => {
     if (!editor.isConnected) {
+      cancelSearchDebounce();
+      setBackgroundHidden(false);
       cleanupSourceSelection?.();
       cleanupSourceSelection = null;
       document.removeEventListener('keydown', onKeyDown);
