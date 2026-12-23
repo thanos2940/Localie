@@ -355,17 +355,21 @@ export async function buildPage() {
       h('td', { class: 'small muted' }, f?.modified ? f.modified.replace('T', ' ') : ''),
       h('td', {}, extra || ''));
     const needOriginal = !(bak.exists && bak.language === 'source');
-    const bg3Siblings = (state.projects || []).filter((p) => p && !p.error && p.game_group && p.game_group === i.game_group);
+    const bg3Siblings = (state.projects || []).filter((p) => p && !p.error && p.game_group && p.game_group === state.info?.game_group);
     const bg3SyncStatus = h('span', { class: 'progress-msgs' });
     const bg3SyncAllBtn = bg3Siblings.length > 1
       ? h('button', {
           type: 'button',
           onclick: (e) => runAction(e.target, async () => {
             await runGroupSyncPatch({
-              groupId: i.game_group,
-              title: i.game_title || i.game_name || i.name,
+              groupId: state.info.game_group,
+              title: state.info.game_title || state.info.game_name || state.info.name,
               statusEl: bg3SyncStatus,
-              onDone: refreshInfo,
+              onDone: async () => {
+                state.info = await api(`/p/${slug}`);
+                g = await api(`/p/${slug}/game`);
+                render();
+              },
             });
           }),
         }, `Sync patch (all ${bg3Siblings.length} languages)`)
@@ -577,14 +581,14 @@ function genericGamePage(g, body) {
         });
       }),
     }, 'Re-read the game (after a patch)');
-    const siblings = (state.projects || []).filter((p) => p && !p.error && p.game_group && p.game_group === i.game_group);
+    const siblings = (state.projects || []).filter((p) => p && !p.error && p.game_group && p.game_group === state.info?.game_group);
     const syncAllBtn = siblings.length > 1
       ? h('button', {
           type: 'button',
           onclick: (e) => runAction(e.target, async () => {
             await runGroupSyncPatch({
-              groupId: i.game_group,
-              title: i.game_title || i.game_name || i.name,
+              groupId: state.info.game_group,
+              title: state.info.game_title || state.info.game_name || state.info.name,
               statusEl: status,
               onDone: async () => {
                 state.info = await api(`/p/${slug}`);

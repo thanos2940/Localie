@@ -1058,11 +1058,9 @@ export async function strings(params = {}) {
       h('div', { class: 'muted small' }, 'Enter text to find and click Preview to inspect changes and validation checks before applying.'));
 
     let closeFn = () => {};
-    let lastPreview = null;
     const excludedIds = new Set();
 
     function renderPreview(res) {
-      lastPreview = res;
       excludedIds.clear();
 
       if (!res.matched) {
