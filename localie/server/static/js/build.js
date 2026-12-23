@@ -78,12 +78,107 @@ function formatBuildDate(iso) {
   return s.startsWith(today) ? `Today ${s.slice(11, 16)}` : s.slice(0, 16);
 }
 
-function standaloneBuildsCard(slug, getExportOpts) {
+// ", 3 skipped by status, 1 skipped by QA": what the export's status and QA gates left out.
+function skippedNote(r) {
+  const parts = [];
+  if (r?.counts?.skipped_status) parts.push(`${fmt(r.counts.skipped_status)} skipped by status`);
+  if (r?.counts?.skipped_qa) parts.push(`${fmt(r.counts.skipped_qa)} skipped by QA`);
+  return parts.length ? `, ${parts.join(', ')}` : '';
+}
+
+export function summarizeGenericExport(r) {
+  const translated = fmt(r?.counts?.translated || 0);
+  const skipped = skippedNote(r);
+  const problems = Array.isArray(r?.problems) ? r.problems.filter(Boolean) : [];
+  const fnote = r?.fonts_applied ? ` (+ ${r.fonts_applied} font replacement${r.fonts_applied > 1 ? 's' : ''})` : '';
+  if (problems.length > 0) {
+    return {
+      kind: 'warn',
+      problems,
+      toastMessage: `Exported ${translated} translated strings${fnote}${skipped} with ${fmt(problems.length)} warning${problems.length === 1 ? '' : 's'}. Review details in Export into the game.`,
+    };
+  }
+  return {
+    kind: 'ok',
+    problems: [],
+    toastMessage: `Exported ${translated} translated strings${fnote}${skipped} into the game.`,
+  };
+}
+
+export function summarizeStandaloneBuild(r) {
+  const translated = fmt(r?.counts?.translated || 0);
+  const skipped = skippedNote(r);
+  const problems = Array.isArray(r?.problems) ? r.problems.filter(Boolean) : [];
+  const mismatches = Number(r?.mismatches || 0);
+  const failedVerification = mismatches > 0 || r?.verified === false;
+  const verifyError = r?.verify_error ? String(r.verify_error) : '';
+  const details = [];
+  if (failedVerification) {
+    details.push(mismatches > 0
+      ? `Verification failed: ${fmt(mismatches)} mismatch${mismatches === 1 ? '' : 'es'} detected when reading back the built file.`
+      : 'Verification failed when reading back the built file.');
+  }
+  if (verifyError) {
+    details.push(`External verification error: ${verifyError}`);
+  }
+  for (const p of problems) details.push(String(p));
+
+  if (failedVerification) {
+    const mismatchNote = mismatches > 0 ? ` (${fmt(mismatches)} mismatch${mismatches === 1 ? '' : 'es'})` : '';
+    return {
+      kind: 'error',
+      issueClass: 'error',
+      title: 'Last standalone build failed verification',
+      details,
+      toastMessage: `Standalone build created (${translated} translated strings${skipped}) with verification error${mismatchNote}. Review details in Standalone builds.`,
+    };
+  }
+  if (details.length > 0) {
+    return {
+      kind: 'warn',
+      issueClass: 'warning',
+      title: 'Last standalone build completed with warnings',
+      details,
+      toastMessage: `Standalone build created (${translated} translated strings${skipped}) with ${fmt(details.length)} warning${details.length === 1 ? '' : 's'}. Review details in Standalone builds.`,
+    };
+  }
+  return {
+    kind: 'ok',
+    issueClass: null,
+    title: null,
+    details: [],
+    toastMessage: `Standalone build created (${translated} translated strings${skipped}).`,
+  };
+}
+
+function standaloneBuildsCard(slug, getExportOpts, buildState = { lastReport: null }) {
   const buildsBody = h('tbody', {}, h('tr', {}, h('td', { colspan: '3', class: 'small muted' }, 'Loading builds…')));
   const buildsFooter = h('div', { class: 'builds-footer small muted' });
+  const buildDiagnostics = h('div', { class: 'stack' });
   const buildStatus = h('span', { class: 'progress-msgs' });
   let buildsList = [];
   let showAllBuilds = false;
+
+  function renderBuildDiagnostics() {
+    const report = buildState?.lastReport;
+    if (!report) {
+      fill(buildDiagnostics);
+      return;
+    }
+    const summary = summarizeStandaloneBuild(report);
+    if (!summary.issueClass || !summary.details.length) {
+      fill(buildDiagnostics);
+      return;
+    }
+    fill(buildDiagnostics, h('div', { class: `issue ${summary.issueClass}`, style: { marginBottom: '10px' } },
+      h('div', { class: 'stack', style: { gap: '4px' } },
+        h('strong', {}, summary.title),
+        summary.details.length === 1
+          ? h('div', { class: 'small' }, summary.details[0])
+          : h('ul', { class: 'small', style: { margin: '2px 0 0', paddingLeft: '18px' } },
+              summary.details.map((d) => h('li', {}, d))))));
+  }
+  renderBuildDiagnostics();
 
   function renderBuilds() {
     if (!buildsList.length) {
@@ -148,11 +243,10 @@ function standaloneBuildsCard(slug, getExportOpts) {
         const j = await api(`/p/${slug}/build`, { method: 'POST', body: payload });
         const r = await runJob(j.job, buildStatus);
         buildStatus.textContent = '';
-        const extra = [];
-        if (r.counts?.skipped_status) extra.push(`${fmt(r.counts.skipped_status)} skipped by status`);
-        if (r.counts?.skipped_qa) extra.push(`${fmt(r.counts.skipped_qa)} skipped by QA`);
-        const suffix = extra.length ? `, ${extra.join(', ')}` : '';
-        toast(`Standalone build created (${fmt(r.counts?.translated || 0)} translated strings${suffix}).`, 'ok');
+        if (buildState) buildState.lastReport = r;
+        renderBuildDiagnostics();
+        const summary = summarizeStandaloneBuild(r);
+        toast(summary.toastMessage, summary.kind);
         await loadBuilds();
       } catch (e) {
         fail(e);
@@ -171,13 +265,13 @@ function standaloneBuildsCard(slug, getExportOpts) {
         h('thead', {}, h('tr', {}, h('th', {}, 'Build file'), h('th', {}, 'Date'), h('th', { class: 'num' }, ''))),
         buildsBody)),
     buildsFooter,
+    buildDiagnostics,
     h('div', { class: 'row' }, createBuildBtn, buildStatus));
 }
 
 export async function buildPage() {
-  const i = state.info;
   const slug = state.slug;
-  const head1 = head('Game files & export', `${i.game_name} is read and written where it is installed — nothing large is copied to Localie's drive.`);
+  const head1 = head('Game files & export', `${state.info?.game_name || ''} is read and written where it is installed — nothing large is copied to Localie's drive.`);
   const loading = h('div', { class: 'card muted' }, 'Checking the game files…');
   main.append(head1, loading);
   let g = await api(`/p/${slug}/game`);
@@ -186,8 +280,10 @@ export async function buildPage() {
   main.append(body);
   if (g.generic) return genericGamePage(g, body);
 
+  const buildState = { lastReport: null };
+
   const langPill = (l) => ({
-    source: h('span', { class: 'pill approved' }, `original ${i.source_lang}`),
+    source: h('span', { class: 'pill approved' }, `original ${state.info?.source_lang || ''}`),
     translated: h('span', { class: 'pill proposed' }, 'translated'),
     other: h('span', { class: 'pill' }, 'unknown content'),
   }[l] || h('span', { class: 'pill error' }, 'missing'));
@@ -198,10 +294,12 @@ export async function buildPage() {
   }
 
   function render() {
+    const info = state.info || {};
+    const settings = info.settings || {};
     const dir = pathInput(g.game_dir, 'e.g. S:\\Games\\Baldurs Gate 3', { folder: true });
-    const srcOverride = h('input', { value: i.settings.game_source_file || '', placeholder: g.source?.path || 'default: from the game folder' });
-    const ctxOverride = h('input', { value: i.settings.game_context_files || '', placeholder: (g.context_files || []).map((c) => c.path).join(';') || 'default: Gustav.pak;Shared.pak' });
-    const workDir = h('input', { value: i.settings.work_dir || '', placeholder: g.work_dir || 'default: next to the game folder' });
+    const srcOverride = h('input', { value: settings.game_source_file || '', placeholder: g.source?.path || 'default: from the game folder' });
+    const ctxOverride = h('input', { value: settings.game_context_files || '', placeholder: (g.context_files || []).map((c) => c.path).join(';') || 'default: Gustav.pak;Shared.pak' });
+    const workDir = h('input', { value: settings.work_dir || '', placeholder: g.work_dir || 'default: next to the game folder' });
     const saveDir = h('button', {
       class: 'primary',
       onclick: (e) => runAction(e.target, async () => {
@@ -230,10 +328,10 @@ export async function buildPage() {
 
     if (!g.configured) {
       fill(body, folderCard, standaloneBuildsCard(slug, () => ({
-        fallback: i.settings.build_fallback || 'reference',
-        min_status: g.export_min_status || i.settings.export_min_status || 'translated',
-        qa_gate: g.export_qa_gate || i.settings.export_qa_gate || 'off',
-      })));
+        fallback: settings.build_fallback || 'reference',
+        min_status: g.export_min_status || settings.export_min_status || 'translated',
+        qa_gate: g.export_qa_gate || settings.export_qa_gate || 'off',
+      }), buildState));
       return;
     }
 
@@ -256,7 +354,7 @@ export async function buildPage() {
         (g.context_files || []).map((c) => fileRow('Conversation data', c)))),
       needOriginal ? h('div', { class: 'issue warning', style: { margin: '10px 0' } },
         src.language === 'source'
-          ? `The game's file is the original ${i.source_lang}. Back it up next to it before the first export.`
+          ? `The game's file is the original ${info.source_lang || ''}. Back it up next to it before the first export.`
           : `The game's file is not the original (${src.language || 'missing'}). Point to an original copy so it can be backed up next to the game's file — Localie never takes a translated file as the original.`) : null,
       needOriginal && src.language !== 'source' ? field('Original copy', candidate.el) : null,
       h('div', { class: 'row', style: { marginTop: '10px' } },
@@ -292,9 +390,9 @@ export async function buildPage() {
     const mode = select([['manual', 'Only when I click Export'], ['batch', 'After translation batches'], ['interval', 'Every few minutes while translating']], g.export_mode || 'manual');
     const gap = h('input', { type: 'number', min: 1, value: g.export_min_gap || 3, style: { width: '80px' } });
     const interval = h('input', { type: 'number', min: 1, value: g.export_interval || 15, style: { width: '80px' } });
-    const fallback = select([['reference', 'the reference translation, then the original'], ['source', 'the original text']], i.settings.build_fallback);
-    const minStatus = select(MIN_STATUS_OPTS, g.export_min_status || i.settings.export_min_status || 'translated');
-    const qaGate = select(QA_GATE_OPTS, g.export_qa_gate || i.settings.export_qa_gate || 'off');
+    const fallback = select([['reference', 'the reference translation, then the original'], ['source', 'the original text']], settings.build_fallback || 'reference');
+    const minStatus = select(MIN_STATUS_OPTS, g.export_min_status || settings.export_min_status || 'translated');
+    const qaGate = select(QA_GATE_OPTS, g.export_qa_gate || settings.export_qa_gate || 'off');
     const qaBannerSlot = h('div', { class: 'export-qa-banner-slot' });
     const exportStatus = h('span', { class: 'progress-msgs' });
     const last = g.last_export;
@@ -395,14 +493,14 @@ export async function buildPage() {
       fallback: fallback.value,
       min_status: minStatus.value,
       qa_gate: qaGate.value,
-    })), ctxCard);
+    }), buildState), ctxCard);
   }
   render();
 }
 
 function genericGamePage(g, body) {
-  const i = state.info;
   const slug = state.slug;
+  const buildState = { lastReport: null };
   async function runAction(btn, fn) {
     btn.disabled = true;
     try { await fn(); } catch (e) { fail(e); } finally { btn.disabled = false; }
@@ -410,28 +508,57 @@ function genericGamePage(g, body) {
   const reload = async () => { g = await api(`/p/${slug}/game`); render(); };
 
   function render() {
+    const settings = state.info?.settings || {};
     const status = h('span', { class: 'progress-msgs' });
     const engine = g.engine || {};
+    const folderExists = Boolean(g.game_exists);
+    const dir = pathInput(g.game_dir || '', 'e.g. D:\\Games\\MyGame', { folder: true });
+    const saveFolderBtn = h('button', {
+      type: 'button',
+      class: 'primary',
+      onclick: (e) => runAction(e.currentTarget, async () => {
+        const nextDir = dir.input.value.trim();
+        if (!nextDir) {
+          toast('Enter a game folder path.', 'warn');
+          dir.input.focus();
+          return;
+        }
+        await api(`/p/${slug}/game`, {
+          method: 'PUT',
+          body: { game_dir: nextDir },
+        });
+        state.info = await api(`/p/${slug}`);
+        toast('Game folder saved.', 'ok');
+        await reload();
+      }),
+    }, 'Save folder');
+    const rereadBtn = h('button', {
+      type: 'button',
+      disabled: !folderExists,
+      title: !folderExists ? 'Save a valid game folder first' : null,
+      onclick: (e) => runAction(e.currentTarget, async () => {
+        await runPatchFlow({
+          slug,
+          isGeneric: true,
+          sourceLang: state.info?.source_lang,
+          targetLang: state.info?.target_lang,
+          statusEl: status,
+          onApplied: async () => {
+            state.info = await api(`/p/${slug}`);
+            await reload();
+          },
+        });
+      }),
+    }, 'Re-read the game (after a patch)');
     const folderCard = h('div', { class: 'card' },
       h('h2', {}, 'Game folder'),
-      h('div', { class: 'mono small' }, g.game_dir || '—'),
-      h('div', { class: 'small muted', style: { marginTop: '4px' } }, `${engine.name || 'Unknown engine'}${g.game_exists ? '' : ' — the folder is not there any more'}`),
+      field('Where the game is installed', dir.el),
+      h('div', { class: 'small muted', style: { marginTop: '4px' } }, engine.name || 'Unknown engine'),
+      !folderExists ? h('div', { class: 'issue warning', style: { marginTop: '10px' } },
+        'Game folder not found at the saved path. Choose the relocated folder and click Save folder to re-enable export.') : null,
       h('div', { class: 'row', style: { marginTop: '10px' } },
-        h('button', {
-          onclick: (e) => runAction(e.target, async () => {
-            await runPatchFlow({
-              slug,
-              isGeneric: true,
-              sourceLang: state.info?.source_lang,
-              targetLang: state.info?.target_lang,
-              statusEl: status,
-              onApplied: async () => {
-                state.info = await api(`/p/${slug}`);
-                await reload();
-              },
-            });
-          }),
-        }, 'Re-read the game (after a patch)'),
+        saveFolderBtn,
+        rereadBtn,
         status));
 
     const rows = g.files.map((f) => h('tr', {},
@@ -456,15 +583,17 @@ function genericGamePage(g, body) {
     const mode = select([['manual', 'Only when I click Export'], ['batch', 'After translation batches'], ['interval', 'Every few minutes while translating']], g.export_mode || 'manual');
     const gap = h('input', { type: 'number', min: 1, value: g.export_min_gap || 3, style: { width: '80px' } });
     const interval = h('input', { type: 'number', min: 1, value: g.export_interval || 15, style: { width: '80px' } });
-    const fallback = select([['reference', 'the reference translation, then the original'], ['source', 'the original text']], i.settings.build_fallback);
-    const minStatus = select(MIN_STATUS_OPTS, g.export_min_status || i.settings.export_min_status || 'translated');
-    const qaGate = select(QA_GATE_OPTS, g.export_qa_gate || i.settings.export_qa_gate || 'off');
+    const fallback = select([['reference', 'the reference translation, then the original'], ['source', 'the original text']], settings.build_fallback || 'reference');
+    const minStatus = select(MIN_STATUS_OPTS, g.export_min_status || settings.export_min_status || 'translated');
+    const qaGate = select(QA_GATE_OPTS, g.export_qa_gate || settings.export_qa_gate || 'off');
     const qaBannerSlot = h('div', { class: 'export-qa-banner-slot' });
     const exportStatus = h('span', { class: 'progress-msgs' });
     const last = g.last_export;
     const exportNowBtn = h('button', {
       type: 'button',
       class: 'primary',
+      disabled: !folderExists,
+      title: !folderExists ? 'Save a valid game folder first' : null,
       onclick: async (e) => {
         const btn = e.currentTarget;
         const fileCount = (g.files || []).length;
@@ -491,14 +620,14 @@ function genericGamePage(g, body) {
           });
           const r = await runJob(j.job, exportStatus);
           exportStatus.textContent = '';
-          if (r.problems?.length) r.problems.forEach((p) => toast(p, 'error'));
-          const fnote = r.fonts_applied ? ` (+ ${r.fonts_applied} font replacement${r.fonts_applied > 1 ? 's' : ''})` : '';
-          toast(`Exported ${fmt(r.counts.translated)} translated strings${fnote} into the game.`, 'ok');
+          const summary = summarizeGenericExport(r);
+          toast(summary.toastMessage, summary.kind);
           await reload();
         });
       },
     }, 'Export to the game now');
-    const syncQaBanner = () => renderQaWarningBanner(qaBannerSlot, slug, g.qa_hard_errors, minStatus.value, qaGate.value, exportNowBtn);
+    const syncQaBanner = () => renderQaWarningBanner(qaBannerSlot, slug, g.qa_hard_errors, minStatus.value, qaGate.value,
+      folderExists ? exportNowBtn : null);   // without a folder the button stays off whatever the QA gate says
     minStatus.addEventListener('change', syncQaBanner);
     qaGate.addEventListener('change', syncQaBanner);
     syncQaBanner();
@@ -514,7 +643,8 @@ function genericGamePage(g, body) {
       qaBannerSlot,
       h('div', { class: 'row', style: { marginTop: '10px' } },
         h('button', {
-          onclick: (e) => runAction(e.target, async () => {
+          type: 'button',
+          onclick: (e) => runAction(e.currentTarget, async () => {
             await api(`/p/${slug}/game`, {
               method: 'PUT',
               body: {
@@ -640,7 +770,7 @@ function genericGamePage(g, body) {
       fallback: fallback.value,
       min_status: minStatus.value,
       qa_gate: qaGate.value,
-    })), fontsCard, filesCard);
+    }), buildState), fontsCard, filesCard);
   }
   render();
 }
