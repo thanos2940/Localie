@@ -2021,10 +2021,10 @@ class Runner:
                     break
                 phase_models = [self._pick(p, settings=settings, live_models=live_models) for p in self.config["phases"]]
                 if all(m is None for m, _ in phase_models):
-                    wait = min(w for _, w in phase_models)
-                    if wait <= 0:
+                    positive_waits = [w for _, w in phase_models if w > 0]
+                    if not positive_waits:
                         budget = self._check_budget(settings, live_models=live_models)
-                        msg = budget["reason"]
+                        msg = budget["reason"] if budget["blocked"] else ""
                         if not msg:
                             lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
                             unpriced = [
@@ -2034,9 +2034,10 @@ class Runner:
                             ]
                             if lim_proj_cost > 0 and unpriced:
                                 msg = _unpriced_cap_message(unpriced[0], lim_proj_cost)
-                        msg = msg or "API budget reached and no usable models remain."
+                        msg = msg or self._no_models_message(settings)
                         self._finish("stopped", msg, "warn")
                         break
+                    wait = min(positive_waits)
                     with self.lock:
                         has_reserved = bool(self._api_reservations)
                         if not has_reserved:
