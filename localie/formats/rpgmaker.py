@@ -9,6 +9,7 @@ Each event page is one conversation, in command order.
 """
 from __future__ import annotations
 
+import json
 import re
 
 from . import jsonspan
@@ -29,11 +30,14 @@ SYSTEM_LISTS = ("elements", "skillTypes", "weaponTypes", "armorTypes", "equipTyp
 
 
 class _Item:
-    __slots__ = ("key", "text", "kind", "group", "order", "speaker", "nodes", "lines", "note")
+    __slots__ = ("key", "text", "kind", "group", "order", "speaker", "nodes", "lines", "note",
+                 "cmd_nodes", "header_node", "line_code", "indent")
 
-    def __init__(self, key, text, kind, nodes, group="", order=None, speaker="", lines=False, note=""):
+    def __init__(self, key, text, kind, nodes, group="", order=None, speaker="", lines=False, note="",
+                 cmd_nodes=None, header_node=None, line_code=None, indent=0):
         self.key, self.text, self.kind, self.nodes = key, text, kind, nodes
         self.group, self.order, self.speaker, self.lines, self.note = group, order, speaker, lines, note
+        self.cmd_nodes, self.header_node, self.line_code, self.indent = cmd_nodes, header_node, line_code, indent
 
 
 class RpgMakerFormat(Format):
@@ -126,23 +130,30 @@ class RpgMakerFormat(Format):
                         items.append(_Item(f"System.terms.{k}.{mk}", s.value, "rules", [s], note=f"battle/menu message '{mk}'"))
 
     def _commands(self, lst, group: str, items: list[_Item]):
-        # keys are positions (command index), never the text: a translated file reads back under the same keys
+        # keys use a logical command counter (skipping 401/405 continuations), never the text:
+        # a translated file reads back under the same keys even when line counts change
         cmds = [c for c in (lst.items if lst.kind == "array" else []) if c.kind == "object"]
         i = 0
+        cmd_pos = 0
         speaker = ""
-        choices_open: list = []   # (Item per choice) of the last Show Choices, for its 402 branches
+        # stack of (indent | None, [(choice_idx, _Item), ...]) for nested 102/402/404 blocks
+        choices_stack: list[tuple[int | None, list[tuple[int, _Item]]]] = []
         while i < len(cmds):
             c = cmds[i]
             code = c.get("code").value if c.get("code") is not None else None
+            indent_node = c.get("indent")
+            cmd_indent = indent_node.value if indent_node is not None and indent_node.kind == "number" else None
             params = c.get("parameters")
             plist = params.items if params is not None and params.kind == "array" else []
             if code in (101, 105):
                 speaker = ""
                 if code == 101 and len(plist) > 4 and plist[4].kind == "string" and plist[4].value.strip():
                     speaker = plist[4].value
-                    items.append(_Item(f"{group}:{i}.speaker", speaker, "name", [plist[4]], group, i, note="speaker name"))
+                    items.append(_Item(f"{group}:{cmd_pos}.speaker", speaker, "name", [plist[4]], group, cmd_pos,
+                                       note="speaker name"))
                 line_code = 401 if code == 101 else 405
                 nodes = []
+                cmd_nodes = []
                 j = i + 1
                 while j < len(cmds):
                     cj = cmds[j]
@@ -151,28 +162,62 @@ class RpgMakerFormat(Format):
                     pj = cj.get("parameters")
                     if pj is not None and pj.kind == "array" and pj.items and pj.items[0].kind == "string":
                         nodes.append(pj.items[0])
+                        cmd_nodes.append(cj)
                     j += 1
                 text = "\n".join(n.value for n in nodes)
                 if text.strip():
-                    items.append(_Item(f"{group}:{i}", text, "book" if code == 105 else "dialogue", nodes, group, i,
-                                       speaker, lines=True))
+                    line_indent_node = cmd_nodes[0].get("indent") if cmd_nodes else None
+                    if line_indent_node is not None and line_indent_node.kind == "number":
+                        line_indent = line_indent_node.value
+                    elif cmd_indent is not None:
+                        line_indent = cmd_indent
+                    else:
+                        line_indent = 0
+                    items.append(_Item(f"{group}:{cmd_pos}", text, "book" if code == 105 else "dialogue", nodes,
+                                       group, cmd_pos, speaker, lines=True, cmd_nodes=cmd_nodes, header_node=c,
+                                       line_code=line_code, indent=line_indent))
                 i = j
+                cmd_pos += 1
                 continue
             if code == 102 and plist and plist[0].kind == "array":
-                choices_open = []
+                if cmd_indent is not None:
+                    while choices_stack and choices_stack[-1][0] is not None and choices_stack[-1][0] >= cmd_indent:
+                        choices_stack.pop()
+                frame_choices: list[tuple[int, _Item]] = []
                 for ci, ch in enumerate(plist[0].items):
                     if ch.kind == "string" and ch.value.strip():
-                        it = _Item(f"{group}:{i}.c{ci}", ch.value, "dialogue", [ch], group, i, "Player", note="player choice")
+                        it = _Item(f"{group}:{cmd_pos}.c{ci}", ch.value, "dialogue", [ch], group, cmd_pos, "Player",
+                                   note="player choice")
                         items.append(it)
-                        choices_open.append((ci, it))
+                        frame_choices.append((ci, it))
+                choices_stack.append((cmd_indent, frame_choices))
             elif code == 402 and len(plist) > 1 and plist[1].kind == "string":
-                idx = plist[0].value if plist[0].kind == "number" else None
-                for ci, it in choices_open:
-                    if ci == idx and plist[1].value == it.text:
-                        it.nodes.append(plist[1])
+                target = None
+                if cmd_indent is not None:
+                    while choices_stack and choices_stack[-1][0] is not None and choices_stack[-1][0] > cmd_indent:
+                        choices_stack.pop()
+                    if choices_stack and (choices_stack[-1][0] == cmd_indent or choices_stack[-1][0] is None):
+                        target = choices_stack[-1][1]
+                elif choices_stack:
+                    target = choices_stack[-1][1]
+                if target is not None:
+                    idx = plist[0].value if plist[0].kind == "number" else None
+                    for ci, it in target:
+                        if ci == idx and plist[1].value == it.text:
+                            it.nodes.append(plist[1])
+            elif code == 404:
+                if cmd_indent is not None:
+                    while choices_stack and choices_stack[-1][0] is not None and choices_stack[-1][0] > cmd_indent:
+                        choices_stack.pop()
+                    if choices_stack and (choices_stack[-1][0] == cmd_indent or choices_stack[-1][0] is None):
+                        choices_stack.pop()
+                elif choices_stack:
+                    choices_stack.pop()
             elif code in (320, 324, 325) and len(plist) > 1 and plist[1].kind == "string" and plist[1].value.strip():
-                items.append(_Item(f"{group}:{i}", plist[1].value, "description" if code == 325 else "name",
-                                   [plist[1]], group, i))
+                items.append(_Item(f"{group}:{cmd_pos}", plist[1].value, "description" if code == 325 else "name",
+                                   [plist[1]], group, cmd_pos))
+            if code not in (401, 405):
+                cmd_pos += 1
             i += 1
 
     # ---- read / write -------------------------------------------------------------------------
@@ -188,6 +233,18 @@ class RpgMakerFormat(Format):
         return [Entry(key=it.key, text=it.text, kind=it.kind, group=it.group, order=it.order, speaker=it.speaker,
                       note=it.note) for it in items]
 
+    @staticmethod
+    def _cmd_sep(text: str, cmd_nodes: list, header_node) -> str:
+        if len(cmd_nodes) >= 2:
+            between = text[cmd_nodes[0].end:cmd_nodes[1].start]
+        elif header_node is not None and cmd_nodes:
+            between = text[header_node.end:cmd_nodes[0].start]
+        else:
+            between = ""
+        if "," in between and "//" not in between and "/*" not in between:
+            return between
+        return ","
+
     def write(self, data: bytes, texts: dict[str, str], opts: dict | None = None) -> bytes:
         doc, items = self._parse(data, opts or {})
         edits = []
@@ -196,14 +253,19 @@ class RpgMakerFormat(Format):
                 continue
             new = texts[it.key]
             if it.lines:
-                lines = new.split("\n")
-                n = len(it.nodes)
-                if len(lines) > n:
-                    lines = lines[:n - 1] + [" ".join(lines[n - 1:])]
-                lines += [""] * (n - len(lines))
-                for node, line in zip(it.nodes, lines):
-                    if line != node.value:
-                        edits.append((node.start, node.end, jsonspan.quote(line)))
+                lines = new.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+                if len(lines) == len(it.nodes):
+                    for node, line in zip(it.nodes, lines):
+                        if line != node.value:
+                            edits.append((node.start, node.end, jsonspan.quote(line)))
+                else:
+                    sep = self._cmd_sep(doc.text, it.cmd_nodes, it.header_node)
+                    rebuilt = sep.join(
+                        json.dumps({"code": it.line_code, "indent": it.indent, "parameters": [line]},
+                                   ensure_ascii=False, separators=(",", ":"))
+                        for line in lines
+                    )
+                    edits.append((it.cmd_nodes[0].start, it.cmd_nodes[-1].end, rebuilt))
             else:
                 for node in it.nodes:
                     edits.append((node.start, node.end, jsonspan.quote(new)))
