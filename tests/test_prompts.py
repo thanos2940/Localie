@@ -661,7 +661,7 @@ def test_fix_prompt_glossary_omits_line_block_and_conversation_headers(project):
     assert "# Shadowheart" not in parts.batch
     assert "(already translated)" not in parts.batch
     assert "1| Absolute\n#   your answer: broken\n#   problem: bad format" in parts.batch
-    assert "2| Shadowheart\n#   problem: not translated yet" in parts.batch
+    assert "2| Shadowheart\n#   problem: unresolved term" in parts.batch
 
 
 def test_around_positional_sparse_and_duplicate_ords(project):
@@ -1007,7 +1007,7 @@ def test_glossary_prompt_parts_deduplicates_caps_and_reduces_bloat(project):
     assert parts.static.encode("utf-8") == prompts._static(project, "glossary").encode("utf-8")
 
     # Known section is capped at GLOSSARY_KNOWN_LIMIT and excludes batch terms case-insensitively
-    known_section = parts.batch.split("## Candidate terms")[0]
+    known_section = parts.shared or parts.batch.split("## Candidate terms")[0]
     known_lines = [line for line in known_section.splitlines() if line.startswith("- ")]
     assert len(known_lines) == prompts.GLOSSARY_KNOWN_LIMIT
     assert all(not line.lower().startswith("- proposedterm02 ") for line in known_lines)

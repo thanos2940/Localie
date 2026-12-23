@@ -12,6 +12,7 @@ Writes are atomic (temp file + replace); a file the game holds open raises GameL
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -1150,6 +1151,38 @@ def refresh_group(
 
     group_id = leader.game_group
 
+    # Backups and the game folder are shared: nobody may export (or rescan) while the group is read.
+    with contextlib.ExitStack() as locks:
+        for p in projects:
+            locks.enter_context(_acquire_lock(p, blocking=False, action="rescan"))
+        return _refresh_group_locked(
+            projects, game_dir, group_id, progress, keep_uids=keep_uids, keep_all=keep_all,
+            exclude_uids=exclude_uids, keep_approvals=keep_approvals)
+
+
+def _forget_exports(p: Project, paths: set[str]) -> None:
+    """The game replaced these files: the hashes of what was exported there no longer say anything."""
+    meta = db.get_meta(p.conn, "game_export") or {}
+    if not any(rel in (meta.get(k) or {}) for k in ("files", "pending") for rel in paths):
+        return
+    meta = dict(meta)
+    for k in ("files", "pending"):
+        if meta.get(k):
+            meta[k] = {rel: sha for rel, sha in meta[k].items() if rel not in paths}
+    db.set_meta(p.conn, "game_export", meta)
+
+
+def _refresh_group_locked(
+    projects: list[Project],
+    game_dir: Path,
+    group_id: str,
+    progress: Callable[[str], None],
+    *,
+    keep_uids: list[str] | set[str] | tuple[str, ...] | None,
+    keep_all: bool,
+    exclude_uids: list[str] | set[str] | tuple[str, ...] | None,
+    keep_approvals: bool,
+) -> dict:
     # Aggregate export hashes from all siblings so any sibling's live export is recognised as ours.
     known_ours_by_path: dict[str, set[str]] = {}
     any_in_progress = False
@@ -1171,38 +1204,46 @@ def refresh_group(
                 unique_resources[rk] = r
 
     # Single pass over game_dir: read each unique resource once.
-    fetched: dict[tuple[str, str], tuple[bytes, str, dict | None]] = {}
+    fetched: dict[tuple[str, str], tuple[bytes, str, dict | None, str]] = {}
+    sources: dict[str, Path] = {}           # which file holds a path's original: the live one or its backup
+    archive_facts: dict[str, dict] = {}
+    new_originals: set[str] = set()         # paths whose backup was replaced by the game's new file
     for rk, r in unique_resources.items():
-        live = game_dir / r["path"]
-        source = live
-        if r.get("install") in ("replace", "archive"):
+        rel = r["path"]
+        live = game_dir / rel
+        source = sources.get(rel)
+        if source is None:
+            source = live
             backup = live.with_name(live.name + BACKUP)
-            if backup.is_file() and live.is_file():
+            if r.get("install") in ("replace", "archive") and backup.is_file() and live.is_file():
                 live_sha1 = _sha1_file(live)
-                known_ours = known_ours_by_path.get(r["path"], set())
                 orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
-                if live_sha1 in known_ours:
-                    source = backup
-                elif any_in_progress:
-                    if live_sha1 == orig_sha1:
-                        atomic_copy(live, backup)
-                    else:
-                        source = backup
+                if live_sha1 in known_ours_by_path.get(rel, set()):
+                    source = backup                          # the game still has our export
+                elif any_in_progress and live_sha1 != orig_sha1:
+                    source = backup                          # incomplete export: keep the backup
                 else:
                     atomic_copy(live, backup)
-        progress(f"Reading {r.get('member') or r['path']}…")
+                    if not any_in_progress:
+                        new_originals.add(rel)
+            sources[rel] = source
+        progress(f"Reading {r.get('member') or rel}…")
+        container = r.get("container") or None
+        facts: dict | None = None
+        chunk_id = ""
         if r.get("member"):
-            with archives.open_archive(
-                source,
-                r.get("container") or None,
-                **({"game_dir": game_dir} if r.get("container") == "ue_pak" else {}),
-            ) as ar:
+            open_kw = {"game_dir": game_dir} if container in ("ue_pak", "ue_iostore") else {}
+            with archives.open_archive(source, container, **open_kw) as ar:
                 data = ar.read(r["member"])
-            arch_facts = generic._archive_facts(game_dir, {**r, "path": r["path"]})
+                if container == "ue_iostore" and source == live:
+                    chunk_id = ar.chunk_id_hex(r["member"]) or ""
+            if source == live:
+                if rel not in archive_facts:
+                    archive_facts[rel] = generic._archive_facts(game_dir, {**r, "path": rel})
+                facts = archive_facts[rel]
         else:
             data = source.read_bytes()
-            arch_facts = None
-        fetched[rk] = (data, hashlib.sha1(data).hexdigest(), arch_facts)
+        fetched[rk] = (data, hashlib.sha1(data).hexdigest(), facts, chunk_id)
 
     # Propagate updated originals and re-import into every healthy sibling.
     written_canonical: dict[tuple[str, str], Path] = {}
@@ -1214,65 +1255,68 @@ def refresh_group(
 
     for p in projects:
         try:
-            with _acquire_lock(p, blocking=False, action="rescan"):
-                man = p.adapter.manifest
-                base = p.adapter.manifest_path.parent
-                changed_files: list[str] = []
-                for r in man.get("resources") or []:
-                    rk = (r["path"], r.get("member") or "")
-                    if rk not in fetched:
-                        continue
-                    data, digest, arch_facts = fetched[rk]
-                    if digest != r.get("sha1"):
-                        dst_orig = base / r["original"]
-                        canon = written_canonical.get(rk)
-                        if canon is None:
-                            _write_original_atomic(dst_orig, data)
-                            written_canonical[rk] = dst_orig
-                        else:
-                            _link_or_write_original_atomic(canon, dst_orig, data)
-                        r["sha1"] = digest
-                        if r.get("member") and arch_facts is not None:
-                            r["archive"] = arch_facts
-                        label = r.get("member") or r["path"]
-                        changed_files.append(label)
-                        if label not in seen_changed_files:
-                            seen_changed_files.add(label)
-                            all_changed_files.append(label)
+            man = p.adapter.manifest
+            base = p.adapter.manifest_path.parent
+            changed_files: list[str] = []
+            for r in man.get("resources") or []:
+                rk = (r["path"], r.get("member") or "")
+                if rk not in fetched:
+                    continue
+                data, digest, arch_facts, chunk_id = fetched[rk]
+                if arch_facts is not None:
+                    r["archive"] = dict(arch_facts)
+                if chunk_id:
+                    r.setdefault("options", {})["chunk_id"] = chunk_id
+                if digest != r.get("sha1"):
+                    dst_orig = base / r["original"]
+                    canon = written_canonical.get(rk)
+                    if canon is None:
+                        _write_original_atomic(dst_orig, data)
+                        written_canonical[rk] = dst_orig
+                    else:
+                        _link_or_write_original_atomic(canon, dst_orig, data)
+                    r["sha1"] = digest
+                    label = r.get("member") or r["path"]
+                    changed_files.append(label)
+                    if label not in seen_changed_files:
+                        seen_changed_files.add(label)
+                        all_changed_files.append(label)
 
-                if changed_files:
-                    p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
-                    # Reuse extracted entries across siblings sharing the same resource IDs & hashes.
-                    sig = tuple((r["id"], r["sha1"], r["format"]) for r in man.get("resources") or [])
-                    entries = cached_entries.get(sig)
-                    if entries is None:
-                        progress(f"Extracting updated strings for {p.name}…")
-                        entries = p.adapter.extract(p.adapter.manifest_path)
-                        cached_entries[sig] = entries
-                    progress(f"Updating {p.config['target_lang']} ({p.slug})…")
-                    imp = p.import_source(
-                        progress=progress,
-                        keep_uids=keep_uids,
-                        keep_all=keep_all,
-                        exclude_uids=exclude_uids,
-                        keep_approvals=keep_approvals,
-                        entries_override=entries,
-                    )
-                else:
-                    imp = {"total": 0, "added": 0, "changed": 0, "kept": 0, "obsolete": 0}
+            _forget_exports(p, new_originals)
+            p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
+            if changed_files:
+                # Reuse extracted entries across siblings sharing the same resource IDs & hashes.
+                sig = tuple((r["id"], r["sha1"], r["format"], json.dumps(r.get("options") or {}, sort_keys=True))
+                            for r in man.get("resources") or [])
+                entries = cached_entries.get(sig)
+                if entries is None:
+                    progress(f"Extracting updated strings for {p.name}…")
+                    entries = p.adapter.extract(p.adapter.manifest_path)
+                    cached_entries[sig] = entries
+                progress(f"Updating {p.config['target_lang']} ({p.slug})…")
+                imp = p.import_source(
+                    progress=progress,
+                    keep_uids=keep_uids,
+                    keep_all=keep_all,
+                    exclude_uids=exclude_uids,
+                    keep_approvals=keep_approvals,
+                    entries_override=entries,
+                )
+            else:
+                imp = {"total": 0, "added": 0, "changed": 0, "kept": 0, "obsolete": 0}
 
-                per_project.append({
-                    "slug": p.slug,
-                    "name": p.name,
-                    "target_code": p.config["target_code"],
-                    "target_lang": p.config["target_lang"],
-                    "changed_files": changed_files,
-                    "added": imp.get("added", 0),
-                    "changed": imp.get("changed", 0),
-                    "kept": imp.get("kept", 0),
-                    "obsolete": imp.get("obsolete", 0),
-                    "total": imp.get("total", 0),
-                })
+            per_project.append({
+                "slug": p.slug,
+                "name": p.name,
+                "target_code": p.config["target_code"],
+                "target_lang": p.config["target_lang"],
+                "changed_files": changed_files,
+                "added": imp.get("added", 0),
+                "changed": imp.get("changed", 0),
+                "kept": imp.get("kept", 0),
+                "obsolete": imp.get("obsolete", 0),
+                "total": imp.get("total", 0),
+            })
         except Exception as exc:
             errors.append({
                 "slug": p.slug,

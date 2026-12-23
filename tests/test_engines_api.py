@@ -873,7 +873,8 @@ def test_output_cap_leaves_room_for_reasoning_and_gpt5_minor_versions():
 
 def test_max_tokens_override_and_anthropic_cache_static_toggle(fake_server):
     _, recorded, queue = fake_server
-    parts = PromptParts(static="STATIC CONTEXT", dynamic="1| Hello")
+    static = "STATIC CONTEXT " * 400          # long enough to be worth caching
+    parts = PromptParts(static=static, dynamic="1| Hello")
 
     # Gemini with explicit max_tokens
     queue.append((200, {}, {"candidates": [{"content": {"parts": [{"text": "1| Γεια"}]}, "finishReason": "STOP"}]}))
@@ -887,7 +888,7 @@ def test_max_tokens_override_and_anthropic_cache_static_toggle(fake_server):
     assert r_ant_no_cache.failure == ""
     ant_body_no_cache = recorded[-1][2]
     assert ant_body_no_cache["max_tokens"] == 512
-    assert ant_body_no_cache["system"] == [{"type": "text", "text": "STATIC CONTEXT"}]
+    assert ant_body_no_cache["system"] == [{"type": "text", "text": static}]
     assert "cache_control" not in ant_body_no_cache["system"][0]
 
     # Anthropic with default cache_static=True -> includes ephemeral cache_control
@@ -897,7 +898,7 @@ def test_max_tokens_override_and_anthropic_cache_static_toggle(fake_server):
     ant_body_cached = recorded[-1][2]
     assert ant_body_cached["max_tokens"] == 512
     assert ant_body_cached["system"] == [
-        {"type": "text", "text": "STATIC CONTEXT", "cache_control": {"type": "ephemeral"}}
+        {"type": "text", "text": static, "cache_control": {"type": "ephemeral"}}
     ]
 
     # OpenAI with explicit max_tokens
