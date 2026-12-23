@@ -4,12 +4,21 @@ from __future__ import annotations
 import lzma
 import os
 import struct
+import sys
 import zipfile
 from pathlib import Path
 
+import lz4.frame
 import pytest
+import zstandard
 
-from localie.archives.base import ArchiveCorruptError, ArchiveError
+from localie.archives.base import (
+    LZ4_INSTALL_HINT,
+    ZSTD_INSTALL_HINT,
+    ArchiveCorruptError,
+    ArchiveError,
+    ArchiveMissingCodecError,
+)
 from localie.archives.twpack import F_BIG_HEADER, F_TIMESTAMPS, TotalWarPack
 from localie.archives.zipfmt import ZipArchive
 
@@ -445,7 +454,7 @@ def test_twpack_read_wraps_codec_and_struct_errors(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(
         twpack_mod,
         "lz4_frame_decompress",
-        lambda _b: (_ for _ in ()).throw(ModuleNotFoundError("No module named 'lz4'")),
+        lambda _b, **_kw: (_ for _ in ()).throw(ModuleNotFoundError("No module named 'lz4'")),
     )
     with pytest.raises(ArchiveError, match="lz4"):
         TotalWarPack(p_lz4).read("c.bin")
@@ -485,3 +494,116 @@ def test_twpack_rebuild_cleans_up_temp_file_on_failure(tmp_path: Path, monkeypat
 
     assert good_path.read_bytes() == good_orig
     assert sorted(p.name for p in tmp_path.iterdir()) == ["fail.pack", "good.pack"]
+
+
+def _lzma1_body(payload: bytes) -> bytes:
+    alone = lzma.compress(payload, format=lzma.FORMAT_ALONE)
+    return alone[:5] + alone[13:]
+
+
+def test_twpack_read_enforces_exact_length_for_zstd_lz4_and_lzma1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    payload = b"hello"
+    zstd_body = zstandard.ZstdCompressor().compress(payload)
+    lz4_body = lz4.frame.compress(payload)
+    lzma_body = _lzma1_body(payload)
+    lzma_long = _lzma1_body(b"Hello world! " * 10)
+
+    pack_path = _make_twpack(
+        tmp_path / "codecs.pack",
+        [
+            ("ok_zstd.loc", struct.pack("<I", len(payload)) + zstd_body, 1, None),
+            ("ok_lz4.loc", struct.pack("<I", len(payload)) + lz4_body, 1, None),
+            ("ok_lzma.loc", struct.pack("<I", len(payload)) + lzma_body, 1, None),
+            # Short streams: declared usize larger than actual decompressed output
+            ("short_zstd.loc", struct.pack("<I", 999) + zstd_body, 1, None),
+            ("short_lz4.loc", struct.pack("<I", 999) + lz4_body, 1, None),
+            ("short_lzma.loc", struct.pack("<I", 999) + lzma_body, 1, None),
+            ("trunc_lzma.loc", struct.pack("<I", 130) + lzma_long[:-10], 1, None),
+            # Oversized streams: declared usize smaller than actual decompressed output
+            ("over_zstd.loc", struct.pack("<I", 3) + zstd_body, 1, None),
+            ("over_lz4.loc", struct.pack("<I", 3) + lz4_body, 1, None),
+            ("over_lzma.loc", struct.pack("<I", 3) + lzma_body, 1, None),
+        ],
+    )
+
+    pack = TotalWarPack(pack_path)
+    assert pack.read("ok_zstd.loc") == payload
+    assert pack.read("ok_lz4.loc") == payload
+    assert pack.read("ok_lzma.loc") == payload
+
+    for bad_name in (
+        "short_zstd.loc",
+        "short_lz4.loc",
+        "short_lzma.loc",
+        "trunc_lzma.loc",
+        "over_zstd.loc",
+        "over_lz4.loc",
+        "over_lzma.loc",
+    ):
+        with pytest.raises(ArchiveCorruptError):
+            pack.read(bad_name)
+
+    # Missing optional codecs still propagate ArchiveMissingCodecError directly
+    monkeypatch.setitem(sys.modules, "compression", None)
+    monkeypatch.setitem(sys.modules, "compression.zstd", None)
+    monkeypatch.setitem(sys.modules, "zstandard", None)
+    with pytest.raises(ArchiveMissingCodecError) as exc_zstd:
+        pack.read("ok_zstd.loc")
+    assert str(exc_zstd.value) == ZSTD_INSTALL_HINT
+
+    monkeypatch.setitem(sys.modules, "lz4", None)
+    monkeypatch.setitem(sys.modules, "lz4.frame", None)
+    monkeypatch.setitem(sys.modules, "lz4.block", None)
+    with pytest.raises(ArchiveMissingCodecError) as exc_lz4:
+        pack.read("ok_lz4.loc")
+    assert str(exc_lz4.value) == LZ4_INSTALL_HINT
+
+    # Built-in LZMA1 still succeeds when both optional codecs are absent
+    assert pack.read("ok_lzma.loc") == payload
+
+
+@pytest.mark.parametrize(
+    ("zstd_avail", "lz4_avail"),
+    [
+        (True, True),
+        (False, True),
+        (True, False),
+        (False, False),
+    ],
+)
+def test_twpack_members_reports_per_entry_codec_availability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    zstd_avail: bool,
+    lz4_avail: bool,
+):
+    payload = b"localization text"
+    pack_path = _make_twpack(
+        tmp_path / "mixed.pack",
+        [
+            ("plain.loc", payload, 0, None),
+            ("zstd.loc", struct.pack("<I", len(payload)) + zstandard.ZstdCompressor().compress(payload), 1, None),
+            ("lz4.loc", struct.pack("<I", len(payload)) + lz4.frame.compress(payload), 1, None),
+            ("lzma.loc", struct.pack("<I", len(payload)) + _lzma1_body(payload), 1, None),
+        ],
+    )
+
+    import localie.archives.twpack as twpack_mod
+
+    monkeypatch.setattr(twpack_mod, "has_zstd", lambda: zstd_avail)
+    monkeypatch.setattr(twpack_mod, "has_lz4", lambda: lz4_avail)
+
+    by_name = {m.name: m for m in TotalWarPack(pack_path).members()}
+
+    assert by_name["plain.loc"].readable is True
+    assert by_name["plain.loc"].why == ""
+
+    # Built-in LZMA1 is always readable regardless of optional codecs
+    assert by_name["lzma.loc"].readable is True
+    assert by_name["lzma.loc"].why == ""
+
+    assert by_name["zstd.loc"].readable is zstd_avail
+    assert by_name["zstd.loc"].why == ("" if zstd_avail else ZSTD_INSTALL_HINT)
+
+    assert by_name["lz4.loc"].readable is lz4_avail
+    assert by_name["lz4.loc"].why == ("" if lz4_avail else LZ4_INSTALL_HINT)

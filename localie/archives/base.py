@@ -2,6 +2,7 @@
 can be rebuilt) writing a copy with some members replaced."""
 from __future__ import annotations
 
+import gzip
 import io
 import lzma
 import struct
@@ -229,24 +230,39 @@ def norm(name: str) -> str:
 
 
 # ---- optional codecs ---------------------------------------------------------------------------
-def zstd_decompress(data: bytes, size: int | None = None) -> bytes:
+def _verify_decompressed_size(out: bytes, expected_size: int | None, codec: str) -> bytes:
+    if expected_size is not None and len(out) != expected_size:
+        raise ArchiveCorruptError(
+            f"{codec} decompression size mismatch: got {len(out)} bytes, expected {expected_size}"
+        )
+    return out
+
+
+def zstd_decompress(data: bytes, size: int | None = None, expected_size: int | None = None) -> bytes:
     try:
         from compression import zstd  # Python 3.14+
     except ImportError:
         zstd = None
     if zstd is not None:
+        if expected_size is not None and expected_size < 0:
+            raise ArchiveCorruptError(f"invalid Zstandard expected size ({expected_size})")
         try:
-            return zstd.decompress(data)
+            out = zstd.decompress(data)
         except Exception as exc:
             raise ArchiveCorruptError(f"Zstandard decompression failed: {exc}") from None
+        return _verify_decompressed_size(out, expected_size, "Zstandard")
     try:
         import zstandard
     except ImportError:
         raise ArchiveMissingCodecError(ZSTD_INSTALL_HINT) from None
+    if (size is not None and size < 0) or (expected_size is not None and expected_size < 0):
+        raise ArchiveCorruptError("invalid Zstandard expected size")
+    max_size = size if size is not None else expected_size
     try:
-        return zstandard.ZstdDecompressor().decompress(data, max_output_size=size or 0)
+        out = zstandard.ZstdDecompressor().decompress(data, max_output_size=max_size or 0)
     except Exception as exc:
         raise ArchiveCorruptError(f"Zstandard decompression failed: {exc}") from None
+    return _verify_decompressed_size(out, expected_size, "Zstandard")
 
 
 def has_zstd() -> bool:
@@ -271,43 +287,67 @@ def has_lz4() -> bool:
         return False
 
 
-def lz4_frame_decompress(data: bytes) -> bytes:
+def lz4_frame_decompress(data: bytes, expected_size: int | None = None) -> bytes:
     try:
         import lz4.frame
     except ImportError:
         raise ArchiveMissingCodecError(LZ4_INSTALL_HINT) from None
+    if expected_size is not None and expected_size < 0:
+        raise ArchiveCorruptError(f"invalid LZ4 expected size ({expected_size})")
     try:
-        return lz4.frame.decompress(data)
+        out = lz4.frame.decompress(data)
     except Exception as exc:
         raise ArchiveCorruptError(f"LZ4 decompression failed: {exc}") from None
+    return _verify_decompressed_size(out, expected_size, "LZ4")
 
 
-def lz4_block_decompress(data: bytes, uncompressed_size: int) -> bytes:
+def lz4_block_decompress(
+    data: bytes, uncompressed_size: int, expected_size: int | None = None
+) -> bytes:
     try:
         import lz4.block
     except ImportError:
         raise ArchiveMissingCodecError(LZ4_INSTALL_HINT) from None
     if uncompressed_size < 0:
         raise ArchiveCorruptError(f"invalid LZ4 uncompressed size ({uncompressed_size})")
+    if expected_size is not None and expected_size < 0:
+        raise ArchiveCorruptError(f"invalid LZ4 expected size ({expected_size})")
     try:
-        return lz4.block.decompress(data, uncompressed_size=uncompressed_size)
+        out = lz4.block.decompress(data, uncompressed_size=uncompressed_size)
     except Exception as exc:
         raise ArchiveCorruptError(f"LZ4 decompression failed: {exc}") from None
+    return _verify_decompressed_size(out, expected_size, "LZ4")
 
 
-def lzma1_decompress(data: bytes, size: int) -> bytes:
+def lzma1_decompress(data: bytes, size: int, expected_size: int | None = None) -> bytes:
     """LZMA 'alone' data without its 8-byte size field (5 property bytes, then the stream)."""
     if size < 0 or len(data) < 5:
         raise ArchiveCorruptError("LZMA decompression failed: truncated stream header")
+    if expected_size is not None and expected_size < 0:
+        raise ArchiveCorruptError(f"invalid LZMA expected size ({expected_size})")
     alone = data[:5] + struct.pack("<Q", size) + data[5:]
     try:
-        return lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(alone)[:size]
+        out = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(alone)
     except (lzma.LZMAError, ValueError, OSError) as exc:
         raise ArchiveCorruptError(f"LZMA decompression failed: {exc}") from None
+    return _verify_decompressed_size(out, expected_size, "LZMA")
 
 
-def inflate(data: bytes, raw: bool = False) -> bytes:
+def inflate(data: bytes, raw: bool = False, expected_size: int | None = None) -> bytes:
+    if expected_size is not None and expected_size < 0:
+        raise ArchiveCorruptError(f"invalid zlib expected size ({expected_size})")
     try:
-        return zlib.decompress(data, -15 if raw else zlib.MAX_WBITS)
+        out = zlib.decompress(data, -15 if raw else zlib.MAX_WBITS)
     except zlib.error as exc:
         raise ArchiveCorruptError(f"zlib decompression failed: {exc}") from None
+    return _verify_decompressed_size(out, expected_size, "zlib")
+
+
+def gzip_decompress(data: bytes, expected_size: int | None = None) -> bytes:
+    if expected_size is not None and expected_size < 0:
+        raise ArchiveCorruptError(f"invalid gzip expected size ({expected_size})")
+    try:
+        out = gzip.decompress(data)
+    except (OSError, EOFError, zlib.error) as exc:
+        raise ArchiveCorruptError(f"gzip decompression failed: {exc}") from None
+    return _verify_decompressed_size(out, expected_size, "gzip")

@@ -8,16 +8,14 @@ is split in blocks (zlib, gzip, LZ4; Oodle only through a DLL that is on this co
 """
 from __future__ import annotations
 
-import gzip
 import hashlib
 import struct
-import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import oodle, ueaes
 from .base import (LZ4_INSTALL_HINT, Archive, ArchiveCorruptError, ArchiveError, BoundedReader,
-                   Member, has_lz4, inflate, lz4_block_decompress, norm)
+                   Member, gzip_decompress, has_lz4, inflate, lz4_block_decompress, norm)
 
 MAGIC = 0x5A6F12E1
 # footer size -> versions it can hold
@@ -342,6 +340,10 @@ class UnrealPak(Archive):
             for start, end in e.blocks:
                 if end < start:
                     raise ArchiveCorruptError(f"{self.path.name}: invalid block range for {name}")
+                if left <= 0:
+                    raise ArchiveCorruptError(
+                        f"{self.path.name}: extra compression block for {name} beyond expected {e.usize} bytes"
+                    )
                 base = e.offset if self.version >= 5 else 0
                 block_len = end - start
                 if e.encrypted:
@@ -351,24 +353,29 @@ class UnrealPak(Archive):
                 else:
                     raw = r.read_at(base + start, block_len, f"member {name} block")
                 want = min(e.block_size or left, left)
+                if want <= 0:
+                    raise ArchiveCorruptError(
+                        f"{self.path.name}: invalid expected block size ({want}) for {name}"
+                    )
                 if e.method == "Zlib":
-                    chunk = inflate(raw)
+                    chunk = inflate(raw, expected_size=want)
                 elif e.method == "Gzip":
-                    try:
-                        chunk = gzip.decompress(raw)
-                    except (OSError, EOFError, zlib.error) as exc:
-                        raise ArchiveCorruptError(f"gzip decompression failed: {exc}") from None
+                    chunk = gzip_decompress(raw, expected_size=want)
                 elif e.method == "LZ4":
-                    chunk = lz4_block_decompress(raw, want)
+                    chunk = lz4_block_decompress(raw, want, expected_size=want)
                 else:
                     chunk = oodle.decompress(raw, want, [self.game_dir] if self.game_dir else None)
+                    if len(chunk) != want:
+                        raise ArchiveCorruptError(
+                            f"{self.path.name}: {name} block decompressed to {len(chunk)} bytes, expected {want}"
+                        )
                 out += chunk
                 left -= len(chunk)
-            if len(out) < e.usize:
+            if len(out) != e.usize:
                 raise ArchiveCorruptError(
                     f"{self.path.name}: {name} decompressed to {len(out)} bytes, expected {e.usize}"
                 )
-            return bytes(out[:e.usize])
+            return bytes(out)
 
 
 def write_patch_pak(out_path: str | Path, files: dict[str, bytes], mount: str = "../../../", version: int = 8) -> dict:
