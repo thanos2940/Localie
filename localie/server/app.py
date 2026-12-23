@@ -3732,7 +3732,7 @@ async def tm_import(
     data = await file.read()
     with opened(slug) as p:
         try:
-            return interchange.import_workspace_tm_tmx(
+            result = interchange.import_workspace_tm_tmx(
                 p,
                 data,
                 filename=file.filename or "",
@@ -3740,6 +3740,15 @@ async def tm_import(
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
+        pretranslated = 0
+        tm_invalid = 0
+        if not dry_run and result.get("imported", 0) > 0 and p.settings.get("auto_pretranslate_tm", True):
+            pre = tm.pretranslate_project(p, conflict_mode="fill_empty", dry_run=False)
+            pretranslated = pre["updated"]
+            tm_invalid = pre["invalid"]
+        result["pretranslated"] = pretranslated
+        result["tm_invalid"] = tm_invalid
+        return result
 
 
 @app.post("/api/p/{slug}/tm/pretranslate")

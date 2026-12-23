@@ -814,6 +814,94 @@ def _select_candidates(
     return picked, hashes, batch_kind
 
 
+def _busy_hashes(conn, want_status: str, max_attempts: int | None) -> set[str]:
+    busy = {r[0] for r in conn.execute("SELECT source_hash FROM units WHERE task_id IS NOT NULL")}
+    if max_attempts is not None:
+        busy |= {
+            r[0]
+            for r in conn.execute(
+                "SELECT source_hash FROM units WHERE +status = ? AND attempts > 0 AND attempts >= ?",
+                (want_status, max_attempts),
+            )
+        }
+    return busy
+
+
+def _pretranslate_claim_candidates(
+    project: Project,
+    unit_kind: str | None,
+    max_units: int,
+    max_chars: int,
+    max_attempts: int | None,
+) -> bool:
+    """Fill exact workspace TM matches for the next translation candidate window before claiming.
+
+    Runs outside the project's claim write transaction and bounds each lookup to the selected
+    candidate window. Returns False when no eligible ``status='new'`` units remain.
+    """
+    from . import tm
+
+    if not project.settings.get("auto_pretranslate_tm", True):
+        return True
+    if not tm.tm_db_path(project).is_file():
+        return True
+
+    conn = project.conn
+    skip_hashes: set[str] = set()
+    while True:
+        busy = _busy_hashes(conn, "new", max_attempts)
+        picked, hashes, _ = _select_candidates(
+            conn, "translate", unit_kind, max_units, max_chars, busy, min_risk=0
+        )
+        if not picked:
+            return False
+        check_hashes = [h for h in hashes if h not in skip_hashes]
+        if not check_hashes:
+            return True
+        tm_by_hash = tm.lookup_exact(project, check_hashes)
+        if not tm_by_hash:
+            return True
+        matched_hashes: list[str] = []
+        seen_matched: set[str] = set()
+        for r in picked:
+            sh = r["source_hash"]
+            if sh in skip_hashes or sh in seen_matched:
+                continue
+            cands = tm_by_hash.get(sh)
+            if cands and any(c["source"] == r["source"] and (c["target"] or "").strip() for c in cands):
+                seen_matched.add(sh)
+                matched_hashes.append(sh)
+        if not matched_hashes:
+            return True
+
+        placeholders = ",".join("?" * len(matched_hashes))
+        twin_rows = conn.execute(
+            f"SELECT id, uid, source, source_hash, target, status, kind, task_id "
+            f"FROM units WHERE status = 'new' AND task_id IS NULL AND source_hash IN ({placeholders})",
+            matched_hashes,
+        ).fetchall()
+        if not twin_rows:
+            skip_hashes.update(matched_hashes)
+            continue
+
+        res = tm.pretranslate_units(
+            project,
+            twin_rows,
+            conflict_mode="fill_empty",
+            dry_run=False,
+            tm_by_hash=tm_by_hash,
+        )
+        if res["updated"] == 0:
+            return True
+        if res["invalid"] > 0 or res["skipped_conflict"] > 0:
+            still_new = conn.execute(
+                f"SELECT DISTINCT source_hash FROM units "
+                f"WHERE status = 'new' AND task_id IS NULL AND source_hash IN ({placeholders})",
+                matched_hashes,
+            ).fetchall()
+            skip_hashes.update(r[0] for r in still_new)
+
+
 def _claim_db(
     project: Project,
     kind: str = "translate",
@@ -834,16 +922,11 @@ def _claim_db(
     max_units = max_units or (s["review_units"] if kind == "review" else s["batch_units"])
     max_chars = max_chars or (s["review_chars"] if kind == "review" else s["batch_chars"])
     want_status = "translated" if kind == "review" else "new"
+    if kind == "translate":
+        if not _pretranslate_claim_candidates(project, unit_kind, max_units, max_chars, max_attempts):
+            return None
     with db.Tx(conn):
-        busy = {r[0] for r in conn.execute("SELECT source_hash FROM units WHERE task_id IS NOT NULL")}
-        if max_attempts is not None:
-            busy |= {
-                r[0]
-                for r in conn.execute(
-                    "SELECT source_hash FROM units WHERE +status = ? AND attempts > 0 AND attempts >= ?",
-                    (want_status, max_attempts),
-                )
-            }
+        busy = _busy_hashes(conn, want_status, max_attempts)
         picked, hashes, first_kind = _select_candidates(
             conn, kind, unit_kind, max_units, max_chars, busy, min_risk=min_risk
         )
