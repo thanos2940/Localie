@@ -129,8 +129,9 @@ def _static(project: Project, kind: str) -> str:
                    "- Give the rendering that fits the term's game meaning everywhere, not one that only fits one scene "
                    "(a nickname, an insult, one character's way of addressing someone). A term marked 'currently …' "
                    "already has a rendering that was questioned: confirm it, correct it or reject the term.\n"
-                   "- `N| =` keeps the term exactly as written (Latin letters). `N| -` rejects a candidate that is not a "
-                   "real term (an ordinary capitalised word or phrase).")
+                   "- `N| =` (or `N| = | type | gender | note | used as` when keeping a term with metadata) keeps the "
+                   "term exactly as written (Latin letters). `N| -` rejects a candidate that is not a real term (an "
+                   "ordinary capitalised word or phrase).")
     return "\n\n".join(out)
 
 
@@ -276,6 +277,13 @@ def fix_prompt_parts(project: Project, kind: str, ctx: dict, report: dict, sourc
             "Your previous answer left these lines missing or wrong. Every line listed below needs a fix — "
             "answer with `N| corrected translation` for every listed line, rather than `OK`."
         )
+    elif kind == "glossary":
+        intro = (
+            "Your previous answer left these terms missing or unresolved. Answer with "
+            "`N| translation | type | gender | note | used as`, "
+            "`N| =` (or `N| = | type | gender | note | used as` to keep the term as written with metadata), "
+            "or `N| -` to reject."
+        )
     else:
         intro = (
             "Your previous answer left these lines missing or wrong. Answer with the corrected lines only, in the "
@@ -288,6 +296,11 @@ def fix_prompt_parts(project: Project, kind: str, ctx: dict, report: dict, sourc
         if n in report["errors"] and prev is not None:
             lines.append(f"#   your answer: {escape(prev)}")
             lines.append("#   problem: " + "; ".join(i["msg"] for i in report["errors"][n]))
+        elif kind == "glossary":
+            lines.append(
+                "#   problem: unresolved term — reply `N| translation | type | gender | note | used as`, "
+                "`N| = | type | gender | note | used as` (or `N| =`) to keep as written, or `N| -` to reject"
+            )
         else:
             lines.append("#   problem: not translated yet")
     batch_parts.append("\n".join(lines))

@@ -1949,7 +1949,13 @@ class Runner:
                         return None, None, 0.0, None
                 agent_name = f"runner:{self.config['engine']}/{model or 'default'}"
                 if phase == "glossary":
-                    info = tasks.claim_glossary(project, agent=agent_name, max_units=size, commands=False)
+                    info = tasks.claim_glossary(
+                        project,
+                        agent=agent_name,
+                        max_units=size,
+                        commands=False,
+                        max_attempts=MAX_ATTEMPTS,
+                    )
                     if info:
                         with self.lock:
                             self.held.add(info["id"])

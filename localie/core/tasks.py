@@ -923,7 +923,8 @@ def claim(project: Project, kind: str = "translate", unit_kind: str | None = Non
     (the runner uses it so one impossible line cannot burn quota forever). A review batch takes the
     riskiest translations first, and with ``min_risk`` none below that score."""
     if kind == "glossary":
-        return claim_glossary(project, agent=agent, max_units=max_units, commands=commands)
+        return claim_glossary(project, agent=agent, max_units=max_units, commands=commands,
+                              max_attempts=max_attempts)
     claimed = _claim_db(
         project,
         kind=kind,
@@ -1055,7 +1056,7 @@ def _write_glossary_workspace(project: Project, task_id: str, rows: list, comman
              "and translate the other meanings by context. Leave it out for names and unambiguous terms.",
              "- Give the rendering that fits the term's game meaning everywhere — not one that only fits a single "
              "scene (a nickname, an insult, one character's way of addressing someone).",
-             "- `N| =` keeps the term exactly as written in the original (Latin letters).",
+             "- `N| =` (or `N| = | type | gender | note | used as` to attach metadata) keeps the term exactly as written in the original (Latin letters).",
              "- `N| -` rejects a candidate that is not a real term (an ordinary capitalised word or phrase).\n",
              "Use the example sentences under each term to understand what it is. "
              "Translate meaning for descriptive names (e.g. places like 'Emerald Grove'), transliterate personal "
@@ -1076,7 +1077,7 @@ def _write_glossary_workspace(project: Project, task_id: str, rows: list, comman
         brief.extend(glossary.brief_lines([dict(k) for k in known]))
     (staging / BRIEF).write_text("\n".join(brief) + "\n", encoding="utf-8")
     lines = _header(project, task_id, len(rows), "glossary candidates")
-    lines.append("# Replace each term with:  translation | type | gender | note | used as     ('=' keep as is, '-' reject)")
+    lines.append("# Replace each term with:  translation | type | gender | note | used as     ('=' or '= | type | ...' keep as is, '-' reject)")
     for n, r in enumerate(rows, 1):
         lines.append("")
         info = [f"seen in {r['freq']} strings"]
@@ -1096,13 +1097,23 @@ def _write_glossary_workspace(project: Project, task_id: str, rows: list, comman
 
 
 def claim_glossary(project: Project, agent: str = "manual", max_units: int | None = None,
-                   commands: bool = True) -> dict | None:
+                   commands: bool = True, max_attempts: int | None = None) -> dict | None:
     conn = project.conn
     max_units = max_units or project.settings["glossary_units"]
+    where = [
+        "status='candidate'",
+        "id NOT IN (SELECT ti.ref_id FROM task_items ti JOIN tasks t ON t.id = ti.task_id "
+        "WHERE t.kind='glossary' AND t.status='open')",
+    ]
+    params: list = []
+    if max_attempts is not None:
+        where.append("attempts < ?")
+        params.append(max_attempts)
+    params.append(max_units)
     rows = conn.execute(
-        "SELECT * FROM glossary WHERE status='candidate' AND id NOT IN ("
-        " SELECT ti.ref_id FROM task_items ti JOIN tasks t ON t.id = ti.task_id WHERE t.kind='glossary' AND t.status='open')"
-        " ORDER BY freq DESC, term LIMIT ?", (max_units,)).fetchall()
+        f"SELECT * FROM glossary WHERE {' AND '.join(where)} ORDER BY freq DESC, term LIMIT ?",
+        params,
+    ).fetchall()
     if not rows:
         return None
     task_id = _new_task_id(conn, "glossary")
@@ -1155,14 +1166,18 @@ def _glossary_line(body: str) -> dict | None:
     b = body.strip()
     if b == "-":
         return {"reject": True}
-    if b == "=":
-        return {"keep": True}
     parts = [p.strip() for p in b.split("|")]
     if not parts[0]:
         return None
-    return {"translation": parts[0], "type": (parts[1] if len(parts) > 1 else "").lower(),
-            "gender": (parts[2] if len(parts) > 2 else "").lower(), "note": parts[3] if len(parts) > 3 else "",
-            "sense": " | ".join(parts[4:]).strip()}
+    meta = {
+        "type": (parts[1] if len(parts) > 1 else "").lower(),
+        "gender": (parts[2] if len(parts) > 2 else "").lower(),
+        "note": parts[3] if len(parts) > 3 else "",
+        "sense": " | ".join(parts[4:]).strip(),
+    }
+    if parts[0] == "=":
+        return {"keep": True, **meta}
+    return {"translation": parts[0], **meta}
 
 
 def _useful_note(note: str, term: str) -> str:
@@ -1193,10 +1208,14 @@ def check(project: Project, task_id: str | None = None) -> dict:
                 report["errors"][n] = [markup.issue(markup.ERROR, "missing", "line is missing")]
                 continue
             parsed = _glossary_line(e)
-            if parsed is None or (not parsed.get("reject") and not parsed.get("keep")
-                                  and parsed["translation"].strip() == term.strip()):
+            if parsed is None:
                 report["remaining"].append(n)
                 continue
+            if not parsed.get("reject") and not parsed.get("keep") and parsed["translation"].strip() == term.strip():
+                if not any(parsed.get(k) for k in ("type", "gender", "note", "sense")):
+                    report["remaining"].append(n)
+                    continue
+                parsed = {**parsed, "keep": True}
             errs = []
             if parsed.get("type") and parsed["type"] not in glossary.TYPES:
                 errs.append(markup.issue(markup.WARNING, "type", f"unknown type '{parsed['type']}'"))
@@ -1338,9 +1357,19 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
             reject_updates: list[tuple] = []
             keep_updates: list[tuple] = []
             propose_updates: list[tuple] = []
+            attempt_updates: list[tuple] = []
+            blocked_glossary_updates: list[tuple] = []
+            saved = released = 0
             for n, gid in items.items():
+                if n in blocked_set:
+                    blocked_glossary_updates.append((STUCK_AFTER, gid))
+                    released += 1
+                    continue
                 parsed = report["lines"].get(n)
                 if parsed is None:
+                    if count_untranslated:
+                        attempt_updates.append((gid,))
+                    released += 1
                     continue
                 term_text = manifest["sources"].get(str(n), "")
                 if not term_text:
@@ -1351,15 +1380,33 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                 if parsed.get("reject"):
                     reject_updates.append((origin, stamp, gid))
                 elif parsed.get("keep"):
-                    keep_updates.append((origin, stamp, gid))
+                    ctype = parsed.get("type", "") if parsed.get("type", "") in glossary.TYPES else ""
+                    gender = parsed.get("gender", "")
+                    note = _useful_note(parsed.get("note", ""), term_text)
+                    sense = _useful_note(parsed.get("sense", ""), term_text)
+                    keep_updates.append((
+                        ctype, gender, note, note, sense, sense,
+                        ctype, int(ctype in glossary.CASE_SENSITIVE_TYPES), origin, stamp, gid,
+                    ))
                 else:
                     ctype = parsed["type"] if parsed["type"] in glossary.TYPES else ""
-                    note = _useful_note(parsed["note"], manifest["sources"].get(str(n), ""))
-                    sense = _useful_note(parsed.get("sense", ""), manifest["sources"].get(str(n), ""))
+                    note = _useful_note(parsed["note"], term_text)
+                    sense = _useful_note(parsed.get("sense", ""), term_text)
                     propose_updates.append((
                         parsed["translation"], ctype, parsed["gender"], note, note, sense, sense,
                         int(ctype in glossary.CASE_SENSITIVE_TYPES), origin, stamp, gid,
                     ))
+                saved += 1
+            if attempt_updates:
+                conn.executemany(
+                    "UPDATE glossary SET attempts=attempts+1 WHERE id=?",
+                    attempt_updates,
+                )
+            if blocked_glossary_updates:
+                conn.executemany(
+                    "UPDATE glossary SET attempts=max(attempts+1, ?) WHERE id=?",
+                    blocked_glossary_updates,
+                )
             if reject_updates:
                 conn.executemany(
                     "UPDATE glossary SET status='rejected', origin=?, updated_at=? WHERE id=?",
@@ -1367,8 +1414,10 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                 )
             if keep_updates:
                 conn.executemany(
-                    "UPDATE glossary SET translation=term, keep_original=1, status='proposed', origin=?, "
-                    "updated_at=? WHERE id=?",
+                    "UPDATE glossary SET translation=term, keep_original=1, type=coalesce(nullif(?,''), type), "
+                    "gender=coalesce(nullif(?,''), gender), note=CASE WHEN ?='' THEN note ELSE ? END, "
+                    "sense=CASE WHEN ?='' THEN sense ELSE ? END, status='proposed', "
+                    "case_sensitive=CASE WHEN ?='' THEN case_sensitive ELSE ? END, origin=?, updated_at=? WHERE id=?",
                     keep_updates,
                 )
             if propose_updates:
@@ -1378,8 +1427,6 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     "status='proposed', case_sensitive=?, origin=?, updated_at=? WHERE id=?",
                     propose_updates,
                 )
-            saved = len(report["lines"])
-            released = 0
         else:
             new_status = "checked" if task["kind"] == "review" else "translated"
             saved = released = 0
