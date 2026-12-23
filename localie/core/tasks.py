@@ -135,7 +135,7 @@ def _header(project: Project, task_id: str, count: int, what: str) -> list[str]:
 
 
 def _plain_words(text: str) -> set[str]:
-    return {w.lower() for w in re.findall(r"[A-Za-z]{3,}", re.sub(r"<[^>]+>", " ", text))}
+    return langs.fuzzy_tokens(re.sub(r"<[^>]+>", " ", text or ""))
 
 
 _STOP = set("the and you for are not but was has had her him his she its our out who how why can may all any too "
@@ -145,8 +145,19 @@ _STOP = set("the and you for are not but was has had her him his she its our out
 
 
 def _content_words(text: str) -> set[str]:
-    cleaned = re.sub(r"<[^>]+>|\[[^\]]+\]|\{[^}]+\}", " ", text)
-    return {w.lower() for w in re.findall(r"[A-Za-z]{3,}", cleaned) if w.lower() not in _STOP}
+    cleaned = re.sub(r"<[^>]+>|\[[^\]]+\]|\{[^}]+\}", " ", text or "")
+    return langs.fuzzy_tokens(cleaned, stopwords=_STOP)
+
+
+_UNSEGMENTED_TM_LIMIT = 50
+
+
+def _sample_bigrams(text: str, limit: int = 6) -> list[str]:
+    grams = list(dict.fromkeys(langs.unsegmented_bigrams(text)))
+    if len(grams) <= limit:
+        return grams
+    step = (len(grams) - 1) / (limit - 1)
+    return [grams[round(i * step)] for i in range(limit)]
 
 
 def similar_examples(project: Project, units: list, limit: int, max_chars: int | None = None,
@@ -166,18 +177,38 @@ def similar_examples(project: Project, units: list, limit: int, max_chars: int |
     sample = [u for u in units if u["kind"] != "name"][:80]
     for u in sample:
         mine = _content_words(u["source"])
-        words = [w for w in mine if len(w) >= 4]
-        if len(words) < 2:
+        if not mine:
             continue
-        words = sorted(words, key=len, reverse=True)[:10]
-        query = "source : (" + " OR ".join(f'"{w}"' for w in words) + ")"
-        try:
-            rows = conn.execute(
-                "SELECT u.id, u.source, u.target, u.status, u.source_hash FROM units_fts f JOIN units u ON u.id = f.rowid "
-                "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') "
-                "AND COALESCE(u.origin, '') != 'propagated' ORDER BY f.rank LIMIT 4",
-                (query,)).fetchall()
-        except Exception:
+        fts_words = langs.fts_query_terms(mine)
+        has_unseg = any(langs.has_unsegmented_script(w) for w in mine)
+        rows = []
+        if len(fts_words) >= 2 or (has_unseg and len(fts_words) >= 1):
+            query = "source : (" + " OR ".join(f'"{w}"' for w in fts_words) + ")"
+            try:
+                rows = conn.execute(
+                    "SELECT u.id, u.source, u.target, u.status, u.source_hash FROM units_fts f JOIN units u ON u.id = f.rowid "
+                    "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') "
+                    "AND COALESCE(u.origin, '') != 'propagated' ORDER BY f.rank LIMIT 4",
+                    (query,)).fetchall()
+            except Exception:
+                rows = []
+        if not rows and has_unseg:
+            cleaned = re.sub(r"<[^>]+>|\[[^\]]+\]|\{[^}]+\}", " ", u["source"] or "")
+            probes = _sample_bigrams(cleaned, limit=6)
+            if len(probes) >= 2:
+                cond = " OR ".join("instr(source, ?) > 0" for _ in probes)
+                try:
+                    rows = conn.execute(
+                        "SELECT id, source, target, status, source_hash FROM units "
+                        "WHERE status IN ('translated','checked','reviewed') "
+                        "AND COALESCE(origin, '') != 'propagated' "
+                        "AND target IS NOT NULL AND target != '' AND length(source) <= 400 "
+                        f"AND ({cond}) LIMIT ?",
+                        (*probes, _UNSEGMENTED_TM_LIMIT),
+                    ).fetchall()
+                except Exception:
+                    rows = []
+        if not rows:
             continue
         for r in rows:
             if (r["id"] in excluded_ids or r["source_hash"] in batch_hashes
