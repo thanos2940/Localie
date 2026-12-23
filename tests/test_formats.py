@@ -1070,6 +1070,152 @@ def test_renpy_bare_cr_escaped():
     assert back["start:2"] == "Untouched neighbor."
 
 
+def test_renpy_preserves_escapes_and_detects_double_escaping(tmp_path):
+    from localie.adapters.generic import GenericAdapter
+
+    src = (
+        'define e = Character("Eileen")\n'
+        'label start:\n'
+        '    e "Press \\[Enter\\] and \\{b\\}bold\\{/b\\} 100\\% \\u2605"\n'
+        '    e "Path: C:\\\\Users\\\\Eileen\\\\ and \\\\[var] and \\\\\\"hi\\\\\\""\n'
+        "    e 'It\\'s \\[ok\\] 50\\%'\n"
+    ).encode("utf-8")
+    fmt = formats.get("renpy")
+    entries = {e.key: e.text for e in fmt.read(src)}
+    assert entries["start:1"] == r"Press \[Enter\] and \{b\}bold\{/b\} 100\% \u2605"
+    assert entries["start:2"] == 'Path: C:\\\\Users\\\\Eileen\\\\ and \\\\[var] and \\\\"hi\\\\"'
+    assert entries["start:3"] == r"It's \[ok\] 50\%"
+
+    # Placeholders protect Ren'Py backslash escapes
+    pat = formats.protected_pattern(["renpy"])
+    assert pat.findall(entries["start:1"]) == [r"\[", r"\]", r"\{", r"\}", r"\{", r"\}", r"\%", r"\u2605"]
+
+    translated = {
+        "start:1": r"Πάτα \[Enter\] και \{b\}έντονα\{/b\} 100\% \u2605",
+        "start:2": 'Διαδρομή: C:\\\\Users\\\\Eileen\\\\ και \\\\[var] και \\\\"γεια\\\\"',
+        "start:3": r"Είναι 'οκ' \[ok\] 50\%",
+    }
+    out = fmt.write(src, translated)
+    fmt.validate(out)
+    decoded = out.decode("utf-8")
+    assert 'e "Πάτα \\[Enter\\] και \\{b\\}έντονα\\{/b\\} 100\\% \\u2605"' in decoded
+    assert "\\\\[Enter\\\\]" not in decoded
+    assert "\\\\{b\\\\}" not in decoded
+    assert "100\\\\%" not in decoded
+    assert "\\\\u2605" not in decoded
+    assert 'e "Διαδρομή: C:\\\\Users\\\\Eileen\\\\ και \\\\[var] και \\\\\\"γεια\\\\\\""' in decoded
+    assert "e 'Είναι \\'οκ\\' \\[ok\\] 50\\%'" in decoded
+    assert {e.key: e.text for e in fmt.read(out)} == translated
+
+    # Corrupted double-escaped literal reads back as a distinct value so roundtrip catches corruption
+    corrupted = b'label start:\n    e "Press \\\\[Enter\\\\]"\n'
+    clean = b'label start:\n    e "Press \\[Enter\\]"\n'
+    assert fmt.read(corrupted)[0].text != fmt.read(clean)[0].text
+
+    # GenericAdapter.write_resource() succeeds cleanly on valid escapes and rejects malformed ones
+    (tmp_path / "script.rpy").write_bytes(src)
+    res = {"id": "script.rpy", "format": "renpy", "original": "script.rpy", "options": {}}
+    man = tmp_path / "manifest.json"
+    man.write_text(json.dumps({"resources": [res]}), encoding="utf-8")
+    adapter = GenericAdapter({"source_path": str(man)}, tmp_path)
+
+    written, lost = adapter.write_resource(res, tmp_path, {f"script.rpy:{k}": v for k, v in translated.items()})
+    assert lost == {}
+    assert b"\\\\[Enter\\\\]" not in written
+    assert 'Πάτα \\[Enter\\] και \\{b\\}έντονα\\{/b\\} 100\\% \\u2605'.encode("utf-8") in written
+
+    # Dangling trailing backslash or truncated \u escape is rejected by roundtrip verification
+    _, lost_bad = adapter.write_resource(res, tmp_path, {
+        "script.rpy:start:1": "Bad trailing\\",
+        "script.rpy:start:2": r"Bad \u12 escape",
+        "script.rpy:start:3": r"Valid \[ok\]",
+    })
+    assert "script.rpy:start:1" in lost_bad
+    assert "script.rpy:start:2" in lost_bad
+    assert "script.rpy:start:3" not in lost_bad
+
+
+def test_renpy_strips_inline_comments_and_preserves_quoted_hash():
+    src = (
+        'define e = Character("Eileen", color="#c8ffc8") # _("ignored_define")\n'
+        'label start:\n'
+        '    $ x = 1 # _("comment_str")\n'
+        '    e "{color=#f00}Stop!{/color}" # note _("ignored_say")\n'
+        '    e "Say \\"#not comment\\"" # trailing comment\n'
+        '    return\n'
+        'screen hud():\n'
+        '    text "Day [day]" # _("ignored_screen_text")\n'
+        '    action NullAction() # _("ignored_screen_action")\n'
+        'init python:\n'
+        '    x = 1 # _("ignored_python")\n'
+        '    y = _("Real UI")\n'
+    ).encode("utf-8")
+    fmt = formats.get("renpy")
+    entries = fmt.read(src)
+    texts = [e.text for e in entries]
+    assert texts == [
+        "{color=#f00}Stop!{/color}",
+        'Say "#not comment"',
+        "Day [day]",
+        "Real UI",
+    ]
+    assert all("ignored" not in t and "comment_str" not in t for t in texts)
+
+    out = fmt.write(src, {
+        "start:1": "{color=#f00}Στοπ!{/color}",
+        "start:2": 'Πες "#όχι σχόλιο"',
+        "start:3": "Μέρα [day]",
+        "start:4": "Πραγματικό UI",
+    })
+    fmt.validate(out)
+    decoded = out.decode("utf-8")
+    assert 'define e = Character("Eileen", color="#c8ffc8") # _("ignored_define")\n' in decoded
+    assert '    $ x = 1 # _("comment_str")\n' in decoded
+    assert '    e "{color=#f00}Στοπ!{/color}" # note _("ignored_say")\n' in decoded
+    assert '    e "Πες \\"#όχι σχόλιο\\"" # trailing comment\n' in decoded
+    assert '    text "Μέρα [day]" # _("ignored_screen_text")\n' in decoded
+    assert '    action NullAction() # _("ignored_screen_action")\n' in decoded
+    assert '    x = 1 # _("ignored_python")\n' in decoded
+    assert '    y = _("Πραγματικό UI")\n' in decoded
+
+
+def test_renpy_validate_rejects_malformed_literals_and_accepts_valid():
+    from localie.formats.base import FormatError
+
+    fmt = formats.get("renpy")
+
+    # Valid scripts pass validation
+    fmt.validate(RENPY.encode("utf-8"))
+    fmt.validate((
+        'label start:\r\n'
+        '    # don\'t fail on "unbalanced quotes in comments\r\n'
+        '    e "Press \\[Enter\\] \\{b\\}ok\\{/b\\} 100\\% \\u2605"\r\n'
+        '    e "Escaped backslash before u: \\\\u12"\r\n'
+        '    e "Trailing escaped backslash \\\\"\r\n'
+        '    e "Say \\"hi\\""\r\n'
+        '    e "{color=#f00}Alert{/color}" # note\r\n'
+        'init python:\r\n'
+        '    doc = """multi-line\r\n    docstring"""\r\n'
+        '    pat = r"\\u12"\r\n'
+    ).encode("utf-8"))
+
+    bad_cases = [
+        b'label start:\n    e "Unclosed quote\n',
+        b'label start:\n    e "Say "hi" for me."\n',
+        b'label start:\n    e "Odd trailing backslash\\"\n',
+        b'label start:\n    e "Three trailing backslashes\\\\\\"\n',
+        b'label start:\n    e "Bare\rcarriage return"\n',
+        b'label start:\n    e "Raw\nnewline"\n',
+        b'label start:\n    e "Truncated \\u26 escape"\n',
+        b'label start:\n    e "Invalid hex \\u260g"\n',
+        b'label start:\n    e "EOF \\u"\n',
+        b'init python:\n    s = """unterminated\n',
+    ]
+    for bad in bad_cases:
+        with pytest.raises(FormatError):
+            fmt.validate(bad)
+
+
 def test_mo_plural_only_and_empty_msgstr_updates():
     mo = _mo([
         ("", "Content-Type: text/plain; charset=UTF-8\n"),
