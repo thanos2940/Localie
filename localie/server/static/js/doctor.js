@@ -1,5 +1,5 @@
 // Environment readiness checks, copyable install commands, Home checklist, setup guards, and Environment modal.
-import { api, fail, fill, h, isBrokenProject, modal, state, toast } from './core.js';
+import { api, fail, fill, h, modal, state, toast } from './core.js';
 
 const AGENT_ORDER = ['claude', 'gemini', 'antigravity'];
 const AGENT_LABELS = {
@@ -115,23 +115,7 @@ function agentAuthStatus(agent) {
   return agent?.ok ? 'unverified' : 'not_installed';
 }
 
-function settingsHref() {
-  if (state.slug) return `#/p/${state.slug}/settings`;
-  const healthy = (state.projects || []).find((p) => !isBrokenProject(p) && p.slug);
-  return healthy ? `#/p/${healthy.slug}/settings` : null;
-}
-
 function buildVerifyAction(agentName, { onVerified = null, onNavigate = null } = {}) {
-  const href = settingsHref();
-  if (href) {
-    return h('a', {
-      class: 'verify-link',
-      href,
-      onclick: () => {
-        if (onNavigate) onNavigate();
-      },
-    }, 'Verify in Settings');
-  }
   const btn = h('button', {
     type: 'button',
     class: 'verify-link-btn',
@@ -157,7 +141,14 @@ function buildVerifyAction(agentName, { onVerified = null, onNavigate = null } =
       }
     },
   }, 'Verify now');
-  return btn;
+  const link = h('a', {
+    class: 'verify-link',
+    href: '#/providers',
+    onclick: () => {
+      if (onNavigate) onNavigate();
+    },
+  }, 'Providers & Keys');
+  return h('span', { class: 'verify-actions' }, btn, link);
 }
 
 function checkIcon() {
@@ -413,7 +404,7 @@ export function openEnvironmentModal() {
         const loginCmd = (agent.login_command || fb.login_command || '').trim();
         const verifyAction = buildVerifyAction(agent.name, {
           onVerified: (updated) => draw(updated),
-          onNavigate: () => dlgHandle?.close?.(),
+          onNavigate: () => (typeof dlgHandle === 'function' ? dlgHandle() : dlgHandle?.close?.()),
         });
         let detailRow = null;
         if (status === 'auth_error' || status === 'unreachable') {
@@ -693,7 +684,7 @@ export function createAgentSetupDrawer({ onReady } = {}) {
             draw();
             toast(
               hasAuthIssue
-                ? 'Sign in to an AI agent CLI and verify in Settings, then try again.'
+                ? 'Sign in to an AI agent CLI, then click Verify now or open Providers & Keys.'
                 : 'No AI agent CLI detected yet. Install one above and try again.',
               'warn',
             );
