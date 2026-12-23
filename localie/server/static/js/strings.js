@@ -23,7 +23,6 @@ export async function strings(params = {}) {
     offset: parsedOffset,
     limit: 50,
   };
-
   const FIELD_OPTS = [
     ['both', 'Source + translation'],
     ['source', 'Source'],
@@ -60,11 +59,12 @@ export async function strings(params = {}) {
   ];
   const labelFor = (opts, val) => (opts.find(([v]) => v === val)?.[1] || val);
 
+  const parsedPage = Math.max(1, Number.parseInt(params.page, 10) || (parsedOffset > 0 ? Math.floor(parsedOffset / f.limit) + 1 : 1));
   let rows = [], total = null, selected = params.id ? Number(params.id) : null, historyOpen = false, showDiff = false;
   let editorRenderSeq = 0;
   let activeEditorActions = null;
   let cleanupSourceSelection = null;
-  let nav = { cursor: '', direction: 'next', page: 1 };
+  let nav = { cursor: params.cursor || '', direction: params.direction === 'prev' ? 'prev' : 'next', page: parsedPage };
   let nextCursor = null, prevCursor = null;
   let savedViews = [];
   let activeViewId = null;
@@ -234,7 +234,13 @@ export async function strings(params = {}) {
     if (f.has_note) qs.set('has_note', '1');
     if (f.include_obsolete) qs.set('include_obsolete', '1');
     if (f.sort) qs.set('sort', f.sort);
-    if (f.offset > 0) qs.set('offset', String(f.offset));
+    if (nav.cursor) {
+      qs.set('cursor', nav.cursor);
+      if (nav.direction !== 'next') qs.set('direction', nav.direction);
+      if (nav.page > 1) qs.set('page', String(nav.page));
+    } else if (f.offset > 0) {
+      qs.set('offset', String(f.offset));
+    }
     if (selected) qs.set('id', String(selected));
     const qstr = qs.toString();
     const nextHash = `#/p/${state.slug}/strings${qstr ? '?' + qstr : ''}`;
@@ -271,7 +277,7 @@ export async function strings(params = {}) {
   }
 
   function selectedCount() {
-    return selectAllMatching ? total : checkedIds.size;
+    return selectAllMatching ? (total ?? rows.length) : checkedIds.size;
   }
 
   function renderChips() {
@@ -288,8 +294,8 @@ export async function strings(params = {}) {
             renderSavedViewsSelect();
             syncAllControls();
             nav = { cursor: '', direction: 'next', page: 1 };
-            total = null;
             f.offset = 0;
+            total = null;
             clearSelection();
             load(true).catch(fail);
           },
@@ -346,6 +352,7 @@ export async function strings(params = {}) {
 
   function updateSelectionUI() {
     let pageChecked = 0;
+    const totalCount = total ?? rows.length;
     [...tbody.children].forEach((tr, idx) => {
       const u = rows[idx];
       if (!u) return;
@@ -360,22 +367,22 @@ export async function strings(params = {}) {
     headerCb.indeterminate = !selectAllMatching && pageChecked > 0 && pageChecked < rows.length;
 
     // Cross-page selection banner
-    if (selectAllMatching && total > 0) {
+    if (selectAllMatching && totalCount > 0) {
       fill(bannerEl,
-        h('span', {}, `All ${fmt(total)} matching strings are selected.`),
+        h('span', {}, `All ${fmt(totalCount)} matching strings are selected.`),
         h('button', {
           type: 'button',
           class: 'link-btn',
           onclick: () => { clearSelection(); updateSelectionUI(); },
         }, 'Clear selection'));
-    } else if (!selectAllMatching && rows.length > 0 && pageChecked === rows.length && total > rows.length) {
+    } else if (!selectAllMatching && rows.length > 0 && pageChecked === rows.length && totalCount > rows.length) {
       fill(bannerEl,
         h('span', {}, `${fmt(pageChecked)} selected on this page.`),
         h('button', {
           type: 'button',
           class: 'link-btn',
           onclick: () => { selectAllMatching = true; updateSelectionUI(); },
-        }, `Select all ${fmt(total)} matching strings`));
+        }, `Select all ${fmt(totalCount)} matching strings`));
     } else {
       fill(bannerEl);
     }
@@ -392,7 +399,7 @@ export async function strings(params = {}) {
       || f.flagged
       || Boolean(f.code && !f.ignored)
       || rows.some((u) => checkedIds.has(u.id) && (u.flags || []).some((x) => x.level === 'warning'));
-    const countLabel = selectAllMatching ? `All ${fmt(total)} selected` : `${fmt(count)} selected`;
+    const countLabel = selectAllMatching ? `All ${fmt(totalCount)} selected` : `${fmt(count)} selected`;
     fill(bulkBar,
       h('div', { class: 'row', style: { gap: '8px' } },
         h('span', { class: 'bulk-count' }, countLabel),
@@ -1032,10 +1039,13 @@ export async function strings(params = {}) {
     if (nav.cursor) {
       qs.set('cursor', nav.cursor);
       qs.set('direction', nav.direction);
+    } else if (f.offset > 0) {
+      qs.set('offset', String(f.offset));
     }
     const r = await api(`/p/${state.slug}/units?${qs}`);
-    if (!r.rows.length && nav.cursor) {
+    if (!r.rows.length && (nav.cursor || f.offset > 0)) {
       nav = { cursor: '', direction: 'next', page: 1 };
+      f.offset = 0;
       return load(true);
     }
     rows = r.rows;
@@ -1096,6 +1106,7 @@ export async function strings(params = {}) {
         disabled: !prevCursor,
         onclick: () => {
           nav = { cursor: prevCursor, direction: 'prev', page: Math.max(1, nav.page - 1) };
+          f.offset = 0;
           load(false).catch(fail);
         },
       }, '‹ Prev'),
@@ -1103,6 +1114,7 @@ export async function strings(params = {}) {
         disabled: !nextCursor,
         onclick: () => {
           nav = { cursor: nextCursor, direction: 'next', page: nav.page + 1 };
+          f.offset = 0;
           load(false).catch(fail);
         },
       }, 'Next ›'));
@@ -1720,8 +1732,8 @@ export async function strings(params = {}) {
       renderSavedViewsSelect();
     }
     nav = { cursor: '', direction: 'next', page: 1 };
-    total = null;
     f.offset = 0;
+    total = null;
     clearSelection();
     load(true).catch(fail);
   };
