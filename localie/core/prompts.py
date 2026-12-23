@@ -13,7 +13,7 @@ import re
 
 from . import glossary
 from .project import Project
-from .tasks import KIND_LABEL, KIND_NOTES, KIND_ORDER, around_lines, escape, group_label
+from .tasks import AROUND, KIND_LABEL, KIND_NOTES, KIND_ORDER, around_lines, escape, group_label, _truncate_around
 
 ROLES = {"translate": "translating", "review": "reviewing the translation of", "glossary": "building the terminology for"}
 GLOSSARY_KNOWN_LIMIT = 50
@@ -265,6 +265,75 @@ def _line_block(ctx: dict, items: list[int], sources: dict[int, str], current: d
     return out
 
 
+def _fix_around(ctx: dict, target: list[int], report: dict, sources: dict[int, str],
+                current: dict[int, str]) -> dict[str, dict]:
+    """Merge claim-time ``around`` entries with valid in-batch sibling translations from ``current``."""
+    base_around = ctx.get("around") or {}
+    merged: dict[str, dict] = {}
+    for n in target:
+        near = base_around.get(str(n))
+        if near:
+            before = list(near.get("before") or [])[-AROUND:]
+            after = list(near.get("after") or [])[:AROUND]
+            if before or after:
+                merged[str(n)] = {"before": before, "after": after}
+
+    groups = ctx.get("groups") or []
+    if not groups or not current:
+        return merged
+
+    speakers = ctx.get("speakers") or []
+    bad = set(report["remaining"]) | set(report["errors"])
+
+    def _valid_sibling(m: int) -> bool:
+        if m in bad or m not in sources:
+            return False
+        tgt = current.get(m)
+        return isinstance(tgt, str) and bool(tgt.strip())
+
+    def _entry(m: int) -> list[str]:
+        sp = speakers[m - 1] if m - 1 < len(speakers) else ""
+        return [sp or "", _truncate_around(sources[m]), _truncate_around(current[m])]
+
+    target_groups: dict[str, list[int]] = {}
+    for n in target:
+        g = groups[n - 1] if n - 1 < len(groups) else None
+        if g:
+            target_groups.setdefault(g, []).append(n)
+
+    for g, grp_targets in target_groups.items():
+        grp_lines = [m for m in range(1, len(groups) + 1) if groups[m - 1] == g]
+        pos_by_n = {m: idx for idx, m in enumerate(grp_lines)}
+        tgt_items = [(pos_by_n[n], n) for n in grp_targets if n in pos_by_n]
+        for k, (idx, n) in enumerate(tgt_items):
+            lo = max(0, idx - AROUND) if k == 0 else max(idx - AROUND, tgt_items[k - 1][0] + AROUND + 1)
+            hi = (min(len(grp_lines) - 1, idx + AROUND) if k + 1 == len(tgt_items)
+                  else min(idx + AROUND, tgt_items[k + 1][0] - 1))
+            live_before = [_entry(grp_lines[i]) for i in range(lo, idx) if _valid_sibling(grp_lines[i])]
+            live_after = [_entry(grp_lines[i]) for i in range(idx + 1, hi + 1) if _valid_sibling(grp_lines[i])]
+            claim_near = merged.get(str(n)) or {}
+            before = (live_before + list(claim_near.get("before") or []))[-AROUND:]
+            after = (list(claim_near.get("after") or []) + live_after)[:AROUND]
+            if before or after:
+                merged[str(n)] = {"before": before, "after": after}
+    return merged
+
+
+def _fix_error_notes(n: int, report: dict, current: dict[int, str], kind: str = "") -> list[str]:
+    prev = current.get(n)
+    if n in report["errors"] and prev is not None:
+        return [
+            f"#   your answer: {escape(prev)}",
+            "#   problem: " + "; ".join(i["msg"] for i in report["errors"][n]),
+        ]
+    if kind == "glossary":
+        return [
+            "#   problem: unresolved term — reply `N| translation | type | gender | note | used as`, "
+            "`N| = | type | gender | note | used as` (or `N| =`) to keep as written, or `N| -` to reject"
+        ]
+    return ["#   problem: not translated yet"]
+
+
 def fix_prompt_parts(project: Project, kind: str, ctx: dict, report: dict, sources: dict[int, str],
                      current: dict[int, str]) -> PromptParts:
     """Only the lines that are missing or failed validation, with the reason."""
@@ -291,19 +360,17 @@ def fix_prompt_parts(project: Project, kind: str, ctx: dict, report: dict, sourc
             "same format."
         )
     lines = ["## Lines to fix", intro]
-    for n in target:
-        lines.append(f"{n}| {escape(sources[n])}")
-        prev = current.get(n)
-        if n in report["errors"] and prev is not None:
-            lines.append(f"#   your answer: {escape(prev)}")
-            lines.append("#   problem: " + "; ".join(i["msg"] for i in report["errors"][n]))
-        elif kind == "glossary":
-            lines.append(
-                "#   problem: unresolved term — reply `N| translation | type | gender | note | used as`, "
-                "`N| = | type | gender | note | used as` (or `N| =`) to keep as written, or `N| -` to reject"
-            )
-        else:
-            lines.append("#   problem: not translated yet")
+    if kind == "glossary":
+        for n in target:
+            lines.append(f"{n}| {escape(sources[n])}")
+            lines.extend(_fix_error_notes(n, report, current, kind))
+    else:
+        fix_ctx = {**ctx, "around": _fix_around(ctx, target, report, sources, current)}
+        for line in _line_block(fix_ctx, target, sources):
+            lines.append(line)
+            m = re.match(r"^(\d+)\| ", line)
+            if m:
+                lines.extend(_fix_error_notes(int(m.group(1)), report, current))
     batch_parts.append("\n".join(lines))
     return PromptParts(static=_static(project, kind),
                        batch="\n\n".join(batch_parts))

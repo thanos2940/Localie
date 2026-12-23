@@ -408,45 +408,48 @@ def _around(
     by_grp: dict[str, list[tuple[int, int]]] = {}
     batch = {u["id"] for u in units}
     for n, u in enumerate(units, 1):
-        if u["grp"] and u["ord"] is not None:
-            by_grp.setdefault(u["grp"], []).append((u["ord"], n))
+        if u["grp"]:
+            by_grp.setdefault(u["grp"], []).append((u["id"], n))
     candidates: list[tuple[int, int, int, int, str, object]] = []
-    for grp, items in by_grp.items():
-        items.sort()
-        rows = [r for r in project.conn.execute(
-            "SELECT id, ord, speaker, source, target FROM units WHERE grp=? AND target IS NOT NULL "
-            "AND status IN ('translated','checked','reviewed') ORDER BY ord", (grp,)) if r["id"] not in batch]
-        if not rows:
+    for grp, grp_units in by_grp.items():
+        all_rows = project.conn.execute(
+            "SELECT id, ord, speaker, source, target, status FROM units WHERE grp=? ORDER BY ord, id",
+            (grp,),
+        ).fetchall()
+        if not all_rows:
             continue
-        for k, (o, n) in enumerate(items):
-            lo = o - AROUND if k == 0 else max(o - AROUND, items[k - 1][0] + AROUND + 1)
-            hi = o + AROUND if k + 1 == len(items) else min(o + AROUND, items[k + 1][0] - 1)
-            for r in rows:
-                nb_ord = r["ord"]
-                if lo <= nb_ord <= o - 1:
-                    candidates.append((o - nb_ord, n, 0, nb_ord, "before", r))
-                elif o + 1 <= nb_ord <= hi:
-                    candidates.append((nb_ord - o, n, 1, nb_ord, "after", r))
+        pos_by_id = {r["id"]: idx for idx, r in enumerate(all_rows)}
+        batch_items = sorted((pos_by_id[uid], n) for uid, n in grp_units if uid in pos_by_id)
+        for k, (idx, n) in enumerate(batch_items):
+            lo = max(0, idx - AROUND) if k == 0 else max(idx - AROUND, batch_items[k - 1][0] + AROUND + 1)
+            hi = (min(len(all_rows) - 1, idx + AROUND) if k + 1 == len(batch_items)
+                  else min(idx + AROUND, batch_items[k + 1][0] - 1))
+            for i in range(lo, hi + 1):
+                r = all_rows[i]
+                if (i == idx or r["id"] in batch or r["target"] is None
+                        or r["status"] not in ("translated", "checked", "reviewed")):
+                    continue
+                candidates.append((abs(i - idx), n, 0, i, "before", r) if i < idx else (i - idx, n, 1, i, "after", r))
     if not candidates:
         return {}
     candidates.sort(key=lambda c: (c[0], c[1], c[2], c[3]))
     kept: dict[int, dict[str, list]] = {}
     total_chars = 0
-    for _dist, n, _side_ord, _nb_ord, side, r in candidates:
+    for _dist, n, _side_ord, pos, side, r in candidates:
         cost = _around_line_chars(r["speaker"], r["source"], r["target"])
         if total_chars + cost > max_chars:
             continue
         total_chars += cost
         slot = kept.setdefault(n, {"before": [], "after": []})
-        slot[side].append(r)
+        slot[side].append((pos, r))
         if seen_ids is not None:
             seen_ids.add(r["id"])
         if total_chars >= max_chars:
             break
     out: dict[str, dict] = {}
     for n in sorted(kept):
-        before_rows = sorted(kept[n]["before"], key=lambda r: r["ord"])
-        after_rows = sorted(kept[n]["after"], key=lambda r: r["ord"])
+        before_rows = [r for _, r in sorted(kept[n]["before"], key=lambda x: x[0])]
+        after_rows = [r for _, r in sorted(kept[n]["after"], key=lambda x: x[0])]
         if before_rows or after_rows:
             out[str(n)] = {
                 "before": [[r["speaker"] or "", _truncate_around(r["source"]), _truncate_around(r["target"])] for r in before_rows],
