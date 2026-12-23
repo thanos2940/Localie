@@ -3002,6 +3002,7 @@ def glossary_list(slug: str, status: str = "", q: str = "", type: str = "", offs
         for r in rows:
             d = dict(r)
             d["examples"] = json.loads(d["examples"] or "[]")
+            d["flags"] = _parse_glossary_flags(d.get("flags"))
             d["stale_count"] = stale_counts.get(str(d["id"]), 0)
             out.append(d)
         return {
@@ -3018,6 +3019,29 @@ def glossary_list(slug: str, status: str = "", q: str = "", type: str = "", offs
 
 
 _PROPAGATE_FIELDS = glossary.PROPAGATE_FIELDS
+
+
+def _parse_glossary_flags(flags_json: str | None) -> list[dict]:
+    if not flags_json:
+        return []
+    try:
+        parsed = json.loads(flags_json)
+        return parsed if isinstance(parsed, list) else []
+    except (TypeError, ValueError):
+        return []
+
+
+def _strip_blocked_flag(flags_json: str | None) -> str | None:
+    if not flags_json:
+        return None
+    try:
+        parsed = json.loads(flags_json)
+    except (TypeError, ValueError):
+        return flags_json
+    if not isinstance(parsed, list):
+        return flags_json
+    kept = [f for f in parsed if not (isinstance(f, dict) and f.get("code") == "blocked")]
+    return json.dumps(kept, ensure_ascii=False) if kept else None
 
 
 def _schedule_glossary_propagation(slug: str, terms) -> str | None:
@@ -3072,12 +3096,16 @@ def glossary_edit(slug: str, gid: int, body: dict = Body(...)):
         before = _glossary_row(p, gid)
         if not sets:
             return {"ok": True}
+        cleared_flags = _strip_blocked_flag(before.get("flags"))
         try:
-            p.conn.execute(f"UPDATE glossary SET {', '.join(k + '=?' for k in sets)}, origin='human', updated_at=? WHERE id=?",
-                           (*sets.values(), db.now(), gid))
+            p.conn.execute(
+                f"UPDATE glossary SET {', '.join(k + '=?' for k in sets)}, attempts=0, flags=?, origin='human', updated_at=? WHERE id=?",
+                (*sets.values(), cleared_flags, db.now(), gid),
+            )
         except sqlite3.IntegrityError:
             raise HTTPException(409, f"glossary term '{sets.get('term', before['term'])}' already exists")
         after = dict(p.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone())
+        after["flags"] = _parse_glossary_flags(after.get("flags"))
         if any(before.get(k) != after.get(k) for k in _PROPAGATE_FIELDS if k in sets):
             affected = [before["term"], after["term"]]
     job_id = _schedule_glossary_propagation(slug, affected) if affected else None
@@ -3108,9 +3136,15 @@ def glossary_bulk(slug: str, body: dict = Body(...)):
                 affected = [r[0] for r in p.conn.execute(
                     f"SELECT term FROM glossary WHERE id IN ({placeholders}) AND status != ?", (*ids, action))]
                 stamp = db.now()
+                existing_flags = {
+                    r["id"]: r["flags"]
+                    for r in p.conn.execute(f"SELECT id, flags FROM glossary WHERE id IN ({placeholders})", ids)
+                }
                 with db.Tx(p.conn):
-                    p.conn.executemany("UPDATE glossary SET status=?, updated_at=? WHERE id=?",
-                                       [(action, stamp, i) for i in ids])
+                    p.conn.executemany(
+                        "UPDATE glossary SET status=?, attempts=0, flags=?, updated_at=? WHERE id=?",
+                        [(action, _strip_blocked_flag(existing_flags.get(i)), stamp, i) for i in ids],
+                    )
             count = len(ids)
         elif action == "approve_all_proposed":
             affected = [r[0] for r in p.conn.execute("SELECT term FROM glossary WHERE status='proposed'")]

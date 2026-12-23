@@ -230,17 +230,33 @@ export async function glossaryPage(params = {}) {
         updateBulkButtons();
       },
     });
-    const tr = h('input', { value: t.keep_original ? t.term : (t.translation || ''), placeholder: '—', onchange: (e) => patch(t.id, { translation: e.target.value, keep_original: false }) });
-    const ty = select([['', '—'], ...meta.types.map((x) => [x, x])], t.type || '', { onchange: (e) => patch(t.id, { type: e.target.value }) });
-    const ge = select([['', '—'], ...meta.genders.map((x) => [x, x])], t.gender || '', { onchange: (e) => patch(t.id, { gender: e.target.value }) });
-    const note = h('input', { value: t.note || '', onchange: (e) => patch(t.id, { note: e.target.value }) });
+    const flags = Array.isArray(t.flags) ? t.flags : [];
+    const blockedFlag = flags.find((f) => f && f.code === 'blocked');
+    const blockedBadge = blockedFlag
+      ? h('div', { style: { marginTop: '4px' } },
+          h('span', {
+            class: 'pill warning',
+            title: blockedFlag.msg || 'Refused by model safety filter',
+          }, 'blocked'))
+      : null;
+    const patchRow = async (body) => {
+      const res = await patch(t.id, body);
+      if (res && blockedBadge && !(Array.isArray(res.flags) && res.flags.some((f) => f && f.code === 'blocked'))) {
+        blockedBadge.remove();
+      }
+      return res;
+    };
+    const tr = h('input', { value: t.keep_original ? t.term : (t.translation || ''), placeholder: '—', onchange: (e) => patchRow({ translation: e.target.value, keep_original: false }) });
+    const ty = select([['', '—'], ...meta.types.map((x) => [x, x])], t.type || '', { onchange: (e) => patchRow({ type: e.target.value }) });
+    const ge = select([['', '—'], ...meta.genders.map((x) => [x, x])], t.gender || '', { onchange: (e) => patchRow({ gender: e.target.value }) });
+    const note = h('input', { value: t.note || '', onchange: (e) => patchRow({ note: e.target.value }) });
     const sense = h('input', {
       value: t.sense || '',
       placeholder: '—',
       title: 'For words that also mean something else: the sense in which this is the game term (e.g. “the menu command”). Translators use the rendering only there.',
-      onchange: (e) => patch(t.id, { sense: e.target.value }),
+      onchange: (e) => patchRow({ sense: e.target.value }),
     });
-    const setStatus = async (s) => { await patch(t.id, { status: s }); load().catch(fail); };
+    const setStatus = async (s) => { await patchRow({ status: s }); load().catch(fail); };
     const stale = t.stale_count || 0;
     return h('tr', {},
       h('td', {}, cb),
@@ -251,6 +267,7 @@ export async function glossaryPage(params = {}) {
       h('td', { class: 'num' }, fmt(t.freq)),
       h('td', {},
         pill(t.status),
+        blockedBadge,
         stale > 0
           ? h('div', { style: { marginTop: '4px' } },
               h('span', {

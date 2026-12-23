@@ -923,8 +923,9 @@ def claim(project: Project, kind: str = "translate", unit_kind: str | None = Non
     (the runner uses it so one impossible line cannot burn quota forever). A review batch takes the
     riskiest translations first, and with ``min_risk`` none below that score."""
     if kind == "glossary":
-        return claim_glossary(project, agent=agent, max_units=max_units, commands=commands,
-                              max_attempts=max_attempts)
+        return claim_glossary(
+            project, agent=agent, max_units=max_units, commands=commands, max_attempts=max_attempts
+        )
     claimed = _claim_db(
         project,
         kind=kind,
@@ -1354,21 +1355,34 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
     affected_terms: list[str] = []
     with db.Tx(conn):
         if task["kind"] == "glossary":
+            saved = released = 0
             reject_updates: list[tuple] = []
             keep_updates: list[tuple] = []
             propose_updates: list[tuple] = []
-            attempt_updates: list[tuple] = []
-            blocked_glossary_updates: list[tuple] = []
-            saved = released = 0
+            release_updates: list[tuple] = []
+            blocked_updates: list[tuple] = []
+            existing_flags: dict[int, str | None] = {}
+            if blocked_set:
+                blocked_gids = [gid for n, gid in items.items() if n in blocked_set]
+                for i in range(0, len(blocked_gids), 500):
+                    chunk = blocked_gids[i:i + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    for r in conn.execute(f"SELECT id, flags FROM glossary WHERE id IN ({placeholders})", chunk):
+                        existing_flags[r["id"]] = r["flags"]
             for n, gid in items.items():
-                if n in blocked_set:
-                    blocked_glossary_updates.append((STUCK_AFTER, gid))
-                    released += 1
-                    continue
+                is_blocked = n in blocked_set
                 parsed = report["lines"].get(n)
-                if parsed is None:
-                    if count_untranslated:
-                        attempt_updates.append((gid,))
+                ok = (not is_blocked) and parsed is not None and n not in report["errors"]
+                if not ok:
+                    errs = report["errors"].get(n, [])
+                    if is_blocked:
+                        flags_json = _merge_blocked_flags(existing_flags.get(gid), errs)
+                        blocked_updates.append((STUCK_AFTER, flags_json, gid))
+                    else:
+                        errs_json = json.dumps(errs, ensure_ascii=False) if errs else None
+                        failed = 1 if (errs or count_untranslated) else 0
+                        if failed or errs_json is not None:
+                            release_updates.append((failed, errs_json, errs_json, gid))
                     released += 1
                     continue
                 term_text = manifest["sources"].get(str(n), "")
@@ -1377,8 +1391,10 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     term_text = grow[0] if grow else ""
                 if term_text:
                     affected_terms.append(term_text)
+                warns = report["warnings"].get(n, [])
+                flags = json.dumps(warns, ensure_ascii=False) if warns else None
                 if parsed.get("reject"):
-                    reject_updates.append((origin, stamp, gid))
+                    reject_updates.append((flags, origin, stamp, gid))
                 elif parsed.get("keep"):
                     ctype = parsed.get("type", "") if parsed.get("type", "") in glossary.TYPES else ""
                     gender = parsed.get("gender", "")
@@ -1386,7 +1402,7 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     sense = _useful_note(parsed.get("sense", ""), term_text)
                     keep_updates.append((
                         ctype, gender, note, note, sense, sense,
-                        ctype, int(ctype in glossary.CASE_SENSITIVE_TYPES), origin, stamp, gid,
+                        ctype, int(ctype in glossary.CASE_SENSITIVE_TYPES), flags, origin, stamp, gid,
                     ))
                 else:
                     ctype = parsed["type"] if parsed["type"] in glossary.TYPES else ""
@@ -1394,22 +1410,23 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     sense = _useful_note(parsed.get("sense", ""), term_text)
                     propose_updates.append((
                         parsed["translation"], ctype, parsed["gender"], note, note, sense, sense,
-                        int(ctype in glossary.CASE_SENSITIVE_TYPES), origin, stamp, gid,
+                        flags, int(ctype in glossary.CASE_SENSITIVE_TYPES), origin, stamp, gid,
                     ))
                 saved += 1
-            if attempt_updates:
+            if release_updates:
                 conn.executemany(
-                    "UPDATE glossary SET attempts=attempts+1 WHERE id=?",
-                    attempt_updates,
+                    "UPDATE glossary SET attempts=attempts+?, "
+                    "flags=CASE WHEN ? IS NULL THEN flags ELSE ? END WHERE id=?",
+                    release_updates,
                 )
-            if blocked_glossary_updates:
+            if blocked_updates:
                 conn.executemany(
-                    "UPDATE glossary SET attempts=max(attempts+1, ?) WHERE id=?",
-                    blocked_glossary_updates,
+                    "UPDATE glossary SET attempts=max(attempts+1, ?), flags=? WHERE id=?",
+                    blocked_updates,
                 )
             if reject_updates:
                 conn.executemany(
-                    "UPDATE glossary SET status='rejected', origin=?, updated_at=? WHERE id=?",
+                    "UPDATE glossary SET status='rejected', flags=?, origin=?, updated_at=? WHERE id=?",
                     reject_updates,
                 )
             if keep_updates:
@@ -1417,14 +1434,14 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     "UPDATE glossary SET translation=term, keep_original=1, type=coalesce(nullif(?,''), type), "
                     "gender=coalesce(nullif(?,''), gender), note=CASE WHEN ?='' THEN note ELSE ? END, "
                     "sense=CASE WHEN ?='' THEN sense ELSE ? END, status='proposed', "
-                    "case_sensitive=CASE WHEN ?='' THEN case_sensitive ELSE ? END, origin=?, updated_at=? WHERE id=?",
+                    "case_sensitive=CASE WHEN ?='' THEN case_sensitive ELSE ? END, flags=?, origin=?, updated_at=? WHERE id=?",
                     keep_updates,
                 )
             if propose_updates:
                 conn.executemany(
                     "UPDATE glossary SET translation=?, type=coalesce(nullif(?,''), type), gender=nullif(?,''), "
                     "note=CASE WHEN ?='' THEN note ELSE ? END, sense=CASE WHEN ?='' THEN sense ELSE ? END, "
-                    "status='proposed', case_sensitive=?, origin=?, updated_at=? WHERE id=?",
+                    "status='proposed', flags=?, case_sensitive=?, origin=?, updated_at=? WHERE id=?",
                     propose_updates,
                 )
         else:
