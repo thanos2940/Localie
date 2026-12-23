@@ -113,13 +113,12 @@ def test_import_strings_batches_stored_as_once_and_matches_per_row(tmp_path: Pat
         assert res["updated"] == len(rows) - 2
         assert res["invalid"] == 2
 
-        # Confirm exact error entries match per-row _validate_candidate()
+        # Confirm exact error entries match checking one row at a time
         monkeypatch.setattr(p.adapter, "stored_as", real_stored_as)
-        vocab = p.vocab()
         expected_errors = []
         for r in rows:
-            issues = interchange._validate_candidate(
-                p, r["uid"], r["source"], targets_by_uid[r["uid"]], r["kind"], set(), vocab
+            issues = interchange.BulkImportValidator(p).validate(
+                r["uid"], r["source"], targets_by_uid[r["uid"]], r["kind"]
             )
             err_msgs = [i["msg"] for i in issues if i["level"] == "error"]
             if err_msgs:

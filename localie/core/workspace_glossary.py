@@ -59,9 +59,6 @@ WHEN old.term IS NOT new.term OR old.translation IS NOT new.translation OR old.n
 END;
 """
 
-_CODE_TO_LANG_NAME = {v: k.title() for k, v in tm._LANG_NAME_TO_CODE.items()}
-
-
 def glossary_db_path(project: project_mod.Project | None = None, projects_dir: Path | None = None) -> Path:
     if projects_dir is not None:
         return Path(projects_dir) / "glossary.db"
@@ -109,10 +106,9 @@ def _lang_display_name(code: str, fallback: str = "") -> str:
     if fallback:
         return fallback
     norm = (code or "").strip().lower()
-    if norm in _CODE_TO_LANG_NAME:
-        return _CODE_TO_LANG_NAME[norm]
-    base = norm.split("-")[0].split("_")[0]
-    return _CODE_TO_LANG_NAME.get(base, code.upper() if code else "")
+    profiles = langs.all_profiles()
+    profile = profiles.get(norm) or profiles.get(norm.split("-")[0].split("_")[0])
+    return profile.name if profile else (code or "").upper()
 
 
 def _upsert_entries(

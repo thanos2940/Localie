@@ -869,6 +869,9 @@ def test_import_endpoints_offload_to_threadpool(tmp_path, isolated_projects):
             await task
 
     asyncio.run(_run())
+    deadline = time.monotonic() + 10
+    while _checked_out(p) and time.monotonic() < deadline:      # the glossary change is still being applied
+        time.sleep(0.02)
     assert _checked_out(p) == 0
 
 

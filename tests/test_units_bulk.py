@@ -908,7 +908,7 @@ def test_bulk_replace_clears_stale_dismissed_flags_and_fails_fast_at_row_cap(tmp
             f1 = json.loads(p.conn.execute("SELECT flags FROM units WHERE id=?", (uid1,)).fetchone()[0] or "[]")
             assert "latin" not in {i["code"] for i in f1}
 
-        # Fail-fast row cap: with 8 rows, page_size=2, max_rows=3 -> stops on page 2 (never reads pages 3 & 4)
+        # Fail-fast row cap: 8 rows, max_rows=3
         pages_yielded = 0
         orig_select = server._select_bulk_units
 
@@ -929,7 +929,7 @@ def test_bulk_replace_clears_stale_dismissed_flags_and_fails_fast_at_row_cap(tmp
         })
         assert status == 400
         assert "maximum" in (err.get("detail") or err.get("error") or "").lower()
-        assert pages_yielded == 2
+        assert pages_yielded == 0      # counted before any row is read
     finally:
         runner.drop(slug)
         db.close_all_pools()
@@ -1086,7 +1086,7 @@ def test_bulk_pretranslate_streams_pages_batches_stored_as_and_chunks_tx(tmp_pat
             t_uids = [r["uid"] for r in pt.conn.execute("SELECT uid FROM units ORDER BY id").fetchall()]
 
         monkeypatch.setattr(server, "BULK_PAGE_SIZE", 3)
-        monkeypatch.setattr(tm, "PRETRANSLATE_WRITE_CHUNK", 2)
+        monkeypatch.setattr(tm, "TM_WRITE_CHUNK", 2)
 
         orig_tx = db.Tx
         tx_depth = 0
@@ -1139,12 +1139,12 @@ def test_bulk_pretranslate_streams_pages_batches_stored_as_and_chunks_tx(tmp_pat
         assert res["matched"] == 7
         assert res["updated"] == 6
         assert res["skipped_locked"] == 1
-        # stored_as batched once per page (3 + 3 + 1), always outside db.Tx
-        assert stored_as_calls == [(0, 3), (0, 3), (0, 1)]
+        # stored_as batched once per chunk (2 + 2 + 2 + 1), always outside db.Tx
+        assert stored_as_calls == [(0, 2), (0, 2), (0, 2), (0, 1)]
         # clear_caches called exactly once at completion
         assert clear_calls == 1
-        # Page 1: 3 -> 2 txs (2+1); Page 2: 3 -> 2 txs (2+1); Page 3: 1 -> 1 tx = 5 txs
-        assert tx_count == 5
+        # one transaction per chunk, however the rows were paged
+        assert tx_count == 4
 
         with server.opened(target["slug"]) as pt:
             locked_row = pt.conn.execute("SELECT target, task_id FROM units WHERE id=?", (lock_id,)).fetchone()

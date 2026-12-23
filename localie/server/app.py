@@ -3845,7 +3845,7 @@ async def glossary_import(
 
     def _work():
         with opened(slug) as p:
-            return interchange.import_glossary(
+            imported = interchange.import_glossary(
                 p,
                 data,
                 filename=filename,
@@ -3855,14 +3855,15 @@ async def glossary_import(
                 dry_run=dry_run,
                 propagate=False,
             )
+            if not dry_run:
+                try:
+                    workspace_glossary.sync_project(p)
+                except Exception:
+                    pass
+            return imported
 
     res = await asyncio.to_thread(_work)
     if not dry_run:
-        with opened(slug) as p:
-            try:
-                workspace_glossary.sync_project(p)
-            except Exception:
-                pass
         affected = res.pop("affected_terms", [])
         job_id = _schedule_glossary_propagation(slug, affected) if affected else None
         if job_id:

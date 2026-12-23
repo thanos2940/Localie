@@ -754,8 +754,23 @@ class BulkImportValidator:
         self.matcher = glossary.Matcher(usable, vocab)
         self.free = getattr(project.adapter, "free_line_breaks", None)
         self.stored_as = getattr(project.adapter, "stored_as", None)
+        self._asked: dict[str, str] = {}
+        self._stored: dict[str, str] = {}
 
-    def validate(self, uid: str, source: str, target: str, kind: str) -> list[dict]:
+    def look_up(self, texts: dict[str, str]) -> None:
+        """Ask the file formats about many ``{uid: translation}`` at once: each call opens the files again."""
+        if self.stored_as and texts:
+            self._asked.update(texts)
+            self._stored.update(self.stored_as(texts))
+
+    def _format_issues(self, uid: str, target: str) -> list[dict]:
+        if not self.stored_as:
+            return []
+        if self._asked.get(uid) == target:
+            return [markup.format_issue(self._stored[uid])] if uid in self._stored else []
+        return [markup.format_issue(stored) for stored in self.stored_as({uid: target}).values()]
+
+    def validate(self, uid: str, source: str, target: str, kind: str, stored: bool = True) -> list[dict]:
         issues = markup.validate(
             source,
             target,
@@ -767,8 +782,8 @@ class BulkImportValidator:
         )
         tgt_stripped = target.strip()
         if tgt_stripped and tgt_stripped != source.strip():
-            if self.stored_as:
-                issues += [markup.format_issue(stored) for stored in self.stored_as({uid: target}).values()]
+            if stored:
+                issues += self._format_issues(uid, target)
             issues += glossary.check_terms(target, self.matcher.find(source), self.project.lang)
         return issues
 
@@ -869,6 +884,10 @@ def apply_editable_reference(
     stamp = db.now()
     if as_editable:
         validator = BulkImportValidator(project)
+        validator.look_up({
+            uid: text.replace("\r\n", "\n") for uid, text in ref_texts.items()
+            if text and text.strip() and uid in rows and rows[uid]["status"] not in ("skip", "reviewed")
+        })
         seen_ids: set[int] = set()
         for uid, text in ref_texts.items():
             row = rows.get(uid)
@@ -972,13 +991,24 @@ def import_strings(
     labels_to_apply: list[tuple[int, list[str]]] = []
     seen_uids: set[str] = set()
     events: list[tuple] = []
-    stored_batch: dict[str, str] = {}
 
     def _add_preview(entry: dict) -> None:
         nonlocal preview_total
         preview_total += 1
         if len(preview) < preview_limit:
             preview.append(entry)
+
+    def _incoming(rec: dict) -> str:
+        return (rec.get("target") or "").replace("\r\n", "\n")
+
+    new_texts: dict[str, str] = {}
+    for rec in records:
+        unit = by_uid.get(rec["uid"]) if rec["uid"] else None
+        for u in [unit] if unit is not None else by_source.get(rec.get("source") or "", []):
+            text = _incoming(rec)
+            if text.strip() and text.strip() != u["source"].strip() and text != (u["target"] or ""):
+                new_texts.setdefault(u["uid"], text)
+    validator.look_up(new_texts)
 
     for rec in records:
         uid = rec["uid"]
@@ -1037,10 +1067,11 @@ def import_strings(
             if isinstance(new_pf, dict) and unit["source_plural"]:
                 cleaned_pf = {str(k): str(v).replace("\r\n", "\n") for k, v in new_pf.items() if str(v).strip()}
                 new_pf_json = json.dumps(cleaned_pf, ensure_ascii=False) if cleaned_pf else None
-                new_target = langs.primary_plural_text(cleaned_pf, project.lang.plural_categories) or (rec.get("target") or "").replace("\r\n", "\n")
+                new_target = langs.primary_plural_text(cleaned_pf, project.lang.plural_categories) or _incoming(rec)
             else:
+                cleaned_pf = {}
                 new_pf_json = unit["plural_forms"]
-                new_target = (rec.get("target") or "").replace("\r\n", "\n")
+                new_target = _incoming(rec)
             if not new_target.strip():
                 if norm_tags:
                     labels_to_apply.append((unit["id"], norm_tags))
@@ -1099,7 +1130,11 @@ def import_strings(
                     })
                     continue
 
-            issues = validator.validate(uid, unit["source"], new_target, unit["kind"])
+            if cleaned_pf:
+                issues = plurals.check_forms(unit, cleaned_pf, lambda source, text: validator.validate(
+                    unit["uid"], source, text, unit["kind"], stored=False))
+            else:
+                issues = validator.validate(uid, unit["source"], new_target, unit["kind"])
             err_msgs = [i["msg"] for i in issues if i["level"] == markup.ERROR]
             if err_msgs:
                 invalid += 1
@@ -1422,9 +1457,9 @@ def export_workspace_glossary(
             break
     pair_suffix = f"-{src or 'all'}-{tgt or 'all'}"
     if norm_fmt == "csv":
-        return _export_glossary_delimited(rows, ","), f"workspace-glossary{pair_suffix}.csv", "text/csv; charset=utf-8", len(rows)
+        return b"".join(_stream_glossary_delimited(iter([rows]), ",")), f"workspace-glossary{pair_suffix}.csv", "text/csv; charset=utf-8", len(rows)
     if norm_fmt == "tsv":
-        return _export_glossary_delimited(rows, "\t"), f"workspace-glossary{pair_suffix}.tsv", "text/tab-separated-values; charset=utf-8", len(rows)
+        return b"".join(_stream_glossary_delimited(iter([rows]), "\t")), f"workspace-glossary{pair_suffix}.tsv", "text/tab-separated-values; charset=utf-8", len(rows)
     return _export_workspace_glossary_tbx(src or "en", tgt or "el", rows), f"workspace-glossary{pair_suffix}.tbx", "application/x-tbx+xml; charset=utf-8", len(rows)
 
 
