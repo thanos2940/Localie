@@ -3491,6 +3491,7 @@ def qa_info(slug: str):
         return {
             "last": qa.last(p),
             "codes": qa.CODES,
+            "error_codes": sorted(qa.ERROR_CODES),
             "retranslate": qa.RETRANSLATE,
             "ignored_by_code": qa.dismissed_counts(p.conn),
         }
