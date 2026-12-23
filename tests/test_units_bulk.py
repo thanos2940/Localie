@@ -423,7 +423,7 @@ def test_bulk_replace_redos_timeout_and_bounds(tmp_path: Path, monkeypatch):
         db.close_all_pools()
 
 
-def test_bulk_replace_releases_db_connection_during_loop(tmp_path: Path, monkeypatch):
+def test_bulk_replace_validates_with_open_project_connection(tmp_path: Path, monkeypatch):
     slug, ids = _seed_project(tmp_path, monkeypatch)
     try:
         conn_states: list[object] = []
@@ -443,7 +443,8 @@ def test_bulk_replace_releases_db_connection_during_loop(tmp_path: Path, monkeyp
         })
         assert status == 200
         assert res["updated"] == 1
-        assert conn_states == [None]
+        assert len(conn_states) == 1
+        assert conn_states[0] is not None
     finally:
         runner.drop(slug)
         db.close_all_pools()
@@ -781,6 +782,218 @@ def test_bulk_chunked_commits_and_concurrent_task_lock(tmp_path: Path, monkeypat
             assert p.conn.execute("SELECT count(*) FROM history WHERE unit_id=?", (unit_ids[4],)).fetchone()[0] == 1
     finally:
         runner.drop(slug)
+
+
+def test_bulk_multipage_approve_atomic_counts_concurrent_lock_and_full_tm_sync(tmp_path: Path, monkeypatch):
+    from localie.core import tm
+
+    slug, unit_ids, _uids = _seed_many_units(tmp_path, monkeypatch, count=7)
+    monkeypatch.setattr(server, "BULK_PAGE_SIZE", 2)
+    monkeypatch.setattr(server, "BULK_WRITE_CHUNK", 2)
+
+    with server.opened(slug) as p:
+        with db.Tx(p.conn):
+            # Page 1: unit_ids[0] translated, unit_ids[1] untranslated
+            p.conn.execute("UPDATE units SET status='new', target=NULL WHERE id=?", (unit_ids[1],))
+            # Page 2: unit_ids[2] translated, unit_ids[3] locked
+            p.conn.execute("UPDATE units SET task_id='open-task-1' WHERE id=?", (unit_ids[3],))
+            # Page 3: unit_ids[4] translated, unit_ids[5] translated (will be concurrently locked)
+            # Page 4: unit_ids[6] untranslated
+            p.conn.execute("UPDATE units SET status='new', target=NULL WHERE id=?", (unit_ids[6],))
+
+    orig_tx = db.Tx
+    tx_count = 0
+    concurrent_lock_id = unit_ids[5]
+
+    class CountingApproveTx(orig_tx):
+        def __exit__(self, exc_type, exc, tb):
+            nonlocal tx_count
+            res = super().__exit__(exc_type, exc, tb)
+            if self.conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='units'").fetchone()[0]:
+                tx_count += 1
+                if tx_count == 1:
+                    self.conn.execute("UPDATE units SET task_id='concurrent-lock' WHERE id=?", (concurrent_lock_id,))
+                    self.conn.commit()
+            return res
+
+    monkeypatch.setattr(db, "Tx", CountingApproveTx)
+    try:
+        status, res = _post_bulk(slug, {"filter": {}, "action": "approve"})
+        assert status == 200
+        assert res["ok"] is True
+        assert res["updated"] == 3
+        assert res["skipped_locked"] == 2
+        assert res["skipped_untranslated"] == 2
+        # 3 non-empty eligible chunks across pages 1, 2, 3
+        assert tx_count == 3
+
+        with server.opened(slug) as p:
+            statuses = {r["id"]: r["status"] for r in p.conn.execute("SELECT id, status FROM units").fetchall()}
+            assert statuses[unit_ids[0]] == "reviewed"
+            assert statuses[unit_ids[1]] == "new"
+            assert statuses[unit_ids[2]] == "reviewed"
+            assert statuses[unit_ids[3]] == "translated"
+            assert statuses[unit_ids[4]] == "reviewed"
+            assert statuses[unit_ids[5]] == "translated"
+            assert statuses[unit_ids[6]] == "new"
+            # All 3 approved units across pages 1, 2, 3 were synced to TM; locked/untranslated were not
+            assert tm.workspace_stats(p)["total_segments"] == 3
+
+        # Zero-row approve (all matching units untranslated) succeeds without UnboundLocalError
+        status, empty_res = _post_bulk(slug, {"filter": {"status": "new"}, "action": "approve"})
+        assert status == 200
+        assert empty_res["ok"] is True
+        assert empty_res["updated"] == 0
+        assert empty_res["skipped_untranslated"] == 2
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_bulk_replace_clears_stale_dismissed_flags_and_preserves_locked(tmp_path: Path, monkeypatch):
+    slug, ids = _seed_project(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "BULK_PAGE_SIZE", 5)
+    monkeypatch.setattr(server, "BULK_WRITE_CHUNK", 1)
+    stamp = db.now()
+
+    with server.opened(slug) as p:
+        u1_target = p.conn.execute("SELECT target FROM units WHERE id=?", (ids["u1"],)).fetchone()[0]
+        u2_target = p.conn.execute("SELECT target FROM units WHERE id=?", (ids["u2"],)).fetchone()[0]
+        u4_target = p.conn.execute("SELECT target FROM units WHERE id=?", (ids["u4"],)).fetchone()[0]
+        u6_target = p.conn.execute("SELECT target FROM units WHERE id=?", (ids["u6"],)).fetchone()[0]
+        u2_new_target = u2_target.replace("παλιά", "αρχαία")
+        with db.Tx(p.conn):
+            # u1: stale dismissal for old target hash -> must be cleared on replace
+            p.conn.execute(
+                "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                (ids["u1"], "punctuation", db.target_hash(u1_target), stamp),
+            )
+            # u2: one stale dismissal (old hash) and one matching dismissal (new hash)
+            p.conn.execute(
+                "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                (ids["u2"], "punctuation", db.target_hash(u2_target), stamp),
+            )
+            p.conn.execute(
+                "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                (ids["u2"], "length", db.target_hash(u2_new_target), stamp),
+            )
+            # u4: initially locked -> dismissal must remain intact
+            p.conn.execute(
+                "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                (ids["u4"], "punctuation", db.target_hash(u4_target), stamp),
+            )
+            # u6: will be concurrently locked after first chunk commits -> dismissal must remain intact
+            p.conn.execute(
+                "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                (ids["u6"], "punctuation", db.target_hash(u6_target), stamp),
+            )
+
+    orig_tx = db.Tx
+    tx_count = 0
+
+    class LockingReplaceTx(orig_tx):
+        def __exit__(self, exc_type, exc, tb):
+            nonlocal tx_count
+            res = super().__exit__(exc_type, exc, tb)
+            tx_count += 1
+            if tx_count == 1:
+                self.conn.execute("UPDATE units SET task_id='concurrent-replace-lock' WHERE id=?", (ids["u6"],))
+                self.conn.commit()
+            return res
+
+    monkeypatch.setattr(db, "Tx", LockingReplaceTx)
+    try:
+        status, res = _post_bulk(slug, {
+            "filter": {},
+            "action": "replace",
+            "find": "παλιά",
+            "replace": "αρχαία",
+            "dry_run": False,
+        })
+        assert status == 200
+        assert res["ok"] is True
+        assert res["updated"] == 2
+        assert res["skipped_locked"] == 2
+
+        with server.opened(slug) as p:
+            u1_d = p.conn.execute("SELECT code, target_hash FROM dismissed_flags WHERE unit_id=?", (ids["u1"],)).fetchall()
+            assert u1_d == []
+            u2_d = p.conn.execute("SELECT code, target_hash FROM dismissed_flags WHERE unit_id=?", (ids["u2"],)).fetchall()
+            assert [(r["code"], r["target_hash"]) for r in u2_d] == [("length", db.target_hash(u2_new_target))]
+            u4_d = p.conn.execute("SELECT code FROM dismissed_flags WHERE unit_id=?", (ids["u4"],)).fetchall()
+            assert [r["code"] for r in u4_d] == ["punctuation"]
+            u6_d = p.conn.execute("SELECT code FROM dismissed_flags WHERE unit_id=?", (ids["u6"],)).fetchall()
+            assert [r["code"] for r in u6_d] == ["punctuation"]
+            assert p.conn.execute("SELECT count(*) FROM history WHERE unit_id=?", (ids["u6"],)).fetchone()[0] == 0
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_bulk_replace_max_rows_enforced_without_full_materialization(tmp_path: Path, monkeypatch):
+    slug, unit_ids, _uids = _seed_many_units(tmp_path, monkeypatch, count=7)
+    monkeypatch.setattr(server, "BULK_PAGE_SIZE", 2)
+    monkeypatch.setattr(server, "BULK_WRITE_CHUNK", 2)
+    monkeypatch.setattr(server, "BULK_REPLACE_MAX_ROWS", 3)
+
+    validate_calls = 0
+    orig_validate = server._validate
+
+    def spy_validate(*args, **kwargs):
+        nonlocal validate_calls
+        validate_calls += 1
+        return orig_validate(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_validate", spy_validate)
+    try:
+        # Filter-based replace with skip_errors=True must reject before scanning/committing any page
+        status, err = _post_bulk(slug, {
+            "filter": {},
+            "action": "replace",
+            "find": "Παλιά",
+            "replace": "Αρχαία",
+            "dry_run": False,
+            "skip_errors": True,
+        })
+        assert status == 400
+        assert "maximum" in (err.get("detail") or err.get("error") or "").lower()
+        assert validate_calls == 0
+
+        # Explicit ids exceeding cap must also reject without partial commits
+        status, err = _post_bulk(slug, {
+            "ids": unit_ids,
+            "action": "replace",
+            "find": "Παλιά",
+            "replace": "Αρχαία",
+            "dry_run": False,
+            "skip_errors": True,
+        })
+        assert status == 400
+        assert "maximum" in (err.get("detail") or err.get("error") or "").lower()
+        assert validate_calls == 0
+
+        with server.opened(slug) as p:
+            assert p.conn.execute("SELECT count(*) FROM units WHERE target LIKE 'Αρχαία%'").fetchone()[0] == 0
+            # Lock 4 of the 7 rows so only 3 unlocked rows remain (== BULK_REPLACE_MAX_ROWS)
+            with db.Tx(p.conn):
+                for locked_id in unit_ids[:4]:
+                    p.conn.execute("UPDATE units SET task_id='lock-cap' WHERE id=?", (locked_id,))
+
+        status, ok_res = _post_bulk(slug, {
+            "filter": {},
+            "action": "replace",
+            "find": "Παλιά",
+            "replace": "Αρχαία",
+            "dry_run": False,
+        })
+        assert status == 200
+        assert ok_res["ok"] is True
+        assert ok_res["updated"] == 3
+        assert ok_res["skipped_locked"] == 4
+        assert validate_calls == 3
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
 
 
 def test_select_bulk_units_projects_minimal_columns_and_keyset_streams(tmp_path: Path, monkeypatch):
