@@ -28,6 +28,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 from ..core import align, db, estimate, fontfix, guides, prompts, risk, tasks
 from ..core.project import STUCK_AFTER as MAX_ATTEMPTS  # failed batches before a string is left to a person
@@ -639,6 +640,52 @@ class Reply:
     tools_used: list = field(default_factory=list)
     truncated: bool = False
     finish_reason: str = ""
+
+
+@dataclass(frozen=True)
+class ModelEligibility:
+    """Result of checking whether a model may currently be scheduled."""
+    eligible: bool
+    reason: str = ""
+    wait: float = 0.0
+
+    def __bool__(self) -> bool:
+        return self.eligible
+
+
+@dataclass(frozen=True)
+class BlockRecovery:
+    """Typed outcome of ``Runner._after_block()``: next chunks, permanent refusal, or deferred."""
+    action: Literal["chunks", "blocked", "deferred"]
+    chunks: list[dict] = field(default_factory=list)
+    reason: str = ""
+
+    @property
+    def deferred(self) -> bool:
+        return self.action == "deferred"
+
+    @property
+    def blocked(self) -> bool:
+        return self.action == "blocked"
+
+    def __bool__(self) -> bool:
+        return bool(self.chunks)
+
+    def __len__(self) -> int:
+        return len(self.chunks)
+
+    def __iter__(self):
+        return iter(self.chunks)
+
+    def __getitem__(self, index):
+        return self.chunks[index]
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, BlockRecovery):
+            return (self.action, self.chunks, self.reason) == (other.action, other.chunks, other.reason)
+        if isinstance(other, list):
+            return self.action != "deferred" and self.chunks == other
+        return NotImplemented
 
 
 def _probe_cli_flags(engine: str, exe: list[str]) -> tuple[str, ...]:
@@ -1799,6 +1846,38 @@ class Runner:
         self._wake()
         return status
 
+    def _is_model_eligible(
+        self,
+        model: str,
+        *,
+        settings: dict | None = None,
+        budget: dict | None = None,
+        now: float | None = None,
+    ) -> ModelEligibility:
+        """Evaluate pause state, cli_only, budget caps, unpriced API caps, reservations, and API availability."""
+        s = self._settings() if settings is None else settings
+        if api_engine.is_api(model):
+            if bool(s.get("cli_only")):
+                return ModelEligibility(False, "cli_only", 0.0)
+            b = self._check_budget(s) if budget is None else budget
+            if b["blocked"]:
+                wait = _seconds_until_midnight() if b.get("scope") == "day" else 0.0
+                return ModelEligibility(False, "budget", wait)
+            lim_proj_cost = max(0.0, float(s.get("budget_cost_project") or 0.0))
+            if lim_proj_cost > 0 and not _is_priced_api_model(model):
+                return ModelEligibility(False, "unpriced", 0.0)
+            if self._is_reservation_saturated(b, model=model):
+                return ModelEligibility(False, "saturated", API_RESERVATION_WAIT)
+            if not api_engine.available(model):
+                return ModelEligibility(False, "unavailable", 0.0)
+        check_now = time.time() if now is None else now
+        key = model or "default"
+        with self.lock:
+            until = self.pauses.get(key, 0)
+        if until > check_now:
+            return ModelEligibility(False, "paused", until - check_now)
+        return ModelEligibility(True)
+
     def _select_candidates(
         self,
         phase: str,
@@ -2677,7 +2756,6 @@ class Runner:
         cfg = self.config
         engine = cfg["engine"]
         exe = self.exe_override.get(engine) or engine_command(engine)
-        models = self._models(phase, live_models=live_models)
         task_id = task["id"]
         folder = Path(task["path"])
         manifest_path = folder / tasks.MANIFEST
@@ -2791,11 +2869,15 @@ class Runner:
                                 if base_ctx is not None:
                                     ch["ctx"] = self._chunk_ctx(project, base_ctx, remaining_items, sources)
                     block_calls += 1
-                    nxt = self._after_block({**ch, "block_calls": block_calls}, self._models(phase), lane, sources,
-                                            project=project, ctx=ctx, salvaged=salvaged)
-                    if nxt:
+                    outcome = self._after_block({**ch, "block_calls": block_calls}, self._models(phase), lane, sources,
+                                                project=project, ctx=ctx, salvaged=salvaged)
+                    if outcome.deferred:
+                        self.log(f"Lane {lane + 1}: deferring {task_id} recovery ({outcome.reason}); leaving batch open.", "warn")
+                        self._release_probe(ch["model"], lane)
+                        return
+                    if outcome.chunks:
                         round_split_or_failover = True
-                        chunks[:0] = nxt
+                        chunks[:0] = outcome.chunks
                     else:
                         _mark_blocked(ch["items"])
                     continue
@@ -2822,10 +2904,15 @@ class Runner:
                     first["plain"] = False
                     self.log(f"Lane {lane + 1}: the model refused in plain text; treating as a safety block.", "warn")
                     block_calls += 1
-                    nxt = self._after_block({**ch, "block_calls": block_calls}, models, lane, sources, project=project, ctx=ctx)
-                    if nxt:
+                    outcome = self._after_block({**ch, "block_calls": block_calls}, self._models(phase), lane, sources,
+                                                project=project, ctx=ctx)
+                    if outcome.deferred:
+                        self.log(f"Lane {lane + 1}: deferring {task_id} recovery ({outcome.reason}); leaving batch open.", "warn")
+                        self._release_probe(ch["model"], lane)
+                        return
+                    if outcome.chunks:
                         round_split_or_failover = True
-                        chunks[:0] = nxt
+                        chunks[:0] = outcome.chunks
                     else:
                         _mark_blocked(ch["items"])
                     continue
@@ -2972,27 +3059,25 @@ class Runner:
         return out
 
     def _pick_block_fallback(self, current_model: str, tried: tuple[str, ...], models: list[str],
-                             budget: dict, *, allow_api: bool = True) -> tuple[str | None, tuple[str, ...] | None, bool]:
+                             budget: dict, settings: dict | None = None, *,
+                             allow_api: bool = True) -> tuple[str | None, tuple[str, ...] | None, bool]:
         """Return ``(model, next_tried, is_api)`` for a refused chunk, preferring cross-family CLI."""
+        s = self._settings() if settings is None else settings
+        now = time.time()
         family = _family(current_model)
         for alt in models:
             if (not api_engine.is_api(alt) and alt != current_model and _family(alt) != family
-                    and self._available(alt) and alt not in tried):
+                    and alt not in tried and self._is_model_eligible(alt, settings=s, budget=budget, now=now)):
                 return alt, tuple(dict.fromkeys((*tried, current_model))), False
-        if allow_api:
-            lim_proj_cost = max(0.0, float(self._settings().get("budget_cost_project") or 0.0))
-            if not budget["blocked"] and not self._settings().get("cli_only"):
-                for alt in models:
-                    if (api_engine.is_api(alt) and alt != current_model and api_engine.available(alt)
-                            and (lim_proj_cost <= 0 or _is_priced_api_model(alt))
-                            and not self._is_reservation_saturated(budget, model=alt)
-                            and self._available(alt) and alt not in tried):
-                        return alt, tuple(dict.fromkeys((*tried, current_model, alt))), True
+        for alt in models if allow_api else ():
+            if (api_engine.is_api(alt) and alt != current_model and alt not in tried
+                    and self._is_model_eligible(alt, settings=s, budget=budget, now=now)):
+                return alt, tuple(dict.fromkeys((*tried, current_model, alt))), True
         return None, None, False
 
     def _after_block(self, ch: dict, models: list[str], lane: int, sources: dict[int, str],
                      project: Project | None = None, ctx: dict | None = None,
-                     salvaged: bool = False, block_calls: int | None = None) -> list[dict]:
+                     salvaged: bool = False, block_calls: int | None = None) -> BlockRecovery:
         """A provider's safety filter refused a whole answer because of one or a few lines.
         1. pull lines matching SENSITIVE into their own chunk, keeping the rest on the primary
            model and routing risky chunks of any size to a cross-family CLI fallback (or small
@@ -3004,26 +3089,30 @@ class Runner:
            a model that already refused; remaining lines are flagged blocked for a person."""
         items = ch["items"]
         settings = self._settings()
-        cli_only = bool(settings.get("cli_only"))
         budget = self._check_budget(settings)
         split_depth = int(ch.get("split_depth", 0))
         calls_used = int(ch.get("block_calls", 0)) if block_calls is None else block_calls
+        now = time.time()
 
-        def usable(m: str) -> bool:
-            if not self._available(m):
-                return False
-            if api_engine.is_api(m):
-                return (
-                    not cli_only
-                    and not budget["blocked"]
-                    and not self._is_reservation_saturated(budget, model=m)
-                    and api_engine.available(m)
-                )
-            return True
+        eligible_models: list[str] = []
+        reasons: list[str] = []
+        for m in models:
+            elig = self._is_model_eligible(m, settings=settings, budget=budget, now=now)
+            if elig:
+                eligible_models.append(m)
+            elif elig.reason and elig.reason not in reasons:
+                reasons.append(elig.reason)
 
-        usable_models = [m for m in models if usable(m)]
-        first = usable_models[0] if usable_models else ch["model"]
-        active = ch["model"] if usable(ch["model"]) else first
+        if not eligible_models:
+            if not reasons:
+                ch_elig = self._is_model_eligible(ch["model"], settings=settings, budget=budget, now=now)
+                if ch_elig.reason:
+                    reasons.append(ch_elig.reason)
+            detail = ", ".join(reasons) if reasons else "no models configured"
+            return BlockRecovery(action="deferred", chunks=[], reason=f"no eligible models available ({detail})")
+
+        first = eligible_models[0]
+        active = ch["model"] if ch["model"] in eligible_models else first
         plain = {n: re.sub(r"<[^>]+>", " ", sources.get(n, "")) for n in items}
         risky = [n for n in items if SENSITIVE.search(plain[n])]
         rest = [n for n in items if n not in risky]
@@ -3033,7 +3122,7 @@ class Runner:
             risky_tried = tuple(dict.fromkeys((*ch.get("tried", ()), ch["model"])))
             routed_note = ""
             alt, next_tried, alt_is_api = self._pick_block_fallback(
-                ch["model"], ch.get("tried", ()), usable_models, budget, allow_api=len(risky) <= SMALL_BLOCK
+                ch["model"], ch.get("tried", ()), eligible_models, budget, settings, allow_api=len(risky) <= SMALL_BLOCK
             )
             if alt is not None and next_tried is not None:
                 risky_model = alt
@@ -3050,9 +3139,9 @@ class Runner:
             if project is not None and base_ctx is not None:
                 for sub in out:
                     sub["ctx"] = self._chunk_ctx(project, base_ctx, sub["items"], sources)
-            return out
+            return BlockRecovery(action="chunks", chunks=out)
         alt, next_tried, alt_is_api = self._pick_block_fallback(
-            ch["model"], ch.get("tried", ()), usable_models, budget, allow_api=len(items) <= SMALL_BLOCK
+            ch["model"], ch.get("tried", ()), eligible_models, budget, settings, allow_api=len(items) <= SMALL_BLOCK
         )
         if alt is not None and next_tried is not None:
             if alt_is_api:
@@ -3069,18 +3158,18 @@ class Runner:
             }
             if "ctx" in ch:
                 nxt["ctx"] = ch["ctx"]
-            return [nxt]
+            return BlockRecovery(action="chunks", chunks=[nxt])
         if (ch["tries"] == 0 and len(items) > SMALL_BLOCK and not salvaged and not ch.get("salvaged")
                 and not risky and calls_used < MAX_BLOCK_CALLS):
             self.log(f"Lane {lane + 1}: the safety filter refused {len(items)} lines; retrying once.", "warn")
             retried = {k: v for k, v in ch.items() if k != "block_calls"}
             retried.update(model=active, tries=1, split_depth=split_depth)
-            return [retried]
+            return BlockRecovery(action="chunks", chunks=[retried])
         if len(items) > 1 and split_depth < MAX_BLOCK_SPLIT_DEPTH and calls_used < MAX_BLOCK_CALLS:
             mid = len(items) // 2
             self.log(f"Lane {lane + 1}: splitting {len(items)} refused lines to find the one the filter objects to.", "warn")
             tried = tuple(dict.fromkeys((*ch.get("tried", ()), ch["model"])))
-            split_model = next((m for m in usable_models if not api_engine.is_api(m) and m not in tried), active)
+            split_model = next((m for m in eligible_models if not api_engine.is_api(m) and m not in tried), active)
             out = [
                 {"items": items[:mid], "model": split_model, "tries": 1, "isolated": True,
                  "tried": tried, "split_depth": split_depth + 1},
@@ -3090,8 +3179,8 @@ class Runner:
             if project is not None and base_ctx is not None:
                 for sub in out:
                     sub["ctx"] = self._chunk_ctx(project, base_ctx, sub["items"], sources)
-            return out
-        return []
+            return BlockRecovery(action="chunks", chunks=out)
+        return BlockRecovery(action="blocked", chunks=[])
 
     def _available(self, model: str) -> bool:
         with self.lock:

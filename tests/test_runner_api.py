@@ -1507,6 +1507,151 @@ def test_unpriced_api_call_without_usd_cap_tracks_unpriced_tokens_and_flags_unkn
     assert "cannot be verified" in status_capped["reason"]
 
 
+def test_is_model_eligible_evaluates_all_policy_rules(project, monkeypatch):
+    from localie.core import db
+
+    unpriced = "api:openai:deepseek-chat"
+    priced = "api:gemini:gemini-2.5-flash"
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    # Baseline eligible
+    assert r._is_model_eligible("fake-1").eligible is True
+    assert r._is_model_eligible(priced).eligible is True
+
+    # Pause state
+    r.pauses["fake-1"] = time.time() + 120
+    elig_paused = r._is_model_eligible("fake-1")
+    assert not elig_paused and elig_paused.reason == "paused" and elig_paused.wait > 0
+    r.pauses.pop("fake-1", None)
+
+    # cli_only blocks API but keeps CLI
+    project.update_settings({"cli_only": True})
+    r._settings_cache = None
+    elig_cli = r._is_model_eligible(priced)
+    assert not elig_cli and elig_cli.reason == "cli_only"
+    assert r._is_model_eligible("fake-1").eligible is True
+
+    # Unpriced API cap when budget_cost_project > 0
+    project.update_settings({"cli_only": False, "budget_cost_project": 1.00})
+    r._settings_cache = None
+    elig_unpriced = r._is_model_eligible(unpriced)
+    assert not elig_unpriced and elig_unpriced.reason == "unpriced"
+    assert r._is_model_eligible(priced).eligible is True
+
+    # API provider availability
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: False)
+    elig_unavail = r._is_model_eligible(priced)
+    assert not elig_unavail and elig_unavail.reason == "unavailable"
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    # Reservation saturation
+    project.update_settings({"budget_cost_project": 0.0, "budget_tokens_project": 500})
+    r._settings_cache = None
+    call_id, _, _ = r._reserve_api_budget(priced, "prompt")
+    assert call_id is not None
+    elig_sat = r._is_model_eligible(priced)
+    assert not elig_sat and elig_sat.reason == "saturated" and elig_sat.wait == runner_mod.API_RESERVATION_WAIT
+    r._release_api_reservation(call_id)
+
+    # Committed budget block (daily scope reports wait until midnight)
+    project.update_settings({"budget_tokens_project": 0, "budget_tokens_day": 100})
+    db.add_usage(project.conn, "api", priced, calls=1, tokens_in=150, tokens_out=50)
+    r._settings_cache = None
+    elig_budget = r._is_model_eligible(priced)
+    assert not elig_budget and elig_budget.reason == "budget" and elig_budget.wait > 0
+
+
+def test_after_block_skips_unpriced_api_cap_on_retry_isolation_and_defers_when_only_unpriced(project, api):
+    unpriced = "api:openai:deepseek-chat"
+    priced = "api:gemini:gemini-2.5-flash"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": f"{unpriced}, {priced}",
+        "budget_cost_project": 0.50,
+    })
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=unpriced, fallback_models=[])
+
+    clean_sources = {n: f"Plain tactical note {n}." for n in range(1, 41)}
+    mixed_sources = dict(clean_sources)
+    mixed_sources[7] = "Get that kid out of here!"
+
+    # Retry skips unpriced ch["model"] and routes to priced API model
+    big_clean = {"items": list(range(1, 41)), "model": unpriced, "tries": 0}
+    retried = r._after_block(big_clean, [unpriced, priced], 0, clean_sources)
+    assert retried.action == "chunks"
+    assert len(retried) == 1 and retried[0]["model"] == priced
+
+    # SENSITIVE isolation routes BOTH rest and risky away from unpriced API model
+    big_mixed = {"items": list(range(1, 41)), "model": unpriced, "tries": 0}
+    parts = r._after_block(big_mixed, [unpriced, priced], 0, mixed_sources)
+    assert parts.action == "chunks"
+    assert len(parts) == 2
+    assert all(p["model"] == priced for p in parts)
+
+    # When ONLY the unpriced API model is configured, _after_block defers instead of falling back to ch["model"]
+    deferred = r._after_block(big_mixed, [unpriced], 0, mixed_sources)
+    assert deferred.action == "deferred"
+    assert deferred.deferred is True
+    assert deferred.chunks == []
+    assert "unpriced" in deferred.reason
+    assert deferred != []
+
+
+def test_run_batch_defers_on_mid_batch_cli_only_toggle_with_only_api_model(tmp_path, monkeypatch):
+    from localie.core import tasks as core_tasks
+
+    strings = [(f"h{i:04d}", f"We walk down the corridor {i}.") for i in range(1, 5)]
+    p = _make_batch_project(tmp_path, monkeypatch, strings, "CliOnlyDefer")
+    try:
+        p.update_settings({"antigravity_fallbacks": "", "api_fallbacks": "", "cli_only": False})
+        info = core_tasks.claim(p, kind="translate", agent="test", max_units=4, commands=False)
+        task = p.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+        folder = Path(task["path"])
+
+        api_calls: list[str] = []
+
+        def fake_api_call(model, prompt, stop=None, timeout=600.0):
+            api_calls.append(model)
+            # User enables cli_only mid-batch while API call is in flight
+            p.update_settings({"cli_only": True})
+            r._settings_cache = None
+            return ApiReply(
+                text="1| Πρώτη γραμμή\n2| Κομμέν",
+                tokens_in=100,
+                tokens_out=25,
+                failure="blocked",
+                message="content_filter",
+            )
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda model: True)
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.lanes[0] = {}
+        r.config.update(engine="antigravity", model=API, fallback_models=[])
+        r.recovering[API] = 0
+
+        r._batch(p, 0, task, "translate", API)
+
+        # No follow-up call to the forbidden API model, no consecutive_errors increment
+        assert api_calls == [API]
+        assert r.consecutive_errors == 0
+        assert r.recovering.get(API) is None
+        assert not any("Blocked API model" in e["text"] for e in r.log_lines)
+        assert any("deferring" in e["text"] and "cli_only" in e["text"] for e in r.log_lines)
+        # Task stays open with salvaged line 1 preserved on disk and zero blocked lines
+        row = p.conn.execute("SELECT status FROM tasks WHERE id=?", (info["id"],)).fetchone()
+        assert row["status"] == "open"
+        work_entries, _ = core_tasks.parse_work((folder / core_tasks.WORK).read_text(encoding="utf-8"))
+        assert work_entries[1]["text"] == "Πρώτη γραμμή"
+        assert p.conn.execute("SELECT count(*) FROM units WHERE flags LIKE '%blocked%'").fetchone()[0] == 0
+    finally:
+        p.close()
+
+
 def test_runner_forwards_phase_and_api_reasoning_settings(project, monkeypatch):
     assert project.settings["api_thinking_budget"] == ""
     assert project.settings["api_reasoning_effort"] == ""
