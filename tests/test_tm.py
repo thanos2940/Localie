@@ -471,3 +471,60 @@ def test_similar_examples_includes_cross_project_tm_prioritizing_local_reviewed(
     finally:
         p_sib.close()
         p_cur.close()
+
+
+def test_similar_examples_and_unit_api_expose_similarity_percentage(tmp_path, isolated_projects, client):
+    p_sib = _create_project(tmp_path, "Sibling Similarity", [
+        ("s1", "Keep your voice down. The relic reacts to magic."),
+    ])
+    p_cur = _create_project(tmp_path, "Current Similarity", [
+        ("c1", "Keep your voice down. The Artefact reacts to magic."),
+        ("c2", "Keep your voice down. The shard reacts to magic."),
+    ])
+    try:
+        stamp = db.now()
+        with db.Tx(p_sib.conn):
+            p_sib.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='s1'",
+                ("Χαμήλωσε τη φωνή σου. Το κειμήλιο αντιδρά στη μαγεία.", stamp),
+            )
+        assert tm.sync_project(p_sib) == 1
+
+        with db.Tx(p_cur.conn):
+            p_cur.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human', updated_at=? WHERE uid='c2'",
+                ("Χαμήλωσε τη φωνή σου. Το θραύσμα αντιδρά στη μαγεία.", stamp),
+            )
+
+        target_unit = p_cur.conn.execute("SELECT * FROM units WHERE uid='c1'").fetchone()
+
+        # Local + cross-project matches both carry 0..100 integer similarity
+        examples = tasks.similar_examples(p_cur, [target_unit], limit=4)
+        assert len(examples) == 2
+        for ex in examples:
+            assert isinstance(ex["similarity"], int)
+            assert 30 <= ex["similarity"] <= 100
+
+        # Direct tm.query_similar also carries similarity
+        tm_only = tm.query_similar(p_cur, [target_unit], limit=4, max_chars=2000)
+        assert len(tm_only) == 1
+        assert isinstance(tm_only[0]["similarity"], int)
+        assert 30 <= tm_only[0]["similarity"] <= 100
+
+        # GET /api/p/{slug}/units/{uid} includes numeric similarity on similar entries
+        res = client.get(f"/api/p/{p_cur.slug}/units/{target_unit['id']}", headers=_headers())
+        assert res.status_code == 200
+        body = res.json()
+        assert len(body["similar"]) == 2
+        for s in body["similar"]:
+            assert isinstance(s["similarity"], int)
+            assert 0 <= s["similarity"] <= 100
+
+        # GET /api/p/{slug} includes length_expansion matching target language profile
+        info_res = client.get(f"/api/p/{p_cur.slug}", headers=_headers())
+        assert info_res.status_code == 200
+        assert info_res.json()["length_expansion"] == pytest.approx(1.2)
+    finally:
+        p_sib.close()
+        p_cur.close()
+

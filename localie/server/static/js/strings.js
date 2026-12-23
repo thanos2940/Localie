@@ -1,7 +1,25 @@
 import {
-  api, confirmDialog, fail, field, fill, fmt, h, head, main, modal, pill, renderDiff, rich, select, state, toast,
+  api, confirmDialog, fail, field, fill, fmt, h, head, main, modal, pill, renderDiff, rich, select, state, toast, tokenRegex,
 } from './core.js';
 import { openAddTermModal } from './glossary.js';
+
+function svgIcon(pathD, size = 14) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS(ns, 'path');
+  p.setAttribute('stroke-linecap', 'round');
+  p.setAttribute('stroke-linejoin', 'round');
+  p.setAttribute('d', pathD);
+  svg.append(p);
+  return svg;
+}
 
 export async function strings(params = {}) {
   const i = state.info;
@@ -1138,6 +1156,48 @@ export async function strings(params = {}) {
       placeholder: 'Feminine form (only when the line must change for a female player character)',
       rows: 2,
     });
+    let activeTa = ta;
+    ta.addEventListener('focus', () => { activeTa = ta; });
+    taF.addEventListener('focus', () => { activeTa = taF; });
+
+    const stripMarkupForLength = (text) => {
+      const raw = text || '';
+      if (!raw) return '';
+      return raw.replace(tokenRegex(), ' ');
+    };
+    const srcPlainLen = stripMarkupForLength(u.source).length;
+    const lengthExp = Math.max(0.25, Number(i.length_expansion) || 1.0);
+    const ratioLimit = (u.kind === 'name' ? 2.2 : 2.8) * lengthExp;
+    const lengthCountsEl = h('span', { class: 'length-meter-counts' });
+    const lengthStatusEl = h('span', { class: 'length-meter-status' });
+    const lengthMeterEl = h('div', { class: 'length-meter', 'aria-live': 'polite' },
+      lengthCountsEl,
+      lengthStatusEl);
+
+    const updateLengthMeter = () => {
+      const tgtPlainLen = stripMarkupForLength(ta.value).length;
+      const hasTarget = ta.value.trim().length > 0;
+      const ratio = srcPlainLen > 0 ? tgtPlainLen / srcPlainLen : null;
+      const ratioText = (hasTarget && ratio !== null) ? ` · ${ratio.toFixed(1)}×` : '';
+      lengthCountsEl.textContent = `${tgtPlainLen} / ${srcPlainLen} chars${ratioText}`;
+
+      const tooLong = hasTarget && srcPlainLen >= 8 && tgtPlainLen > ratioLimit * srcPlainLen + 15;
+      const tooShort = hasTarget && u.kind !== 'book' && srcPlainLen >= 20 && tgtPlainLen < 0.35 * lengthExp * srcPlainLen;
+      const isWarn = tooLong || tooShort;
+      lengthMeterEl.classList.toggle('is-warn', isWarn);
+      lengthMeterEl.classList.toggle('is-ok', hasTarget && !isWarn);
+      if (tooLong) {
+        lengthStatusEl.textContent = '⚠ Too long (QA limit)';
+      } else if (tooShort) {
+        lengthStatusEl.textContent = '⚠ Too short (QA limit)';
+      } else if (hasTarget) {
+        lengthStatusEl.textContent = 'Within QA limit';
+      } else {
+        lengthStatusEl.textContent = '';
+      }
+    };
+    updateLengthMeter();
+
     const aiSuggestWrap = h('div', { class: 'ai-suggest-slot' });
     const issuesEl = h('div', { class: 'issues' });
     const note = h('input', { value: u.note || '', placeholder: 'Note for yourself / reviewers' });
@@ -1256,10 +1316,73 @@ export async function strings(params = {}) {
         } catch (e) { fail(e); }
       }, 350);
     };
-    ta.addEventListener('input', validate);
+    ta.addEventListener('input', () => {
+      updateLengthMeter();
+      validate();
+    });
     taF.addEventListener('input', validate);
 
-    const sourceBlock = h('div', { class: 'text-block' }, rich(u.source));
+    const isTargetDirty = () => ta.value !== (u.target || '');
+    const isEditorDirty = () => ta.value !== (u.target || '') || taF.value !== (u.target_f || '');
+
+    function insertAtCursor(text) {
+      const str = String(text ?? '');
+      if (!str) return;
+      const targetEl = (activeTa && activeTa.isConnected) ? activeTa : ta;
+      const start = typeof targetEl.selectionStart === 'number' ? targetEl.selectionStart : targetEl.value.length;
+      const end = typeof targetEl.selectionEnd === 'number' ? targetEl.selectionEnd : start;
+      const val = targetEl.value;
+      targetEl.value = val.slice(0, start) + str + val.slice(end);
+      const caret = start + str.length;
+      targetEl.selectionStart = caret;
+      targetEl.selectionEnd = caret;
+      targetEl.focus();
+      if (targetEl === ta) updateLengthMeter();
+      validate();
+    }
+
+    async function replaceTarget(newText, { title, message, confirmLabel = 'Replace' }) {
+      const next = String(newText ?? '');
+      if (ta.value !== next && isTargetDirty()) {
+        const ok = await confirmDialog({
+          title,
+          message,
+          confirmLabel,
+          danger: true,
+        });
+        if (!ok) return;
+      }
+      ta.value = next;
+      updateLengthMeter();
+      validate();
+      ta.focus();
+    }
+
+    async function navigateToUnit(unitId) {
+      if (unitId === u.id) return;
+      if (isEditorDirty()) {
+        const ok = await confirmDialog({
+          title: 'Discard unsaved edits?',
+          message: 'You have unsaved changes in the editor. Opening another conversation line will discard your current draft.',
+          confirmLabel: 'Discard & open',
+          danger: true,
+        });
+        if (!ok) return;
+      }
+      await open(unitId).catch(fail);
+    }
+
+    let showSourceDiff = Boolean(u.previous_source);
+    const sourceBlock = h('div', { class: 'text-block' });
+    const renderSourceBlock = () => {
+      fill(
+        sourceBlock,
+        showSourceDiff && u.previous_source
+          ? renderDiff(u.previous_source, u.source)
+          : rich(u.source, undefined, { onTokenClick: insertAtCursor }),
+      );
+    };
+    renderSourceBlock();
     let lastSelectedPhrase = '';
 
     function getSelectedSourcePhrase() {
@@ -1337,6 +1460,7 @@ export async function strings(params = {}) {
             onclick: () => {
               ta.value = res.suggestion;
               if (res.suggestion_f && !taF.value) taF.value = res.suggestion_f;
+              updateLengthMeter();
               fill(aiSuggestWrap);
               showIssues(resIssues);
               validate();
@@ -1589,12 +1713,16 @@ export async function strings(params = {}) {
         listEl);
     }
 
-    let showSourceDiff = Boolean(u.previous_source);
-    const sourceBlock = h('div', { class: 'text-block' });
-    const renderSourceBlock = () => {
-      fill(sourceBlock, showSourceDiff && u.previous_source ? renderDiff(u.previous_source, u.source) : rich(u.source));
-    };
-    renderSourceBlock();
+    const copySourceBtn = h('button', {
+      type: 'button',
+      class: 'ghost small copy-aid-btn',
+      title: 'Copy source text into translation',
+      onclick: () => replaceTarget(u.source || '', {
+        title: 'Replace unsaved edits?',
+        message: 'You have unsaved changes in the translation box. Copying the source text will replace your current draft.',
+        confirmLabel: 'Copy source',
+      }),
+    }, 'Copy source');
 
     const sourceDiffToggle = u.previous_source
       ? h('input', {
@@ -1621,8 +1749,11 @@ export async function strings(params = {}) {
               type: 'button',
               class: 'small ghost',
               onclick: () => act('dismiss_diff'),
-            }, 'Dismiss diff')))
-      : h('h3', {}, `Source (${i.source_lang})`);
+            }, 'Dismiss diff'),
+            copySourceBtn))
+      : h('div', { class: 'row between source-header' },
+          h('h3', { style: { margin: 0 } }, `Source (${i.source_lang})`),
+          copySourceBtn);
 
     fill(editor,
       h('div', { class: 'row between' },
@@ -1634,13 +1765,29 @@ export async function strings(params = {}) {
           h('button', { class: 'small', onclick: () => move(1) }, '↓'),
           h('button', { type: 'button', class: 'small editor-close', 'aria-label': 'Close editor', title: 'Close (Esc)', onclick: closeDrawer }, '✕'))),
       sourceHeader,
-      sourceBlock,
+      h('div', { class: 'source-block-wrap' }, sourceBlock, selectionGlossaryBtn),
       u.twins > 1 ? h('div', { class: 'small muted', style: { marginTop: '4px' } }, `Identical text appears ${u.twins}× in the game — saving updates the untranslated copies too.`) : null,
-      u.ref ? h('details', {},
-        h('summary', { class: 'small muted', style: { cursor: 'pointer', marginTop: '8px' } }, 'Reference translation'),
-        h('div', { class: 'text-block small' }, rich(u.ref))) : null,
+      u.ref ? h('details', { class: 'ref-block' },
+        h('summary', { class: 'ref-summary small muted' },
+          h('span', { class: 'ref-summary-label' }, 'Reference translation'),
+          h('button', {
+            type: 'button',
+            class: 'ghost small ref-copy-btn',
+            title: 'Copy reference translation into target box',
+            onclick: (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              replaceTarget(u.ref || '', {
+                title: 'Replace unsaved edits?',
+                message: 'You have unsaved changes in the translation box. Copying the reference translation will replace your current draft.',
+                confirmLabel: 'Copy to target',
+              });
+            },
+          }, 'Copy to target')),
+        h('div', { class: 'text-block small ref-text' }, rich(u.ref))) : null,
       h('h3', {}, `Translation (${i.target_lang})`),
       ta,
+      lengthMeterEl,
       aiSuggestWrap,
       h('details', { open: !!u.target_f },
         h('summary', { class: 'small muted', style: { cursor: 'pointer', margin: '6px 0' } }, 'Feminine variant for the player'),
@@ -1675,20 +1822,27 @@ export async function strings(params = {}) {
         h('span', {}, h('kbd', {}, '?'), ' Shortcuts')),
       field('Note', note),
       u.conversation
-        ? h('div', {},
+        ? h('div', { class: 'conv-section' },
             h('h3', {}, `Conversation · ${u.conversation.group}`),
             u.conversation.synopsis ? h('div', { class: 'small muted', style: { marginBottom: '6px' } }, u.conversation.synopsis) : null,
-            h('div', { class: 'text-block small', style: { whiteSpace: 'normal' } }, u.conversation.lines.map((x) => h('div', {
-              style: {
-                padding: '3px 0',
-                fontWeight: x.id === u.id ? '600' : '400',
-                borderLeft: x.id === u.id ? '3px solid var(--accent)' : '3px solid transparent',
-                paddingLeft: '6px',
-              },
-            },
-            h('span', { class: 'muted' }, `${x.speaker || '—'}: `),
-            rich(x.source),
-            x.target ? h('div', { class: 'muted' }, rich(x.target)) : null))))
+            h('div', { class: 'conv-list small' }, u.conversation.lines.map((x) => {
+              const isActive = x.id === u.id;
+              const content = h('div', { class: 'conv-row-content' },
+                h('div', { class: 'conv-row-line' },
+                  h('span', { class: isActive ? 'conv-speaker conv-speaker-active' : 'conv-speaker muted' }, `${x.speaker || '—'}: `),
+                  rich(x.source)),
+                x.target ? h('div', { class: 'conv-row-target muted' }, rich(x.target)) : null);
+              if (isActive) {
+                return h('div', { class: 'conv-row conv-row-active', 'aria-current': 'true' }, content);
+              }
+              return h('button', {
+                type: 'button',
+                class: 'conv-row conv-row-btn',
+                'data-unit-id': String(x.id),
+                title: `Open line by ${x.speaker || 'speaker'}`,
+                onclick: () => navigateToUnit(x.id),
+              }, content, h('span', { class: 'conv-chevron', 'aria-hidden': 'true' }, '›'));
+            })))
         : null,
       u.context ? h('div', { class: 'small muted', style: { marginTop: '6px' } }, `Stage note: ${u.context}`) : null,
       h('div', { class: 'glossary-section' },
@@ -1701,14 +1855,42 @@ export async function strings(params = {}) {
             onclick: () => openEditorAddTerm(),
           }, '+ Add term')),
         u.glossary.length
-          ? h('div', { class: 'glossary-chips' }, u.glossary.map((g) => h('span', { class: 'chip', title: [g.type, g.gender, g.note].filter(Boolean).join(' · ') },
-              h('b', {}, g.term), '→', g.keep_original ? g.term : g.translation,
-              g.status === 'proposed' ? h('span', { class: 'muted' }, '(proposed)') : null)))
+          ? h('div', { class: 'glossary-chips' }, u.glossary.map((g) => {
+              const insertText = (g.keep_original ? g.term : g.translation) || g.term;
+              const metaTitle = [g.type, g.gender, g.note, 'Click to insert at cursor'].filter(Boolean).join(' · ');
+              return h('button', {
+                type: 'button',
+                class: 'chip chip-btn glossary-chip-btn',
+                'data-term': insertText,
+                title: metaTitle,
+                onmousedown: (e) => e.preventDefault(),
+                onclick: () => insertAtCursor(insertText),
+              },
+              h('b', {}, g.term), h('span', { class: 'muted', 'aria-hidden': 'true' }, '→'), insertText,
+              g.status === 'proposed' ? h('span', { class: 'muted' }, '(proposed)') : null);
+            }))
           : h('div', { class: 'small muted' }, 'No matching glossary terms yet.')),
       u.similar.length
-        ? h('div', {},
+        ? h('div', { class: 'tm-section' },
             h('h3', {}, 'Similar translated lines'),
-            u.similar.map((s) => h('div', { class: 'small', style: { marginBottom: '6px' } }, h('div', { class: 'muted' }, s.source), h('div', {}, s.target))))
+            h('div', { class: 'tm-list' }, u.similar.map((s) => h('div', { class: 'tm-card' },
+              h('div', { class: 'tm-card-body' },
+                h('div', { class: 'tm-card-source small' },
+                  typeof s.similarity === 'number'
+                    ? h('span', { class: 'tm-sim-badge', title: `${s.similarity}% source similarity` }, `${s.similarity}%`)
+                    : null,
+                  h('span', { class: 'tm-diff muted' }, renderDiff(s.source || '', u.source || ''))),
+                h('div', { class: 'tm-card-target small' }, rich(s.target || ''))),
+              h('button', {
+                type: 'button',
+                class: 'small tm-apply-btn',
+                title: 'Apply this translation memory match to target',
+                onclick: () => replaceTarget(s.target || '', {
+                  title: 'Replace unsaved edits?',
+                  message: 'You have unsaved changes in the translation box. Applying this translation memory match will replace your current draft.',
+                  confirmLabel: 'Apply match',
+                }),
+              }, 'Apply')))))
         : null,
       buildHistory());
     ta.focus();

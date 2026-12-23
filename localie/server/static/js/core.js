@@ -242,15 +242,27 @@ export function tokenRegex(pattern = state.info?.highlight) {
   return _tokRegex;
 }
 
-export function rich(text, pattern) {
+export function rich(text, pattern, opts = null) {
   const str = text || '';
   const rx = pattern !== undefined ? tokenRegex(pattern) : tokenRegex();
+  const onTokenClick = opts?.onTokenClick;
   const frag = document.createDocumentFragment();
   let last = 0;
   for (const m of str.matchAll(rx)) {
     if (!m[0]) continue;
-    frag.append(str.slice(last, m.index), h('span', { class: 'tok' }, m[0]));
-    last = m.index + m[0].length;
+    const tok = m[0];
+    const node = onTokenClick
+      ? h('button', {
+          type: 'button',
+          class: 'tok tok-btn',
+          'data-token': tok,
+          title: `Insert ${tok} at cursor`,
+          onmousedown: (e) => e.preventDefault(),
+          onclick: () => onTokenClick(tok),
+        }, tok)
+      : h('span', { class: 'tok' }, tok);
+    frag.append(str.slice(last, m.index), node);
+    last = m.index + tok.length;
   }
   frag.append(str.slice(last));
   return frag;
