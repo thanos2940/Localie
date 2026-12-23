@@ -791,13 +791,11 @@ class Project:
         by_status: dict[str, int] = {}
         by_kind: dict[str, dict] = {}
         words = 0
-        flagged = 0
         stuck = 0
-        for kind, status, n, chars, w, fl, st in conn.execute(
+        for kind, status, n, chars, w, st in conn.execute(
             "SELECT kind, status, count(*), sum(length(source)), "
             "sum(CASE WHEN status NOT IN ('skip','obsolete') "
             "THEN length(source) - length(replace(source, ' ', '')) + 1 ELSE 0 END), "
-            "sum(CASE WHEN flags IS NOT NULL AND flags != '[]' THEN 1 ELSE 0 END), "
             "sum(CASE WHEN status = 'new' AND attempts >= ? THEN 1 ELSE 0 END) "
             "FROM units GROUP BY kind, status",
             (STUCK_AFTER,),
@@ -808,7 +806,6 @@ class Project:
             k["total"] += n
             k["chars"] += chars or 0
             words += w or 0
-            flagged += fl or 0
             stuck += st or 0
         total = sum(v for k, v in by_status.items() if k != "obsolete")
         active = total - by_status.get("skip", 0)
@@ -817,6 +814,7 @@ class Project:
             "SELECT count(DISTINCT source_hash) FROM units WHERE status IN ('new','claimed')").fetchone()[0]
         gloss = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
         tasks = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
+        flagged = conn.execute("SELECT count(DISTINCT unit_id) FROM unit_flags").fetchone()[0]
         return {"total": total, "active": active, "done": done, "by_status": by_status, "by_kind": by_kind,
                 "words": words, "unique_left": unique_left, "glossary": gloss, "tasks": tasks, "flagged": flagged,
                 "stuck": stuck, "percent": round(100 * done / active, 2) if active else 0.0}

@@ -909,6 +909,8 @@ def test_budget_settings_validation_and_runner_estimate(tmp_path: Path, monkeypa
         assert r._settings()["budget_cost_project"] == 10.0
     finally:
         runner.drop(slug)
+
+
 async def _call_async(method: str, path: str, query: str = "", headers: dict | None = None, body: bytes = b"") -> tuple[int, bytes]:
     hdrs = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
     scope = {
@@ -1074,7 +1076,7 @@ def test_stats_single_pass_parity_and_write_invalidated_cache(tmp_path: Path, mo
             "SELECT count(DISTINCT source_hash) FROM units WHERE status IN ('new','claimed')").fetchone()[0]
         gloss = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
         tasks = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
-        flagged = conn.execute("SELECT count(*) FROM units WHERE flags IS NOT NULL AND flags != '[]'").fetchone()[0]
+        flagged = conn.execute("SELECT count(DISTINCT unit_id) FROM unit_flags").fetchone()[0]
         stuck = conn.execute(
             f"SELECT count(*) FROM units WHERE status='new' AND attempts >= {proj_mod.STUCK_AFTER}"
         ).fetchone()[0]
@@ -1087,12 +1089,12 @@ def test_stats_single_pass_parity_and_write_invalidated_cache(tmp_path: Path, mo
         rows = [
             ("u1", "Hello brave world", "h1", "dialogue", "new", None, 0),
             ("u2", "Hello brave world", "h1", "dialogue", "claimed", "[]", 2),
-            ("u3", "Stuck line here", "h2", "dialogue", "new", '["length"]', proj_mod.STUCK_AFTER),
-            ("u4", "Translated line", "h3", "name", "translated", '["tag"]', proj_mod.STUCK_AFTER + 1),
+            ("u3", "Stuck line here", "h2", "dialogue", "new", '[{"code":"length"}]', proj_mod.STUCK_AFTER),
+            ("u4", "Translated line", "h3", "name", "translated", '[{"code":"tag"}]', proj_mod.STUCK_AFTER + 1),
             ("u5", "Checked line", "h4", "description", "checked", None, 0),
             ("u6", "Reviewed line", "h5", "description", "reviewed", "[]", 0),
             ("u7", "Skip me", "h6", "dev", "skip", None, 0),
-            ("u8", "Old string", "h7", "dialogue", "obsolete", '["old"]', 5),
+            ("u8", "Old string", "h7", "dialogue", "obsolete", '[{"code":"old"}]', 5),
         ]
         p.conn.executemany(
             "INSERT INTO units(uid, source, source_hash, kind, status, flags, attempts) VALUES (?,?,?,?,?,?,?)",
@@ -1129,7 +1131,7 @@ def test_stats_single_pass_parity_and_write_invalidated_cache(tmp_path: Path, mo
 
         # Mutate a unit in the DB -> next GET /api/p/{slug} must invalidate and reflect updated counts
         with server.opened(slug) as p:
-            p.conn.execute("UPDATE units SET status='translated', flags='[\"qa\"]' WHERE uid='u1'")
+            p.conn.execute("UPDATE units SET status='translated', flags='[{\"code\":\"qa\"}]' WHERE uid='u1'")
             expected_after = reference_count(p.conn)
 
         st3, b3 = _call("GET", f"/api/p/{slug}", headers=AUTH)
