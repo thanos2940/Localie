@@ -725,3 +725,60 @@ button.link-btn:hover { border-color: transparent; text-decoration: underline; }
 .pill.source-changed { background: var(--warn-bg); color: var(--warn); }
 .source-changed-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 14px 0 6px; }
 
+/* onboarding card, stateful tabs, inline validation, and scrollable scan table */
+.readiness-chevron {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-right: 1.75px solid var(--muted);
+  border-bottom: 1.75px solid var(--muted);
+  transform: rotate(-45deg);
+  transition: transform .15s ease;
+  margin-right: 2px;
+  flex: none;
+}
+details.readiness-card[open] > .readiness-summary .readiness-chevron {
+  transform: rotate(45deg);
+}
+.onboarding-subtitle { margin: 0 0 10px; }
+.tabs-bar { justify-content: space-between; align-items: center; gap: 8px 16px; }
+.tabs-list { display: flex; gap: 4px; flex-wrap: wrap; }
+.tabs-hint { padding-bottom: 6px; }
+.tab-panel[hidden] { display: none; }
+.inline-validation {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.inline-validation.is-error {
+  color: var(--err);
+}
+.inline-validation[hidden] { display: none; }
+input.input-valid {
+  border-color: color-mix(in srgb, var(--ok) 65%, var(--border));
+  background: color-mix(in srgb, var(--ok-bg) 30%, var(--panel));
+}
+input.input-invalid {
+  border-color: color-mix(in srgb, var(--err) 65%, var(--border));
+  background: color-mix(in srgb, var(--err-bg) 35%, var(--panel));
+}
+.table-scroll {
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.table-scroll > table {
+  min-width: 720px;
+  margin: 0;
+}
+.table-scroll > table thead th {
+  background: var(--panel-2);
+}
+.table-scroll > table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+

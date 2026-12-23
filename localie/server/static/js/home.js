@@ -149,7 +149,23 @@ export async function home(params = {}) {
   renderCards(projects);
 
   const readiness = createReadinessChecklist({ projectsCount: projects.length, providersHref: '#/providers' });
-  main.append(readiness.el);
+  const activeDrawers = new Set();
+  const prefillFolder = params.rescan || '';
+  const prefillLang = params.lang || getLastTargetLang();
+  const firstRun = projects.length === 0;
+  const projectCard = newProjectCard(firstRun || Boolean(prefillFolder), {
+    folder: prefillFolder,
+    lang: prefillLang,
+    activeDrawers,
+    welcome: firstRun,
+  });
+
+  if (firstRun) {
+    main.append(projectCard, readiness.el);
+  } else {
+    main.append(readiness.el, projectCard);
+  }
+
   const loadDoctor = async () => {
     const { doctor } = await refreshEnvironment();
     readiness.update(doctor, { initial: true });
@@ -168,15 +184,10 @@ export async function home(params = {}) {
       });
   }
 
-  const activeDrawers = new Set();
   state.onDoctorRefresh = (doc) => {
     readiness.update(doc, { autoCollapse: true });
     for (const d of activeDrawers) d.sync();
   };
-
-  const prefillFolder = params.rescan || '';
-  const prefillLang = params.lang || getLastTargetLang();
-  main.append(newProjectCard(projects.length === 0 || Boolean(prefillFolder), { folder: prefillFolder, lang: prefillLang, activeDrawers }));
 
   state.onStateChange = (ev) => {
     if (Array.isArray(ev?.active_runners)) {
@@ -224,7 +235,7 @@ function saveLastTargetLang(code) {
   } catch { /* ignore storage errors */ }
 }
 
-function langPicker(value = '') {
+function langPicker(value = '', onChange = null) {
   const m = state.meta;
   const clean = (value || '').trim();
   const known = Boolean(clean) && m.languages.some((l) => l.code === clean);
@@ -249,54 +260,155 @@ function langPicker(value = '') {
     const o = sel.value === 'other';
     code.style.display = name.style.display = o ? '' : 'none';
     if (sel.value && !o) saveLastTargetLang(sel.value);
+    onChange?.();
   });
+  code.addEventListener('input', () => { onChange?.(); });
   code.addEventListener('change', () => {
     if (code.value.trim()) saveLastTargetLang(code.value.trim());
+    onChange?.();
   });
   return {
     el: h('div', { class: 'row' }, field('Target language', sel), code, name),
+    sel,
+    codeInput: code,
     code: () => (sel.value === 'other' ? code.value.trim() : sel.value),
     name: () => (sel.value === 'other' ? name.value.trim() : m.languages.find((l) => l.code === sel.value)?.name),
   };
 }
 
+function setValidationHint(el, msg, isError = false) {
+  el.textContent = msg || '';
+  el.classList.toggle('is-error', Boolean(msg && isError));
+  el.hidden = !msg;
+}
+
+function setNameInputState(input, valid) {
+  input.classList.toggle('input-valid', Boolean(valid));
+  input.classList.toggle('input-invalid', !valid);
+}
+
+function renderFontDiagnostics(fontsObj) {
+  const f = fontsObj || {};
+  if (!f.verdict) return [null, null];
+  const script = f.script || 'target-language';
+  const fontMsg = {
+    ok: ['ok', `The game's fonts have ${script} letters.`],
+    partial: ['warning', `Some of the game's fonts lack ${script} letters: text in those fonts will show as boxes.`],
+    missing: ['error', `The game's fonts have no ${script} letters: the translation would show as boxes unless a font is replaced.`],
+    unknown: ['warning', `Could not check the fonts (they are inside the game's packages): make sure the game can show ${script} letters.`],
+  }[f.verdict || 'unknown'];
+  const fontList = (f.fonts || []).length
+    ? h('div', { class: 'small muted' }, 'Fonts checked: ',
+        f.fonts.slice(0, 8).map((x) => `${x.name || x.path.split(/[\\/›]/).pop().trim()} (${Math.round(x.coverage * 100)}%)`).join(', '),
+        f.fonts.length > 8 ? ` … ${f.fonts.length - 8} more` : '')
+    : null;
+  return [
+    fontMsg ? h('div', { class: `issue ${fontMsg[0]}` }, fontMsg[1]) : null,
+    fontList,
+  ];
+}
+
 function newProjectCard(open, prefill = {}) {
-  const tabs = h('div', { class: 'tabs' });
-  const body = h('div');
   const modes = [['folder', 'From a game folder'], ['file', 'From a localization file']];
   let mode = 'folder';
-  const show = () => {
-    fill(tabs, modes.map(([id, label]) => h('button', {
-      class: id === mode ? 'active' : '',
-      onclick: () => { mode = id; show(); },
-    }, label)));
-    fill(body, mode === 'folder' ? folderProjectForm(prefill) : fileProjectForm(prefill));
+
+  const panels = {
+    folder: h('div', { class: 'tab-panel', role: 'tabpanel', 'data-panel': 'folder' }, folderProjectForm(prefill)),
+    file: h('div', { class: 'tab-panel', role: 'tabpanel', 'data-panel': 'file', hidden: true }, fileProjectForm(prefill)),
   };
-  show();
-  return h('details', { class: 'card', open, style: { marginTop: '14px' } },
+
+  const tabButtons = new Map();
+  const updateTabs = () => {
+    for (const [id, btn] of tabButtons.entries()) {
+      const active = id === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+      panels[id].hidden = !active;
+    }
+  };
+
+  const tabList = h('div', { class: 'tabs-list', role: 'tablist' },
+    modes.map(([id, label]) => {
+      const btn = h('button', {
+        type: 'button',
+        role: 'tab',
+        'data-tab': id,
+        'aria-selected': String(id === mode),
+        class: id === mode ? 'active' : '',
+        onclick: () => {
+          if (mode === id) return;
+          mode = id;
+          updateTabs();
+        },
+      }, label);
+      tabButtons.set(id, btn);
+      return btn;
+    }));
+
+  const tabsBar = h('div', { class: 'tabs tabs-bar' },
+    tabList,
+    h('span', { class: 'tabs-hint small muted' }, 'Scan results stay preserved when switching tabs'));
+
+  const body = h('div', { class: 'tab-panels' }, panels.folder, panels.file);
+  updateTabs();
+
+  const subtitle = prefill.welcome
+    ? h('p', { class: 'onboarding-subtitle small muted' }, 'Point Localie at a game folder or localization file to start your first translation project.')
+    : null;
+
+  return h('details', { class: 'card new-project-card', 'data-testid': 'new-project-card', open, style: { marginTop: '14px' } },
     h('summary', { style: { cursor: 'pointer', fontWeight: 650 } }, 'New project'),
-    h('div', { style: { marginTop: '12px' } }, tabs, body));
+    h('div', { style: { marginTop: '10px' } }, subtitle, tabsBar, body));
 }
 
 function folderProjectForm(prefill = {}) {
   const dir = pathInput(prefill.folder || '', 'the game\'s install folder, e.g. S:\\Games\\Kingdom Come Deliverance II', { folder: true });
-  const lang = langPicker(prefill.lang || getLastTargetLang());
+  let busy = false;
+  let touched = false;
+  const hint = h('div', { class: 'inline-validation', role: 'status', 'aria-live': 'polite', 'data-testid': 'folder-validation-hint' });
   const status = h('span', { class: 'progress-msgs' });
   const result = h('div', { class: 'stack', style: { marginTop: '14px' } });
+
+  let lang;
+  const getError = () => {
+    const folder = dir.input.value.trim();
+    const targetCode = lang.code();
+    if (!folder && !targetCode) return 'Enter a game folder path and select a target language to scan.';
+    if (!folder) return 'Enter a game folder path to scan.';
+    if (!targetCode) return 'Select a target language to scan.';
+    return '';
+  };
+
+  const sync = (markTouched = false) => {
+    if (markTouched) touched = true;
+    const err = getError();
+    btn.disabled = busy || Boolean(err);
+    setValidationHint(hint, err, touched);
+    return !err;
+  };
+
+  lang = langPicker(prefill.lang || getLastTargetLang(), () => sync(true));
+  dir.input.addEventListener('input', () => sync(true));
+  dir.input.addEventListener('change', () => sync(true));
+
   const btn = h('button', {
+    type: 'button',
     class: 'primary',
     onclick: async () => {
-      const targetCode = lang.code();
-      if (!targetCode) {
-        toast('Please choose a target language.', 'error');
+      if (!sync(true)) {
+        if (!dir.input.value.trim()) dir.input.focus();
+        else (lang.sel.value === 'other' ? lang.codeInput : lang.sel).focus();
         return;
       }
+      const folderPath = dir.input.value.trim();
+      const targetCode = lang.code();
       saveLastTargetLang(targetCode);
-      btn.disabled = true;
+      busy = true;
+      sync();
       fill(result);
       try {
         status.textContent = 'Scanning…';
-        const r = await api('/scan', { method: 'POST', body: { folder: dir.input.value, target_code: targetCode } });
+        const r = await api('/scan', { method: 'POST', body: { folder: folderPath, target_code: targetCode } });
         const rep = await runJob(r.job, status);
         status.textContent = '';
         fill(result, scanResult(rep, lang, prefill.activeDrawers));
@@ -304,16 +416,20 @@ function folderProjectForm(prefill = {}) {
         fail(e);
         status.textContent = '';
       } finally {
-        btn.disabled = false;
+        busy = false;
+        sync();
       }
     },
   }, 'Find the localization files');
+
+  sync(false);
 
   return h('div', { class: 'stack' },
     prefill.folder ? h('div', { class: 'issue ok' }, 'Game folder pre-filled from your previous project — click "Find the localization files" when ready.') : null,
     field('Game folder', dir.el, 'Localie looks through the folder (and inside the game\'s archives) for the files that hold the game\'s text. Nothing is changed.'),
     lang.el,
     h('div', { class: 'row' }, btn, status),
+    hint,
     result);
 }
 
@@ -324,7 +440,7 @@ function scanResult(rep, lang, activeDrawers = null, opts = {}) {
     h('div', { class: 'small muted' }, `${e.name || 'Unknown engine'}${(e.evidence || []).length ? ' — ' + e.evidence.slice(0, 2).join(', ') : ''} · `
       + `${fmt(rep.stats?.files)} files looked at in ${rep.stats?.seconds ?? '?'} s`));
   const notes = (rep.notes || []).map((n) => h('div', { class: 'issue warning' }, n));
-  if (rep.adapter === 'bg3') return [head1, ...notes, bg3FromScan(rep, lang)];
+  if (rep.adapter === 'bg3') return [head1, ...notes, bg3FromScan(rep, lang, activeDrawers)];
   const readable = rep.resources.filter((r) => r.format && (r.support === 'ready' || r.support === 'archive'));
   const target = lang.code();
   const sources = readable.filter((r) => r.language !== target && !r.engine_text);
@@ -335,31 +451,81 @@ function scanResult(rep, lang, activeDrawers = null, opts = {}) {
   const checks = new Map();
   const refChecks = new Map();
   const total = h('b');
-  const recount = () => {
-    total.textContent = fmt(sources.filter((r) => checks.get(r.id).checked).reduce((a, r) => a + r.strings, 0));
+  const name = h('input', { value: rep.suggested?.name || '', placeholder: 'Enter a project name' });
+  const status = h('span', { class: 'progress-msgs' });
+  const validationHint = h('div', { class: 'inline-validation', role: 'status', 'aria-live': 'polite', 'data-testid': 'scan-validation-hint' });
+  const setupDrawer = createAgentSetupDrawer();
+  if (activeDrawers) activeDrawers.add(setupDrawer);
+  let busy = false;
+  let create;
+  let createStart;
+
+  const selectAll = h('input', {
+    type: 'checkbox',
+    'aria-label': 'Select all files',
+    onchange: () => {
+      for (const box of checks.values()) box.checked = selectAll.checked;
+      recount();
+    },
+  });
+
+  const getChosen = () => sources.filter((r) => checks.get(r.id)?.checked);
+
+  const updateCreateState = (showError = false) => {
+    const chosenCount = getChosen().length;
+    const hasName = Boolean(name.value.trim());
+    setNameInputState(name, hasName);
+    let msg = '';
+    if (!sources.length) {
+      msg = 'No readable localization files were found to import.';
+    } else if (!chosenCount && !hasName) {
+      msg = 'Select at least one file to translate and enter a project name.';
+    } else if (!chosenCount) {
+      msg = 'Select at least one file to translate.';
+    } else if (!hasName) {
+      msg = 'Enter a project name.';
+    }
+    if (create && createStart) {
+      create.disabled = createStart.disabled = busy || !sources.length || !chosenCount || !hasName;
+    }
+    setValidationHint(validationHint, msg, showError || Boolean(msg && sources.length));
   };
+
+  const recount = () => {
+    const chosen = getChosen();
+    total.textContent = fmt(chosen.reduce((a, r) => a + r.strings, 0));
+    selectAll.checked = sources.length > 0 && chosen.length === sources.length;
+    selectAll.indeterminate = chosen.length > 0 && chosen.length < sources.length;
+    updateCreateState();
+  };
+
   const label = (r) => (r.member ? h('span', {}, h('span', { class: 'muted' }, `${r.path} › `), r.member) : r.path);
   const rows = [...sources].sort((a, b) => (b.selected - a.selected) || (b.strings - a.strings)).map((r) => {
     const box = h('input', { type: 'checkbox', checked: r.selected, onchange: recount });
     checks.set(r.id, box);
     return h('tr', {},
-      h('td', {}, box),
+      h('td', { class: 'col-check' }, box),
       h('td', { class: 'small mono' }, label(r)),
       h('td', { class: 'small' }, r.format),
       h('td', { class: 'small' }, langName(r.language)),
       h('td', { class: 'num' }, fmt(r.strings)),
       h('td', { class: 'small muted' }, h('div', { class: 'cell-text' }, (r.sample || [])[0] || '')));
   });
-  recount();
+
   const table = rows.length
-    ? h('table', { class: 'fixed' },
-        h('colgroup', {},
-          h('col', { style: { width: '32px' } }), h('col', { style: { width: '42%' } }),
-          h('col', { style: { width: '100px' } }), h('col', { style: { width: '90px' } }),
-          h('col', { style: { width: '80px' } }), h('col')),
-        h('thead', {}, h('tr', {}, h('th', {}), h('th', {}, 'File'), h('th', {}, 'Format'), h('th', {}, 'Language'), h('th', { class: 'num' }, 'Strings'), h('th', {}, 'Example'))),
-        h('tbody', {}, rows))
+    ? h('div', { class: 'table-scroll' },
+        h('table', { class: 'fixed' },
+          h('colgroup', {},
+            h('col', { style: { width: '36px' } }), h('col', { style: { width: '40%' } }),
+            h('col', { style: { width: '100px' } }), h('col', { style: { width: '96px' } }),
+            h('col', { style: { width: '84px' } }), h('col')),
+          h('thead', {}, h('tr', {},
+            h('th', { class: 'col-check' }, selectAll),
+            h('th', {}, 'File'), h('th', {}, 'Format'), h('th', {}, 'Language'),
+            h('th', { class: 'num' }, 'Strings'), h('th', {}, 'Example'))),
+          h('tbody', {}, rows)))
     : h('div', { class: 'empty' }, 'No text Localie can read was found.');
+
   const otherLangs = [...new Set(others.map((r) => r.language))].filter(Boolean);
   const refAsEditable = h('input', { type: 'checkbox', checked: Boolean(opts.asEditable) });
   const refBlock = refs.length
@@ -388,23 +554,22 @@ function scanResult(rep, lang, activeDrawers = null, opts = {}) {
             ' — ',
             h('span', { class: 'muted' }, r.why)))))
     : null;
-  const f = rep.fonts || {};
-  const fontMsg = {
-    ok: ['ok', `The game's fonts have ${f.script} letters.`],
-    partial: ['warning', `Some of the game's fonts lack ${f.script} letters: text in those fonts will show as boxes.`],
-    missing: ['error', `The game's fonts have no ${f.script} letters: the translation would show as boxes unless a font is replaced.`],
-    unknown: ['warning', `Could not check the fonts (they are inside the game's packages): make sure the game can show ${f.script} letters.`],
-  }[f.verdict || 'unknown'];
-  const name = h('input', { value: rep.suggested?.name || '' });
-  const status = h('span', { class: 'progress-msgs' });
+
   const make = async (start) => {
-    create.disabled = createStart.disabled = true;
+    const chosen = getChosen();
+    const projectName = name.value.trim();
+    if (!chosen.length || !projectName) {
+      updateCreateState(true);
+      if (!projectName) name.focus();
+      return;
+    }
+    busy = true;
+    updateCreateState();
     try {
-      const chosen = sources.filter((r) => checks.get(r.id).checked);
       const r = await api('/projects/from-scan', {
         method: 'POST',
         body: {
-          name: name.value,
+          name: projectName,
           target_code: lang.code(),
           target_lang: lang.name(),
           game_dir: rep.root,
@@ -430,16 +595,21 @@ function scanResult(rep, lang, activeDrawers = null, opts = {}) {
       fail(e);
       status.textContent = '';
     } finally {
-      create.disabled = createStart.disabled = !rows.length;
+      busy = false;
+      updateCreateState();
     }
   };
-  const setupDrawer = createAgentSetupDrawer();
-  if (activeDrawers) activeDrawers.add(setupDrawer);
-  const create = h('button', { disabled: !rows.length, onclick: () => make(false) }, 'Create project & import');
-  const createStart = h('button', {
+
+  create = h('button', { type: 'button', onclick: () => make(false) }, 'Create project & import');
+  createStart = h('button', {
+    type: 'button',
     class: 'primary',
-    disabled: !rows.length,
     onclick: () => {
+      if (!getChosen().length || !name.value.trim()) {
+        updateCreateState(true);
+        if (!name.value.trim()) name.focus();
+        return;
+      }
       if (!state.meta?.agents_ready) {
         setupDrawer.open();
         return;
@@ -448,55 +618,172 @@ function scanResult(rep, lang, activeDrawers = null, opts = {}) {
     },
     title: 'Creates the project, collects glossary terms, writes the context guide and starts continuous translation with your default agent',
   }, 'Create & start translating');
-  const fontList = (f.fonts || []).length
-    ? h('div', { class: 'small muted' }, 'Fonts checked: ',
-        f.fonts.slice(0, 8).map((x) => `${x.name || x.path.split(/[\\/›]/).pop().trim()} (${Math.round(x.coverage * 100)}%)`).join(', '),
-        f.fonts.length > 8 ? ` … ${f.fonts.length - 8} more` : '')
-    : null;
+
+  name.addEventListener('input', () => updateCreateState(true));
+  name.addEventListener('change', () => updateCreateState(true));
+  recount();
+
+  const [fontBanner, fontList] = renderFontDiagnostics(rep.fonts);
+
   return [
     head1, ...notes, table,
     otherLangs.length ? h('div', { class: 'small muted' }, `Also in: ${otherLangs.map(langName).join(', ')} (not needed).`) : null,
     engineOwn.length ? h('div', { class: 'small muted' }, `Left out: ${fmt(engineOwn.reduce((a, r) => a + r.strings, 0))} strings of the engine itself (editor and system messages in ${engineOwn.length} file${engineOwn.length > 1 ? 's' : ''}). They are not the game's text and are never shown to a player.`) : null,
     refBlock, detBlock,
-    fontMsg ? h('div', { class: `issue ${fontMsg[0]}` }, fontMsg[1]) : null,
+    fontBanner,
     fontList,
-    h('div', { class: 'row', style: { marginTop: '6px' } }, field('Project name', name), h('div', { class: 'small muted' }, 'Selected: ', total, ' strings')),
+    h('div', { class: 'row', style: { marginTop: '6px', alignItems: 'flex-end', gap: '12px' } },
+      h('div', { style: { flex: '1 1 260px', maxWidth: '460px', minWidth: '0' } }, field('Project name', name)),
+      h('div', { class: 'small muted', style: { paddingBottom: '8px' } }, 'Selected: ', total, ' strings')),
+    validationHint,
     h('div', { class: 'row' }, createStart, create, status),
     setupDrawer.el,
   ];
 }
 
-function bg3FromScan(rep, lang) {
-  const name = h('input', { value: rep.suggested?.name || '' });
+function bg3FromScan(rep, lang, activeDrawers = null) {
+  const name = h('input', { value: rep.suggested?.name || '', placeholder: 'Enter a project name' });
   const status = h('span', { class: 'progress-msgs' });
-  const btn = h('button', {
+  const validationHint = h('div', { class: 'inline-validation', role: 'status', 'aria-live': 'polite', 'data-testid': 'bg3-validation-hint' });
+  const setupDrawer = createAgentSetupDrawer();
+  if (activeDrawers) activeDrawers.add(setupDrawer);
+
+  const refPaths = Array.isArray(rep.suggested?.reference_paths) && rep.suggested.reference_paths.length
+    ? rep.suggested.reference_paths
+    : (rep.suggested?.reference_path ? [rep.suggested.reference_path] : []);
+  const refChecks = new Map();
+  const refAsEditable = h('input', { type: 'checkbox' });
+
+  const getSelectedRef = () => {
+    for (const [p, box] of refChecks.entries()) {
+      if (box.checked) return p;
+    }
+    return '';
+  };
+
+  const syncRefControls = () => {
+    const hasRef = Boolean(getSelectedRef());
+    refAsEditable.disabled = !hasRef;
+    if (!hasRef) refAsEditable.checked = false;
+  };
+
+  const refBlock = refPaths.length
+    ? h('div', { class: 'stack' },
+        h('h3', {}, `Already in ${langName(lang.code())}`),
+        h('p', { class: 'small muted' }, 'Found an existing target-language localization package in Data/Localization. Use it as a read-only reference hint, or import it directly as editable project translations.'),
+        refPaths.map((p, idx) => {
+          const box = h('input', {
+            type: 'checkbox',
+            checked: idx === 0,
+            onchange: () => {
+              if (box.checked) {
+                for (const [otherPath, otherBox] of refChecks.entries()) {
+                  if (otherPath !== p) otherBox.checked = false;
+                }
+              }
+              syncRefControls();
+            },
+          });
+          refChecks.set(p, box);
+          const display = p.split(/[\\/]/).slice(-3).join('/');
+          return h('label', { class: 'check small' }, box, h('span', { class: 'mono' }, display));
+        }),
+        h('label', { class: 'check small' }, refAsEditable, 'Import as editable translations (populates project progress directly)'))
+    : null;
+  if (refPaths.length) syncRefControls();
+
+  let busy = false;
+  let create;
+  let createStart;
+
+  const updateState = (showError = false) => {
+    const hasName = Boolean(name.value.trim());
+    const hasSource = Boolean(rep.suggested?.source_path);
+    setNameInputState(name, hasName);
+    let msg = '';
+    if (!hasSource) msg = 'No Baldur\'s Gate 3 source package was found.';
+    else if (!hasName) msg = 'Enter a project name.';
+    if (create && createStart) {
+      create.disabled = createStart.disabled = busy || !hasName || !hasSource;
+    }
+    setValidationHint(validationHint, msg, showError || Boolean(msg));
+  };
+
+  const make = async (start) => {
+    const projectName = name.value.trim();
+    if (!projectName || !rep.suggested?.source_path) {
+      updateState(true);
+      if (!projectName) name.focus();
+      return;
+    }
+    busy = true;
+    updateState();
+    try {
+      const selectedRef = getSelectedRef();
+      const r = await api('/projects', {
+        method: 'POST',
+        body: {
+          name: projectName,
+          game: 'bg3',
+          source_path: rep.suggested.source_path,
+          game_dir: rep.suggested.game_dir || '',
+          reference_path: selectedRef,
+          import_reference_as_editable: Boolean(selectedRef && refAsEditable.checked),
+          target_code: lang.code(),
+          target_lang: lang.name(),
+          start,
+        },
+      });
+      const res = await runJob(r.job, status);
+      const ed = res.reference?.editable_imported;
+      const edNote = ed ? ` (${fmt(ed)} editable translations loaded)` : '';
+      if (start && res.started?.ok) toast(`Imported ${fmt(res.total)} strings${edNote}. Translation is running.`, 'ok');
+      else if (start) toast(`Imported ${fmt(res.total)} strings${edNote}, but translation did not start: ${res.started?.why || 'unknown reason'}`, 'warn');
+      else toast(`Imported ${fmt(res.total)} strings${edNote}.`, 'ok');
+      location.hash = `#/p/${r.slug}/${start && res.started?.ok ? 'agents' : 'overview'}`;
+    } catch (e) {
+      fail(e);
+      status.textContent = '';
+    } finally {
+      busy = false;
+      updateState();
+    }
+  };
+
+  create = h('button', { type: 'button', onclick: () => make(false) }, 'Create project & import');
+  createStart = h('button', {
+    type: 'button',
     class: 'primary',
-    onclick: async () => {
-      btn.disabled = true;
-      try {
-        const r = await api('/projects', {
-          method: 'POST',
-          body: {
-            name: name.value,
-            game: 'bg3',
-            source_path: rep.suggested.source_path,
-            target_code: lang.code(),
-            target_lang: lang.name(),
-          },
-        });
-        const res = await runJob(r.job, status);
-        if (rep.suggested.game_dir) await api(`/p/${r.slug}/game`, { method: 'PUT', body: { game_dir: rep.suggested.game_dir } });
-        toast(`Imported ${fmt(res.total)} strings.`, 'ok');
-        location.hash = `#/p/${r.slug}/overview`;
-      } catch (e) {
-        fail(e);
-        status.textContent = '';
-      } finally {
-        btn.disabled = false;
+    onclick: () => {
+      if (!name.value.trim() || !rep.suggested?.source_path) {
+        updateState(true);
+        if (!name.value.trim()) name.focus();
+        return;
       }
+      if (!state.meta?.agents_ready) {
+        setupDrawer.open();
+        return;
+      }
+      make(true);
     },
-  }, 'Create project & import');
-  return h('div', { class: 'stack' }, h('div', { class: 'small mono' }, rep.suggested?.source_path), field('Project name', name), h('div', { class: 'row' }, btn, status));
+    title: 'Creates the project, collects glossary terms, writes the context guide and starts continuous translation with your default agent',
+  }, 'Create & start translating');
+
+  name.addEventListener('input', () => updateState(true));
+  name.addEventListener('change', () => updateState(true));
+  updateState(false);
+
+  const [fontBanner, fontList] = renderFontDiagnostics(rep.fonts);
+
+  return h('div', { class: 'stack' },
+    h('div', { class: 'small mono' }, rep.suggested?.source_path || ''),
+    refBlock,
+    fontBanner,
+    fontList,
+    field('Project name', name),
+    validationHint,
+    h('div', { class: 'row' }, createStart, create, status),
+    setupDrawer.el);
 }
 
 function fileProjectForm(prefill = {}) {
@@ -505,28 +792,62 @@ function fileProjectForm(prefill = {}) {
   const game = select(m.games.map((g) => [g.id, g.id === 'generic' ? 'Another game (CSV, JSON, XML, PO, YML, INI, locres, STRINGS…)' : g.name]), 'bg3');
   const src = pathInput('', m.games[0].source_hint, { title: 'Original-language localization file' });
   const ref = pathInput('', 'optional — e.g. an existing machine translation', { title: 'Existing translation (reference)' });
-  const lang = langPicker(getLastTargetLang());
   const asEditable = h('input', { type: 'checkbox' });
+  const hint = h('div', { class: 'inline-validation', role: 'status', 'aria-live': 'polite', 'data-testid': 'file-validation-hint' });
   const status = h('div', { class: 'progress-msgs' });
   const result = h('div', { class: 'stack' });
+  let busy = false;
+  let touched = false;
+  let lang;
+
+  const getError = () => {
+    const generic = game.value === 'generic';
+    const missing = [];
+    if (!generic && !name.value.trim()) missing.push('a project name');
+    if (!src.input.value.trim()) missing.push('a source localization file');
+    if (!lang.code()) missing.push('a target language');
+    if (!missing.length) return '';
+    if (missing.length === 1) return `Provide ${missing[0]} to continue.`;
+    const last = missing.pop();
+    return `Provide ${missing.join(', ')} and ${last} to continue.`;
+  };
+
+  const sync = (markTouched = false) => {
+    if (markTouched) touched = true;
+    const err = getError();
+    btn.disabled = busy || Boolean(err);
+    setValidationHint(hint, err, touched);
+    return !err;
+  };
+
+  lang = langPicker(prefill.lang || getLastTargetLang(), () => sync(true));
+  name.addEventListener('input', () => sync(true));
+  name.addEventListener('change', () => sync(true));
+  src.input.addEventListener('input', () => sync(true));
+  src.input.addEventListener('change', () => sync(true));
+
   const btn = h('button', {
+    type: 'button',
     class: 'primary',
     onclick: async () => {
-      const code = lang.code();
-      const lname = lang.name();
-      if (!code) {
-        toast('Please choose a target language.', 'error');
+      if (!sync(true)) {
+        if (game.value !== 'generic' && !name.value.trim()) name.focus();
+        else if (!src.input.value.trim()) src.input.focus();
+        else (lang.sel.value === 'other' ? lang.codeInput : lang.sel).focus();
         return;
       }
+      const code = lang.code();
+      const lname = lang.name();
       saveLastTargetLang(code);
-      btn.disabled = true;
+      busy = true;
+      sync();
       try {
         if (game.value === 'generic') {
           status.textContent = 'Reading the file…';
-          const r = await api('/scan', { method: 'POST', body: { file: src.input.value, target_code: code } });
+          const r = await api('/scan', { method: 'POST', body: { file: src.input.value.trim(), target_code: code } });
           const rep = await runJob(r.job, status);
           status.textContent = '';
-          if (name.value) rep.suggested = { ...(rep.suggested || {}), name: name.value };
+          if (name.value.trim()) rep.suggested = { ...(rep.suggested || {}), name: name.value.trim() };
           fill(result, scanResult(rep, { code: () => code, name: () => lname }, prefill.activeDrawers, {
             referencePath: ref.input.value.trim(),
             asEditable: asEditable.checked,
@@ -537,10 +858,10 @@ function fileProjectForm(prefill = {}) {
         const r = await api('/projects', {
           method: 'POST',
           body: {
-            name: name.value,
+            name: name.value.trim(),
             game: game.value,
-            source_path: src.input.value,
-            reference_path: ref.input.value,
+            source_path: src.input.value.trim(),
+            reference_path: ref.input.value.trim(),
             import_reference_as_editable: asEditable.checked,
             target_code: code,
             target_lang: lname,
@@ -554,7 +875,8 @@ function fileProjectForm(prefill = {}) {
         fail(e);
         status.textContent = '';
       } finally {
-        btn.disabled = false;
+        busy = false;
+        sync();
       }
     },
   }, 'Create project & import');
@@ -565,12 +887,17 @@ function fileProjectForm(prefill = {}) {
     const generic = game.value === 'generic';
     btn.textContent = generic ? 'Read the file' : 'Create project & import';
     src.input.placeholder = generic ? 'e.g. ...\\Localization\\en.json, strings.csv, english.po, Game.locres' : m.games[0].source_hint;
+    sync(false);
   });
+
+  sync(false);
+
   return h('div', { class: 'stack' },
     h('div', { class: 'grid g2' }, field('Project name', name), field('Game', game)),
     field('Source file (original language)', src.el, 'For Baldur\'s Gate 3: Data\\Localization\\English.pak from an unmodified install (.pak, .loca or LSLib .xml). For other games pick any supported text file — or use "From a game folder" to let Localie find them.'),
     refField,
     lang.el,
     h('div', { class: 'row' }, btn, status),
+    hint,
     result);
 }

@@ -507,6 +507,7 @@ export function createReadinessChecklist({ projectsCount = 0, providersHref = '#
 
   const summary = h('summary', { class: 'readiness-summary' },
     h('span', { class: 'readiness-title-wrap' },
+      h('span', { class: 'readiness-chevron', 'aria-hidden': 'true' }),
       h('span', { class: 'readiness-title' }, 'Readiness checklist'),
       statusBadgeHost),
     recheckBtn);
@@ -554,7 +555,7 @@ export function createReadinessChecklist({ projectsCount = 0, providersHref = '#
     const allOk = Boolean(doc.required_ok && verified);
 
     if (initial) {
-      card.open = !allOk || projectsCount === 0;
+      card.open = !allOk;
     } else if (autoCollapse && allOk) {
       card.open = false;
     }

@@ -914,10 +914,37 @@ def _bg3_report(report: Report, root: Path, files, t0) -> Report:
     loc = root / "Data" / "Localization"
     english = loc / "English.pak"
     backup = loc / "English.pak.localie-original"
-    report.suggested = {"source_path": str(backup if backup.is_file() else english), "game_dir": str(root),
-                        "name": f"Baldur's Gate 3 — {language.name(report.target_lang)}"}
+    source_path = backup if backup.is_file() else english
+    ref_paks: list[Path] = []
+    if loc.is_dir():
+        try:
+            source_resolved = source_path.resolve()
+        except OSError:
+            source_resolved = source_path
+        for pak in sorted(loc.iterdir(), key=lambda p: p.name.lower()):
+            if not pak.is_file() or pak.suffix.lower() != ".pak":
+                continue
+            try:
+                if pak.resolve() == source_resolved:
+                    continue
+            except OSError:
+                if pak == source_path:
+                    continue
+            if language.from_path(pak.name) == report.target_lang:
+                ref_paks.append(pak)
+    report.fonts = _fonts(root, files, [], report.target_lang)
+    report.suggested = {
+        "source_path": str(source_path),
+        "game_dir": str(root),
+        "name": f"Baldur's Gate 3 — {language.name(report.target_lang)}",
+        "reference_path": str(ref_paks[0]) if ref_paks else "",
+        "reference_paths": [str(p) for p in ref_paks],
+    }
     report.notes.append("Baldur's Gate 3 has its own adapter (conversations, speakers, LSLib checks): the project "
                         "uses Data/Localization/English.pak.")
+    if ref_paks:
+        report.notes.append(f"Found an existing {language.name(report.target_lang)} localization package in "
+                            f"Data/Localization/ ({', '.join(p.name for p in ref_paks)}).")
     report.stats = {"files": len(files), "seconds": round(time.time() - t0, 1)}
     return report
 

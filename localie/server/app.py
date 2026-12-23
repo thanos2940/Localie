@@ -709,13 +709,19 @@ def create_project(body: dict = Body(...)):
     p.close()
 
     as_editable = bool(body.get("import_reference_as_editable"))
+    start = bool(body.get("start"))
+    game_dir = (body.get("game_dir") or "").strip().strip('"')
 
     def work(progress):
         with opened(slug) as pp:
+            if game_dir and Path(game_dir).is_dir():
+                pp.update_settings({"game_dir": game_dir})
             res = pp.import_source(progress=progress)
             if reference:
                 res["reference"] = pp.import_reference(progress=progress, as_editable=as_editable)
-            return res
+        if start:
+            res["started"] = start_translating(slug, progress)
+        return res
     return {"slug": slug, "job": jobs.start("import", work, project=slug)}
 
 
@@ -729,9 +735,13 @@ def scan_game(body: dict = Body(...)):
     if not target:
         raise HTTPException(400, "choose a target language")
     if not folder and not file:
+        if "file" in body and "folder" not in body:
+            raise ValueError("choose a localization file")
         raise ValueError("choose the game's folder")
     if folder and not Path(folder).is_dir():
         raise FileNotFoundError(f"folder not found: {folder}")
+    if file and not Path(file).is_file():
+        raise FileNotFoundError(f"file not found: {file}")
     from ..scan import scanner
 
     def work(progress):
