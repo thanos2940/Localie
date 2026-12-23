@@ -495,6 +495,10 @@ def _normalize_model_name(model_name: str, provider: str = "") -> str:
     return target
 
 
+CHARS_PER_TOKEN_IN = 4.0
+DEFAULT_ANTHROPIC_CACHE_MIN_TOKENS = 1024
+
+
 def _price_entry(provider: str, model_name: str) -> dict | None:
     """Look up a bundled model entry by case-insensitive exact match then longest hyphen-delimited prefix."""
     providers = price_table().get("providers") or {}
@@ -529,6 +533,18 @@ def price_for(provider: str, model_name: str) -> dict[str, float] | None:
         "out": float(entry.get("out", 0.0)),
         "cached_in": float(entry.get("cached_in", entry.get("in", 0.0))),
     }
+
+
+def cache_min_tokens(provider: str, model_name: str) -> int | None:
+    """Return the minimum cacheable prefix length in tokens for a provider/model, or None if unlisted."""
+    entry = _price_entry(provider, model_name)
+    if entry is None or entry.get("cache_min_tokens") is None:
+        return None
+    try:
+        val = int(entry["cache_min_tokens"])
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
 
 
 _OPENAI_COMPLETION_TOKEN_PREFIXES = ("o1", "o3", "o4", "gpt-5")
@@ -819,17 +835,20 @@ def _build_request(
     headers = {"Content-Type": "application/json"}
     if isinstance(prompt, PromptParts):
         static = prompt.static if prompt.static and prompt.static.strip() else ""
+        shared = prompt.shared if prompt.shared and prompt.shared.strip() else ""
         dynamic = prompt.dynamic
     else:
         static = ""
+        shared = ""
         dynamic = prompt
+    prefix_blocks = [p for p in (static, shared) if p]
     if provider == "gemini":
         encoded_model = urllib.parse.quote(model_name, safe="")
         url = f"{base}/v1beta/models/{encoded_model}:generateContent"
         headers["x-goog-api-key"] = key
         payload: dict = {}
-        if static:
-            payload["systemInstruction"] = {"parts": [{"text": static}]}
+        if prefix_blocks:
+            payload["systemInstruction"] = {"parts": [{"text": p} for p in prefix_blocks]}
         payload["contents"] = [{"role": "user", "parts": [{"text": dynamic}]}]
         payload["safetySettings"] = [{"category": c, "threshold": "BLOCK_NONE"} for c in _SAFETY_CATEGORIES]
         gen_cfg: dict = {"maxOutputTokens": MAX_OUTPUT_TOKENS}
@@ -845,16 +864,25 @@ def _build_request(
             "model": model_name,
             "max_tokens": _output_token_limit("anthropic", model_name),
         }
-        if static:
-            payload["system"] = [{"type": "text", "text": static, "cache_control": {"type": "ephemeral"}}]
+        if prefix_blocks:
+            threshold = cache_min_tokens("anthropic", model_name) or DEFAULT_ANTHROPIC_CACHE_MIN_TOKENS
+            system_blocks: list[dict] = []
+            cum_chars = 0
+            for text in prefix_blocks:
+                cum_chars += len(text)
+                block: dict = {"type": "text", "text": text}
+                if round(cum_chars / CHARS_PER_TOKEN_IN) >= threshold:
+                    block["cache_control"] = {"type": "ephemeral"}
+                system_blocks.append(block)
+            payload["system"] = system_blocks
         payload["messages"] = [{"role": "user", "content": dynamic}]
     else:
         url = f"{base}/chat/completions"
         if key:
             headers["Authorization"] = f"Bearer {key}"
         messages: list[dict] = []
-        if static:
-            messages.append({"role": "system", "content": static})
+        if prefix_blocks:
+            messages.append({"role": "system", "content": "\n\n".join(prefix_blocks)})
         messages.append({"role": "user", "content": dynamic})
         payload = {
             "model": model_name,

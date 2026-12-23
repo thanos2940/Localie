@@ -11,15 +11,15 @@
       "gemini-3.8-flash": { "in": 0.15, "out": 0.60, "cached_in": 0.0375 }
     },
     "anthropic": {
-      "claude-opus-4-6": { "in": 15.0, "out": 75.0, "cached_in": 1.50 },
-      "claude-opus-4-5": { "in": 15.0, "out": 75.0, "cached_in": 1.50 },
-      "claude-sonnet-4-6": { "in": 3.0, "out": 15.0, "cached_in": 0.30 },
-      "claude-sonnet-4-5": { "in": 3.0, "out": 15.0, "cached_in": 0.30 },
-      "claude-sonnet-5-5": { "in": 3.0, "out": 15.0, "cached_in": 0.30 },
-      "claude-haiku-4-5": { "in": 0.80, "out": 4.0, "cached_in": 0.08 },
-      "claude-3-7-sonnet": { "in": 3.0, "out": 15.0, "cached_in": 0.30 },
-      "claude-3-5-sonnet": { "in": 3.0, "out": 15.0, "cached_in": 0.30, "max_output_tokens": 8192 },
-      "claude-3-5-haiku": { "in": 0.80, "out": 4.0, "cached_in": 0.08, "max_output_tokens": 8192 }
+      "claude-opus-4-6": { "in": 15.0, "out": 75.0, "cached_in": 1.50, "cache_min_tokens": 4096 },
+      "claude-opus-4-5": { "in": 15.0, "out": 75.0, "cached_in": 1.50, "cache_min_tokens": 4096 },
+      "claude-sonnet-4-6": { "in": 3.0, "out": 15.0, "cached_in": 0.30, "cache_min_tokens": 1024 },
+      "claude-sonnet-4-5": { "in": 3.0, "out": 15.0, "cached_in": 0.30, "cache_min_tokens": 1024 },
+      "claude-sonnet-5-5": { "in": 3.0, "out": 15.0, "cached_in": 0.30, "cache_min_tokens": 1024 },
+      "claude-haiku-4-5": { "in": 0.80, "out": 4.0, "cached_in": 0.08, "cache_min_tokens": 4096 },
+      "claude-3-7-sonnet": { "in": 3.0, "out": 15.0, "cached_in": 0.30, "cache_min_tokens": 1024 },
+      "claude-3-5-sonnet": { "in": 3.0, "out": 15.0, "cached_in": 0.30, "cache_min_tokens": 1024, "max_output_tokens": 8192 },
+      "claude-3-5-haiku": { "in": 0.80, "out": 4.0, "cached_in": 0.08, "cache_min_tokens": 2048, "max_output_tokens": 8192 }
     },
     "openai": {
       "gpt-5": { "in": 1.25, "out": 10.0, "cached_in": 0.125 },

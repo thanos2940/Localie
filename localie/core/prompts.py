@@ -21,11 +21,12 @@ GLOSSARY_KNOWN_LIMIT = 50
 
 @dataclass(frozen=True)
 class PromptParts:
-    """Split prompt: byte-identical project-level static prefix and batch-specific dynamic content."""
+    """Split prompt: byte-identical project-level static prefix, optional run-level shared prefix, and dynamic content."""
 
     static: str
     batch: str = ""
     dynamic: str = ""
+    shared: str = ""
 
     def __post_init__(self) -> None:
         if self.batch and not self.dynamic:
@@ -35,13 +36,12 @@ class PromptParts:
 
     @property
     def combined(self) -> str:
-        parts = [p for p in (self.static, self.batch) if p]
+        parts = [p for p in (self.static, self.shared, self.batch) if p]
         return "\n\n".join(parts) + "\n"
 
     def joined(self) -> str:
-        if self.static and self.dynamic:
-            return f"{self.static}\n\n{self.dynamic}"
-        return self.static or self.dynamic
+        parts = [p for p in (self.static, self.shared, self.dynamic) if p]
+        return "\n\n".join(parts)
 
     def __str__(self) -> str:
         return self.joined()
@@ -337,18 +337,39 @@ def review_prompt(project: Project, ctx: dict, items: list[int], sources: dict[i
     return review_prompt_parts(project, ctx, items, sources, current, flags).combined
 
 
-def glossary_prompt_parts(project: Project, rows: list, items: list[int]) -> PromptParts:
-    batch_parts: list[str] = []
-    by_n = dict(zip(range(1, len(rows) + 1), rows))
-    batch_terms = {(by_n[n]["term"] or "").lower() for n in items}
+def _any_decided(project: Project, terms: set[str]) -> bool:
+    found = {(r["term"] or "").lower() for r in project.conn.execute(
+        "SELECT term FROM glossary WHERE status IN ('approved','proposed')")} if terms else set()
+    return bool(found & terms)
+
+
+def glossary_decided_section(project: Project, exclude: set[str] | frozenset[str] = frozenset()) -> str:
+    """The most used terms already decided (at most ``GLOSSARY_KNOWN_LIMIT``), without those in ``exclude``
+    (lower case). The same for every batch of a run, so a model's prompt cache can hold it."""
     known_rows = project.conn.execute(
         "SELECT term, translation, type, gender, status, keep_original, note, sense FROM glossary "
         "WHERE status IN ('approved','proposed') ORDER BY status='approved' DESC, freq DESC LIMIT ?",
-        (GLOSSARY_KNOWN_LIMIT + len(batch_terms),),
+        (GLOSSARY_KNOWN_LIMIT + len(exclude),),
     ).fetchall()
-    known = [dict(k) for k in known_rows if (k["term"] or "").lower() not in batch_terms][:GLOSSARY_KNOWN_LIMIT]
-    if known:
-        batch_parts.append("## Terms already decided (keep the same style)\n" + "\n".join(glossary.brief_lines(known)))
+    known = [dict(k) for k in known_rows if (k["term"] or "").lower() not in exclude][:GLOSSARY_KNOWN_LIMIT]
+    if not known:
+        return ""
+    return "## Terms already decided (keep the same style)\n" + "\n".join(glossary.brief_lines(known))
+
+
+def glossary_prompt_parts(
+    project: Project,
+    rows: list,
+    items: list[int],
+    decided_terms: str | None = None,
+) -> PromptParts:
+    by_n = dict(zip(range(1, len(rows) + 1), rows))
+    batch_terms = {(by_n[n]["term"] or "").lower() for n in items}
+    if decided_terms is None or _any_decided(project, batch_terms):
+        # a term asked about again must not be shown as already decided
+        shared = glossary_decided_section(project, exclude=batch_terms)
+    else:
+        shared = decided_terms
     lines = [f"## Candidate terms ({len(items)})"]
     for n in items:
         r = by_n[n]
@@ -362,9 +383,13 @@ def glossary_prompt_parts(project: Project, rows: list, items: list[int]) -> Pro
         lines.append(f"#   {' · '.join(info)}")
         for ex in json.loads(r["examples"] or "[]")[:2]:
             lines.append(f"#   e.g. {ex}")
-    batch_parts.append("\n".join(lines))
-    return PromptParts(static=_static(project, "glossary"), batch="\n\n".join(batch_parts))
+    return PromptParts(static=_static(project, "glossary"), batch="\n".join(lines), shared=shared)
 
 
-def glossary_prompt(project: Project, rows: list, items: list[int]) -> str:
-    return glossary_prompt_parts(project, rows, items).combined
+def glossary_prompt(
+    project: Project,
+    rows: list,
+    items: list[int],
+    decided_terms: str | None = None,
+) -> str:
+    return glossary_prompt_parts(project, rows, items, decided_terms=decided_terms).combined

@@ -412,7 +412,8 @@ def test_malformed_name():
 
 def test_prompt_parts_native_caching_payloads(fake_server):
     _, recorded, queue = fake_server
-    parts = PromptParts(static="Static instructions", dynamic="1| Hello\n")
+    long_static = "Static instructions " + ("x" * 4100)
+    parts = PromptParts(static=long_static, dynamic="1| Hello\n")
 
     queue.append((
         200,
@@ -429,7 +430,7 @@ def test_prompt_parts_native_caching_payloads(fake_server):
     assert r_ant.cached_tokens == 80
     _, _, ant_body = recorded[0]
     assert ant_body["system"] == [
-        {"type": "text", "text": "Static instructions", "cache_control": {"type": "ephemeral"}}
+        {"type": "text", "text": long_static, "cache_control": {"type": "ephemeral"}}
     ]
     assert ant_body["messages"] == [{"role": "user", "content": "1| Hello\n"}]
 
@@ -447,7 +448,7 @@ def test_prompt_parts_native_caching_payloads(fake_server):
     assert r_gem.tokens_in == 45
     assert r_gem.cached_tokens == 75
     _, _, gem_body = recorded[1]
-    assert gem_body["systemInstruction"] == {"parts": [{"text": "Static instructions"}]}
+    assert gem_body["systemInstruction"] == {"parts": [{"text": long_static}]}
     assert gem_body["contents"] == [{"role": "user", "parts": [{"text": "1| Hello\n"}]}]
 
     # OpenAI with prompt_tokens_details.cached_tokens
@@ -469,7 +470,7 @@ def test_prompt_parts_native_caching_payloads(fake_server):
     assert r_oai.cached_tokens == 64
     _, _, oai_body = recorded[2]
     assert oai_body["messages"] == [
-        {"role": "system", "content": "Static instructions"},
+        {"role": "system", "content": long_static},
         {"role": "user", "content": "1| Hello\n"},
     ]
 
@@ -856,6 +857,58 @@ def test_call_rejects_oversized_2xx_response_without_reading_full_stream(clean_e
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_cache_min_tokens_lookup():
+    assert api.cache_min_tokens("anthropic", "claude-sonnet-4-5") == 1024
+    assert api.cache_min_tokens("anthropic", "anthropic/claude-sonnet-4-5-20250929") == 1024
+    assert api.cache_min_tokens("anthropic", "claude-3-5-haiku") == 2048
+    assert api.cache_min_tokens("anthropic", "claude-3-5-haiku-20241022") == 2048
+    assert api.cache_min_tokens("anthropic", "claude-haiku-4-5") == 4096
+    assert api.cache_min_tokens("anthropic", "claude-opus-4-5") == 4096
+    assert api.cache_min_tokens("anthropic", "anthropic/claude-opus-4-6-20260101") == 4096
+    assert api.cache_min_tokens("anthropic", "claude-opus-4-7") is None
+    assert api.cache_min_tokens("gemini", "gemini-2.5-flash") is None
+
+
+def test_anthropic_threshold_gating_and_shared_prefix_across_providers():
+    # Below threshold (Sonnet needs 1024 tokens = 4096 chars): omits cache_control
+    short_parts = PromptParts(static="s" * 2000, dynamic="1| Hi\n")
+    req_short = json.loads(api._build_request("anthropic", "claude-sonnet-4-5", short_parts, "k").data.decode("utf-8"))
+    assert req_short["system"] == [{"type": "text", "text": "s" * 2000}]
+    assert "cache_control" not in req_short["system"][0]
+
+    # Static below threshold (700 tokens) + shared pushes cumulative over Sonnet threshold (700 + 800 = 1500 >= 1024)
+    two_block = PromptParts(static="s" * 2800, shared="g" * 3200, dynamic="1| Hi\n")
+    req_sonnet = json.loads(api._build_request("anthropic", "claude-sonnet-4-5", two_block, "k").data.decode("utf-8"))
+    assert len(req_sonnet["system"]) == 2
+    assert req_sonnet["system"][0] == {"type": "text", "text": "s" * 2800}
+    assert req_sonnet["system"][1] == {
+        "type": "text",
+        "text": "g" * 3200,
+        "cache_control": {"type": "ephemeral"},
+    }
+
+    # Same 1500-token cumulative prefix on Opus 4.6 (4096 threshold): omits cache_control on both blocks
+    req_opus_low = json.loads(api._build_request("anthropic", "claude-opus-4-6", two_block, "k").data.decode("utf-8"))
+    assert len(req_opus_low["system"]) == 2
+    assert all("cache_control" not in b for b in req_opus_low["system"])
+
+    # Both static (1200 tokens) and shared (1000 tokens) above Sonnet threshold -> both get cache_control
+    both_above = PromptParts(static="s" * 4800, shared="g" * 4000, dynamic="1| Hi\n")
+    req_both = json.loads(api._build_request("anthropic", "claude-sonnet-4-6", both_above, "k").data.decode("utf-8"))
+    assert req_both["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert req_both["system"][1]["cache_control"] == {"type": "ephemeral"}
+
+    # Gemini includes shared in systemInstruction.parts; OpenAI joins static + shared in system message
+    req_gem = json.loads(api._build_request("gemini", "gemini-2.5-flash", two_block, "k").data.decode("utf-8"))
+    assert req_gem["systemInstruction"] == {"parts": [{"text": "s" * 2800}, {"text": "g" * 3200}]}
+
+    req_oai = json.loads(api._build_request("openai", "gpt-4o-mini", two_block, "k").data.decode("utf-8"))
+    assert req_oai["messages"] == [
+        {"role": "system", "content": f"{'s' * 2800}\n\n{'g' * 3200}"},
+        {"role": "user", "content": "1| Hi\n"},
+    ]
 
 
 def _ok_gemini_resp() -> tuple[int, dict, dict]:
