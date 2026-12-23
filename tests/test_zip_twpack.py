@@ -607,3 +607,33 @@ def test_twpack_members_reports_per_entry_codec_availability(
 
     assert by_name["lz4.loc"].readable is lz4_avail
     assert by_name["lz4.loc"].why == ("" if lz4_avail else LZ4_INSTALL_HINT)
+
+
+def test_lzma1_end_marker_is_read_by_an_older_liblzma(monkeypatch: pytest.MonkeyPatch):
+    """liblzma before 5.2.6 calls a stream corrupt that states its size and also ends with a marker."""
+    import lzma
+
+    from localie.archives import base
+
+    real = lzma.LZMADecompressor
+
+    class Old:
+        def __init__(self, format):
+            self._d = real(format=format)
+
+        def decompress(self, data, max_length=-1):
+            if data[5:13] != b"\xff" * 8:
+                raise lzma.LZMAError("Corrupt input data")
+            return self._d.decompress(data, max_length=max_length)
+
+        @property
+        def eof(self):
+            return self._d.eof
+
+    monkeypatch.setattr(base.lzma, "LZMADecompressor", Old)
+    payload = b"Hello world! " * 10
+    body = _lzma1_body(payload)
+    assert base.lzma1_decompress(body, len(payload), expected_size=len(payload)) == payload
+    for data, size in ((body, 999), (body, 3), (body[:-10], len(payload)), (b"\x5d\x00\x00\x80\x00not-lzma", 10)):
+        with pytest.raises(ArchiveCorruptError):
+            base.lzma1_decompress(data, size, expected_size=size)

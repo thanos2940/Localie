@@ -17,9 +17,9 @@ from typing import Iterator
 
 
 def replace_file(tmp: Path, dst: Path) -> None:
-    """``os.replace``, tried again for a moment on Windows: it is refused there while another thread or a
-    virus scanner reads ``dst``."""
-    for wait in (0.02, 0.05, 0.1, 0.2):
+    """``os.replace``, tried again for up to two seconds on Windows: it is refused there while another thread
+    or a virus scanner reads ``dst``. Many short waits, as busy readers leave only short gaps."""
+    for wait in (0.005, 0.01, 0.02) + (0.03,) * 20 + (0.1,) * 14:
         try:
             os.replace(tmp, dst)
             return

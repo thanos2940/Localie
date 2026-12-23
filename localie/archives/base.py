@@ -421,11 +421,22 @@ def lzma1_decompress(
         raise ArchiveCorruptError(
             f"LZMA declared size {size} exceeds maximum output size ({limit} bytes)"
         )
-    alone = data[:5] + struct.pack("<Q", size) + data[5:]
+
+    def run(stated: int) -> tuple[bytes, bool]:
+        d = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
+        return d.decompress(data[:5] + struct.pack("<Q", stated) + data[5:], max_length=size + 1), d.eof
+
     try:
-        out = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(alone, max_length=size + 1)
+        out, _ = run(size)
     except (lzma.LZMAError, ValueError, OSError) as exc:
-        raise ArchiveCorruptError(f"LZMA decompression failed: {exc}") from None
+        # Older liblzma (the one in Python for Windows) refuses an end marker when the size is stated:
+        # read such a stream as one of unknown size, which must then end by its marker.
+        try:
+            out, ended = run(2**64 - 1)
+        except (lzma.LZMAError, ValueError, OSError):
+            ended, out = False, b""
+        if len(out) < size or (len(out) == size and not ended):
+            raise ArchiveCorruptError(f"LZMA decompression failed: {exc}") from None
     if len(out) > size:
         raise _too_big("LZMA", size)
     return _verify_decompressed_size(out, expected_size, "LZMA")

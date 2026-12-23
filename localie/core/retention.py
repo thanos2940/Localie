@@ -44,7 +44,8 @@ def folder_size(path: Path) -> tuple[int, int]:
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(Path(entry.path))
                         elif entry.is_file(follow_symlinks=False):
-                            total_bytes += entry.stat(follow_symlinks=False).st_size
+                            # not entry.stat(): Windows lists an old size for a file that is open (the database)
+                            total_bytes += os.lstat(entry.path).st_size
                             total_files += 1
                     except OSError:
                         continue
