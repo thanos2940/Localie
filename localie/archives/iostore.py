@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import secrets
 import shutil
 import struct
 import subprocess
@@ -12,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 from .. import paths
-from ..core.atomic import reject_symlink, staged_file
+from ..core.atomic import reject_symlink, snapshot_file, staged_file
 from . import base as _base
 from . import oodle, ueaes
 from .base import (LZ4_INSTALL_HINT, ZSTD_INSTALL_HINT, Archive, ArchiveCorruptError, ArchiveError,
@@ -391,45 +390,6 @@ class IoStoreRollbackError(RuntimeError):
         self.prev_path = prev_path
 
 
-def _snapshot_exclusive(src: Path) -> Path:
-    """Create an exclusive sibling snapshot of ``src`` via hard link with exclusive copy fallback."""
-    for _ in range(32):
-        candidate = src.with_name(f".{src.name}.{secrets.token_hex(6)}.prev")
-        try:
-            os.link(src, candidate)
-            return candidate
-        except FileExistsError:
-            continue
-        except OSError:
-            break
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=src.parent,
-            prefix=f".{src.name}.",
-            suffix=".prev",
-            delete=False,
-        ) as tf:
-            tmp_path = Path(tf.name)
-            with open(src, "rb") as sf:
-                shutil.copyfileobj(sf, tf, 1 << 20)
-            tf.flush()
-            try:
-                os.fsync(tf.fileno())
-            except OSError:
-                pass
-        try:
-            shutil.copystat(src, tmp_path)
-        except OSError:
-            pass
-        return tmp_path
-    except BaseException:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
-
-
 def replace_iostore_pair(
     stage_ucas: str | Path,
     stage_utoc: str | Path,
@@ -462,7 +422,7 @@ def replace_iostore_pair(
     had_prev = False
     if out_ucas.is_file():
         try:
-            prev_ucas = _snapshot_exclusive(out_ucas)
+            prev_ucas = snapshot_file(out_ucas)
             had_prev = True
         except PermissionError:
             _cleanup_temps()

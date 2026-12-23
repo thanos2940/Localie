@@ -633,8 +633,8 @@ def _dismissed_flags(conn: sqlite3.Connection) -> None:
         "END"
     )
     conn.execute(
-        "CREATE TRIGGER IF NOT EXISTS dismissed_flags_au_clear AFTER UPDATE OF status, target ON units "
-        "WHEN new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL "
+        "CREATE TRIGGER IF NOT EXISTS dismissed_flags_au_clear AFTER UPDATE OF status, target, source_hash ON units "
+        "WHEN new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL OR new.source_hash IS NOT old.source_hash "
         "BEGIN "
         "DELETE FROM dismissed_flags WHERE unit_id = new.id; "
         "END"
@@ -689,12 +689,14 @@ def _plural_columns(conn: sqlite3.Connection) -> None:
 def _dismissed_flags_target_clear(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TRIGGER IF EXISTS dismissed_flags_au_clear")
     conn.execute(
-        "CREATE TRIGGER dismissed_flags_au_clear AFTER UPDATE OF status, target ON units "
+        "CREATE TRIGGER dismissed_flags_au_clear AFTER UPDATE OF status, target, source_hash ON units "
         "WHEN new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL OR old.target IS NOT new.target "
+        "OR new.source_hash IS NOT old.source_hash "
         "BEGIN "
         "DELETE FROM dismissed_flags "
         "WHERE unit_id = new.id "
-        "AND (new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL OR target_hash != target_hash(new.target)); "
+        "AND (new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL "
+        "OR new.source_hash IS NOT old.source_hash OR target_hash != target_hash(new.target)); "
         "END"
     )
     conn.execute(
@@ -703,6 +705,18 @@ def _dismissed_flags_target_clear(conn: sqlite3.Connection) -> None:
         "AND u.status IN ('translated','checked','reviewed') AND u.target IS NOT NULL "
         "AND dismissed_flags.target_hash = target_hash(u.target))"
     )
+
+
+def _plural_target_sync(conn: sqlite3.Connection) -> None:
+    """Whatever writes only ``target`` of a string with plural forms (replace, glossary changes, a copied
+    text) also changes the main form, so an export never writes an older text than the one shown."""
+    conn.execute("DROP TRIGGER IF EXISTS units_plural_au")
+    conn.execute(
+        "CREATE TRIGGER units_plural_au AFTER UPDATE OF target ON units "
+        "WHEN new.plural_forms IS NOT NULL AND new.plural_forms IS old.plural_forms AND new.target IS NOT old.target "
+        "BEGIN UPDATE units SET plural_forms = CASE WHEN new.target IS NULL THEN NULL "
+        "ELSE json_set(new.plural_forms, CASE WHEN json_extract(new.plural_forms, '$.one') IS NOT NULL "
+        "THEN '$.one' ELSE '$.other' END, new.target) END WHERE id = new.id; END")
 
 
 def _glossary_attempts_and_flags(conn: sqlite3.Connection) -> None:
@@ -739,18 +753,6 @@ def _review_index_with_attempts(conn: sqlite3.Connection) -> None:
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
-def _plural_target_sync(conn: sqlite3.Connection) -> None:
-    """Whatever writes only ``target`` of a string with plural forms (replace, glossary changes, a copied
-    text) also changes the main form, so an export never writes an older text than the one shown."""
-    conn.execute("DROP TRIGGER IF EXISTS units_plural_au")
-    conn.execute(
-        "CREATE TRIGGER units_plural_au AFTER UPDATE OF target ON units "
-        "WHEN new.plural_forms IS NOT NULL AND new.plural_forms IS old.plural_forms AND new.target IS NOT old.target "
-        "BEGIN UPDATE units SET plural_forms = CASE WHEN new.target IS NULL THEN NULL "
-        "ELSE json_set(new.plural_forms, CASE WHEN json_extract(new.plural_forms, '$.one') IS NOT NULL "
-        "THEN '$.one' ELSE '$.other' END, new.target) END WHERE id = new.id; END")
-
-
 MIGRATIONS = [
     lambda conn: _add_column(conn, "units", "attempts", "INTEGER NOT NULL DEFAULT 0"),
     lambda conn: _add_column(conn, "units", "context", "TEXT"),

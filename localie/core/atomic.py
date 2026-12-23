@@ -7,6 +7,7 @@ filesystem and pre-existing symlinks in the target directory are never followed.
 from __future__ import annotations
 
 import os
+import secrets
 import shutil
 import tempfile
 import time
@@ -43,6 +44,45 @@ def _fsync_file(fh) -> None:
         os.fsync(fh.fileno())
     except OSError:
         pass
+
+
+def snapshot_file(src: Path) -> Path:
+    """Create an exclusive sibling snapshot of ``src`` via hard link with exclusive copy fallback."""
+    for _ in range(32):
+        candidate = src.with_name(f".{src.name}.{secrets.token_hex(6)}.prev")
+        try:
+            os.link(src, candidate)
+            return candidate
+        except FileExistsError:
+            continue
+        except OSError:
+            break
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=src.parent,
+            prefix=f".{src.name}.",
+            suffix=".prev",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            with open(src, "rb") as sf:
+                shutil.copyfileobj(sf, tf, 1 << 20)
+            tf.flush()
+            try:
+                os.fsync(tf.fileno())
+            except OSError:
+                pass
+        try:
+            shutil.copystat(src, tmp_path)
+        except OSError:
+            pass
+        return tmp_path
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 @contextmanager

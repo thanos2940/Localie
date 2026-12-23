@@ -1233,3 +1233,126 @@ def test_unity_catalog_for_and_patch_containment(tmp_path: Path):
         unity.catalog_for(real_game, "Game_Data/SymCat/aa/bundle.bundle")
 
 
+def test_refresh_two_phase_aborts_cleanly_on_second_resource_read_error(projects):
+    from localie.core import gamefolder
+
+    game_dir = projects / "multi_res_abort"
+    game_dir.mkdir(parents=True)
+    a_live = game_dir / "a.json"
+    b_live = game_dir / "b.json"
+    a_live.write_text(json.dumps({"A1": "Hello world"}), encoding="utf-8")
+    b_live.write_text(json.dumps({"B1": "Goodbye world"}), encoding="utf-8")
+
+    res = gamefolder.create_project(
+        name="MultiAbort",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=[
+            {"path": "a.json", "format": "json", "language": "en", "install": "replace", "strings": 1},
+            {"path": "b.json", "format": "json", "language": "en", "install": "replace", "strings": 1},
+        ],
+        title="MultiAbort",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    p = Project(projects / "projects" / res["slug"])
+    try:
+        _translate_all(p)
+        exp = gamefolder.export(p)
+        assert not exp["problems"], exp["problems"]
+
+        a_backup = game_dir / ("a.json" + gamefolder.BACKUP)
+        b_backup = game_dir / ("b.json" + gamefolder.BACKUP)
+        assert a_backup.is_file() and b_backup.is_file()
+
+        a_backup_before = a_backup.read_bytes()
+        a_orig_path = p.adapter.manifest_path.parent / p.adapter.manifest["resources"][0]["original"]
+        a_orig_before = a_orig_path.read_bytes()
+        manifest_before = p.adapter.manifest_path.read_text(encoding="utf-8")
+        manifest_mem_before = json.dumps(p.adapter.manifest, sort_keys=True)
+        units_before = [
+            tuple(r) for r in p.conn.execute("SELECT uid, source, status FROM units ORDER BY uid").fetchall()
+        ]
+
+        # Patch resource 1 (new game file), delete resource 2 so Phase 1 fails with FileNotFoundError
+        a_live.write_text(json.dumps({"A1": "Patched hello world"}), encoding="utf-8")
+        b_live.unlink()
+        b_backup.unlink()
+
+        with pytest.raises(FileNotFoundError):
+            gamefolder.refresh(p)
+
+        assert a_backup.read_bytes() == a_backup_before
+        assert a_orig_path.read_bytes() == a_orig_before
+        assert p.adapter.manifest_path.read_text(encoding="utf-8") == manifest_before
+        assert json.dumps(p.adapter.manifest, sort_keys=True) == manifest_mem_before
+        units_after = [
+            tuple(r) for r in p.conn.execute("SELECT uid, source, status FROM units ORDER BY uid").fetchall()
+        ]
+        assert units_after == units_before
+    finally:
+        p.close()
+
+
+def test_refresh_two_phase_rolls_back_files_when_import_source_fails(projects, monkeypatch):
+    from localie.core import gamefolder
+
+    game_dir = projects / "multi_res_rollback"
+    game_dir.mkdir(parents=True)
+    a_live = game_dir / "a.json"
+    b_live = game_dir / "b.json"
+    a_live.write_text(json.dumps({"A1": "Hello world"}), encoding="utf-8")
+    b_live.write_text(json.dumps({"B1": "Goodbye world"}), encoding="utf-8")
+
+    res = gamefolder.create_project(
+        name="MultiRollback",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=[
+            {"path": "a.json", "format": "json", "language": "en", "install": "replace", "strings": 1},
+            {"path": "b.json", "format": "json", "language": "en", "install": "replace", "strings": 1},
+        ],
+        title="MultiRollback",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    p = Project(projects / "projects" / res["slug"])
+    try:
+        _translate_all(p)
+        exp = gamefolder.export(p)
+        assert not exp["problems"], exp["problems"]
+
+        a_backup = game_dir / ("a.json" + gamefolder.BACKUP)
+        b_backup = game_dir / ("b.json" + gamefolder.BACKUP)
+        a_backup_before = a_backup.read_bytes()
+        b_backup_before = b_backup.read_bytes()
+        a_orig_path = p.adapter.manifest_path.parent / p.adapter.manifest["resources"][0]["original"]
+        b_orig_path = p.adapter.manifest_path.parent / p.adapter.manifest["resources"][1]["original"]
+        a_orig_before = a_orig_path.read_bytes()
+        b_orig_before = b_orig_path.read_bytes()
+        manifest_before = p.adapter.manifest_path.read_text(encoding="utf-8")
+        manifest_mem_before = json.dumps(p.adapter.manifest, sort_keys=True)
+
+        # Patch both resources on disk, then fail import_source in Phase 2
+        a_live.write_text(json.dumps({"A1": "Patched A"}), encoding="utf-8")
+        b_live.write_text(json.dumps({"B1": "Patched B"}), encoding="utf-8")
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("simulated sqlite failure")
+
+        monkeypatch.setattr(p, "import_source", _boom)
+
+        with pytest.raises(RuntimeError, match="simulated sqlite failure"):
+            gamefolder.refresh(p)
+
+        assert a_backup.read_bytes() == a_backup_before
+        assert b_backup.read_bytes() == b_backup_before
+        assert a_orig_path.read_bytes() == a_orig_before
+        assert b_orig_path.read_bytes() == b_orig_before
+        assert p.adapter.manifest_path.read_text(encoding="utf-8") == manifest_before
+        assert json.dumps(p.adapter.manifest, sort_keys=True) == manifest_mem_before
+    finally:
+        p.close()
+
+
+

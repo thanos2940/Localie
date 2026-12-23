@@ -13,6 +13,7 @@ Writes are atomic (temp file + replace); a file the game holds open raises GameL
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import os
@@ -23,7 +24,7 @@ from typing import Callable
 from .. import archives, formats
 from ..adapters import generic
 from . import db, fontfix, markup
-from .atomic import atomic_write_bytes, staged_file
+from .atomic import atomic_write_bytes, atomic_write_text, replace_file, snapshot_file, staged_file
 from .build import collect_texts, hard_qa_error_counts
 from .gamefiles import GameLocked, _acquire_lock, atomic_copy  # noqa: F401  (the runner waits and retries on it)
 from .project import Project
@@ -1000,6 +1001,36 @@ def refresh(
         )
 
 
+class _Undo:
+    """Files that are about to be replaced; when the block fails, every one gets its old content back."""
+
+    def __init__(self) -> None:
+        self.files: list[tuple[Path, Path | None]] = []
+
+    def remember(self, path: Path) -> None:
+        self.files.append((path, snapshot_file(path) if path.is_file() else None))
+
+    def __enter__(self) -> "_Undo":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        for path, snap in reversed(self.files):
+            try:
+                if exc_type is None:
+                    if snap is not None:
+                        snap.unlink(missing_ok=True)
+                elif snap is not None:
+                    replace_file(snap, path)
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _write_manifest(path: Path, manifest: dict) -> None:
+    atomic_write_text(path, json.dumps(manifest, indent=1, ensure_ascii=False))
+
+
 def _write_original_atomic(dst: Path, data: bytes) -> None:
     """Write ``data`` to ``dst`` via temp file + atomic replace so hardlinked siblings are never mutated in place."""
     atomic_write_bytes(dst, data)
@@ -1035,7 +1066,8 @@ def _refresh_locked(
     game_dir = Path(p.settings.get("game_dir") or "")
     if not game_dir.is_dir():
         raise ValueError("set the game folder first")
-    man = p.adapter.manifest
+    old_man = p.adapter.manifest
+    staged_man = copy.deepcopy(old_man)
     base = p.adapter.manifest_path.parent
     last_meta = db.get_meta(p.conn, "game_export") or {}
     last_files = dict(last_meta.get("files") or {})
@@ -1046,7 +1078,11 @@ def _refresh_locked(
     live_archive_facts: dict[str, dict] = {}
     changed: list[str] = []
     overrides: dict[str, bytes] = {}
-    for r in man["resources"]:
+    backup_updates: dict[Path, Path] = {}        # backup -> the game's new original
+    original_updates: list[tuple[Path, bytes]] = []
+
+    # Phase 1: read and hash every resource; backups, cached originals and the manifest stay as they are.
+    for r in staged_man["resources"]:
         rel = r["path"]
         live = game_dir / rel
         source = live
@@ -1065,12 +1101,12 @@ def _refresh_locked(
                     elif in_progress:
                         if live_sha1 == orig_sha1:
                             if not dry_run:
-                                atomic_copy(live, backup)    # live matches recorded original; non-destructive
+                                backup_updates[backup] = live    # live matches recorded original; non-destructive
                         else:
                             source = backup                  # incomplete export: block destructive backup overwrite
                     else:
                         if not dry_run:
-                            atomic_copy(live, backup)        # the game put a new original in place
+                            backup_updates[backup] = live        # the game put a new original in place
                             backup_replaced = True
                             if rel in last_files or rel in last_pending:
                                 last_files.pop(rel, None)
@@ -1094,7 +1130,7 @@ def _refresh_locked(
             if dry_run:
                 overrides[r["id"]] = data
             else:
-                _write_original_atomic(base / r["original"], data)
+                original_updates.append((base / r["original"], data))
                 r["sha1"] = digest
             changed.append(r.get("member") or rel)
         if not dry_run and r.get("member") and source == live:
@@ -1129,6 +1165,8 @@ def _refresh_locked(
                 "diff_limit": limit,
                 "diff_total": 0,
                 "has_more_diffs": False,
+                "qa_error_count": 0,
+                "qa_error_uids": [],
             }
         return {
             "dry_run": True,
@@ -1142,23 +1180,44 @@ def _refresh_locked(
             "diff_limit": imp["diff_limit"],
             "diff_total": imp["diff_total"],
             "has_more_diffs": imp["has_more_diffs"],
+            "qa_error_count": imp.get("qa_error_count", 0),
+            "qa_error_uids": imp.get("qa_error_uids", []),
         }
-    if meta_dirty and last_meta:
-        updated_meta = dict(last_meta)
-        updated_meta["files"] = last_files
-        if "pending" in updated_meta or last_pending:
-            updated_meta["pending"] = last_pending
-        db.set_meta(p.conn, "game_export", updated_meta)
-    p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
+
+    # Phase 2: replace the backups, the cached originals, the manifest and the strings; all or nothing.
+    old_man = p.adapter.manifest
+    forgets = bool(meta_dirty and last_meta)
     result = {"changed": changed, "changed_files": changed}
-    if changed:
-        result["import"] = p.import_source(
-            progress=progress,
-            keep_uids=keep_uids,
-            keep_all=keep_all,
-            exclude_uids=exclude_uids,
-            keep_approvals=keep_approvals,
-        )
+    try:
+        with _Undo() as undo:
+            for backup_path, live_path in backup_updates.items():
+                undo.remember(backup_path)
+                atomic_copy(live_path, backup_path)
+            for orig_path, data in original_updates:
+                undo.remember(orig_path)
+                atomic_write_bytes(orig_path, data)
+            undo.remember(p.adapter.manifest_path)
+            _write_manifest(p.adapter.manifest_path, staged_man)
+            p.adapter.manifest = staged_man
+            if forgets:
+                updated_meta = dict(last_meta)
+                updated_meta["files"] = last_files
+                if "pending" in updated_meta or last_pending:
+                    updated_meta["pending"] = last_pending
+                db.set_meta(p.conn, "game_export", updated_meta)
+            if changed:
+                result["import"] = p.import_source(
+                    progress=progress,
+                    keep_uids=keep_uids,
+                    keep_all=keep_all,
+                    exclude_uids=exclude_uids,
+                    keep_approvals=keep_approvals,
+                )
+    except BaseException:
+        p.adapter.manifest = old_man
+        if forgets:
+            db.set_meta(p.conn, "game_export", last_meta)
+        raise
     return result
 
 
@@ -1290,8 +1349,11 @@ def _refresh_group_locked(
     errors: list[dict] = []
 
     for p in projects:
+        old_man = p.adapter.manifest
+        old_export = db.get_meta(p.conn, "game_export")
+        undo = _Undo()
         try:
-            man = p.adapter.manifest
+            man = copy.deepcopy(old_man)
             base = p.adapter.manifest_path.parent
             changed_files: list[str] = []
             for r in man.get("resources") or []:
@@ -1305,6 +1367,7 @@ def _refresh_group_locked(
                     r.setdefault("options", {})["chunk_id"] = chunk_id
                 if digest != r.get("sha1"):
                     dst_orig = base / r["original"]
+                    undo.remember(dst_orig)
                     canon = written_canonical.get(rk)
                     if canon is None:
                         _write_original_atomic(dst_orig, data)
@@ -1319,7 +1382,9 @@ def _refresh_group_locked(
                         all_changed_files.append(label)
 
             _forget_exports(p, new_originals)
-            p.adapter.manifest_path.write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
+            undo.remember(p.adapter.manifest_path)
+            _write_manifest(p.adapter.manifest_path, man)
+            p.adapter.manifest = man
             if changed_files:
                 # Reuse extracted entries across siblings sharing the same resource IDs & hashes.
                 sig = tuple((r["id"], r["sha1"], r["format"], json.dumps(r.get("options") or {}, sort_keys=True))
@@ -1350,10 +1415,19 @@ def _refresh_group_locked(
                 "added": imp.get("added", 0),
                 "changed": imp.get("changed", 0),
                 "kept": imp.get("kept", 0),
+                "demoted": imp.get("demoted", 0),
                 "obsolete": imp.get("obsolete", 0),
                 "total": imp.get("total", 0),
             })
+            undo.__exit__(None, None, None)
         except Exception as exc:
+            # this project stays as it was and can be synced again; its files are no source for the others
+            undo.__exit__(type(exc), exc, None)
+            restored = {path for path, _snap in undo.files}
+            written_canonical = {k: v for k, v in written_canonical.items() if v not in restored}
+            p.adapter.manifest = old_man
+            if old_export and db.get_meta(p.conn, "game_export") != old_export:
+                db.set_meta(p.conn, "game_export", old_export)
             errors.append({
                 "slug": p.slug,
                 "name": p.name,

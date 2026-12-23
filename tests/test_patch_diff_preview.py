@@ -357,3 +357,180 @@ def test_import_endpoint_dry_run_and_apply(tmp_path, monkeypatch):
         assert row["source"] == "Keep your voice down. The Watch listens in every alley."
         assert row["previous_source"] == "Keep your voice down. The Watch has ears in every alley."
         assert row["status"] == "reviewed"
+
+
+def test_kept_unit_placeholder_mismatch_revalidates_demotes_clears_dismissals_and_excludes_from_export(
+    tmp_path, monkeypatch
+):
+    from localie.core import build as build_mod
+
+    slug, game_dir, by_key = _seed_generic_project(tmp_path, monkeypatch)
+
+    # Seed a printf-style unit and dismissed_flags rows on both ITEM_004 and DLG_001
+    with server.opened(slug) as p:
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET source=?, source_hash=?, target=?, status='reviewed', origin='human' WHERE id=?",
+                ("Welcome, %s!", proj_mod.text_hash("Welcome, %s!"), "Willkommen, %s!", by_key["DLG_002"][0]),
+            )
+            p.conn.execute(
+                "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                (
+                    by_key["ITEM_004"][0],
+                    "length",
+                    db.target_hash("Stellt {0} Gesundheit über {1} Sekunden wieder her."),
+                    db.now(),
+                ),
+            )
+            p.conn.execute(
+                "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                (
+                    by_key["DLG_002"][0],
+                    "punctuation",
+                    db.target_hash("Willkommen, %s!"),
+                    db.now(),
+                ),
+            )
+
+    # Patch ITEM_004 ({0},{1} -> {0},{1},{2}) and DLG_002 (%s -> %d); keep DLG_001 safe
+    patched = {
+        "DLG_001": "Keep your voice down. The Watch has ears in every shadowed alley.",
+        "ITEM_004": "Restores {0} Health over {1} seconds ({2} max).",
+        "DLG_002": "Welcome, %d!",
+        "UI_OK": "Confirm",
+        "OLD_LINE": "This line will be removed in the patch.",
+    }
+    (game_dir / "strings.json").write_text(json.dumps(patched, indent=2), encoding="utf-8")
+
+    # 1. Dry-run preview surfaces both placeholder mismatches without mutating DB
+    st_dry, dry_data = _post_json(f"/api/p/{slug}/game/rescan", {"dry_run": True})
+    assert st_dry == 200
+    preview = _wait_job(dry_data["job"])
+    assert preview["qa_error_count"] == 2
+    assert set(preview["qa_error_uids"]) == {by_key["ITEM_004"][1], by_key["DLG_002"][1]}
+    diffs_by_uid = {d["uid"]: d for d in preview["diffs"]}
+    assert diffs_by_uid[by_key["DLG_001"][1]]["has_qa_error"] is False
+    assert diffs_by_uid[by_key["DLG_001"][1]]["qa_issues"] == []
+    assert diffs_by_uid[by_key["ITEM_004"][1]]["has_qa_error"] is True
+    assert any(i["code"] == "markup" and i["level"] == "error" for i in diffs_by_uid[by_key["ITEM_004"][1]]["qa_issues"])
+    assert diffs_by_uid[by_key["DLG_002"][1]]["has_qa_error"] is True
+    assert any(i["code"] == "markup" and i["level"] == "error" for i in diffs_by_uid[by_key["DLG_002"][1]]["qa_issues"])
+
+    # 2. Apply via keep_all=True, keep_approvals=True: broken units must be demoted to 'new' with flags & nonzero risk
+    st_apply, apply_data = _post_json(
+        f"/api/p/{slug}/game/rescan",
+        {"dry_run": False, "keep_all": True, "keep_approvals": True},
+    )
+    assert st_apply == 200
+    applied = _wait_job(apply_data["job"])
+    assert applied["import"]["kept"] == 1
+    assert applied["import"]["demoted"] == 2
+
+    with server.opened(slug) as p:
+        for key in ("ITEM_004", "DLG_002"):
+            uid_id, uid = by_key[key]
+            row = p.conn.execute("SELECT status, flags, risk FROM units WHERE id=?", (uid_id,)).fetchone()
+            assert row["status"] == "new", f"{key} should be demoted to new"
+            flags = json.loads(row["flags"] or "[]")
+            assert any(f["code"] == "markup" and f["level"] == "error" for f in flags), flags
+            assert row["risk"] > 0
+            dismissed = p.conn.execute(
+                "SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (uid_id,)
+            ).fetchone()[0]
+            assert dismissed == 0
+
+        # Valid kept unit DLG_001 remains reviewed and exportable
+        r_dlg1 = p.conn.execute("SELECT status, flags, risk FROM units WHERE id=?", (by_key["DLG_001"][0],)).fetchone()
+        assert r_dlg1["status"] == "reviewed"
+
+        # Broken units are excluded from collect_texts export output
+        texts, _ = build_mod.collect_texts(p)
+        assert by_key["ITEM_004"][1] not in texts
+        assert by_key["DLG_002"][1] not in texts
+        assert by_key["DLG_001"][1] in texts
+
+
+def test_kept_unit_via_keep_uids_with_glossary_warning_persists_flags_and_clears_dismissals(
+    tmp_path, monkeypatch
+):
+    slug, game_dir, by_key = _seed_generic_project(tmp_path, monkeypatch)
+
+    with server.opened(slug) as p:
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, note, freq, status, updated_at) VALUES (?,?,?,?,?,?)",
+                ("citadel", "Zitadelle", "", 5, "approved", db.now()),
+            )
+            p.conn.execute(
+                "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+                (
+                    by_key["DLG_001"][0],
+                    "glossary",
+                    db.target_hash("Halt die Stimme gesenkt. Die Wache hat überall Ohren."),
+                    db.now(),
+                ),
+            )
+
+    patched = {
+        "DLG_001": "Keep your voice down. The Watch in the citadel has ears everywhere.",
+        "ITEM_004": "Restores {0} Health over {1} seconds.",
+        "DLG_002": "Then let them hear. I paid for this room in silver.",
+        "UI_OK": "Confirm",
+        "OLD_LINE": "This line will be removed in the patch.",
+    }
+    (game_dir / "strings.json").write_text(json.dumps(patched, indent=2), encoding="utf-8")
+
+    st, data = _post_json(
+        f"/api/p/{slug}/game/rescan",
+        {"dry_run": False, "keep_uids": [by_key["DLG_001"][1]], "keep_approvals": False},
+    )
+    assert st == 200
+    applied = _wait_job(data["job"])
+    assert applied["import"]["kept"] == 1
+    assert applied["import"]["demoted"] == 0
+
+    with server.opened(slug) as p:
+        row = p.conn.execute("SELECT status, flags, risk FROM units WHERE id=?", (by_key["DLG_001"][0],)).fetchone()
+        assert row["status"] == "translated"
+        flags = json.loads(row["flags"] or "[]")
+        assert any(f["code"] == "glossary" for f in flags), flags
+        assert row["risk"] > 0
+        dismissed = p.conn.execute(
+            "SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (by_key["DLG_001"][0],)
+        ).fetchone()[0]
+        assert dismissed == 0
+
+
+def test_updating_source_hash_via_sqlite_clears_dismissed_flags_even_when_status_unchanged(tmp_path):
+    conn = db.connect(tmp_path / "trigger.db")
+    db.init(conn)
+    with db.Tx(conn):
+        conn.execute(
+            "INSERT INTO units(uid, source, source_hash, kind, target, status, updated_at) VALUES (?,?,?,?,?,?,?)",
+            ("u1", "Hello {0}", "hash_v1", "dialogue", "Hallo {0}", "reviewed", db.now()),
+        )
+        uid_id = conn.execute("SELECT id FROM units WHERE uid='u1'").fetchone()[0]
+        conn.execute(
+            "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+            (uid_id, "length", db.target_hash("Hallo {0}"), db.now()),
+        )
+    assert conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (uid_id,)).fetchone()[0] == 1
+
+    # Update only source_hash while keeping status='reviewed'
+    with db.Tx(conn):
+        conn.execute("UPDATE units SET source_hash='hash_v2' WHERE id=?", (uid_id,))
+    assert conn.execute("SELECT status FROM units WHERE id=?", (uid_id,)).fetchone()[0] == "reviewed"
+    assert conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (uid_id,)).fetchone()[0] == 0
+
+    # Same for status='translated'
+    with db.Tx(conn):
+        conn.execute("UPDATE units SET status='translated' WHERE id=?", (uid_id,))
+        conn.execute(
+            "INSERT INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
+            (uid_id, "punctuation", db.target_hash("Hallo {0}"), db.now()),
+        )
+        conn.execute("UPDATE units SET source_hash='hash_v3' WHERE id=?", (uid_id,))
+    assert conn.execute("SELECT status FROM units WHERE id=?", (uid_id,)).fetchone()[0] == "translated"
+    assert conn.execute("SELECT count(*) FROM dismissed_flags WHERE unit_id=?", (uid_id,)).fetchone()[0] == 0
+    conn.close()
+

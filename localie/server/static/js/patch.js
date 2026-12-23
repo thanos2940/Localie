@@ -15,10 +15,25 @@ function summaryToast(isGeneric, res) {
     if (!files) return 'The game\'s text has not changed.';
     const imp = res.import || {};
     const keptPart = imp.kept ? `, ${fmt(imp.kept)} kept` : '';
-    return `${files} file(s) changed: ${fmt(imp.added)} new, ${fmt(imp.changed)} changed${keptPart}, ${fmt(imp.obsolete)} removed.`;
+    const demotedPart = imp.demoted ? `, ${fmt(imp.demoted)} reset (QA error)` : '';
+    return `${files} file(s) changed: ${fmt(imp.added)} new, ${fmt(imp.changed)} changed${keptPart}${demotedPart}, ${fmt(imp.obsolete)} removed.`;
   }
   const keptPart = res.kept ? `, ${fmt(res.kept)} kept` : '';
-  return `Re-imported: ${fmt(res.added)} new, ${fmt(res.changed)} changed${keptPart}, ${fmt(res.obsolete)} removed.`;
+  const demotedPart = res.demoted ? `, ${fmt(res.demoted)} reset (QA error)` : '';
+  return `Re-imported: ${fmt(res.added)} new, ${fmt(res.changed)} changed${keptPart}${demotedPart}, ${fmt(res.obsolete)} removed.`;
+}
+
+function formatQaErrorBadge(issues) {
+  const errors = (issues || []).filter((i) => i && i.level === 'error');
+  if (!errors.length) return 'QA error — will reset to new';
+  const parts = errors.map((e) => {
+    const msg = String(e.msg || '').trim();
+    const missingOnly = msg.match(/^tags\/placeholders differ from the source:\s*missing\s+([^;]+)$/i);
+    if (missingOnly) return `Missing placeholder ${missingOnly[1].trim()}`;
+    const cleaned = msg.replace(/^tags\/placeholders differ from the source:\s*/i, '');
+    return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : (e.code || 'QA error');
+  });
+  return `${parts.join('; ')} — will reset to new`;
 }
 
 export function formatGroupSyncSummary(res) {
@@ -105,6 +120,11 @@ export async function runPatchFlow({
   let currentOffset = imp.diff_offset || 0;
   let currentDiffs = imp.diffs || [];
   let loadingPage = false;
+  const qaErrorUids = new Set(imp.qa_error_uids || []);
+  for (const d of currentDiffs) {
+    if (d.has_qa_error) qaErrorUids.add(d.uid);
+  }
+  const qaErrorCount = imp.qa_error_count ?? qaErrorUids.size;
 
   // Selection state supports large (>200) paginated patches seamlessly:
   // when bulkKeepAll is false, keepSet holds explicitly checked UIDs;
@@ -116,7 +136,7 @@ export async function runPatchFlow({
   const isSelected = (uid) => (bulkKeepAll ? !excludeSet.has(uid) : keepSet.has(uid));
   const selectedCount = () => (bulkKeepAll ? Math.max(0, totalDiffs - excludeSet.size) : keepSet.size);
 
-  const keepApprovalsCb = h('input', { type: 'checkbox', checked: true });
+  const keepApprovalsCb = h('input', { type: 'checkbox', checked: false });
   const tbody = h('tbody');
   const pagerEl = h('div', { class: 'patch-pager' });
   let closeModal = () => {};
@@ -138,11 +158,13 @@ export async function runPatchFlow({
 
   function renderRows() {
     fill(tbody, currentDiffs.map((d) => {
+      const hasError = Boolean(d.has_qa_error || qaErrorUids.has(d.uid));
       const cb = h('input', {
         type: 'checkbox',
         class: 'row-keep-checkbox',
         checked: isSelected(d.uid),
         'aria-label': `Keep ${d.uid}`,
+        title: hasError ? 'Placeholder or tag error detected — keeping this row will still reset it to new on apply.' : undefined,
         onchange: (e) => {
           if (bulkKeepAll) {
             if (e.target.checked) excludeSet.delete(d.uid);
@@ -155,11 +177,20 @@ export async function runPatchFlow({
           updateApplyLabel();
         },
       });
-      return h('tr', {},
+      const targetChildren = [
+        h('div', {}, d.target || h('span', { class: 'muted' }, '—')),
+      ];
+      if (hasError) {
+        targetChildren.push(
+          h('div', { class: 'patch-mismatch-wrap' },
+            h('span', { class: 'patch-mismatch-badge', 'data-qa-error': 'true' }, formatQaErrorBadge(d.qa_issues))),
+        );
+      }
+      return h('tr', hasError ? { class: 'patch-row-error', 'data-qa-error': 'true' } : {},
         h('td', { class: 'patch-col-keep' }, cb),
         h('td', { class: 'mono small patch-col-handle' }, d.uid),
         h('td', { class: 'patch-col-diff' }, renderDiff(d.old_source, d.new_source)),
-        h('td', { class: 'patch-col-target' }, d.target || h('span', { class: 'muted' }, '—')),
+        h('td', { class: 'patch-col-target' }, ...targetChildren),
         h('td', { class: 'patch-col-status' }, pill(d.status)));
     }));
     updateApplyLabel();
@@ -196,6 +227,9 @@ export async function runPatchFlow({
       const nextImp = isGeneric ? (next.import || {}) : next;
       currentOffset = nextImp.diff_offset || offset;
       currentDiffs = nextImp.diffs || [];
+      for (const d of currentDiffs) {
+        if (d.has_qa_error) qaErrorUids.add(d.uid);
+      }
     } catch (e) {
       fail(e);
     } finally {
@@ -204,6 +238,19 @@ export async function runPatchFlow({
       renderRows();
     }
   }
+
+  const keepSafeBtn = h('button', {
+    type: 'button',
+    class: 'small patch-btn-safe',
+    id: 'btn-keep-safe',
+    onclick: () => {
+      bulkKeepAll = true;
+      keepSet.clear();
+      excludeSet.clear();
+      for (const uid of qaErrorUids) excludeSet.add(uid);
+      renderRows();
+    },
+  }, 'Keep safe only');
 
   const keepAllBtn = h('button', {
     type: 'button',
@@ -232,6 +279,7 @@ export async function runPatchFlow({
   applyBtn.addEventListener('click', async () => {
     applyBtn.disabled = true;
     cancelBtn.disabled = true;
+    keepSafeBtn.disabled = true;
     keepAllBtn.disabled = true;
     resetAllBtn.disabled = true;
     try {
@@ -255,6 +303,7 @@ export async function runPatchFlow({
       fail(e);
       applyBtn.disabled = false;
       cancelBtn.disabled = false;
+      keepSafeBtn.disabled = false;
       keepAllBtn.disabled = false;
       resetAllBtn.disabled = false;
     }
@@ -262,16 +311,24 @@ export async function runPatchFlow({
 
   renderRows();
 
-  const summaryPills = h('div', { class: 'patch-summary-pills', 'data-purpose': 'patch-summary-pills' },
+  const summaryPillItems = [
     h('span', { class: 'pill approved' }, plural(addedCount, 'new string')),
     h('span', { class: 'pill translated' }, plural(changedCount, 'changed string')),
-    h('span', { class: 'pill error' }, plural(obsoleteCount, 'removed string')));
+    h('span', { class: 'pill error' }, plural(obsoleteCount, 'removed string')),
+  ];
+  if (qaErrorCount > 0) {
+    summaryPillItems.push(
+      h('span', { class: 'pill error patch-mismatch-pill', 'data-purpose': 'patch-mismatch-pill' },
+        `⚠ ${plural(qaErrorCount, 'placeholder mismatch', 'placeholder mismatches')}`),
+    );
+  }
+  const summaryPills = h('div', { class: 'patch-summary-pills', 'data-purpose': 'patch-summary-pills' }, ...summaryPillItems);
 
   const toolbar = h('div', { class: 'patch-toolbar' },
     h('label', { class: 'check small patch-keep-approvals' },
       keepApprovalsCb,
       h('span', {}, 'Keep approvals for kept strings')),
-    h('div', { class: 'row' }, keepAllBtn, resetAllBtn));
+    h('div', { class: 'row' }, keepSafeBtn, keepAllBtn, resetAllBtn));
 
   const tableWrap = h('div', { class: 'patch-table-wrap' },
     h('table', { class: 'fixed patch-diff-table' },
@@ -291,7 +348,7 @@ export async function runPatchFlow({
 
   const footer = [
     h('p', { class: 'modal-hint patch-footer-hint' },
-      'Unchecked rows reset to new; old source text stays visible in Strings.'),
+      'Unchecked rows reset to new; rows with placeholder errors cannot stay approved.'),
     h('div', { class: 'row' }, cancelBtn, applyBtn),
   ];
 
