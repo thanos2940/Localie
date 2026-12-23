@@ -175,8 +175,7 @@ def ensure_original(project: Project, candidate: str | None = None) -> dict:
         else:
             raise ValueError(f"No original {p['source'].name} found: the game's file is not the original and no other copy "
                              f"was given. Restore it (Steam/GOG 'verify game files'), or pick an original copy.")
-    project.config["source_path"] = str(backup)
-    project.save_config()
+    project.update_config({"source_path": str(backup)})
     return {"backup": str(backup), "copied_from": made}
 
 

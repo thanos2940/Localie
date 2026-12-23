@@ -747,6 +747,12 @@ def test_import_strings_and_glossary_chunked_writes(tmp_path, isolated_projects,
         p.close()
 
 
+def _checked_out(p) -> int:
+    """Pooled connections to this project's database that are still in use (other tests may hold their own)."""
+    key = str((p.folder / "localie.db").resolve())
+    return sum(k == key for k, _ in db._CHECKED_OUT.values())
+
+
 def test_streaming_exports_pagination_and_connection_release(tmp_path, isolated_projects, client):
     p = _seed_bg3_project(tmp_path, isolated_projects)
     slug = p.slug
@@ -796,7 +802,7 @@ def test_streaming_exports_pagination_and_connection_release(tmp_path, isolated_
     assert r_bad_scope.status_code == 400
     r_bad_gfmt = err_client.get(f"/api/p/{slug}/glossary/export?format=bogus", headers=_headers())
     assert r_bad_gfmt.status_code == 400
-    assert len(db._CHECKED_OUT) == 0
+    assert _checked_out(p) == 0
 
     # Mid-stream generator close (simulating client disconnect) must release pooled connection
     import asyncio
@@ -806,13 +812,13 @@ def test_streaming_exports_pagination_and_connection_release(tmp_path, isolated_
         it_str = resp_str.body_iterator
         assert await anext(it_str)  # header chunk
         await it_str.aclose()
-        assert len(db._CHECKED_OUT) == 0
+        assert _checked_out(p) == 0
 
         resp_gl = server.glossary_export(slug, format="tbx", status="")
         it_gl = resp_gl.body_iterator
         assert await anext(it_gl)  # header chunk
         await it_gl.aclose()
-        assert len(db._CHECKED_OUT) == 0
+        assert _checked_out(p) == 0
 
     asyncio.run(_check_disconnect())
 
@@ -863,7 +869,7 @@ def test_import_endpoints_offload_to_threadpool(tmp_path, isolated_projects):
             await task
 
     asyncio.run(_run())
-    assert len(db._CHECKED_OUT) == 0
+    assert _checked_out(p) == 0
 
 
 # ---- Round-trip Hardening Regressions ---------------------------------------------------------
