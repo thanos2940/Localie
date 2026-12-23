@@ -3062,10 +3062,24 @@ def glossary_bootstrap(slug: str, body: dict = Body(default={})):
 
 @app.get("/api/p/{slug}/glossary/export")
 def glossary_export(slug: str, format: str = "csv", status: str = ""):
-    with opened(slug) as p:
-        data, filename, media_type, _ = interchange.export_glossary(p, fmt=format, status=status)
-    return Response(
-        content=data,
+    p = proj(slug)
+    try:
+        chunks, filename, media_type = interchange.stream_glossary(p, fmt=format, status=status)
+    except ValueError as exc:
+        p.close()
+        raise HTTPException(400, str(exc)) from None
+    except BaseException:
+        p.close()
+        raise
+
+    def _body():
+        try:
+            yield from chunks
+        finally:
+            p.close()
+
+    return StreamingResponse(
+        _body(),
         media_type=media_type,
         headers={"Content-Disposition": _content_disposition(filename)},
     )
@@ -3081,17 +3095,22 @@ async def glossary_import(
     format: str = Form(""),
 ):
     data = await _read_upload_bounded(file)
-    with opened(slug) as p:
-        res = interchange.import_glossary(
-            p,
-            data,
-            filename=file.filename or "",
-            fmt=format or None,
-            target_status=target_status,
-            conflict_mode=conflict_mode,
-            dry_run=dry_run,
-            propagate=False,
-        )
+    filename = file.filename or ""
+
+    def _work():
+        with opened(slug) as p:
+            return interchange.import_glossary(
+                p,
+                data,
+                filename=filename,
+                fmt=format or None,
+                target_status=target_status,
+                conflict_mode=conflict_mode,
+                dry_run=dry_run,
+                propagate=False,
+            )
+
+    res = await asyncio.to_thread(_work)
     if not dry_run:
         affected = res.pop("affected_terms", [])
         job_id = _schedule_glossary_propagation(slug, affected) if affected else None
@@ -3427,13 +3446,24 @@ def qa_send_back(slug: str, body: dict = Body(...)):
 
 @app.get("/api/p/{slug}/interchange/export")
 def interchange_export(slug: str, format: str = "csv", scope: str = "active"):
-    with opened(slug) as p:
+    p = proj(slug)
+    try:
+        chunks, filename, media_type = interchange.stream_strings(p, fmt=format, scope=scope)
+    except ValueError as exc:
+        p.close()
+        raise HTTPException(400, str(exc)) from None
+    except BaseException:
+        p.close()
+        raise
+
+    def _body():
         try:
-            data, filename, media_type, _ = interchange.export_strings(p, fmt=format, scope=scope)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
-    return Response(
-        content=data,
+            yield from chunks
+        finally:
+            p.close()
+
+    return StreamingResponse(
+        _body(),
         media_type=media_type,
         headers={"Content-Disposition": _content_disposition(filename)},
     )
@@ -3448,18 +3478,23 @@ async def interchange_import(
     format: str = Form(""),
 ):
     data = await _read_upload_bounded(file)
-    with opened(slug) as p:
-        try:
+    filename = file.filename or ""
+
+    def _work():
+        with opened(slug) as p:
             return interchange.import_strings(
                 p,
                 data,
-                filename=file.filename or "",
+                filename=filename,
                 fmt=format or None,
                 conflict_mode=conflict_mode,
                 dry_run=dry_run,
             )
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+
+    try:
+        return await asyncio.to_thread(_work)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 @app.get("/api/p/{slug}/tm")

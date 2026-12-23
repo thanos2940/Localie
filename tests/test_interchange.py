@@ -600,6 +600,272 @@ def test_api_interchange_glossary_and_standalone_builds(tmp_path, isolated_proje
     assert r_bad.status_code in (400, 404)
 
 
+def test_parse_xliff_single_pass_inline_tags_multisegment_and_malformed():
+    # XLIFF 1.2 with inline markup, self-closing tags, escaped entities, and notes
+    xlf12 = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2">\n'
+        '  <file original="demo" source-language="en" target-language="el" datatype="plaintext">\n'
+        '    <body>\n'
+        '      <trans-unit id="u1">\n'
+        '        <source>Press <g id="1">Enter</g> &amp; <x id="2"/> now.</source>\n'
+        '        <target>Πάτα <g id="1">Enter</g> &amp; <x id="2"/> τώρα.</target>\n'
+        '        <note from="status">translated</note>\n'
+        '        <note from="localie">Keep inline tags</note>\n'
+        '      </trans-unit>\n'
+        '      <trans-unit id="u2">\n'
+        '        <source>Press &lt;i&gt;Enter&lt;/i&gt;.</source>\n'
+        '        <target>Πάτα &lt;i&gt;Enter&lt;/i&gt;.</target>\n'
+        '      </trans-unit>\n'
+        '    </body>\n'
+        '  </file>\n'
+        '</xliff>\n'
+    ).encode("utf-8")
+    recs = interchange._parse_xliff_import(xlf12)
+    assert len(recs) == 2
+    assert recs[0] == {
+        "uid": "u1",
+        "source": "Press Enter &  now.",
+        "target": "Πάτα Enter &  τώρα.",
+        "note": "Keep inline tags",
+    }
+    assert recs[1] == {
+        "uid": "u2",
+        "source": "Press <i>Enter</i>.",
+        "target": "Πάτα <i>Enter</i>.",
+        "note": "",
+    }
+
+    # XLIFF 2.0 multi-segment unit
+    xlf20 = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<xliff version="2.0" srcLang="en" trgLang="el" xmlns="urn:oasis:names:tc:xliff:document:2.0">\n'
+        '  <file id="f1">\n'
+        '    <unit id="u_multi">\n'
+        '      <segment><source>First.</source><target>Πρώτο.</target></segment>\n'
+        '      <segment><source>Second.</source><target>Δεύτερο.</target></segment>\n'
+        '    </unit>\n'
+        '  </file>\n'
+        '</xliff>\n'
+    ).encode("utf-8")
+    recs2 = interchange._parse_xliff_import(xlf20)
+    assert [r["uid"] for r in recs2] == ["u_multi#0", "u_multi#1"]
+    assert [r["target"] for r in recs2] == ["Πρώτο.", "Δεύτερο."]
+
+    # Malformed XML rejected
+    with pytest.raises(ValueError, match="malformed XLIFF XML"):
+        interchange._parse_xliff_import(b"<xliff><file><body><trans-unit id='1'><source>broken</trans-unit>")
+
+    # DTD / entity declarations rejected
+    with pytest.raises(ValueError, match="DTD"):
+        interchange._parse_xliff_import(b'<!DOCTYPE xliff [<!ENTITY x "y">]><xliff/>')
+
+    # Non-XLIFF root rejected
+    with pytest.raises(ValueError, match="not a valid XLIFF"):
+        interchange._parse_xliff_import(b"<root><item/></root>")
+
+
+def test_import_strings_targeted_lookup_and_source_fallback(tmp_path, isolated_projects):
+    src = _make_bg3_xml(
+        tmp_path / "en.xml",
+        [
+            ("u1", "Unique line."),
+            ("u2", "Duplicate line."),
+            ("u3", "Duplicate line."),
+            ("u4", "Matched by UID."),
+        ],
+    )
+    p = Project.create("Lookup Test", "bg3", "Greek", "el", source_path=str(src))
+    p.import_source()
+    try:
+        # PO file: u1 has no msgctxt/#:, Duplicate line has no msgctxt/#: (ambiguous -> unknown), u4 has msgctxt
+        po_data = (
+            'msgid ""\n'
+            'msgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\n'
+            'msgid "Unique line."\n'
+            'msgstr "Μοναδική γραμμή."\n\n'
+            'msgid "Duplicate line."\n'
+            'msgstr "Διπλή γραμμή."\n\n'
+            'msgctxt "u4"\n'
+            'msgid "Matched by UID."\n'
+            'msgstr "Ταίριαξε με UID."\n'
+        ).encode("utf-8")
+        res = interchange.import_strings(p, po_data, "review.po", dry_run=False)
+        assert res["matched"] == 2
+        assert res["updated"] == 2
+        assert res["unknown_uids"] == 1
+        assert p.conn.execute("SELECT target FROM units WHERE uid='u1'").fetchone()["target"] == "Μοναδική γραμμή."
+        assert p.conn.execute("SELECT target FROM units WHERE uid='u4'").fetchone()["target"] == "Ταίριαξε με UID."
+        assert p.conn.execute("SELECT target FROM units WHERE uid='u2'").fetchone()["target"] is None
+    finally:
+        p.close()
+
+
+def test_import_strings_and_glossary_chunked_writes(tmp_path, isolated_projects, monkeypatch):
+    count = interchange.WRITE_CHUNK * 2 + 50  # 1,050 rows -> 3 write chunks
+    src = _make_bg3_xml(
+        tmp_path / "bulk.xml",
+        [(f"h{i:04d}", f"Line number {i}.") for i in range(count)],
+    )
+    p = Project.create("Chunk Test", "bg3", "Greek", "el", source_path=str(src))
+    p.import_source()
+    try:
+        csv_lines = ["uid,source,target"]
+        for i in range(count):
+            csv_lines.append(f"h{i:04d},Line number {i}.,Γραμμή αριθμός {i}.")
+        csv_bytes = ("\n".join(csv_lines) + "\n").encode("utf-8")
+
+        tx_count = 0
+        orig_tx = db.Tx
+
+        class CountingTx(orig_tx):
+            def __enter__(self):
+                nonlocal tx_count
+                tx_count += 1
+                return super().__enter__()
+
+        monkeypatch.setattr(db, "Tx", CountingTx)
+        res = interchange.import_strings(p, csv_bytes, "bulk.csv", dry_run=False)
+        assert res["updated"] == count
+        assert tx_count == 3
+        assert p.conn.execute("SELECT count(*) FROM units WHERE status='translated'").fetchone()[0] == count
+        assert p.conn.execute("SELECT count(*) FROM history WHERE origin='import:csv'").fetchone()[0] == count
+
+        # Glossary chunked import
+        tx_count = 0
+        g_lines = ["term,translation"]
+        for i in range(count):
+            g_lines.append(f"Term{i:04d},Όρος{i:04d}")
+        g_bytes = ("\n".join(g_lines) + "\n").encode("utf-8")
+        g_res = interchange.import_glossary(
+            p, g_bytes, "terms.csv", target_status="approved", dry_run=False, propagate=False
+        )
+        assert g_res["created"] == count
+        assert tx_count == 3
+        assert p.conn.execute("SELECT count(*) FROM glossary").fetchone()[0] == count
+    finally:
+        p.close()
+
+
+def test_streaming_exports_pagination_and_connection_release(tmp_path, isolated_projects, client):
+    p = _seed_bg3_project(tmp_path, isolated_projects)
+    slug = p.slug
+    try:
+        # Seed glossary with frequency ties to verify keyset tie-breaking
+        with db.Tx(p.conn):
+            for term, tr, freq in [
+                ("Shadowheart", "Σκιόκαρδη", 10),
+                ("Astarion", "Αστάριον", 10),
+                ("astarion_alt", "Αστάριον Β", 10),
+                ("Gale", "Γκέιλ", 5),
+                ("Wyll", "Γουίλ", 5),
+                ("Lae'zel", "Λαέζελ", 1),
+            ]:
+                p.conn.execute(
+                    "INSERT INTO glossary(term, translation, type, status, freq) VALUES (?,?,?,?,?)",
+                    (term, tr, "character", "approved", freq),
+                )
+
+        # String streaming with page_size=2 must be byte-identical to export_strings
+        for fmt in ("csv", "xliff", "po", "tmx"):
+            expected, fname, media, _ = interchange.export_strings(p, fmt=fmt, scope="active")
+            chunks, s_fname, s_media = interchange.stream_strings(p, fmt=fmt, scope="active", page_size=2)
+            chunk_list = list(chunks)
+            assert len(chunk_list) >= 3  # header + >=2 pages (+ optional footer)
+            assert b"".join(chunk_list) == expected
+            assert s_fname == fname
+            assert s_media == media
+
+        # Glossary streaming with page_size=2 must be byte-identical to export_glossary
+        for fmt in ("csv", "tsv", "tbx"):
+            expected, fname, media, _ = interchange.export_glossary(p, fmt=fmt)
+            chunks, s_fname, s_media = interchange.stream_glossary(p, fmt=fmt, page_size=2)
+            chunk_list = list(chunks)
+            assert len(chunk_list) >= 4
+            assert b"".join(chunk_list) == expected
+            assert s_fname == fname
+            assert s_media == media
+    finally:
+        p.close()
+
+    # Invalid format/scope returns 400 and does not leak pooled connections
+    err_client = TestClient(server.app, base_url="http://127.0.0.1:8765", raise_server_exceptions=False)
+    r_bad_fmt = err_client.get(f"/api/p/{slug}/interchange/export?format=bogus", headers=_headers())
+    assert r_bad_fmt.status_code == 400
+    r_bad_scope = err_client.get(f"/api/p/{slug}/interchange/export?format=csv&scope=bogus", headers=_headers())
+    assert r_bad_scope.status_code == 400
+    r_bad_gfmt = err_client.get(f"/api/p/{slug}/glossary/export?format=bogus", headers=_headers())
+    assert r_bad_gfmt.status_code == 400
+    assert len(db._CHECKED_OUT) == 0
+
+    # Mid-stream generator close (simulating client disconnect) must release pooled connection
+    import asyncio
+
+    async def _check_disconnect():
+        resp_str = server.interchange_export(slug, format="csv", scope="active")
+        it_str = resp_str.body_iterator
+        assert await anext(it_str)  # header chunk
+        await it_str.aclose()
+        assert len(db._CHECKED_OUT) == 0
+
+        resp_gl = server.glossary_export(slug, format="tbx", status="")
+        it_gl = resp_gl.body_iterator
+        assert await anext(it_gl)  # header chunk
+        await it_gl.aclose()
+        assert len(db._CHECKED_OUT) == 0
+
+    asyncio.run(_check_disconnect())
+
+
+def test_import_endpoints_offload_to_threadpool(tmp_path, isolated_projects):
+    import asyncio
+    from starlette.datastructures import UploadFile
+
+    p = _seed_bg3_project(tmp_path, isolated_projects)
+    slug = p.slug
+    p.close()
+
+    csv_payload = (
+        "uid,source,target\n"
+        "h004,\"The sword gleams in the dark.\",\"Το σπαθί λάμπει στο σκοτάδι.\"\n"
+    ).encode("utf-8")
+    g_payload = "term,translation\nBaldur,Μπάλντουρ\n".encode("utf-8")
+
+    async def _run():
+        # Run a ticker concurrently on the event loop to prove imports execute off-loop
+        ticks = 0
+        stop = False
+
+        async def _ticker():
+            nonlocal ticks
+            while not stop:
+                await asyncio.sleep(0.005)
+                ticks += 1
+
+        task = asyncio.create_task(_ticker())
+        try:
+            uf1 = UploadFile(filename="review.csv", file=io.BytesIO(csv_payload))
+            res1 = await server.interchange_import(slug, file=uf1, conflict_mode="overwrite_unapproved", dry_run=False, format="")
+            assert res1["updated"] == 1
+
+            uf2 = UploadFile(filename="terms.csv", file=io.BytesIO(g_payload))
+            res2 = await server.glossary_import(
+                slug,
+                file=uf2,
+                target_status="approved",
+                conflict_mode="preserve_approved",
+                dry_run=False,
+                format="",
+            )
+            assert res2["created"] == 1
+        finally:
+            stop = True
+            await task
+
+    asyncio.run(_run())
+    assert len(db._CHECKED_OUT) == 0
+
+
 # ---- Round-trip Hardening Regressions ---------------------------------------------------------
 
 def test_csv_roundtrip_with_commas_semicolons_quotes_and_newlines(tmp_path, isolated_projects):
