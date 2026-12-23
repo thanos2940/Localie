@@ -53,8 +53,15 @@ def target_line(unit, lang) -> str:
     if not _plural_of(unit) or not unit["target"]:
         return unit["target"] or ""
     forms = parse(unit["plural_forms"]) or {lang.primary_plural_category: unit["target"]}
-    forms = complete(forms, lang)
-    return _JOIN.join(forms[c] for c in lang.plural_categories)
+    return join(forms, lang)
+
+
+def join(forms: dict[str, str], lang) -> str:
+    """All forms on one line ("" without any)."""
+    if not forms:
+        return ""
+    full = complete(forms, lang)
+    return _JOIN.join(full[c] for c in lang.plural_categories)
 
 
 def note(unit, lang) -> str:
