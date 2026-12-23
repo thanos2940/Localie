@@ -3,10 +3,16 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
 DATA_DIR = Path(__file__).with_name("data")
+
+
+def _fold(text: str) -> str:
+    nfd = unicodedata.normalize("NFD", text.lower())
+    return "".join(c for c in nfd if unicodedata.category(c) != "Mn").replace("ς", "σ")
 
 
 @dataclass
@@ -22,13 +28,19 @@ class Language:
     sentence_stops: tuple[str, ...] = (".", "!", "?")
     cased: bool = True
     expansion: float = 1.0
+    allow_latin_suffixes: bool = False
 
 
 def _load_profile(path: Path) -> Language:
     raw = json.loads(path.read_text(encoding="utf-8"))
     script_src = raw.get("script")
     script = re.compile(script_src) if script_src else None
-    suffixes = tuple(sorted({s.lower().replace("ς", "σ") for s in raw.get("suffixes", ())}, key=len, reverse=True))
+    suffixes = tuple(
+        sorted(
+            {fs for s in raw.get("suffixes", ()) if (fs := _fold(s))},
+            key=lambda s: (-len(s), s),
+        )
+    )
     punct_checks = [(re.compile(pat), msg) for pat, msg in raw.get("punctuation_checks", ())]
     aliases = tuple(a.lower().replace("_", "-") for a in raw.get("aliases", ()))
     stopwords = frozenset(w.lower() for w in raw.get("stopwords", ()))
@@ -46,6 +58,7 @@ def _load_profile(path: Path) -> Language:
         sentence_stops=sentence_stops,
         cased=bool(raw.get("cased", True)),
         expansion=float(raw.get("expansion", 1.0)),
+        allow_latin_suffixes=bool(raw.get("allow_latin_suffixes", False)),
     )
 
 

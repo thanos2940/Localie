@@ -158,7 +158,12 @@
     "!",
     "?"
   ],
-  "punctuation_checks": [],
+  "punctuation_checks": [
+    [
+      "[àâäçéèêëîïôöùûüÿœæÀÂÄÇÉÈÊËÎÏÔÖÙÛÜŸŒÆ][^.!?]*[A-Za-zàâäçéèêëîïôöùûüÿœæ][?!]",
+      "French typically places a space before '?' and '!'"
+    ]
+  ],
   "cased": true,
   "expansion": 1.2
 }

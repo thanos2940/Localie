@@ -98,7 +98,16 @@
     "?",
     "؟"
   ],
-  "punctuation_checks": [],
+  "punctuation_checks": [
+    [
+      "[\\u0600-\\u06ff]\\s*\\?",
+      "uses the Latin question mark '?'; Arabic uses '؟'"
+    ],
+    [
+      "[\\u0600-\\u06ff]\\s*,",
+      "uses the Latin comma ','; Arabic uses '،'"
+    ]
+  ],
   "cased": false,
   "expansion": 1.0
 }

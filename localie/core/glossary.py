@@ -285,11 +285,12 @@ def _term_probes(
 ) -> tuple[tuple[tuple[str, str, str], ...], int]:
     """Precompute (stem, probe, folded_word) tuples and match threshold for a glossary translation."""
     stop = langs._folded_stopwords(stopwords)
+    sufs = langs._folded_suffixes(suffixes)
     probes: list[tuple[str, str, str]] = []
     for w in langs.words(tr):
         fw = langs.fold(w)
         if len(fw) >= 3 and fw not in stop:
-            s = langs._stem_folded(fw, suffixes)
+            s = langs._stem_folded(fw, sufs)
             probes.append((s, s[:max(3, len(s) - 1)], fw))
     n = len(probes)
     need = n if n <= 3 else round(n * 0.75)

@@ -83,7 +83,16 @@
     "！",
     "？"
   ],
-  "punctuation_checks": [],
+  "punctuation_checks": [
+    [
+      "[\\u3040-\\u30ff\\u4e00-\\u9fff]\\s*\\?",
+      "uses ASCII '?'; Japanese uses fullwidth '？'"
+    ],
+    [
+      "[\\u3040-\\u30ff\\u4e00-\\u9fff]\\s*,",
+      "uses ASCII ','; Japanese uses '、'"
+    ]
+  ],
   "cased": false,
   "expansion": 0.5
 }

@@ -291,14 +291,20 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
                     out.append(issue(WARNING, "kept", "left unchanged — check that it should stay in the original language"))
 
     if ctx is not None:
-        mixed = ctx.mixed_pattern.findall(tgt_plain) if ctx.mixed_pattern is not None and tgt_plain else []
+        mixed_allow = ctx.allowed_latin if allow_latin is None else allow_latin
+        mixed = (
+            langs.mixed_script_words(tgt_plain, lang, allow_latin=mixed_allow, pattern=ctx.mixed_pattern)
+            if ctx.mixed_pattern is not None
+            else []
+        )
     else:
-        mixed = langs.mixed_script_words(tgt_plain, lang)
+        mixed = langs.mixed_script_words(tgt_plain, lang, allow_latin=allow_latin)
     if mixed:
         out.append(issue(ERROR, "script", "letters of two alphabets mixed in a word: " + ", ".join(mixed[:4])))
-    for pattern, msg in lang.punctuation_checks:
-        if pattern.search(tgt_plain):
-            out.append(issue(WARNING, "punctuation", msg))
+    if not kept_as_is:
+        for pattern, msg in lang.punctuation_checks:
+            if pattern.search(tgt_plain):
+                out.append(issue(WARNING, "punctuation", msg))
 
     s = source.strip()
     if s.startswith("*") and s.endswith("*") and not (t.startswith("*") and t.endswith("*")):

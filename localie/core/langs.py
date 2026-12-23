@@ -104,6 +104,21 @@ def fold(text: str) -> str:
     return "".join(c for c in nfd if unicodedata.category(c) != "Mn").replace("ς", "σ")
 
 
+@lru_cache(maxsize=64)
+def _folded_suffixes(suffixes: tuple[str, ...]) -> tuple[str, ...]:
+    if not suffixes:
+        return ()
+    folded = [fold(s) for s in suffixes]
+    if all(a == b for a, b in zip(suffixes, folded)):
+        return suffixes
+    return tuple(sorted({fs for fs in folded if fs}, key=lambda s: (-len(s), s)))
+
+
+@lru_cache(maxsize=64)
+def _folded_suffix_set(suffixes: tuple[str, ...]) -> frozenset[str]:
+    return frozenset(_folded_suffixes(suffixes))
+
+
 def _stem_folded(w: str, suffixes: tuple[str, ...]) -> str:
     if len(w) <= 3:
         return w
@@ -114,7 +129,7 @@ def _stem_folded(w: str, suffixes: tuple[str, ...]) -> str:
 
 
 def stem(word: str, lang: Language) -> str:
-    return _stem_folded(fold(word), lang.suffixes)
+    return _stem_folded(fold(word), _folded_suffixes(lang.suffixes))
 
 
 @lru_cache(maxsize=64)
@@ -197,10 +212,61 @@ def mixed_script_pattern(lang: Language) -> re.Pattern | None:
     return _mixed_script_pattern(lang.script.pattern)
 
 
-def mixed_script_words(text: str, lang: Language) -> list[str]:
+@lru_cache(maxsize=32)
+def _latin_suffix_pattern(script_pattern: str) -> re.Pattern:
+    cls = script_pattern.strip("[]")
+    return re.compile(
+        f"^([{_LATIN}][{_LATIN}{_COMBINING_MARKS}]*)([{cls}][{cls}{_COMBINING_MARKS}]*)$"
+    )
+
+
+def _is_allowed_latin_suffix_token(
+    token: str,
+    lang: Language,
+    allowed_lower: frozenset[str],
+    suffix_set: frozenset[str],
+    split_pat: re.Pattern,
+) -> bool:
+    m = split_pat.match(token)
+    if not m:
+        return False
+    prefix, suffix = m.group(1), m.group(2)
+    if fold(suffix) not in suffix_set:
+        return False
+    if prefix.lower() in allowed_lower:
+        return True
+    if len(fold(prefix)) < 2:
+        return False
+    return prefix.isupper() or (prefix[0].isupper() and prefix[1:].islower())
+
+
+def mixed_script_words(
+    text: str,
+    lang: Language,
+    allow_latin: set[str] | frozenset[str] | None = None,
+    *,
+    pattern: re.Pattern | None = None,
+) -> list[str]:
     """Words that mix Latin letters with the target script ("κρεèche"): broken, never intended."""
-    pat = mixed_script_pattern(lang)
-    return pat.findall(text or "") if pat is not None else []
+    if not text:
+        return []
+    pat = pattern if pattern is not None else mixed_script_pattern(lang)
+    if pat is None:
+        return []
+    found = pat.findall(text)
+    if not found or not lang.allow_latin_suffixes or lang.script is None or not lang.suffixes:
+        return found
+    allowed_lower = (
+        frozenset(w.lower() for a in allow_latin for w in words(a))
+        if allow_latin
+        else frozenset()
+    )
+    suffix_set = _folded_suffix_set(lang.suffixes)
+    split_pat = _latin_suffix_pattern(lang.script.pattern)
+    return [
+        tok for tok in found
+        if not _is_allowed_latin_suffix_token(tok, lang, allowed_lower, suffix_set, split_pat)
+    ]
 
 
 def has_target_script(text: str, lang: Language) -> bool:
