@@ -2206,7 +2206,7 @@ def test_anthropic_blocked_refusal_and_defensive_cache_write_values(project, mon
         # Missing cache_write_in attribute on a test double
         SimpleNamespace(
             text="1| ΟΚ\n", tokens_in=100, cached_in=0, cached_tokens=0, tokens_out=20,
-            cost_usd=0.001, cost_unknown=False, seconds=0.01, failure="", message="", wait=None,
+            cost_usd=0.001, cost_unknown=False, seconds=0.01, failure="", message="", wait=None, truncated=False, finish_reason="",
         ),
         # Negative cache_write_in clamped to 0
         ApiReply(

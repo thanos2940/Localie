@@ -49,9 +49,10 @@ def test_glossary_migration_adds_columns_and_is_idempotent(tmp_path):
     try:
         conn.executescript(db.SCHEMA)
         with db.Tx(conn):
-            for step in db.MIGRATIONS[:-1]:
+            before = db.MIGRATIONS.index(db._glossary_attempts_and_flags)
+            for step in db.MIGRATIONS[:before]:
                 step(conn)
-            db.set_meta(conn, "schema_version", db.SCHEMA_VERSION - 1)
+            db.set_meta(conn, "schema_version", before)
             conn.execute("INSERT INTO glossary(term, status, freq) VALUES ('Shadowheart', 'candidate', 5)")
 
         cols_before = {r[1] for r in conn.execute("PRAGMA table_info(glossary)")}

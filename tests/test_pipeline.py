@@ -144,7 +144,7 @@ def test_translate_check_submit_propagate_review_build(project):
 
     # review pass: change one line, keep the rest
     first_kinds = []
-    while (info := tasks.claim(project, kind="review", agent="test")) is not None:
+    while (info := tasks.claim(project, kind="review", max_units=8, agent="test")) is not None:
         work = Path(info["path"]) / tasks.WORK
         text = work.read_text(encoding="utf-8")
         assert "#   EN:" in text

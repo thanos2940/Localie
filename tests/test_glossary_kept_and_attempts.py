@@ -145,9 +145,10 @@ def test_glossary_attempts_migration_on_existing_database(tmp_path):
     conn = db.connect(tmp_path / "pre_attempts.db")
     try:
         conn.executescript(db.SCHEMA)
-        for step in db.MIGRATIONS[:-1]:
+        before = db.MIGRATIONS.index(db._glossary_attempts_and_flags)
+        for step in db.MIGRATIONS[:before]:
             step(conn)
-        db.set_meta(conn, "schema_version", len(db.MIGRATIONS) - 1)
+        db.set_meta(conn, "schema_version", before)
         conn.execute("INSERT INTO glossary(term, status, freq) VALUES ('Astarion', 'candidate', 5)")
         cols_before = {r[1] for r in conn.execute("PRAGMA table_info(glossary)")}
         assert "attempts" not in cols_before

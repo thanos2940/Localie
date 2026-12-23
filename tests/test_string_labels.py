@@ -70,24 +70,24 @@ def project(tmp_path, isolated_projects):
     db.close_all_pools()
 
 
-def test_migration_17_upgrade_trigger_and_index_plan(tmp_path):
+def test_labels_migration_upgrade_trigger_and_index_plan(tmp_path):
     db_path = tmp_path / "upgrade.db"
     conn = db.connect(db_path)
-    # Build a v16 database by running SCHEMA + first 16 migrations only
+    # Build a database from before the labels: SCHEMA + the steps before theirs
+    before = db.MIGRATIONS.index(db._unit_labels)
     conn.executescript(db.SCHEMA)
     with db.Tx(conn):
-        for step in db.MIGRATIONS[:16]:
+        for step in db.MIGRATIONS[:before]:
             step(conn)
-        db.set_meta(conn, "schema_version", 16)
+        db.set_meta(conn, "schema_version", before)
         conn.execute(
             "INSERT INTO units(uid, source, source_hash, kind, status, target, note) "
             "VALUES ('h1', 'Hello', 'hash1', 'dialogue', 'translated', 'Γεια', 'keep me')"
         )
-    assert db.schema_version(conn) == 16
+    assert db.schema_version(conn) == before
 
-    # Opening via db.init runs migration 17 cleanly without altering units
+    # Opening via db.init runs the labels step cleanly without altering units
     db.init(conn)
-    assert db.schema_version(conn) == 17
     assert db.schema_version(conn) == db.SCHEMA_VERSION
 
     row = conn.execute("SELECT id, uid, source, target, status, note FROM units WHERE uid='h1'").fetchone()

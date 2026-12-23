@@ -721,6 +721,15 @@ def _unit_labels(conn: sqlite3.Connection) -> None:
     )
 
 
+def _review_index_with_attempts(conn: sqlite3.Connection) -> None:
+    # the review floor also looks at the attempts: without them in the index SQLite reads every row
+    conn.execute("DROP INDEX IF EXISTS ix_units_review_risk")
+    conn.execute(
+        "CREATE INDEX ix_units_review_risk ON units(status, risk, origin, attempts) "
+        "WHERE status = 'translated' AND coalesce(origin, '') != 'human'"
+    )
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -744,6 +753,7 @@ MIGRATIONS = [
     _dismissed_flags_target_clear,
     _glossary_attempts_and_flags,
     _unit_labels,
+    _review_index_with_attempts,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

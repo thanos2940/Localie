@@ -2457,7 +2457,7 @@ def test_prepare_default_cli_model_runs_guides_fonts_and_activates_all_lanes(pro
     monkeypatch.setattr(r, "_prepare_fonts", spy_prepare_fonts)
     monkeypatch.setattr(r, "_batch", spy_batch)
 
-    r.start({"engine": engine, "model": "", "phases": ["translate"], "lanes": 2})
+    r.start({"engine": engine, "model": "", "phases": ["translate"], "lanes": 2, "batch_units": 6})
     wait_done(r, timeout=30)
 
     assert r.status == "done", r.message
@@ -2511,7 +2511,7 @@ def test_prepare_with_paused_models_sets_ready_and_both_lanes_resume(project, mo
     monkeypatch.setattr(r, "_prepare_fonts", spy_prepare_fonts)
     monkeypatch.setattr(r, "_batch", spy_batch)
 
-    r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "lanes": 2})
+    r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "lanes": 2, "batch_units": 6})
 
     deadline = time.time() + 5.0
     while time.time() < deadline:

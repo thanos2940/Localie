@@ -837,7 +837,8 @@ def test_pretranslate_flags_glossary_rescores_risk_and_matches_qa(tmp_path, isol
         assert u2_before["risk"] == 0
 
         # review_floor(20%) must include the warned pre-translated unit instead of returning 101
-        floor_before = risk.review_floor(p_dst.conn, 20)
+        # (99%: the four clean matches count as looked at, their translations were already checked elsewhere)
+        floor_before = risk.review_floor(p_dst.conn, 99)
         assert floor_before < 101
         assert floor_before <= u1_before["risk"]
 
@@ -926,7 +927,7 @@ def test_auto_pretranslate_on_import_flags_glossary_and_scores_risk(tmp_path, is
         flag_codes = [f["code"] for f in json.loads(row["flags"])]
         assert "glossary" in flag_codes
         assert row["risk"] > 0
-        assert risk.review_floor(p_dst.conn, 20) <= row["risk"]
+        assert risk.review_floor(p_dst.conn, 99) <= row["risk"]
     finally:
         p_src.close()
         p_dst.close()
@@ -1101,6 +1102,10 @@ def test_tmx_regional_same_base_api_roundtrip_and_dtd_rejection(tmp_path, isolat
         )
         assert tm_imp.status_code == 200
         assert tm_imp.json()["imported"] == 1
+        # the loaded memory fills the matching string at once; empty it again for the string import below
+        assert tm_imp.json()["pretranslated"] == 1
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET target=NULL, status='new', origin=NULL WHERE uid='z2'")
 
         str_imp = client.post(
             f"/api/p/{p.slug}/interchange/import",
