@@ -39,10 +39,17 @@ class BsaArchive(Archive):
                 for _ in range(count):
                     _, size, off = r.unpack("<QII", "file record")
                     entries.append([folder, size, off])
-            names = r.read_exact(names_len, "file names").split(b"\0") if self.aflags & 0x2 else []
+            names: list[str] = []
+            if self.aflags & 0x2:
+                names_reader = BoundedReader(r.read_exact(names_len, "file names"), name=self.path.name)
+                for _ in range(len(entries)):
+                    raw_name = names_reader.read_cstr("file name")
+                    if not raw_name:
+                        raise ArchiveCorruptError(f"{self.path.name}: empty file name in BSA name table")
+                    names.append(raw_name.decode("cp1252", "replace"))
         self.files = {}
         for i, (folder, size, off) in enumerate(entries):
-            fname = names[i].decode("cp1252", "replace") if i < len(names) else f"file{i}"
+            fname = names[i] if self.aflags & 0x2 else f"file{i}"
             self.files[norm(f"{folder}\\{fname}").lower()] = (size, off)
 
     def members(self) -> list[Member]:
