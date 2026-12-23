@@ -631,10 +631,6 @@ class UnityAssets(Archive):
             raise
         return {"path": str(out_path), "replaced": len(replace), "strings": changed, "fonts": fonts_changed}
 
-    def _record_problem(self, message: str) -> None:
-        if message not in self.problems:
-            self.problems.append(message)
-
     def _record_object_problem(self, obj, obj_type: str, exc: Exception, file_idx: int | None = None) -> None:
         fidx = self._obj_file_idx(obj) if file_idx is None else int(file_idx)
         pid = getattr(obj, "path_id", "?")
