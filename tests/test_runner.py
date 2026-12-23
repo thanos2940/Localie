@@ -2119,6 +2119,139 @@ def test_runner_pick_and_lane_tick_resolve_models_at_most_once(project, monkeypa
     assert len(calls) == 1
 
 
+def _fake_translate_reply(prompt, *, drop_last: bool = False) -> str:
+    import re
+    from .fake_agy import greekify
+
+    section = None
+    lines = []
+    for raw in str(prompt).splitlines():
+        if raw.startswith("## "):
+            section = raw
+            continue
+        if not section or raw.startswith("#"):
+            continue
+        m = re.match(r"^(\d+)\| (.*)$", raw)
+        if section.startswith(("## Lines to translate", "## Lines to fix")) and m:
+            lines.append(f"{m.group(1)}| {greekify(m.group(2))}")
+    if drop_last and len(lines) > 1:
+        lines = lines[:-1]
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("failure_kind", ["quota", "rate", "auth", "error"])
+@pytest.mark.parametrize("max_batches", [1, 2])
+def test_bounded_run_refunds_started_slot_on_failover(project, monkeypatch, failure_kind, max_batches):
+    """Unsubmitted failover/error returns must refund self.started so bounded runs finish max_batches."""
+    primary = "api:openai/gpt-4o-mini" if failure_kind == "auth" else "primary-model"
+    fallback = "fallback-model"
+    project.update_settings({"antigravity_fallbacks": ""})
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    monkeypatch.setattr(r, "quota_status", lambda force=False: None)
+    orig_failure = r._failure
+
+    def fast_failure(reply, model, lane, task_id):
+        monkeypatch.setattr(r.stop_event, "wait", lambda timeout=None: r.stop_event.is_set())
+        return orig_failure(reply, model, lane, task_id)
+
+    monkeypatch.setattr(r, "_failure", fast_failure)
+
+    seen_models: list[str] = []
+
+    def fake_call(lane, engine, exe, model, prompt, folder):
+        seen_models.append(model)
+        if model == primary:
+            wait = 3600.0 if failure_kind in ("quota", "rate") else None
+            return runner_mod.Reply(failure=failure_kind, message=f"simulated {failure_kind} failure", wait=wait)
+        return runner_mod.Reply(text=_fake_translate_reply(prompt), tokens_in=40, tokens_out=30)
+
+    monkeypatch.setattr(r, "_call", fake_call)
+
+    r.start({
+        "engine": "antigravity",
+        "model": primary,
+        "fallback_models": [fallback],
+        "phases": ["translate"],
+        "batch_units": 2,
+        "max_batches": max_batches,
+        "auto_guides": False,
+        "auto_fonts": False,
+    })
+    wait_done(r, timeout=30)
+
+    assert r.status == "stopped", r.message
+    assert f"{max_batches} batch" in r.message
+    assert r.started == max_batches
+    assert r.session["batches"] == max_batches
+    assert r.session["saved"] > 0
+    assert fallback in seen_models
+    assert tasks.open_runner_tasks(project) == []
+    rows = project.conn.execute("SELECT id, status, report FROM tasks").fetchall()
+    assert len(rows) == max_batches
+    assert all(row["status"] == "submitted" and json.loads(row["report"])["saved"] > 0 for row in rows)
+    assert counts(project).get("claimed", 0) == 0
+    assert counts(project).get("translated", 0) >= r.session["saved"]
+
+
+@pytest.mark.parametrize("max_batches", [1, 2])
+def test_bounded_run_mid_batch_fix_round_failover_does_not_double_count(project, monkeypatch, max_batches):
+    """Failing over during a fix round after round 0 spent tokens must not double-count against max_batches."""
+    primary = "primary-model"
+    fallback = "fallback-model"
+    project.update_settings({"antigravity_fallbacks": ""})
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+    monkeypatch.setattr(runner_mod, "FIX_MIN", 0)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    monkeypatch.setattr(r, "quota_status", lambda force=False: None)
+
+    calls: list[tuple[str, int]] = []
+    primary_calls = 0
+
+    def fake_call(lane, engine, exe, model, prompt, folder):
+        nonlocal primary_calls
+        if model == primary:
+            primary_calls += 1
+            calls.append((model, primary_calls))
+            if primary_calls == 1:
+                # Round 0 spends tokens and returns partial output so round 1 (fix) runs
+                return runner_mod.Reply(text=_fake_translate_reply(prompt, drop_last=True), tokens_in=120, tokens_out=80)
+            # Round 1 fails over with quota exhaustion after tokens were already spent
+            return runner_mod.Reply(failure="quota", message="quota exhausted during fix round", wait=3600.0)
+        calls.append((model, 0))
+        return runner_mod.Reply(text=_fake_translate_reply(prompt), tokens_in=60, tokens_out=45)
+
+    monkeypatch.setattr(r, "_call", fake_call)
+
+    r.start({
+        "engine": "antigravity",
+        "model": primary,
+        "fallback_models": [fallback],
+        "phases": ["translate"],
+        "batch_units": 3,
+        "max_batches": max_batches,
+        "fix_rounds": 2,
+        "auto_guides": False,
+        "auto_fonts": False,
+    })
+    wait_done(r, timeout=30)
+
+    assert r.status == "stopped", r.message
+    assert f"{max_batches} batch" in r.message
+    assert r.started == max_batches
+    assert r.session["batches"] == max_batches
+    assert primary_calls == 2
+    assert any(m == fallback for m, _ in calls)
+    assert tasks.open_runner_tasks(project) == []
+    rows = project.conn.execute("SELECT id, status, report FROM tasks").fetchall()
+    assert len(rows) == max_batches
+    assert all(row["status"] == "submitted" and json.loads(row["report"])["saved"] > 0 for row in rows)
+    assert counts(project).get("claimed", 0) == 0
+    assert counts(project).get("translated", 0) >= r.session["saved"]
+
+
 def _greek_reply_for_sources(sources: dict[int, str], ids: list[int], *, strip_tags: bool = False) -> str:
     import re
     from .fake_agy import greekify
