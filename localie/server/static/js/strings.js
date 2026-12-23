@@ -269,6 +269,44 @@ export async function strings(params = {}) {
   const backdrop = h('div', { class: 'editor-backdrop', onclick: () => closeDrawer() });
   const pager = h('div', { class: 'pager' });
   const bulkBar = h('div', { class: 'bulk-bar hidden', 'data-purpose': 'bulk-action-bar' });
+  let tableCard = null;
+  let drawerTrigger = null;
+  let drawerTriggerUnitId = null;
+
+  const DRAWER_FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+
+  editor.addEventListener('keydown', (e) => {
+    if (!activeEditorActions) return;
+    if (document.querySelector('dialog[open], .modal-back')) return;
+    const key = (e.key || '').toLowerCase();
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey && e.key === 'Enter') {
+      e.preventDefault();
+      activeEditorActions.saveAndApprove();
+    } else if (mod && !e.altKey && key === 's') {
+      e.preventDefault();
+      activeEditorActions.saveDraft();
+    } else if (e.altKey && !mod && (key === 'a' || e.code === 'KeyA')) {
+      e.preventDefault();
+      e.stopPropagation();
+      activeEditorActions.suggest();
+    } else if (mod && !e.altKey && key === 'g') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.shiftKey) activeEditorActions.addTerm();
+      else activeEditorActions.concordance();
+    } else if (mod && !e.altKey && key === 'h') {
+      e.preventDefault();
+      e.stopPropagation();
+      openFindReplaceModal();
+    } else if (e.altKey && !mod && e.key === 'ArrowDown') {
+      e.preventDefault();
+      activeEditorActions.next();
+    } else if (e.altKey && !mod && e.key === 'ArrowUp') {
+      e.preventDefault();
+      activeEditorActions.prev();
+    }
+  });
 
   function populateFacetSelect(el, emptyLabel, items, currentValue) {
     const opts = [['', emptyLabel], ...(items || []).map((x) => [x.value, `${x.value} (${fmt(x.count)})`])];
@@ -1182,21 +1220,69 @@ export async function strings(params = {}) {
     findInput.focus();
   }
 
-  function openDrawer() {
-    if (window.innerWidth <= 1200) {
-      editor.classList.add('drawer-open');
-      backdrop.classList.add('drawer-open');
+  function setBackgroundHidden(hidden) {
+    const sidebarEl = document.getElementById('sidebar');
+    for (const el of [tableCard, sidebarEl]) {
+      if (!el) continue;
+      if (hidden) {
+        el.setAttribute('aria-hidden', 'true');
+        el.inert = true;
+      } else {
+        el.removeAttribute('aria-hidden');
+        el.inert = false;
+      }
     }
   }
 
-  async function closeDrawer(force = false) {
+  function getDrawerFocusable() {
+    return [...editor.querySelectorAll(DRAWER_FOCUSABLE)]
+      .filter((el) => el instanceof HTMLElement && !el.hasAttribute('disabled') && (el.offsetParent !== null || el === document.activeElement));
+  }
+
+  function openDrawer(triggerEl = null) {
+    if (window.innerWidth <= 1200) {
+      if (!editor.classList.contains('drawer-open')) {
+        drawerTrigger = triggerEl || (document.activeElement instanceof HTMLElement && !editor.contains(document.activeElement) ? document.activeElement : null);
+        drawerTriggerUnitId = selected;
+      }
+      editor.classList.add('drawer-open');
+      backdrop.classList.add('drawer-open');
+      editor.setAttribute('role', 'dialog');
+      editor.setAttribute('aria-modal', 'true');
+      editor.setAttribute('aria-label', 'String editor');
+      editor.setAttribute('tabindex', '-1');
+      setBackgroundHidden(true);
+      if (!editor.contains(document.activeElement)) {
+        const first = getDrawerFocusable()[0];
+        if (first) first.focus();
+        else editor.focus();
+      }
+    }
+  }
+
+  async function closeDrawer(force = false, { restoreFocus = true } = {}) {
     if (!force && editor.classList.contains('drawer-open') && editorDirtyCheck()) {
       const ok = await confirmDiscardEditor('Closing the editor will discard them.');
       if (!ok) return false;
       resetEditorDraft();
     }
+    const wasOpen = editor.classList.contains('drawer-open');
     editor.classList.remove('drawer-open');
     backdrop.classList.remove('drawer-open');
+    editor.removeAttribute('role');
+    editor.removeAttribute('aria-modal');
+    editor.removeAttribute('aria-label');
+    editor.removeAttribute('tabindex');
+    setBackgroundHidden(false);
+    if (wasOpen && restoreFocus) {
+      const target = (drawerTrigger && drawerTrigger.isConnected)
+        ? drawerTrigger
+        : (tbody.querySelector(`tr[data-unit-id="${selected}"]`)
+          || (drawerTriggerUnitId != null ? tbody.querySelector(`tr[data-unit-id="${drawerTriggerUnitId}"]`) : null));
+      if (target && typeof target.focus === 'function') target.focus();
+    }
+    drawerTrigger = null;
+    drawerTriggerUnitId = null;
     return true;
   }
 
@@ -1208,13 +1294,13 @@ export async function strings(params = {}) {
 
   function openShortcutsModal() {
     const shortcuts = [
-      [['Ctrl', 'Enter'], 'Save translation, mark approved, and open next string'],
-      [['Ctrl', 'S'], 'Save translation without approving'],
+      [['Ctrl/Cmd', 'Enter'], 'Save translation, mark approved, and open next string'],
+      [['Ctrl/Cmd', 'S'], 'Save translation without approving'],
       [['Alt', 'A'], 'Request an AI suggestion for the open string'],
       [['Alt', '↑ / ↓'], 'Move to the previous or next string'],
-      [['Ctrl', 'G'], 'Open in-editor concordance search (seeds with selected text)'],
-      [['Ctrl', 'Shift', 'G'], 'Add selected source phrase (or new term) to glossary'],
-      [['Ctrl', 'H'], 'Open Find & Replace'],
+      [['Ctrl/Cmd', 'G'], 'Open in-editor concordance search (seeds with selected text)'],
+      [['Ctrl/Cmd', 'Shift', 'G'], 'Add selected source phrase (or new term) to glossary'],
+      [['Ctrl/Cmd', 'H'], 'Open Find & Replace'],
       [['?'], 'Show this keyboard shortcuts list'],
       [['Esc'], 'Close modal or narrow-screen editor drawer'],
     ];
@@ -1227,6 +1313,7 @@ export async function strings(params = {}) {
 
   const onKeyDown = (e) => {
     if (!editor.isConnected) {
+      setBackgroundHidden(false);
       cleanupSourceSelection?.();
       cleanupSourceSelection = null;
       document.removeEventListener('keydown', onKeyDown);
@@ -1234,13 +1321,33 @@ export async function strings(params = {}) {
       window.removeEventListener('resize', onResize);
       return;
     }
+    const hasModal = Boolean(document.querySelector('dialog[open], .modal-back'));
     if (e.key === 'Escape' && popoverOpen) {
       e.preventDefault();
       setPopoverOpen(false);
       filtersBtn.focus();
       return;
     }
-    const hasModal = Boolean(document.querySelector('dialog[open], .modal-back'));
+    if (e.key === 'Tab' && editor.classList.contains('drawer-open') && !hasModal) {
+      const focusable = getDrawerFocusable();
+      if (!focusable.length) {
+        e.preventDefault();
+        editor.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !editor.contains(document.activeElement) || document.activeElement === editor) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !editor.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      }
+      return;
+    }
     if (e.key === 'Escape' && editor.classList.contains('drawer-open') && !hasModal) {
       e.preventDefault();
       closeDrawer();
@@ -1268,13 +1375,14 @@ export async function strings(params = {}) {
 
   const onResize = () => {
     if (!editor.isConnected) {
+      setBackgroundHidden(false);
       document.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('click', onDocClick);
       window.removeEventListener('resize', onResize);
       return;
     }
     if (window.innerWidth > 1200 && editor.classList.contains('drawer-open')) {
-      closeDrawer(true);
+      closeDrawer(true, { restoreFocus: false });
     }
   };
 
@@ -1375,7 +1483,16 @@ export async function strings(params = {}) {
       });
       return h('tr', {
         class: `clickable${selected === u.id ? ' selected' : ''}${isChecked ? ' row-checked' : ''}${u.status === 'obsolete' ? ' row-obsolete' : ''}`,
-        onclick: () => open(u.id),
+        tabindex: '0',
+        'data-unit-id': String(u.id),
+        onclick: (e) => open(u.id, e.currentTarget),
+        onkeydown: (e) => {
+          if (e.target !== e.currentTarget && e.target.closest('input, button, a, select, textarea')) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            open(u.id, e.currentTarget);
+          }
+        },
       },
       h('td', { class: 'col-check', onclick: (e) => e.stopPropagation() }, cb),
       h('td', {},
@@ -1426,9 +1543,9 @@ export async function strings(params = {}) {
       }, 'Next ›'));
   }
 
-  async function open(id, { force = false } = {}) {
+  async function open(id, { force = false, triggerEl = null } = {}) {
     if (!force && id === selected && editor.querySelector('textarea.target')) {
-      openDrawer();
+      openDrawer(triggerEl);
       return false;
     }
     if (!force && !(await confirmDiscardEditor('Switching strings will discard them.'))) {
@@ -1439,7 +1556,7 @@ export async function strings(params = {}) {
     [...tbody.children].forEach((tr, idx) => tr.classList.toggle('selected', rows[idx]?.id === id));
     const u = await api(`/p/${state.slug}/units/${id}`);
     renderEditor(u);
-    openDrawer();
+    openDrawer(triggerEl);
     return true;
   }
 
@@ -1770,14 +1887,14 @@ export async function strings(params = {}) {
     const selectionGlossaryBtn = h('button', {
       type: 'button',
       class: 'source-glossary-btn hidden',
-      title: 'Add highlighted phrase to glossary (Ctrl+Shift+G)',
+      title: 'Add highlighted phrase to glossary (Ctrl/Cmd+Shift+G)',
       onmousedown: (e) => e.preventDefault(),
       onclick: () => {
         const phrase = getSelectedSourcePhrase() || lastSelectedPhrase;
         selectionGlossaryBtn.classList.add('hidden');
         openEditorAddTerm(phrase);
       },
-    }, '+ Add to glossary (Ctrl+Shift+G)');
+    }, '+ Add to glossary (Ctrl/Cmd+Shift+G)');
 
     const syncSourceSelection = () => {
       if (!sourceBlock.isConnected) return;
@@ -1867,9 +1984,13 @@ export async function strings(params = {}) {
     let openConcordanceFromShortcut = () => {};
 
     activeEditorActions = {
+      saveAndApprove: () => save(true),
+      saveDraft: () => save(undefined),
       suggest: requestAiSuggestion,
       addTerm: () => openEditorAddTerm(),
       concordance: () => openConcordanceFromShortcut(),
+      prev: () => move(-1),
+      next: () => move(1),
     };
 
     async function save(approve, force = false) {
@@ -1937,18 +2058,6 @@ export async function strings(params = {}) {
         open(u.id, { force: true });
       } catch (e) { fail(e); }
     }
-
-    ta.addEventListener('keydown', (e) => {
-      const key = (e.key || '').toLowerCase();
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); save(true); }
-      else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 's') { e.preventDefault(); save(undefined); }
-      else if (e.altKey && !e.ctrlKey && !e.metaKey && (key === 'a' || e.code === 'KeyA')) { e.preventDefault(); e.stopPropagation(); requestAiSuggestion(); }
-      else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && key === 'g') { e.preventDefault(); e.stopPropagation(); openConcordanceFromShortcut(); }
-      else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.shiftKey && key === 'g') { e.preventDefault(); e.stopPropagation(); openEditorAddTerm(); }
-      else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 'h') { e.preventDefault(); e.stopPropagation(); openFindReplaceModal(); }
-      else if (e.altKey && e.key === 'ArrowDown') { e.preventDefault(); move(1); }
-      else if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
-    });
 
     function buildHistory() {
       if (!u.history.length) return null;
@@ -2200,7 +2309,7 @@ export async function strings(params = {}) {
         }
         const trimmed = concordanceQuery.trim();
         if (!trimmed || !concordanceSearched) {
-          fill(listEl, h('div', { class: 'concordance-empty' }, 'Search any word or phrase across the project, or press Ctrl+G with text selected.'));
+          fill(listEl, h('div', { class: 'concordance-empty' }, 'Search any word or phrase across the project, or press Ctrl/Cmd+G with text selected.'));
           return;
         }
         const visibleRows = concordanceRows.filter((r) => r.id !== u.id);
@@ -2301,7 +2410,7 @@ export async function strings(params = {}) {
       const sectionEl = h('section', { class: 'concordance-section', 'data-purpose': 'concordance-section' },
         h('div', { class: 'concordance-head' },
           toggleBtn,
-          h('span', { class: 'small muted' }, 'Ctrl+G')),
+          h('span', { class: 'small muted' }, 'Ctrl/Cmd+G')),
         bodyEl);
 
       fill(bodyEl,
@@ -2369,8 +2478,8 @@ export async function strings(params = {}) {
           unsavedBadge,
           h('span', { class: 'muted small' }, `${i.kind_labels[u.kind] || u.kind}${u.speaker ? ' · ' + u.speaker : ''} · ${u.uid}`)),
         h('div', { class: 'row' },
-          h('button', { class: 'small', onclick: () => move(-1) }, '↑'),
-          h('button', { class: 'small', onclick: () => move(1) }, '↓'),
+          h('button', { type: 'button', class: 'small', 'aria-label': 'Previous string', title: 'Previous string (Alt+Up)', onclick: () => move(-1) }, '↑'),
+          h('button', { type: 'button', class: 'small', 'aria-label': 'Next string', title: 'Next string (Alt+Down)', onclick: () => move(1) }, '↓'),
           h('button', { type: 'button', class: 'small editor-close', 'aria-label': 'Close editor', title: 'Close (Esc)', onclick: () => closeDrawer() }, '✕'))),
       sourceHeader,
       h('div', { class: 'source-block-wrap' }, sourceBlock, selectionGlossaryBtn),
@@ -2386,8 +2495,8 @@ export async function strings(params = {}) {
         taF),
       h('div', { style: { margin: '8px 0' } }, issuesEl),
       h('div', { class: 'row' },
-        h('button', { class: 'primary', onclick: () => save(true), title: 'Saves your text and marks it approved by you, then opens the next string (Ctrl+Enter)' }, 'Approve & next'),
-        h('button', { onclick: () => save(undefined), title: 'Saves your text without approving it — come back to it later (Ctrl+S)' }, 'Save'),
+        h('button', { class: 'primary', onclick: () => save(true), title: 'Saves your text and marks it approved by you, then opens the next string (Ctrl/Cmd+Enter)' }, 'Approve & next'),
+        h('button', { onclick: () => save(undefined), title: 'Saves your text without approving it — come back to it later (Ctrl/Cmd+S)' }, 'Save'),
         suggestBtn,
         u.status === 'skip'
           ? h('button', { onclick: () => act('unskip') }, 'Un-skip')
@@ -2406,12 +2515,13 @@ export async function strings(params = {}) {
             }, 'Reset')
           : null),
       h('div', { class: 'editor-shortcut-hints small muted' },
-        h('span', {}, h('kbd', {}, 'Ctrl+Enter')),
-        h('span', {}, h('kbd', {}, 'Ctrl+S')),
+        h('span', {}, h('kbd', {}, 'Ctrl/Cmd+Enter'), ' Approve'),
+        h('span', {}, h('kbd', {}, 'Ctrl/Cmd+S'), ' Save'),
+        h('span', {}, h('kbd', {}, 'Alt+Up/Down'), ' Navigate'),
         h('span', {}, h('kbd', {}, 'Alt+A'), ' AI suggest'),
-        h('span', {}, h('kbd', {}, 'Ctrl+G'), ' concordance'),
-        h('span', {}, h('kbd', {}, 'Ctrl+Shift+G'), ' Glossary'),
-        h('span', {}, h('kbd', {}, 'Ctrl+H'), ' Replace'),
+        h('span', {}, h('kbd', {}, 'Ctrl/Cmd+G'), ' Concordance'),
+        h('span', {}, h('kbd', {}, 'Ctrl/Cmd+Shift+G'), ' Glossary'),
+        h('span', {}, h('kbd', {}, 'Ctrl/Cmd+H'), ' Replace'),
         h('span', {}, h('kbd', {}, '?'), ' Shortcuts')),
       field('Note', note),
       h('div', { class: 'labels-section', 'data-purpose': 'editor-labels-section' },
@@ -2440,7 +2550,7 @@ export async function strings(params = {}) {
           h('button', {
             type: 'button',
             class: 'ghost small glossary-add-btn',
-            title: 'Add a glossary term (Ctrl+Shift+G)',
+            title: 'Add a glossary term (Ctrl/Cmd+Shift+G)',
             onclick: () => openEditorAddTerm(),
           }, '+ Add term')),
         u.glossary.length
@@ -2669,7 +2779,7 @@ export async function strings(params = {}) {
         onclick: openShortcutsModal,
       }, '? Shortcuts')),
     h('div', { class: 'split' },
-      h('div', { class: 'card strings-card' },
+      (tableCard = h('div', { class: 'card strings-card' },
         savedViewsBar,
         toolbar,
         chipsEl,
@@ -2683,7 +2793,7 @@ export async function strings(params = {}) {
             h('th', { style: { width: '96px' } }, 'Status'))),
           tbody),
         pager,
-        bulkBar),
+        bulkBar)),
       editor),
     backdrop);
   syncAllControls();

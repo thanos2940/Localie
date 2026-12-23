@@ -235,7 +235,7 @@ export async function apiDownload(path, fallbackName = 'download') {
 
 export function toast(msg, kind = '', opts = null) {
   const action = opts?.action;
-  const t = h('div', { class: `toast ${kind}${action ? ' with-action' : ''}`, role: 'status' },
+  const t = h('div', { class: `toast ${kind}${action ? ' with-action' : ''}`, role: kind === 'error' ? 'alert' : 'status' },
     h('span', { class: 'toast-msg' }, msg));
   const ms = opts?.duration ?? (kind === 'error' ? 9000 : (action ? 7000 : 4500));
   const timer = setTimeout(() => t.remove(), ms);
@@ -626,6 +626,7 @@ export function renderThemeSwitcher(container) {
       modes.map(([id, label]) => h('button', {
         type: 'button',
         class: cur === id ? 'active' : '',
+        'aria-pressed': cur === id ? 'true' : 'false',
         onclick: () => { applyTheme(id); draw(); },
       }, label))));
   };

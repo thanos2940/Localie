@@ -421,11 +421,16 @@ export async function settings(params = {}) {
     ['storage', 'Storage'],
     ['danger', 'Danger Zone'],
   ];
+  for (const [tid, el] of Object.entries(panels)) {
+    el.id = `settings-panel-${tid}`;
+    el.setAttribute('role', 'tabpanel');
+    el.setAttribute('aria-labelledby', `settings-tab-${tid}`);
+  }
   let activeTab = panels[params.tab] ? params.tab : 'batches';
-  const tabsBar = h('div', { class: 'tabs' });
+  const tabsBar = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Settings sections' });
   const tabBtns = new Map();
   const tabDots = new Map();
-  for (const [tid, label] of tabDefs) {
+  tabDefs.forEach(([tid, label], idx) => {
     const dot = h('span', {
       class: 'tab-dirty-dot',
       title: 'Unsaved changes',
@@ -433,22 +438,42 @@ export async function settings(params = {}) {
       style: { display: 'none' },
     });
     const btn = h('button', {
+      id: `settings-tab-${tid}`,
       type: 'button',
+      role: 'tab',
       'data-tab': tid,
+      'aria-controls': `settings-panel-${tid}`,
       onclick: () => showTab(tid),
+      onkeydown: (e) => {
+        let nextIdx = null;
+        if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabDefs.length;
+        else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabDefs.length) % tabDefs.length;
+        else if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = tabDefs.length - 1;
+        if (nextIdx !== null) {
+          e.preventDefault();
+          showTab(tabDefs[nextIdx][0], true);
+        }
+      },
     }, label, dot);
     tabBtns.set(tid, btn);
     tabDots.set(tid, dot);
     tabsBar.append(btn);
-  }
-  const showTab = (id) => {
+  });
+  const showTab = (id, focusTab = false) => {
     activeTab = id;
     for (const [tid, btn] of tabBtns.entries()) {
-      btn.classList.toggle('active', tid === activeTab);
+      const isSelected = tid === activeTab;
+      btn.classList.toggle('active', isSelected);
+      btn.setAttribute('aria-selected', String(isSelected));
+      btn.setAttribute('tabindex', isSelected ? '0' : '-1');
     }
     for (const [tid, el] of Object.entries(panels)) {
-      el.style.display = tid === activeTab ? '' : 'none';
+      const visible = tid === activeTab;
+      el.style.display = visible ? '' : 'none';
+      el.hidden = !visible;
     }
+    if (focusTab) tabsBar.querySelector(`#settings-tab-${activeTab}`)?.focus();
   };
   syncDirtyUI = () => {
     const dirty = isAnyDirty();

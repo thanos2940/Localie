@@ -72,7 +72,10 @@ export function openAddTermModal({ term: initialTerm = '', types, genders, onAdd
 
 export async function glossaryPage(params = {}) {
   const g = { status: params.status ?? 'proposed', q: '', type: '', sort: 'freq', limit: 100 };
-  const tabs = h('div', { class: 'tabs' });
+  const tabs = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Glossary status' });
+  const tabPanelId = 'glossary-tabpanel';
+  let tabPanelEl = null;
+  let pendingTabFocus = false;
   const q = h('input', { placeholder: 'Search terms or translations…', style: { flex: '1 1 240px', minWidth: '0' } });
   const typeSel = h('select');
   const sortSel = select([['freq', 'Most used first'], ['term', 'A → Z'], ['updated', 'Recently changed']], 'freq');
@@ -211,10 +214,44 @@ export async function glossaryPage(params = {}) {
       typeSel.replaceChildren(...[['', 'Any type'], ...r.types.map((t) => [t, t])].map(([v, l]) => h('option', { value: v }, l)));
     }
     const tabDefs = [['candidate', 'Candidates'], ['proposed', 'Proposed'], ['approved', 'Approved'], ['rejected', 'Rejected'], ['', 'All']];
-    tabs.replaceChildren(...tabDefs.map(([s, l]) => h('button', {
-      class: g.status === s ? 'active' : '',
-      onclick: () => { g.status = s; resetNav(); selected.clear(); updateBulkButtons(); load(true).catch(fail); },
-    }, `${l}${s ? ` (${fmt(r.counts[s] || 0)})` : ''}`)));
+    const tabIdFor = (s) => `glossary-tab-${s || 'all'}`;
+    const selectTab = (s, focusAfter = false) => {
+      g.status = s;
+      pendingTabFocus = focusAfter;
+      resetNav();
+      selected.clear();
+      updateBulkButtons();
+      load(true).catch(fail);
+    };
+    tabs.replaceChildren(...tabDefs.map(([s, l], idx) => {
+      const isSelected = g.status === s;
+      return h('button', {
+        id: tabIdFor(s),
+        type: 'button',
+        role: 'tab',
+        'aria-selected': isSelected ? 'true' : 'false',
+        'aria-controls': tabPanelId,
+        tabindex: isSelected ? '0' : '-1',
+        class: isSelected ? 'active' : '',
+        onclick: () => selectTab(s, false),
+        onkeydown: (e) => {
+          let nextIdx = null;
+          if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabDefs.length;
+          else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabDefs.length) % tabDefs.length;
+          else if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = tabDefs.length - 1;
+          if (nextIdx !== null) {
+            e.preventDefault();
+            selectTab(tabDefs[nextIdx][0], true);
+          }
+        },
+      }, `${l}${s ? ` (${fmt(r.counts[s] || 0)})` : ''}`);
+    }));
+    if (tabPanelEl) tabPanelEl.setAttribute('aria-labelledby', tabIdFor(g.status));
+    if (pendingTabFocus) {
+      pendingTabFocus = false;
+      tabs.querySelector('[aria-selected="true"]')?.focus();
+    }
     info.textContent = `${fmt(total ?? r.rows.length)} terms`;
     tbody.replaceChildren(...r.rows.map(row));
     updateBulkButtons();
@@ -660,31 +697,32 @@ export async function glossaryPage(params = {}) {
     status,
     h('div', { class: 'card' },
       tabs,
-      h('div', { class: 'row between', style: { marginBottom: '10px', gap: '8px 12px' } },
-        h('div', { class: 'row', style: { flex: '1 1 420px', minWidth: '0' } }, q, typeSel, sortSel),
-        h('div', { class: 'row' },
-          selectedLabel,
-          bulkApproveBtn,
-          bulkRejectBtn,
-          bulkCandidateBtn,
-          bulkDeleteBtn)),
-      info,
-      h('div', { style: { overflowX: 'auto' } },
-        h('table', {},
-          h('thead', {}, h('tr', {},
-            h('th', {}, h('input', {
-              type: 'checkbox',
-              onchange: (e) => {
-                rowsCache.forEach((r) => (e.target.checked ? selected.add(r.id) : selected.delete(r.id)));
-                updateBulkButtons();
-                load(false);
-              },
-            })),
-            h('th', {}, 'Term'), h('th', {}, 'Translation'), h('th', {}, 'Type'), h('th', {}, 'Gender'),
-            h('th', { class: 'num' }, 'Used'), h('th', {}, 'Status'),
-            h('th', { title: 'Only for words that also mean something else: the sense in which this is the game term' }, 'Used as'),
-            h('th', {}, 'Note'), h('th', {}, ''))),
-          tbody)),
-      pager));
+      (tabPanelEl = h('div', { id: tabPanelId, role: 'tabpanel', 'aria-labelledby': `glossary-tab-${g.status || 'all'}` },
+        h('div', { class: 'row between', style: { marginBottom: '10px', gap: '8px 12px' } },
+          h('div', { class: 'row', style: { flex: '1 1 420px', minWidth: '0' } }, q, typeSel, sortSel),
+          h('div', { class: 'row' },
+            selectedLabel,
+            bulkApproveBtn,
+            bulkRejectBtn,
+            bulkCandidateBtn,
+            bulkDeleteBtn)),
+        info,
+        h('div', { style: { overflowX: 'auto' } },
+          h('table', {},
+            h('thead', {}, h('tr', {},
+              h('th', {}, h('input', {
+                type: 'checkbox',
+                onchange: (e) => {
+                  rowsCache.forEach((r) => (e.target.checked ? selected.add(r.id) : selected.delete(r.id)));
+                  updateBulkButtons();
+                  load(false);
+                },
+              })),
+              h('th', {}, 'Term'), h('th', {}, 'Translation'), h('th', {}, 'Type'), h('th', {}, 'Gender'),
+              h('th', { class: 'num' }, 'Used'), h('th', {}, 'Status'),
+              h('th', { title: 'Only for words that also mean something else: the sense in which this is the game term' }, 'Used as'),
+              h('th', {}, 'Note'), h('th', {}, ''))),
+            tbody)),
+        pager))));
   await load();
 }
