@@ -195,12 +195,16 @@ def test_after_block_prefers_cli_other_family_before_api_and_splits_large_chunks
     sources[7] = "Get that kid out of here!"
     sources[31] = "Save the orphan now!"
 
-    # 1. Large zero-output chunk WITHOUT SENSITIVE matches still retries once on CLI
+    # 1. Large zero-output chunk WITHOUT SENSITIVE matches routes directly to cross-family CLI fallback
     clean_sources = {n: f"Plain tactical note {n}." for n in range(1, 41)}
     big_clean = {"items": list(range(1, 41)), "model": models[0], "tries": 0}
-    assert r._after_block(big_clean, models, 0, clean_sources) == [{**big_clean, "tries": 1}]
+    routed_clean = r._after_block(big_clean, models, 0, clean_sources)
+    assert len(routed_clean) == 1 and routed_clean[0]["model"] == "claude-sonnet-4-6"
+    assert "gemini-3.7-flash-low" in routed_clean[0]["tried"]
+    #    Without a cross-family CLI fallback, big chunk retries once on CLI rather than going to paid API
+    assert r._after_block(big_clean, [models[0], API], 0, clean_sources) == [{**big_clean, "tries": 1, "split_depth": 0}]
 
-    # 2. SENSITIVE match skips blind retry, keeps rest on CLI, and routes small risky directly to CLI other-family
+    # 2. SENSITIVE match keeps rest on CLI and routes risky directly to CLI other-family
     big = {"items": list(range(1, 41)), "model": models[0], "tries": 0}
     parts = r._after_block(big, models, 0, sources)
     assert [p["items"] for p in parts] == [[n for n in range(1, 41) if n not in (7, 31)], [7, 31]]
@@ -208,17 +212,18 @@ def test_after_block_prefers_cli_other_family_before_api_and_splits_large_chunks
     assert parts[1]["model"] == "claude-sonnet-4-6"
     assert "gemini-3.7-flash-low" in parts[1]["tried"]
 
-    # 3. If CLI other-family also refuses risky, routes to API fallback
+    # 3. If CLI other-family also refuses risky, routes to API fallback (len <= SMALL_BLOCK)
     api_alt = r._after_block(parts[1], models, 0, sources)
     assert len(api_alt) == 1 and api_alt[0]["model"] == API
 
-    # 4. If API also refuses, splits back on CLI; single refused line with all models tried returns []
+    # 4. If API also refuses, splits without bouncing back to primary refuser; single refused line returns []
     halves = r._after_block(api_alt[0], models, 0, sources)
-    assert [h["items"] for h in halves] == [[7], [31]] and halves[0]["model"] == "gemini-3.7-flash-low"
+    assert [h["items"] for h in halves] == [[7], [31]] and halves[0]["model"] == API
+    assert set(halves[0]["tried"]) == {"gemini-3.7-flash-low", "claude-sonnet-4-6", API}
     assert r._after_block(halves[0], models, 0, sources) == []
 
     # 5. Large chunk without SENSITIVE matches splits on CLI rather than going to API after retry
-    split = r._after_block({"items": list(range(1, 41)), "model": models[0], "tries": 1}, models, 0, clean_sources)
+    split = r._after_block({"items": list(range(1, 41)), "model": models[0], "tries": 1}, [models[0], API], 0, clean_sources)
     assert [len(s["items"]) for s in split] == [20, 20]
     assert all(s["model"] == "gemini-3.7-flash-low" for s in split)
 
@@ -959,7 +964,7 @@ def test_after_block_skips_budget_blocked_api_primary_during_bisection_and_retri
     halves = r._after_block(ch, models, 0, sources)
     assert [h["items"] for h in halves] == [[1, 2], [3, 4]]
     assert all(h["model"] == "fake-1" for h in halves)
-    assert all("fake-1" not in h["tried"] for h in halves)
+    assert all("fake-1" in h["tried"] for h in halves)
 
     # Retry and sensitive-split also replace budget-blocked API ch["model"] with usable CLI model
     big = {"items": list(range(1, 41)), "model": API, "tries": 0}
@@ -999,7 +1004,7 @@ def test_after_block_respects_live_cli_only_with_stale_models_list(project, api)
     halves = r._after_block({"items": [1, 2, 3, 4], "model": "fake-1", "tries": 1, "isolated": True}, api_first, 0, sources)
     assert [h["items"] for h in halves] == [[1, 2], [3, 4]]
     assert all(h["model"] == "fake-1" for h in halves)
-    assert all("fake-1" not in h["tried"] for h in halves)
+    assert all("fake-1" in h["tried"] for h in halves)
 
 
 def test_batch_mid_batch_cli_only_toggle_refreshes_models_and_isolates_refusal(project, monkeypatch, api):
