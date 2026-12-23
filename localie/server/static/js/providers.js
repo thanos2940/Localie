@@ -1,8 +1,48 @@
 // Global provider credentials, custom base URLs, and CLI agent auth readiness.
-import { api, fail, fill, h, head, main, toast } from './core.js';
+import { api, confirmDialog, fail, fill, h, head, main, toast } from './core.js';
+import { agentFallback, refreshEnvironment, renderCommandRow, renderFixRow, renderInstructionRow } from './doctor.js';
 
-export function apiStatusInfo(p, { testing = false } = {}) {
+function eyeIcon(revealed) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  if (revealed) {
+    const p1 = document.createElementNS(ns, 'path');
+    p1.setAttribute('d', 'M17.94 17.94A10.07 10.07 0 0112 20c-7 0-11-8-11-8a18.45 18.45 0 015.06-5.94M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19m-6.72-1.07a3 3 0 11-4.24-4.24');
+    const line = document.createElementNS(ns, 'line');
+    line.setAttribute('x1', '1');
+    line.setAttribute('y1', '1');
+    line.setAttribute('x2', '23');
+    line.setAttribute('y2', '23');
+    svg.append(p1, line);
+  } else {
+    const p1 = document.createElementNS(ns, 'path');
+    p1.setAttribute('d', 'M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z');
+    const circle = document.createElementNS(ns, 'circle');
+    circle.setAttribute('cx', '12');
+    circle.setAttribute('cy', '12');
+    circle.setAttribute('r', '3');
+    svg.append(p1, circle);
+  }
+  return svg;
+}
+
+export function apiStatusInfo(p, { testing = false, draftTest = null } = {}) {
   if (testing) return { cls: 'muted', text: 'Testing connection…' };
+  if (draftTest) {
+    if (draftTest.status === 'ok') {
+      return { cls: 'ok', text: 'Draft verified · Save to persist' };
+    }
+    if (draftTest.status === 'auth_error' || draftTest.status === 'unreachable') {
+      return { cls: 'err', text: draftTest.message || 'Connection failed' };
+    }
+  }
   const lt = p.last_test;
   if (lt) {
     if (lt.status === 'ok') {
@@ -36,11 +76,12 @@ export function cliStatusInfo(c, { testing = false } = {}) {
 export async function providersPage() {
   const root = h('div', { class: 'providers-page' });
 
-  const testAllBtn = h('button', {
+  const testApiBtn = h('button', {
     type: 'button',
     class: 'small',
+    'data-testid': 'test-api-keys-btn',
     disabled: true,
-  }, 'Test all');
+  }, 'Test API keys');
 
   const apiListHost = h('div', { class: 'provider-list' },
     h('div', { class: 'provider-row-loading small muted' }, 'Loading…'));
@@ -48,15 +89,23 @@ export async function providersPage() {
   const providersCard = h('section', { class: 'card provider-card', 'data-testid': 'provider-credentials-card' },
     h('div', { class: 'provider-card-head' },
       h('h2', {}, 'Provider Credentials & Connection'),
-      testAllBtn),
+      testApiBtn),
     apiListHost);
+
+  const testCliBtn = h('button', {
+    type: 'button',
+    class: 'small',
+    'data-testid': 'test-cli-agents-btn',
+    disabled: true,
+  }, 'Test CLI agents');
 
   const cliListHost = h('div', { class: 'cli-list-body' },
     h('div', { class: 'provider-row-loading small muted' }, 'Loading…'));
 
   const cliCard = h('section', { class: 'card provider-card', 'data-testid': 'cli-agents-card' },
     h('div', { class: 'provider-card-head' },
-      h('h2', {}, 'CLI Agents & Auth Readiness')),
+      h('h2', {}, 'CLI Agents & Auth Readiness'),
+      testCliBtn),
     cliListHost);
 
   root.append(
@@ -74,13 +123,16 @@ export async function providersPage() {
 
   let providerData = { api: [], cli: [] };
   const drafts = new Map(); // providerId -> { apiKey?: string, baseUrl?: string }
+  const draftTests = new Map(); // providerId -> last ephemeral draft test result
+  const revealedKeys = new Set();
   const testingKeys = new Set();
   const showCustomUrl = new Set();
   const apiRowRefs = new Map();
   const cliRowRefs = new Map();
-  let testingAll = false;
-  let savingIds = new Set();
-  let clearingIds = new Set();
+  let testingApiAll = false;
+  let testingCliAll = false;
+  const savingIds = new Set();
+  const clearingIds = new Set();
 
   const getApiProvider = (id) => providerData.api.find((p) => p.id === id);
   const getCliProvider = (id) => providerData.cli.find((c) => c.id === id);
@@ -96,6 +148,7 @@ export async function providersPage() {
   };
 
   const setDraft = (id, patch) => {
+    draftTests.delete(id);
     const prev = drafts.get(id) || {};
     const next = { ...prev, ...patch };
     const p = getApiProvider(id);
@@ -112,9 +165,11 @@ export async function providersPage() {
     drafts.set(id, next);
   };
 
-  const syncTestAllButton = () => {
-    testAllBtn.disabled = testingAll || providerData.api.length === 0;
-    testAllBtn.textContent = testingAll ? 'Testing…' : 'Test all';
+  const syncBatchButtons = () => {
+    testApiBtn.disabled = testingApiAll || providerData.api.length === 0;
+    testApiBtn.textContent = testingApiAll ? 'Testing…' : 'Test API keys';
+    testCliBtn.disabled = testingCliAll || providerData.cli.length === 0;
+    testCliBtn.textContent = testingCliAll ? 'Testing…' : 'Test CLI agents';
   };
 
   const createUrlInput = (p) => {
@@ -147,9 +202,10 @@ export async function providersPage() {
     const isEnvKey = p.source === 'env' && Boolean(p.env_var);
     const isEnvUrl = p.base_url_source === 'env' && Boolean(p.base_url_env_var);
     const showUrlInline = p.id === 'openai' || Boolean(p.base_url) || showCustomUrl.has(p.id);
-    const busy = testingAll || testingKeys.has(`api:${p.id}`);
+    const busy = testingApiAll || testingKeys.has(`api:${p.id}`);
     const dirty = hasUnsavedDraft(p);
-    const st = apiStatusInfo(p, { testing: testingKeys.has(`api:${p.id}`) });
+    const draftTest = dirty ? (draftTests.get(p.id) || null) : null;
+    const st = apiStatusInfo(p, { testing: testingKeys.has(`api:${p.id}`), draftTest });
 
     refs.statusEl.className = `provider-status ${st.cls}`;
     refs.statusEl.textContent = st.text;
@@ -162,15 +218,24 @@ export async function providersPage() {
 
     // Update keyInput metadata without replacing node or clobbering user input
     if (isEnvKey) {
-      refs.keyInput.type = 'text';
+      if (refs.keyInput.type !== 'text') refs.keyInput.type = 'text';
       refs.keyInput.disabled = true;
       refs.keyInput.value = `Controlled by ${p.env_var}`;
       refs.keyInput.placeholder = '';
+      refs.keyWrap.classList.remove('has-toggle');
+      if (refs.keyToggleBtn.isConnected) refs.keyToggleBtn.remove();
     } else {
-      refs.keyInput.type = 'password';
+      const revealed = revealedKeys.has(p.id);
+      const wantType = revealed ? 'text' : 'password';
+      if (refs.keyInput.type !== wantType) refs.keyInput.type = wantType;
       refs.keyInput.disabled = false;
       refs.keyInput.autocomplete = 'off';
       refs.keyInput.placeholder = p.masked_key || 'Enter API key';
+      refs.keyWrap.classList.add('has-toggle');
+      if (!refs.keyToggleBtn.isConnected) refs.keyWrap.append(refs.keyToggleBtn);
+      refs.keyToggleBtn.setAttribute('aria-pressed', revealed ? 'true' : 'false');
+      refs.keyToggleBtn.setAttribute('aria-label', `${revealed ? 'Hide' : 'Show'} ${p.name} API key`);
+      fill(refs.keyToggleBtn, eyeIcon(revealed), h('span', {}, revealed ? 'Hide' : 'Show'));
     }
 
     // URL input visibility (in-place insert/remove only when visibility toggles)
@@ -179,7 +244,7 @@ export async function providersPage() {
         refs.urlInput = createUrlInput(p);
       }
       if (!refs.urlInput.isConnected) {
-        refs.keyInput.after(refs.urlInput);
+        refs.keyWrap.after(refs.urlInput);
       }
       refs.urlInput.disabled = isEnvUrl;
       refs.urlInput.placeholder = p.default_base_url || 'Custom Base URL (optional)';
@@ -237,8 +302,9 @@ export async function providersPage() {
     const refs = cliRowRefs.get(id);
     if (!c || !refs) return;
 
-    const st = cliStatusInfo(c, { testing: testingKeys.has(`cli:${c.id}`) });
-    const busy = testingAll || testingKeys.has(`cli:${c.id}`);
+    const testing = testingKeys.has(`cli:${c.id}`);
+    const st = cliStatusInfo(c, { testing });
+    const busy = testingCliAll || testing;
 
     refs.statusEl.className = `provider-status ${st.cls}`;
     refs.statusEl.textContent = st.text;
@@ -251,16 +317,35 @@ export async function providersPage() {
     }
 
     if (c.installed) {
-      if (!refs.testBtn.isConnected) refs.row.append(refs.testBtn);
+      if (!refs.testBtn.isConnected) refs.headEl.append(refs.testBtn);
       refs.testBtn.disabled = busy;
-      refs.testBtn.textContent = testingKeys.has(`cli:${c.id}`) ? 'Testing…' : 'Test';
+      refs.testBtn.textContent = testing ? 'Testing…' : 'Test';
     } else if (refs.testBtn.isConnected) {
       refs.testBtn.remove();
+    }
+
+    const fb = agentFallback(c.id);
+    let setupEl = null;
+    if (!c.installed) {
+      setupEl = renderFixRow(fb);
+    } else if (!testing && (c.status === 'auth_error' || c.status === 'unreachable')) {
+      const loginCmd = (fb.login_command || '').trim();
+      setupEl = loginCmd
+        ? renderCommandRow('', loginCmd)
+        : renderInstructionRow('', 'Sign in to this CLI, then click Test.');
+    }
+
+    if (setupEl) {
+      fill(refs.setupHost, setupEl);
+      if (!refs.setupHost.isConnected) refs.row.append(refs.setupHost);
+    } else if (refs.setupHost.isConnected) {
+      fill(refs.setupHost);
+      refs.setupHost.remove();
     }
   };
 
   const syncAllRows = () => {
-    syncTestAllButton();
+    syncBatchButtons();
     for (const p of providerData.api) syncApiRow(p.id);
     for (const c of providerData.cli) syncCliRow(c.id);
   };
@@ -270,19 +355,65 @@ export async function providersPage() {
     testingKeys.add(key);
     if (kind === 'api') syncApiRow(id);
     else syncCliRow(id);
+
+    const body = { provider: id, kind };
+    let isDraftTest = false;
+    let draftSnapKey = '';
+    let draftSnapUrl;
+    if (kind === 'api') {
+      const current = getApiProvider(id);
+      const d = drafts.get(id);
+      if (current && d) {
+        const isEnvKey = current.source === 'env' && Boolean(current.env_var);
+        const isEnvUrl = current.base_url_source === 'env' && Boolean(current.base_url_env_var);
+        const trimmedKey = !isEnvKey ? (d.apiKey || '').trim() : '';
+        const hasDraftUrl = !isEnvUrl && d.baseUrl !== undefined && d.baseUrl.trim() !== (current.base_url || '');
+        if (trimmedKey) {
+          body.api_key = trimmedKey;
+          draftSnapKey = trimmedKey;
+          isDraftTest = true;
+        }
+        if (hasDraftUrl) {
+          body.base_url = d.baseUrl.trim();
+          draftSnapUrl = d.baseUrl.trim();
+          isDraftTest = true;
+        }
+      }
+    }
+
     try {
-      const res = await api('/providers/test', { method: 'POST', body: { provider: id, kind } });
+      const res = await api('/providers/test', { method: 'POST', body });
       if (!root.isConnected) return;
       if (kind === 'api') {
-        providerData.api = providerData.api.map((p) => (p.id === id ? { ...p, last_test: res } : p));
+        const current = getApiProvider(id);
+        if (isDraftTest) {
+          const latestDraft = drafts.get(id);
+          const sameKey = ((latestDraft?.apiKey || '').trim()) === draftSnapKey;
+          const latestUrl = latestDraft?.baseUrl !== undefined ? latestDraft.baseUrl.trim() : undefined;
+          const sameUrl = draftSnapUrl === undefined ? true : latestUrl === draftSnapUrl;
+          if (sameKey && sameUrl) {
+            draftTests.set(id, res);
+          }
+          if (!silent) {
+            if (res.ok) toast(`${res.name || current?.name || id}: draft verified — click Save to persist.`, 'ok');
+            else toast(`${res.name || current?.name || id}: ${res.message || res.status}`, res.status === 'not_configured' ? 'warn' : 'error');
+          }
+        } else {
+          providerData.api = providerData.api.map((p) => (p.id === id ? { ...p, last_test: res } : p));
+          if (!silent) {
+            if (res.ok) toast(`${res.name || current?.name || id}: connected.`, 'ok');
+            else toast(`${res.name || current?.name || id}: ${res.message || res.status}`, res.status === 'not_configured' ? 'warn' : 'error');
+          }
+        }
       } else {
         providerData.cli = providerData.cli.map((c) => (c.id === id
           ? { ...c, status: res.status, message: res.message, ok: Boolean(res.ok), last_test: res }
           : c));
-      }
-      if (!silent) {
-        if (res.ok) toast(`${res.name || id}: connected.`, 'ok');
-        else toast(`${res.name || id}: ${res.message || res.status}`, res.status === 'not_configured' ? 'warn' : 'error');
+        await refreshEnvironment().catch(() => {});
+        if (!silent) {
+          if (res.ok) toast(`${res.name || id}: ready.`, 'ok');
+          else toast(`${res.name || id}: ${res.message || res.status}`, res.status === 'not_configured' ? 'warn' : 'error');
+        }
       }
     } catch (e) {
       if (!silent && root.isConnected) fail(e);
@@ -295,25 +426,72 @@ export async function providersPage() {
     }
   };
 
-  const runTestAll = async () => {
-    testingAll = true;
-    providerData.api.forEach((p) => testingKeys.add(`api:${p.id}`));
-    providerData.cli.filter((c) => c.installed).forEach((c) => testingKeys.add(`cli:${c.id}`));
+  const runBatchTest = async (kind) => {
+    const isApi = kind === 'api';
+    if (isApi) {
+      testingApiAll = true;
+      providerData.api.forEach((p) => testingKeys.add(`api:${p.id}`));
+    } else {
+      testingCliAll = true;
+      providerData.cli.filter((c) => c.installed).forEach((c) => testingKeys.add(`cli:${c.id}`));
+    }
     syncAllRows();
     try {
-      const res = await api('/providers/test', { method: 'POST', body: { provider: 'all' } });
+      const res = await api('/providers/test', { method: 'POST', body: { provider: 'all', kind } });
       if (!root.isConnected) return;
-      if (res.providers) providerData = res.providers;
-      toast('Connection checks completed.', 'ok');
+      if (res.providers) {
+        if (isApi && res.providers.api) providerData.api = res.providers.api;
+        if (!isApi && res.providers.cli) providerData.cli = res.providers.cli;
+      }
+      if (!isApi) {
+        await refreshEnvironment().catch(() => {});
+      }
+
+      const entries = Object.values((res.results && res.results[kind]) || {});
+      if (isApi) {
+        const okCount = entries.filter((r) => r && r.ok).length;
+        const unconfiguredCount = entries.filter((r) => r && r.status === 'not_configured').length;
+        const failCount = entries.filter((r) => r && !r.ok && r.status !== 'not_configured').length;
+        const unconfSuffix = unconfiguredCount ? `, ${unconfiguredCount} not configured` : '';
+        if (failCount > 0 && okCount > 0) {
+          toast(`${okCount} API key${okCount === 1 ? '' : 's'} connected, ${failCount} failed${unconfSuffix}.`, 'warn');
+        } else if (failCount > 0) {
+          toast(`${failCount} API key check${failCount === 1 ? '' : 's'} failed${unconfSuffix}.`, 'error');
+        } else if (okCount > 0) {
+          toast(`${okCount} API key${okCount === 1 ? '' : 's'} connected${unconfSuffix}.`, 'ok');
+        } else {
+          toast('No API keys configured to test.', 'warn');
+        }
+      } else {
+        const okCount = entries.filter((r) => r && r.ok).length;
+        const notInstalledCount = entries.filter((r) => !r || !r.installed || r.status === 'not_configured' || r.status === 'not_installed').length;
+        const failCount = entries.filter((r) => r && r.installed && !r.ok && r.status !== 'not_configured' && r.status !== 'not_installed').length;
+        const notInstSuffix = notInstalledCount ? `, ${notInstalledCount} not installed` : '';
+        if (failCount > 0 && okCount > 0) {
+          toast(`${okCount} CLI agent${okCount === 1 ? '' : 's'} ready, ${failCount} failed${notInstSuffix}.`, 'warn');
+        } else if (failCount > 0) {
+          toast(`${failCount} CLI agent check${failCount === 1 ? '' : 's'} failed${notInstSuffix}.`, 'error');
+        } else if (okCount > 0) {
+          toast(`${okCount} CLI agent${okCount === 1 ? '' : 's'} ready${notInstSuffix}.`, 'ok');
+        } else {
+          toast('No CLI agents installed to test.', 'warn');
+        }
+      }
     } catch (e) {
       if (root.isConnected) fail(e);
     } finally {
-      testingAll = false;
-      testingKeys.clear();
+      if (isApi) {
+        testingApiAll = false;
+        providerData.api.forEach((p) => testingKeys.delete(`api:${p.id}`));
+      } else {
+        testingCliAll = false;
+        providerData.cli.forEach((c) => testingKeys.delete(`cli:${c.id}`));
+      }
       if (root.isConnected) syncAllRows();
     }
   };
-  testAllBtn.addEventListener('click', runTestAll);
+  testApiBtn.addEventListener('click', () => runBatchTest('api'));
+  testCliBtn.addEventListener('click', () => runBatchTest('cli'));
 
   const buildApiRow = (p) => {
     const isEnvKey = p.source === 'env' && Boolean(p.env_var);
@@ -341,6 +519,41 @@ export async function providersPage() {
       setDraft(p.id, { apiKey: keyInput.value });
       syncApiRow(p.id);
     });
+
+    const keyToggleBtn = h('button', {
+      type: 'button',
+      class: 'key-toggle-btn',
+      'data-toggle-key': p.id,
+      'aria-pressed': 'false',
+      'aria-label': `Show ${p.name} API key`,
+      onmousedown: (e) => e.preventDefault(),
+      onclick: () => {
+        const refs = apiRowRefs.get(p.id);
+        if (!refs || refs.keyInput.disabled) return;
+        const wasFocused = document.activeElement === refs.keyInput;
+        let selStart = null;
+        let selEnd = null;
+        if (wasFocused) {
+          try {
+            selStart = refs.keyInput.selectionStart;
+            selEnd = refs.keyInput.selectionEnd;
+          } catch { /* ignore */ }
+        }
+        if (revealedKeys.has(p.id)) revealedKeys.delete(p.id);
+        else revealedKeys.add(p.id);
+        syncApiRow(p.id);
+        if (wasFocused) {
+          refs.keyInput.focus();
+          if (selStart !== null && selEnd !== null) {
+            try { refs.keyInput.setSelectionRange(selStart, selEnd); } catch { /* ignore */ }
+          }
+        }
+      },
+    }, eyeIcon(false), h('span', {}, 'Show'));
+
+    const keyWrap = h('div', { class: isEnvKey ? 'key-input-wrap' : 'key-input-wrap has-toggle' },
+      keyInput,
+      isEnvKey ? null : keyToggleBtn);
 
     const urlToggleBtn = h('button', {
       type: 'button',
@@ -377,11 +590,14 @@ export async function providersPage() {
         }
         savingIds.add(p.id);
         syncApiRow(p.id);
+        let savedOk = false;
         try {
           const updated = await api(`/providers/${p.id}`, { method: 'PUT', body: payload });
           if (!root.isConnected) return;
           providerData.api = providerData.api.map((x) => (x.id === p.id ? { ...updated, last_test: null } : x));
           drafts.delete(p.id);
+          draftTests.delete(p.id);
+          revealedKeys.delete(p.id);
           if (!(updated.source === 'env' && Boolean(updated.env_var))) {
             refs.keyInput.value = '';
           }
@@ -389,11 +605,16 @@ export async function providersPage() {
             refs.urlInput.value = updated.base_url || '';
           }
           toast(`${current.name} credentials saved.`, 'ok');
+          savedOk = true;
         } catch (e) {
           if (root.isConnected) fail(e);
         } finally {
           savingIds.delete(p.id);
           if (root.isConnected) syncApiRow(p.id);
+        }
+        if (savedOk && root.isConnected) {
+          refreshEnvironment().catch(() => {});
+          runSingleTest('api', p.id, { silent: true });
         }
       },
     }, 'Save');
@@ -411,6 +632,13 @@ export async function providersPage() {
         const current = getApiProvider(p.id);
         const refs = apiRowRefs.get(p.id);
         if (!current || !refs) return;
+        const confirmed = await confirmDialog({
+          title: `Clear ${current.name} credentials?`,
+          message: `This will permanently delete the stored API key and custom base URL for ${current.name} from localie.json.`,
+          confirmLabel: 'Clear credentials',
+          danger: true,
+        });
+        if (!confirmed || !root.isConnected) return;
         clearingIds.add(p.id);
         syncApiRow(p.id);
         try {
@@ -418,6 +646,8 @@ export async function providersPage() {
           if (!root.isConnected) return;
           providerData.api = providerData.api.map((x) => (x.id === p.id ? { ...updated, last_test: null } : x));
           drafts.delete(p.id);
+          draftTests.delete(p.id);
+          revealedKeys.delete(p.id);
           showCustomUrl.delete(p.id);
           if (!(updated.source === 'env' && Boolean(updated.env_var))) {
             refs.keyInput.value = '';
@@ -426,6 +656,7 @@ export async function providersPage() {
             refs.urlInput.value = updated.base_url || '';
           }
           toast(`${current.name} stored credentials cleared.`, 'ok');
+          refreshEnvironment().catch(() => {});
         } catch (e) {
           if (root.isConnected) fail(e);
         } finally {
@@ -435,7 +666,7 @@ export async function providersPage() {
       },
     }, 'Clear');
 
-    const controlsEl = h('div', { class: 'provider-controls' }, keyInput, testBtn);
+    const controlsEl = h('div', { class: 'provider-controls' }, keyWrap, testBtn);
     const row = h('div', { class: 'provider-row', 'data-provider': p.id }, metaEl, controlsEl);
 
     apiRowRefs.set(p.id, {
@@ -444,7 +675,9 @@ export async function providersPage() {
       statusEl,
       unsavedEl,
       controlsEl,
+      keyWrap,
       keyInput,
+      keyToggleBtn,
       urlInput: null,
       urlToggleBtn,
       saveBtn,
@@ -466,9 +699,11 @@ export async function providersPage() {
       class: 'small',
       onclick: () => runSingleTest('cli', c.id),
     }, 'Test');
-    const row = h('div', { class: 'cli-row', 'data-cli': c.id }, infoEl);
+    const headEl = h('div', { class: 'cli-row-head' }, infoEl);
+    const setupHost = h('div', { class: 'cli-setup-host' });
+    const row = h('div', { class: 'cli-row', 'data-cli': c.id }, headEl);
 
-    cliRowRefs.set(c.id, { row, infoEl, statusEl, pathEl, testBtn });
+    cliRowRefs.set(c.id, { row, headEl, infoEl, statusEl, pathEl, testBtn, setupHost });
     syncCliRow(c.id);
     return row;
   };
@@ -479,7 +714,7 @@ export async function providersPage() {
 
     fill(apiListHost, providerData.api.map(buildApiRow));
     fill(cliListHost, providerData.cli.map(buildCliRow));
-    syncTestAllButton();
+    syncBatchButtons();
 
     const toProbe = providerData.cli.filter((c) => c.installed && !c.last_test);
     for (const c of toProbe) {
@@ -490,7 +725,8 @@ export async function providersPage() {
     fill(apiListHost, h('div', { class: 'issue error', style: { margin: '12px 16px' } },
       `Could not load provider credentials: ${e.message}`));
     fill(cliListHost);
-    testAllBtn.disabled = true;
+    testApiBtn.disabled = true;
+    testCliBtn.disabled = true;
   }
 }
 

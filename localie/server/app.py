@@ -436,6 +436,9 @@ def _doctor_payload() -> dict:
     missing_optional = sum(1 for c in groups["extractors"] if not c["ok"])
     required_ok = missing_required == 0
 
+    api_info = api_engine.all_provider_info()
+    configured_api_providers = [p["name"] for p in api_info if p.get("configured")]
+
     return {
         "runtime": groups["runtime"],
         "agents": groups["agents"],
@@ -447,6 +450,8 @@ def _doctor_payload() -> dict:
         "required_ok": required_ok,
         "missing_required": missing_required,
         "missing_optional": missing_optional,
+        "api_providers_configured": len(configured_api_providers),
+        "configured_api_providers": configured_api_providers,
     }
 
 
@@ -613,7 +618,14 @@ def test_provider(body: dict = Body(default={})):
     timeout = min(float(body.get("timeout") or 8.0), 10.0)
 
     if raw_provider == "all":
-        targets = [("api", p) for p in api_engine.PROVIDERS] + [("cli", c) for c in ("antigravity", "claude", "gemini")]
+        if raw_kind == "api":
+            targets = [("api", p) for p in api_engine.PROVIDERS]
+        elif raw_kind == "cli":
+            targets = [("cli", c) for c in ("antigravity", "claude", "gemini")]
+        elif raw_kind == "":
+            targets = [("api", p) for p in api_engine.PROVIDERS] + [("cli", c) for c in ("antigravity", "claude", "gemini")]
+        else:
+            raise HTTPException(400, f"unknown kind '{raw_kind}'")
         results: dict[str, dict] = {"api": {}, "cli": {}}
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
             futs = {pool.submit(_run_one_provider_test, k, p, timeout): (k, p) for k, p in targets}
@@ -638,6 +650,19 @@ def test_provider(body: dict = Body(default={})):
         raise HTTPException(400, f"unknown API provider '{prov}'")
     if kind == "cli" and prov not in runner.LOCATORS:
         raise HTTPException(400, f"unknown CLI provider '{prov}'")
+
+    raw_api_key = body.get("api_key")
+    raw_base_url = body.get("base_url")
+    has_draft_key = isinstance(raw_api_key, str) and bool(raw_api_key.strip())
+    has_draft_url = isinstance(raw_base_url, str)
+    if kind == "api" and (has_draft_key or has_draft_url):
+        # Ephemeral draft test: run strictly in memory without persisting or caching.
+        return api_engine.test_connection(
+            prov,
+            timeout=timeout,
+            api_key=raw_api_key if has_draft_key else None,
+            base_url=raw_base_url if has_draft_url else None,
+        )
 
     return _run_one_provider_test(kind, prov, timeout=timeout)
 

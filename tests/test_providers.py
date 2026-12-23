@@ -545,3 +545,123 @@ def test_static_providers_module_served():
     assert b"export async function providersPage" in body
     assert b"export function createProvidersSummaryCard" in body
 
+
+def test_ephemeral_draft_connection_test_does_not_persist_or_cache(fake_api_server, isolated_config: Path):
+    base, recorded, queue = fake_api_server
+    draft_secret = "sk-ephemeral-draft-secret-7777"
+
+    # 200 OK draft test succeeds without persisting to localie.json or updating cache
+    queue.append((200, {"data": [{"id": "gpt-4o-mini"}]}))
+    status, body = _call("POST", "/api/providers/test", AUTH, {
+        "provider": "openai",
+        "kind": "api",
+        "api_key": draft_secret,
+        "base_url": base,
+    })
+    assert status == 200
+    assert draft_secret.encode() not in body
+    res = json.loads(body)
+    assert res["ok"] is True
+    assert res["status"] == "ok"
+    assert res["draft"] is True
+    assert recorded[-1][0] == "/models"
+    assert recorded[-1][1]["authorization"] == f"Bearer {draft_secret}"
+
+    # Must not write localie.json or update _PROVIDER_TEST_CACHE
+    assert not isolated_config.exists()
+    with server._PROVIDER_CACHE_LOCK:
+        assert ("api", "openai") not in server._PROVIDER_TEST_CACHE
+
+    # 401 error echoing draft secret must be scrubbed and still not cached
+    queue.append((401, {"error": {"message": f"Rejected key {draft_secret}"}}))
+    status, body = _call("POST", "/api/providers/test", AUTH, {
+        "provider": "openai",
+        "kind": "api",
+        "api_key": draft_secret,
+        "base_url": base,
+    })
+    assert status == 200
+    assert draft_secret.encode() not in body
+    res = json.loads(body)
+    assert res["ok"] is False
+    assert res["status"] == "auth_error"
+    assert res["draft"] is True
+    assert "***" in res["message"]
+    with server._PROVIDER_CACHE_LOCK:
+        assert ("api", "openai") not in server._PROVIDER_TEST_CACHE
+
+
+def test_draft_invalid_base_url_rejected_before_connection(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("_open_connection must not be called for invalid draft base_url")
+
+    monkeypatch.setattr(api_engine, "_open_connection", boom)
+    status, body = _call("POST", "/api/providers/test", AUTH, {
+        "provider": "openai",
+        "kind": "api",
+        "api_key": "sk-draft-1234",
+        "base_url": "http://example.com/v1",
+    })
+    assert status == 200
+    res = json.loads(body)
+    assert res["ok"] is False
+    assert res["status"] == "unreachable"
+    assert res["draft"] is True
+    assert "https://" in res["message"]
+
+
+def test_env_controlled_key_and_url_cannot_be_overridden_by_draft(fake_api_server, monkeypatch):
+    base, recorded, queue = fake_api_server
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-locked-5555")
+    monkeypatch.setenv("OPENAI_BASE_URL", base)
+
+    queue.append((200, {"data": [{"id": "gpt-4o-mini"}]}))
+    status, body = _call("POST", "/api/providers/test", AUTH, {
+        "provider": "openai",
+        "kind": "api",
+        "api_key": "sk-draft-should-be-ignored",
+        "base_url": "https://ignored.example.com/v1",
+    })
+    assert status == 200
+    res = json.loads(body)
+    assert res["ok"] is True
+    assert recorded[-1][0] == "/models"
+    assert recorded[-1][1]["authorization"] == "Bearer sk-env-locked-5555"
+
+
+def test_scoped_batch_tests_api_and_cli(monkeypatch):
+    api_calls: list[str] = []
+    cli_calls: list[str] = []
+
+    def fake_api_test(prov: str, timeout: float = 8.0, **_kw) -> dict:
+        api_calls.append(prov)
+        return {"provider": prov, "kind": "api", "status": "not_configured", "ok": False, "message": "Not configured"}
+
+    def fake_cli_probe(prov: str, timeout: float = 8.0) -> dict:
+        cli_calls.append(prov)
+        return {"provider": prov, "kind": "cli", "name": prov, "installed": False, "status": "not_configured", "ok": False, "message": "Not installed"}
+
+    monkeypatch.setattr(api_engine, "test_connection", fake_api_test)
+    monkeypatch.setattr(runner, "probe_cli_auth", fake_cli_probe)
+
+    status, body = _call("POST", "/api/providers/test", AUTH, {"provider": "all", "kind": "api"})
+    assert status == 200
+    data = json.loads(body)
+    assert set(data["results"]["api"].keys()) == {"gemini", "anthropic", "openai"}
+    assert data["results"]["cli"] == {}
+    assert set(api_calls) == {"gemini", "anthropic", "openai"}
+    assert cli_calls == []
+
+    api_calls.clear()
+    status, body = _call("POST", "/api/providers/test", AUTH, {"provider": "all", "kind": "cli"})
+    assert status == 200
+    data = json.loads(body)
+    assert data["results"]["api"] == {}
+    assert set(data["results"]["cli"].keys()) == {"antigravity", "claude", "gemini"}
+    assert api_calls == []
+    assert set(cli_calls) == {"antigravity", "claude", "gemini"}
+
+    status, _ = _call("POST", "/api/providers/test", AUTH, {"provider": "all", "kind": "invalid"})
+    assert status == 400
+
+

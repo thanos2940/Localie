@@ -299,3 +299,24 @@ def test_meta_agents_ready_false_when_none_installed(monkeypatch):
     meta = json.loads(body)
     assert meta["agents_ready"] is False
     assert meta["agents_verified"] is False
+
+
+def test_doctor_reports_configured_api_providers(monkeypatch, tmp_path):
+    cfg_file = tmp_path / "localie.json"
+    monkeypatch.setattr(paths, "CONFIG_FILE", cfg_file)
+    for var in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"):
+        monkeypatch.delenv(var, raising=False)
+
+    status, body = _call("GET", "/api/doctor", AUTH)
+    assert status == 200
+    doc = json.loads(body)
+    assert doc["api_providers_configured"] == 0
+    assert doc["configured_api_providers"] == []
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-doctor-1234")
+    status, body = _call("GET", "/api/doctor", AUTH)
+    assert status == 200
+    doc = json.loads(body)
+    assert doc["api_providers_configured"] == 1
+    assert doc["configured_api_providers"] == ["OpenAI-compatible API"]
+

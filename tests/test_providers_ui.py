@@ -271,3 +271,254 @@ def test_project_settings_shows_readonly_summary_and_saves_only_project_settings
     reloaded = project_mod.Project.find(proj.slug)
     assert reloaded.settings["api_fallbacks"] == "api:gemini:gemini-2.5-flash"
     assert paths.load_config()["keys"]["gemini_api_key"] == "AIzaStoredKey4321"
+
+
+def test_clear_confirmation_dialog_guards_deletion(live_server, browser_page, monkeypatch):
+    base_url, _, _ = live_server
+    monkeypatch.setattr(runner, "engine_command", lambda eng: None)
+    paths.save_config(keys={"openai_api_key": "sk-keep-me-1234", "openai_base_url": "https://proxy.example.com/v1"})
+
+    page = browser_page
+    page.goto(f"{base_url}/#/providers")
+    openai_row = page.locator('[data-provider="openai"]')
+    openai_row.locator('button:has-text("Clear")').wait_for(state="visible")
+
+    # Click Clear -> danger confirmation dialog opens; canceling sends no DELETE
+    openai_row.locator('button:has-text("Clear")').click()
+    dlg = page.locator("dialog.modal[open]")
+    dlg.wait_for(state="visible")
+    assert "OpenAI" in dlg.inner_text()
+    assert "localie.json" in dlg.inner_text()
+    assert dlg.locator("button.danger").is_visible()
+
+    dlg.locator('button:has-text("Cancel")').click()
+    dlg.wait_for(state="detached")
+    cfg = paths.load_config()
+    assert cfg["keys"]["openai_api_key"] == "sk-keep-me-1234"
+    assert cfg["keys"]["openai_base_url"] == "https://proxy.example.com/v1"
+
+    # Click Clear again and confirm -> credentials deleted
+    openai_row.locator('button:has-text("Clear")').click()
+    dlg = page.locator("dialog.modal[open]")
+    dlg.wait_for(state="visible")
+    dlg.locator("button.danger").click()
+    page.wait_for_selector(".toast.ok")
+    cfg_after = paths.load_config()
+    assert "openai_api_key" not in (cfg_after.get("keys") or {})
+    assert "openai_base_url" not in (cfg_after.get("keys") or {})
+    assert openai_row.locator('button:has-text("Clear")').count() == 0
+
+
+def test_show_hide_toggle_draft_testing_and_auto_verify_on_save(live_server, browser_page, monkeypatch):
+    import http.server
+    import json
+
+    base_url, _, cfg_file = live_server
+    monkeypatch.setattr(runner, "engine_command", lambda eng: None)
+
+    recorded: list[tuple[str, dict[str, str]]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            recorded.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+            payload = json.dumps({"data": [{"id": "gpt-4o-mini"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    fake_api_base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    try:
+        page = browser_page
+        page.goto(f"{base_url}/#/providers")
+        openai_row = page.locator('[data-provider="openai"]')
+        key_input = openai_row.locator('.key-input-wrap input')
+        key_input.wait_for(state="visible")
+
+        # Enter draft key and toggle Show/Hide while keeping focus & draft intact
+        key_input.click()
+        key_input.fill("sk-draft-live-check-9999")
+        toggle_btn = openai_row.locator('[data-toggle-key="openai"]')
+        assert key_input.get_attribute("type") == "password"
+        assert toggle_btn.get_attribute("aria-pressed") == "false"
+
+        toggle_btn.click()
+        assert key_input.get_attribute("type") == "text"
+        assert toggle_btn.get_attribute("aria-pressed") == "true"
+        assert key_input.input_value() == "sk-draft-live-check-9999"
+        assert page.evaluate("() => document.activeElement?.closest('[data-provider]')?.getAttribute('data-provider')") == "openai"
+        assert page.evaluate("() => document.activeElement?.tagName") == "INPUT"
+
+        toggle_btn.click()
+        assert key_input.get_attribute("type") == "password"
+        assert key_input.input_value() == "sk-draft-live-check-9999"
+
+        # Enter fake server base URL and click Test -> Draft verified without saving
+        openai_row.locator('input[type="url"]').fill(fake_api_base)
+        openai_row.locator('button:has-text("Test")').click()
+        page.wait_for_function(
+            "() => document.querySelector('[data-provider=\"openai\"] .provider-status')?.textContent === 'Draft verified · Save to persist'",
+            timeout=5000,
+        )
+        assert not cfg_file.exists()
+        assert recorded[-1][1]["authorization"] == "Bearer sk-draft-live-check-9999"
+
+        # Click Save -> persists to localie.json and auto-verifies connection
+        openai_row.locator('button:has-text("Save")').click()
+        page.wait_for_function(
+            "() => (document.querySelector('[data-provider=\"openai\"] .provider-status')?.textContent || '').startsWith('Connected · localie.json')",
+            timeout=5000,
+        )
+        cfg = paths.load_config()
+        assert cfg["keys"]["openai_api_key"] == "sk-draft-live-check-9999"
+        assert cfg["keys"]["openai_base_url"] == fake_api_base
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_scoped_batch_tests_cli_commands_and_env_pill_sync(live_server, browser_page, monkeypatch):
+    import http.server
+    import json
+
+    base_url, _, _ = live_server
+    monkeypatch.setattr(runner, "engine_command", lambda eng: {
+        "antigravity": ["/usr/local/bin/agy"],
+        "claude": ["/usr/local/bin/claude"],
+        "gemini": None,
+    }.get(eng))
+    monkeypatch.setattr(runner, "engine_status", lambda: {
+        "antigravity": "/usr/local/bin/agy",
+        "claude": "/usr/local/bin/claude",
+        "gemini": None,
+    })
+
+    def fake_probe(prov: str, timeout: float = 8.0) -> dict:
+        if prov == "antigravity":
+            return {
+                "provider": "antigravity",
+                "kind": "cli",
+                "name": "Antigravity",
+                "installed": True,
+                "path": "/usr/local/bin/agy",
+                "status": "ok",
+                "ok": True,
+                "message": "Logged in",
+            }
+        if prov == "claude":
+            return {
+                "provider": "claude",
+                "kind": "cli",
+                "name": "Claude Code",
+                "installed": True,
+                "path": "/usr/local/bin/claude",
+                "status": "auth_error",
+                "ok": False,
+                "message": "Not logged in",
+            }
+        return {
+            "provider": "gemini",
+            "kind": "cli",
+            "name": "Gemini CLI",
+            "installed": False,
+            "path": None,
+            "status": "not_configured",
+            "ok": False,
+            "message": "Not installed",
+        }
+
+    monkeypatch.setattr(runner, "probe_cli_auth", fake_probe)
+
+    # Configure OpenAI against a 401 server so Test API keys reports failure
+    class AuthFailHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            payload = json.dumps({"error": {"message": "Invalid API key"}}).encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), AuthFailHandler)
+    srv.daemon_threads = True
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    fail_api_base = f"http://127.0.0.1:{srv.server_address[1]}"
+    paths.save_config(keys={"openai_api_key": "sk-bad-key-1234", "openai_base_url": fail_api_base})
+
+    try:
+        page = browser_page
+        page.goto(f"{base_url}/#/providers")
+        page.wait_for_selector('[data-testid="test-api-keys-btn"]')
+        page.wait_for_selector('[data-testid="test-cli-agents-btn"]')
+
+        # Wait for silent CLI probes to finish and sync sidebar env pill
+        page.wait_for_function(
+            "() => document.querySelector('[data-cli=\"antigravity\"] .provider-status')?.textContent === 'Ready'",
+            timeout=5000,
+        )
+        page.wait_for_function(
+            "() => (document.querySelector('[data-testid=\"env-status-pill\"]')?.textContent || '').includes('Environment: Ready')",
+            timeout=5000,
+        )
+
+        # Inline copyable CLI setup commands on non-ready rows, none on ready row
+        assert page.locator('[data-cli="antigravity"] .cmd-row').count() == 0
+        assert "claude login" in page.locator('[data-cli="claude"] .cmd-row').inner_text()
+        assert "npm i -g @google/gemini-cli" in page.locator('[data-cli="gemini"] .cmd-row').inner_text()
+
+        # Scoped Test API keys shows error toast with failure count
+        page.locator('[data-testid="test-api-keys-btn"]').click()
+        err_toast = page.locator(".toast.error").last
+        err_toast.wait_for(state="visible", timeout=5000)
+        assert "1 API key check failed" in err_toast.inner_text()
+
+        # Scoped Test CLI agents shows warn toast (1 ready, 1 failed, 1 not installed)
+        page.locator('[data-testid="test-cli-agents-btn"]').click()
+        warn_toast = page.locator(".toast.warn").last
+        warn_toast.wait_for(state="visible", timeout=5000)
+        assert "1 CLI agent ready, 1 failed" in warn_toast.inner_text()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+
+def test_readiness_checklist_optional_fallback_section(live_server, browser_page, monkeypatch):
+    base_url, _, _ = live_server
+    monkeypatch.setattr(runner, "engine_command", lambda eng: None)
+
+    page = browser_page
+    page.goto(f"{base_url}/#/")
+    page.wait_for_selector('[data-testid="readiness-checklist"]')
+
+    # API provider keys row is in Optional fallback, NOT in Required for translation
+    req_section = page.locator('[data-testid="required-translation-section"]')
+    opt_section = page.locator('[data-testid="optional-fallback-section"]')
+    assert opt_section.is_visible()
+    assert "API provider keys" not in req_section.inner_text()
+    assert "API provider keys (optional fallback)" in opt_section.inner_text()
+    assert opt_section.locator('[data-testid="api-keys-status"]').inner_text().strip() == "Not configured"
+
+    # After configuring an API key, live status reflects it
+    paths.save_config(keys={"openai_api_key": "sk-configured-1234"})
+    page.locator('[data-testid="readiness-checklist"] button:has-text("Re-check")').click()
+    page.wait_for_function(
+        "() => (document.querySelector('[data-testid=\"api-keys-status\"]')?.textContent || '').includes('configured') && document.querySelector('[data-testid=\"api-keys-status\"]')?.textContent !== 'Not configured'",
+        timeout=5000,
+    )
+    assert opt_section.locator("svg.check-icon").count() == 1
+
