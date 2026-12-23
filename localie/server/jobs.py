@@ -38,7 +38,7 @@ def _forget_old() -> None:
         _forget_old_locked()
 
 
-def start(label: str, fn: Callable[[Callable[[str], None]], object], project: str | None = None) -> str:
+def start(label: str, fn: Callable[[Callable[[str], None]], object], *, project: str | None) -> str:
     job_id = uuid.uuid4().hex[:10]
     job = {"id": job_id, "label": label, "status": "running", "messages": [], "result": None, "error": None,
            "started_at": db.now(), "finished_at": None, "can_cancel": label in CANCELLABLE,

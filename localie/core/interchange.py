@@ -990,7 +990,6 @@ def import_strings(
     to_apply: list[tuple] = []  # (unit_row, target, note, warns)
     labels_to_apply: list[tuple[int, list[str]]] = []
     seen_uids: set[str] = set()
-    events: list[tuple] = []
 
     def _add_preview(entry: dict) -> None:
         nonlocal preview_total

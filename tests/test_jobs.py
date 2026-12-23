@@ -4,6 +4,8 @@ from __future__ import annotations
 import threading
 import time
 
+import pytest
+
 from localie.server import jobs
 
 
@@ -23,7 +25,7 @@ def test_a_job_reports_its_result_and_keeps_the_newest_messages():
             progress(f"step {i}")
         return {"ok": 1}
 
-    j = wait(jobs.start("qa", work))
+    j = wait(jobs.start("qa", work, project=None))
     assert j["status"] == "done" and j["result"] == {"ok": 1}
     assert len(j["messages"]) == jobs.MAX_MESSAGES and j["messages"][-1] == f"step {jobs.MAX_MESSAGES + 49}"
     assert not any(k.startswith("_") for k in j)
@@ -38,7 +40,7 @@ def test_a_stoppable_job_stops_at_its_next_message():
         progress("two")
         reached.append("after")
 
-    job_id = jobs.start("scan", work)
+    job_id = jobs.start("scan", work, project=None)
     assert jobs.get(job_id)["can_cancel"] is True
     assert jobs.cancel(job_id) is True
     gate.set()
@@ -49,7 +51,7 @@ def test_a_stoppable_job_stops_at_its_next_message():
 
 def test_an_export_cannot_be_stopped_halfway():
     gate = threading.Event()
-    job_id = jobs.start("export", lambda progress: gate.wait(5))
+    job_id = jobs.start("export", lambda progress: gate.wait(5), project=None)
     assert jobs.get(job_id)["can_cancel"] is False and jobs.cancel(job_id) is False
     gate.set()
     assert wait(job_id)["status"] == "done"
@@ -57,16 +59,16 @@ def test_an_export_cannot_be_stopped_halfway():
 
 
 def test_finished_jobs_are_forgotten_later(monkeypatch):
-    old = jobs.start("qa", lambda progress: 1)
+    old = jobs.start("qa", lambda progress: 1, project=None)
     wait(old)
     monkeypatch.setattr(jobs, "KEEP_SECONDS", 0)
     time.sleep(0.02)
-    new = jobs.start("qa", lambda progress: 2)
+    new = jobs.start("qa", lambda progress: 2, project=None)
     assert jobs.get(old) is None and wait(new)["result"] == 2
 
 
 def test_finished_jobs_are_forgotten_on_get(monkeypatch):
-    old = jobs.start("scan", lambda progress: {"ok": True})
+    old = jobs.start("scan", lambda progress: {"ok": True}, project=None)
     assert wait(old)["status"] == "done"
     monkeypatch.setattr(jobs, "KEEP_SECONDS", 0)
     time.sleep(0.02)
@@ -82,7 +84,7 @@ def test_concurrent_get_during_progress_and_error_trace_has_no_dict_race():
             progress(f"step {i}")
         raise RuntimeError("boom")
 
-    job_id = jobs.start("qa", work)
+    job_id = jobs.start("qa", work, project=None)
 
     def poller():
         while not done.is_set():
@@ -119,7 +121,7 @@ def test_read_only_and_idempotent_jobs_are_cancellable_while_import_is_not():
             progress("next")
             r.append("after")
 
-        job_id = jobs.start(label, work)
+        job_id = jobs.start(label, work, project=None)
         assert jobs.get(job_id)["can_cancel"] is True
         assert jobs.cancel(job_id) is True
         gate.set()
@@ -127,8 +129,13 @@ def test_read_only_and_idempotent_jobs_are_cancellable_while_import_is_not():
         assert j["status"] == "cancelled" and reached == []
 
     imp_gate = threading.Event()
-    imp_id = jobs.start("import", lambda progress: imp_gate.wait(5))
+    imp_id = jobs.start("import", lambda progress: imp_gate.wait(5), project=None)
     assert jobs.get(imp_id)["can_cancel"] is False and jobs.cancel(imp_id) is False
     imp_gate.set()
     assert wait(imp_id)["status"] == "done"
+
+
+def test_start_requires_explicit_project_argument():
+    with pytest.raises(TypeError):
+        jobs.start("qa", lambda progress: 1)  # type: ignore[call-arg]
 

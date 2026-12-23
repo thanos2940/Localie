@@ -17,6 +17,7 @@ TYPES = ["character", "location", "organization", "deity", "creature", "item", "
          "mechanic", "title", "other"]
 CASE_SENSITIVE_TYPES = {"character", "location", "organization", "deity"}
 GENDERS = ["masculine", "feminine", "neuter", "plural"]
+STATUSES = ("candidate", "proposed", "approved", "rejected")
 USABLE = ("approved", "proposed")
 PROPAGATE_FIELDS = ("term", "translation", "status", "keep_original", "case_sensitive", "sense")
 
