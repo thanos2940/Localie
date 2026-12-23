@@ -180,6 +180,9 @@ export async function strings(params = {}) {
     return frag;
   }
   let nav = { cursor: params.cursor || '', direction: params.direction === 'prev' ? 'prev' : 'next', page: parsedPage };
+  let navBusy = false;
+  let searchTimer = null;
+  let loadSeq = 0;
   let editorDirtyCheck = () => false;
   let resetEditorDraft = () => {};
 
@@ -299,12 +302,6 @@ export async function strings(params = {}) {
       e.preventDefault();
       e.stopPropagation();
       openFindReplaceModal();
-    } else if (e.altKey && !mod && e.key === 'ArrowDown') {
-      e.preventDefault();
-      activeEditorActions.next();
-    } else if (e.altKey && !mod && e.key === 'ArrowUp') {
-      e.preventDefault();
-      activeEditorActions.prev();
     }
   });
 
@@ -423,9 +420,8 @@ export async function strings(params = {}) {
       qs.set('cursor', nav.cursor);
       if (nav.direction !== 'next') qs.set('direction', nav.direction);
       if (nav.page > 1) qs.set('page', String(nav.page));
-    } else if (f.offset > 0) {
-      qs.set('offset', String(f.offset));
     }
+    if (f.offset > 0) qs.set('offset', String(f.offset));
     if (selected) qs.set('id', String(selected));
     const qstr = qs.toString();
     const nextHash = `#/p/${state.slug}/strings${qstr ? '?' + qstr : ''}`;
@@ -466,6 +462,64 @@ export async function strings(params = {}) {
     return selectAllMatching ? (total ?? rows.length) : checkedIds.size;
   }
 
+  function hasActiveFilters() {
+    return Boolean(
+      f.q.trim()
+      || (f.field && f.field !== 'both')
+      || f.status
+      || f.kind
+      || f.flagged
+      || f.ignored
+      || f.code
+      || f.grp
+      || f.speaker
+      || f.origin
+      || f.label
+      || f.has_note
+      || f.include_obsolete
+      || f.sort,
+    );
+  }
+
+  function cancelSearchDebounce() {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+  }
+
+  async function clearAllFilters() {
+    cancelSearchDebounce();
+    if (!(await confirmDiscardEditor('Clearing filters will discard them.'))) return;
+    resetEditorDraft();
+    const hadObs = f.include_obsolete;
+    Object.assign(f, {
+      q: '',
+      field: 'both',
+      status: '',
+      kind: '',
+      flagged: false,
+      ignored: false,
+      code: '',
+      grp: '',
+      speaker: '',
+      origin: '',
+      label: '',
+      has_note: false,
+      include_obsolete: false,
+      sort: '',
+      offset: 0,
+    });
+    activeViewId = null;
+    renderSavedViewsSelect();
+    syncAllControls();
+    if (hadObs) loadFacets(true);
+    nav = { cursor: '', direction: 'next', page: 1 };
+    total = null;
+    clearSelection();
+    load(true).catch(fail);
+  }
+
   function renderChips() {
     const chips = [];
     const addChip = (label, onRemove) => {
@@ -477,6 +531,7 @@ export async function strings(params = {}) {
           onclick: async () => {
             if (!(await confirmDiscardEditor('Changing filters will discard them.'))) return;
             resetEditorDraft();
+            cancelSearchDebounce();
             onRemove();
             activeViewId = null;
             renderSavedViewsSelect();
@@ -509,36 +564,7 @@ export async function strings(params = {}) {
       chips.push(h('button', {
         type: 'button',
         class: 'filter-clear',
-        onclick: async () => {
-          if (!(await confirmDiscardEditor('Clearing filters will discard them.'))) return;
-          resetEditorDraft();
-          const hadObs = f.include_obsolete;
-          Object.assign(f, {
-            q: '',
-            field: 'both',
-            status: '',
-            kind: '',
-            flagged: false,
-            ignored: false,
-            code: '',
-            grp: '',
-            speaker: '',
-            origin: '',
-            label: '',
-            has_note: false,
-            include_obsolete: false,
-            sort: '',
-            offset: 0,
-          });
-          activeViewId = null;
-          renderSavedViewsSelect();
-          syncAllControls();
-          if (hadObs) loadFacets(true);
-          nav = { cursor: '', direction: 'next', page: 1 };
-          total = null;
-          clearSelection();
-          load(true).catch(fail);
-        },
+        onclick: clearAllFilters,
       }, 'Clear all'));
     }
     chipsEl.replaceChildren(...chips);
@@ -1313,7 +1339,6 @@ export async function strings(params = {}) {
 
   const onKeyDown = (e) => {
     if (!editor.isConnected) {
-      setBackgroundHidden(false);
       cleanupSourceSelection?.();
       cleanupSourceSelection = null;
       document.removeEventListener('keydown', onKeyDown);
@@ -1355,7 +1380,13 @@ export async function strings(params = {}) {
     }
     if (hasModal) return;
     const key = (e.key || '').toLowerCase();
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 'h') {
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowDown' && selected) {
+      e.preventDefault();
+      move(1).catch(fail);
+    } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowUp' && selected) {
+      e.preventDefault();
+      move(-1).catch(fail);
+    } else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 'h') {
       e.preventDefault();
       openFindReplaceModal();
     } else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && key === 'g' && activeEditorActions) {
@@ -1447,7 +1478,9 @@ export async function strings(params = {}) {
     } else if (f.offset > 0) {
       qs.set('offset', String(f.offset));
     }
+    const seq = ++loadSeq;
     const r = await api(`/p/${state.slug}/units?${qs}`);
+    if (seq !== loadSeq) return;     // a newer request (search as you type) replaced this one
     if (!r.rows.length && (nav.cursor || f.offset > 0)) {
       nav = { cursor: '', direction: 'next', page: 1 };
       f.offset = 0;
@@ -1457,94 +1490,130 @@ export async function strings(params = {}) {
     if (r.total !== null && r.total !== undefined) total = r.total;
     nextCursor = r.next_cursor || null;
     prevCursor = r.prev_cursor || null;
-    if (!prevCursor) nav.page = 1;
+    if (!prevCursor) {
+      nav.page = 1;
+      f.offset = 0;
+    } else {
+      f.offset = Math.max(0, (nav.page - 1) * f.limit);
+    }
+    syncHash();
     info.textContent = `${fmt(total ?? rows.length)} strings${f.code ? ` · issue: ${f.code}` : ''}`;
-    tbody.replaceChildren(...rows.map((u) => {
-      const isChecked = selectAllMatching || checkedIds.has(u.id);
-      const cb = h('input', {
-        type: 'checkbox',
-        checked: isChecked,
-        'aria-label': `Select string ${u.uid}`,
-        onclick: (e) => e.stopPropagation(),
-        onchange: (e) => {
-          if (e.target.checked) {
-            checkedIds.add(u.id);
-          } else {
-            if (selectAllMatching) {
-              selectAllMatching = false;
-              checkedIds.clear();
-              rows.forEach((row) => { if (row.id !== u.id) checkedIds.add(row.id); });
+    if (!rows.length) {
+      const filtered = hasActiveFilters();
+      tbody.replaceChildren(
+        h('tr', { class: 'empty-row', 'data-purpose': 'strings-empty-state' },
+          h('td', { colspan: '4' },
+            h('div', { class: 'empty strings-empty' },
+              h('div', { class: 'strings-empty-title' },
+                filtered ? 'No strings match your current filters.' : 'No strings in this project yet.'),
+              h('div', { class: 'small muted' },
+                filtered
+                  ? 'Try broadening your search query or clearing active filters.'
+                  : 'Import source files to populate the translation queue.'),
+              filtered
+                ? h('button', {
+                    type: 'button',
+                    class: 'primary small',
+                    style: { marginTop: '10px' },
+                    onclick: clearAllFilters,
+                  }, 'Clear filters')
+                : null))),
+      );
+    } else {
+      tbody.replaceChildren(...rows.map((u) => {
+        const isChecked = selectAllMatching || checkedIds.has(u.id);
+        const cb = h('input', {
+          type: 'checkbox',
+          checked: isChecked,
+          'aria-label': `Select string ${u.uid}`,
+          onclick: (e) => e.stopPropagation(),
+          onchange: (e) => {
+            if (e.target.checked) {
+              checkedIds.add(u.id);
             } else {
-              checkedIds.delete(u.id);
+              if (selectAllMatching) {
+                selectAllMatching = false;
+                checkedIds.clear();
+                rows.forEach((row) => { if (row.id !== u.id) checkedIds.add(row.id); });
+              } else {
+                checkedIds.delete(u.id);
+              }
             }
-          }
-          updateSelectionUI();
+            updateSelectionUI();
+          },
+        });
+        return h('tr', {
+          class: `clickable${selected === u.id ? ' selected' : ''}${isChecked ? ' row-checked' : ''}${u.status === 'obsolete' ? ' row-obsolete' : ''}`,
+          onclick: () => open(u.id),
         },
-      });
-      return h('tr', {
-        class: `clickable${selected === u.id ? ' selected' : ''}${isChecked ? ' row-checked' : ''}${u.status === 'obsolete' ? ' row-obsolete' : ''}`,
-        tabindex: '0',
-        'data-unit-id': String(u.id),
-        onclick: (e) => open(u.id, e.currentTarget),
-        onkeydown: (e) => {
-          if (e.target !== e.currentTarget && e.target.closest('input, button, a, select, textarea')) return;
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            open(u.id, e.currentTarget);
-          }
-        },
-      },
-      h('td', { class: 'col-check', onclick: (e) => e.stopPropagation() }, cb),
-      h('td', {},
-        u.source_plural
-          ? h('div', {},
-              h('div', { class: 'cell-text' }, rich(u.source), ' / ', rich(u.source_plural)),
-              h('div', { class: 'small muted plural-row-meta' }, 'plural'))
-          : h('div', { class: 'cell-text' }, rich(u.source)),
-        (u.labels && u.labels.length)
-          ? h('div', { class: 'row-labels', 'data-purpose': 'row-labels' },
-              u.labels.map((lbl) => h('span', { class: 'unit-label-chip' }, lbl)))
-          : null),
-      h('td', {}, u.target
-        ? h('div', { class: 'cell-text' }, rich(u.target))
-        : h('span', { class: 'muted small' }, u.ref ? 'ref: ' + u.ref.slice(0, 80) : '—')),
-      h('td', {},
-        pill(u.status),
-        u.previous_source
-          ? h('div', { style: { marginTop: '3px' } }, h('span', { class: 'pill source-changed' }, 'source changed'))
-          : null,
-        u.flags.length
-          ? h('div', { class: 'small', style: { color: u.flags.some((x) => x.level === 'error') ? 'var(--err)' : 'var(--warn)' } },
-              `${u.flags.length} issue${u.flags.length > 1 ? 's' : ''}`)
-          : null,
-        u.risk
-          ? h('div', { class: 'small muted', title: 'How likely this translation needs a change (0–100), from its warnings, failed attempts, earlier re-translations and length' }, `risk ${u.risk}`)
-          : null));
-    }));
+        h('td', { class: 'col-check', onclick: (e) => e.stopPropagation() }, cb),
+        h('td', {},
+          u.source_plural
+            ? h('div', {},
+                h('div', { class: 'cell-text' }, rich(u.source), ' / ', rich(u.source_plural)),
+                h('div', { class: 'small muted plural-row-meta' }, 'plural'))
+            : h('div', { class: 'cell-text' }, rich(u.source)),
+          (u.labels && u.labels.length)
+            ? h('div', { class: 'row-labels', 'data-purpose': 'row-labels' },
+                u.labels.map((lbl) => h('span', { class: 'unit-label-chip' }, lbl)))
+            : null),
+        h('td', {}, u.target
+          ? h('div', { class: 'cell-text' }, rich(u.target))
+          : h('span', { class: 'muted small' }, u.ref ? 'ref: ' + u.ref.slice(0, 80) : '—')),
+        h('td', {},
+          pill(u.status),
+          u.task_id
+            ? h('div', { style: { marginTop: '3px' } },
+                h('span', { class: 'pill locked', title: `Locked by open task ${u.task_id}` },
+                  svgIcon('M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z', 11),
+                  'Locked'))
+            : null,
+          u.previous_source
+            ? h('div', { style: { marginTop: '3px' } }, h('span', { class: 'pill source-changed' }, 'source changed'))
+            : null,
+          u.flags.length
+            ? h('div', { class: 'small', style: { color: u.flags.some((x) => x.level === 'error') ? 'var(--err)' : 'var(--warn)' } },
+                `${u.flags.length} issue${u.flags.length > 1 ? 's' : ''}`)
+            : null,
+          u.risk
+            ? h('div', { class: 'small muted', title: 'How likely this translation needs a change (0–100), from its warnings, failed attempts, earlier re-translations and length' }, `risk ${u.risk}`)
+            : null));
+      }));
+    }
     updateSelectionUI();
     const pages = Math.max(1, Math.ceil((total ?? rows.length) / f.limit));
     pager.replaceChildren(
       h('span', { class: 'muted small' }, `Page ${nav.page} of ${fmt(pages)}`),
       h('button', {
         disabled: !prevCursor,
-        onclick: async () => {
-          if (!(await confirmDiscardEditor('Changing pages will discard them.'))) return;
-          resetEditorDraft();
-          nav = { cursor: prevCursor, direction: 'prev', page: Math.max(1, nav.page - 1) };
-          f.offset = 0;
-          load(false).catch(fail);
+        onclick: () => {
+          goToPage('prev', prevCursor).catch(fail);
         },
       }, '‹ Prev'),
       h('button', {
         disabled: !nextCursor,
-        onclick: async () => {
-          if (!(await confirmDiscardEditor('Changing pages will discard them.'))) return;
-          resetEditorDraft();
-          nav = { cursor: nextCursor, direction: 'next', page: nav.page + 1 };
-          f.offset = 0;
-          load(false).catch(fail);
+        onclick: () => {
+          goToPage('next', nextCursor).catch(fail);
         },
       }, 'Next ›'));
+  }
+
+  async function goToPage(direction, cursor, openPos = null, { force = false } = {}) {
+    if (!cursor || navBusy) return;
+    navBusy = true;
+    try {
+      if (!force) {
+        if (!(await confirmDiscardEditor('Changing pages will discard them.'))) return;
+        resetEditorDraft();
+      }
+      const page = direction === 'next' ? nav.page + 1 : Math.max(1, nav.page - 1);
+      nav = { cursor, direction, page };
+      f.offset = (page - 1) * f.limit;
+      await load(false);
+      if (openPos && rows.length) await open(rows[openPos === 'last' ? rows.length - 1 : 0].id, { force: true });
+    } finally {
+      navBusy = false;
+    }
   }
 
   async function open(id, { force = false, triggerEl = null } = {}) {
@@ -1564,16 +1633,30 @@ export async function strings(params = {}) {
     return true;
   }
 
-  function move(delta, opts) {
+  async function move(delta, opts = {}) {
+    if (!rows.length || navBusy) return;
     const idx = rows.findIndex((r) => r.id === selected);
-    const next = rows[idx + delta];
-    if (next) open(next.id, opts).catch(fail);
+    if (idx === -1) {
+      await open(delta > 0 ? rows[0].id : rows[rows.length - 1].id, opts);
+      return;
+    }
+    const targetIdx = idx + delta;
+    if (targetIdx >= 0 && targetIdx < rows.length) {
+      await open(rows[targetIdx].id, opts);
+      return;
+    }
+    if (delta > 0 && nextCursor) {
+      await goToPage('next', nextCursor, 'first', opts);
+    } else if (delta < 0 && prevCursor) {
+      await goToPage('prev', prevCursor, 'last', opts);
+    }
   }
 
   function renderEditor(u) {
     cleanupSourceSelection?.();
     cleanupSourceSelection = null;
     const renderSeq = ++editorRenderSeq;
+    const isLocked = Boolean(u.task_id);
 
     let origTarget = u.target || '';
     let origTargetF = u.target_f || '';
@@ -1627,12 +1710,14 @@ export async function strings(params = {}) {
     const ta = h('textarea', {
       class: 'target',
       value: isPlural ? (draftForms[activeCat] || '') : origTarget,
+      readonly: isLocked,
       placeholder: isPlural
         ? pluralPlaceholder(activeCat)
         : (u.ref ? 'Reference: ' + u.ref : `Translation in ${i.target_lang}…`),
     });
     const taF = h('textarea', {
       value: origTargetF,
+      readonly: isLocked,
       placeholder: 'Feminine form (only when the line must change for a female player character)',
       rows: 2,
     });
@@ -1806,7 +1891,7 @@ export async function strings(params = {}) {
     };
     renderEditorLabels();
 
-    const note = h('input', { value: origNote, placeholder: 'Note for yourself / reviewers' });
+    const note = h('input', { value: origNote, readonly: isLocked, placeholder: 'Note for yourself / reviewers' });
     const unsavedBadge = h('span', {
       class: 'pill unsaved-badge hidden',
       'data-purpose': 'unsaved-badge',
@@ -2032,7 +2117,8 @@ export async function strings(params = {}) {
     const suggestBtn = h('button', {
       type: 'button',
       class: 'ai-suggest-btn',
-      title: 'Request an AI translation suggestion for this string (Alt+A)',
+      disabled: isLocked,
+      title: isLocked ? `Locked by open task ${u.task_id}` : 'Request an AI translation suggestion for this string (Alt+A)',
       onclick: () => requestAiSuggestion(),
     }, 'Suggest with AI');
 
@@ -2084,7 +2170,7 @@ export async function strings(params = {}) {
     }
 
     async function requestAiSuggestion() {
-      if (aiLoading) return;
+      if (isLocked || aiLoading) return;
       const reqUid = u.id;
       aiLoading = true;
       suggestBtn.disabled = true;
@@ -2114,11 +2200,10 @@ export async function strings(params = {}) {
       suggest: requestAiSuggestion,
       addTerm: () => openEditorAddTerm(),
       concordance: () => openConcordanceFromShortcut(),
-      prev: () => move(-1),
-      next: () => move(1),
     };
 
     async function save(approve, force = false) {
+      if (isLocked) return;
       try {
         if (isPlural) draftForms[activeCat] = ta.value;
         const payload = isPlural
@@ -2176,12 +2261,35 @@ export async function strings(params = {}) {
             }
           : null;
         toast(msg, 'ok', toastOpts);
+        const prevIdx = rows.findIndex((row) => row.id === u.id);
+        const nextNeighborId = prevIdx >= 0 && prevIdx + 1 < rows.length ? rows[prevIdx + 1].id : null;
+        const prevNextCursor = nextCursor;
         await load();
-        move(1, { force: true });
+        if (nextNeighborId && rows.some((row) => row.id === nextNeighborId)) {
+          await open(nextNeighborId, { force: true });
+        } else if (rows.some((row) => row.id === u.id)) {
+          await move(1, { force: true });
+        } else if (rows.length > 0) {
+          if (prevIdx >= 0 && prevIdx < rows.length) {
+            await open(rows[prevIdx].id, { force: true });
+          } else if (nextCursor) {
+            await goToPage('next', nextCursor, 'first', { force: true });
+          } else {
+            await open(rows[rows.length - 1].id, { force: true });
+          }
+        } else if (prevNextCursor) {
+          await goToPage('next', prevNextCursor, 'first', { force: true });
+        } else {
+          selected = null;
+          activeEditorActions = null;
+          syncHash();
+          fill(editor, h('div', { class: 'empty' }, 'Select a string to edit it.'));
+        }
       } catch (e) { fail(e); }
     }
 
     async function act(action, { force = false } = {}) {
+      if (isLocked && action !== 'dismiss_diff') return;
       if (!force && !(await confirmDiscardEditor('This action will discard them.'))) return;
       try {
         await api(`/p/${state.slug}/units/${u.id}`, { method: 'PUT', body: { action } });
@@ -2250,6 +2358,7 @@ export async function strings(params = {}) {
             const restoreBtn = h('button', {
               type: 'button',
               class: 'small history-restore',
+              disabled: isLocked,
               onclick: async () => {
                 if (isEditorDirty()) {
                   const ok = await confirmDialog({
@@ -2615,6 +2724,24 @@ export async function strings(params = {}) {
             }, 'Dismiss diff')))
       : h('h3', {}, `Source (${i.source_lang})`);
 
+    const currentIdx = rows.findIndex((row) => row.id === u.id);
+    const atQueueStart = rows.length === 0 || (currentIdx <= 0 && !prevCursor);
+    const atQueueEnd = rows.length === 0 || ((currentIdx === -1 || currentIdx >= rows.length - 1) && !nextCursor);
+
+    const lockBanner = isLocked
+      ? h('div', { class: 'lock-banner', role: 'alert', 'data-purpose': 'task-lock-banner' },
+          h('div', { class: 'lock-banner-main' },
+            svgIcon('M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z', 16),
+            h('span', { class: 'lock-banner-text' },
+              'Locked by open task ',
+              h('strong', { class: 'mono' }, u.task_id),
+              ' — edits are disabled while an agent task owns this string.')),
+          h('a', {
+            class: 'lock-banner-link',
+            href: `#/p/${state.slug}/agents`,
+          }, 'View in Agents & tasks'))
+      : null;
+
     fill(editor,
       h('div', { class: 'row between' },
         h('div', { class: 'row' },
@@ -2622,9 +2749,24 @@ export async function strings(params = {}) {
           unsavedBadge,
           h('span', { class: 'muted small' }, `${i.kind_labels[u.kind] || u.kind}${u.speaker ? ' · ' + u.speaker : ''} · ${u.uid}`)),
         h('div', { class: 'row' },
-          h('button', { type: 'button', class: 'small', 'aria-label': 'Previous string', title: 'Previous string (Alt+Up)', onclick: () => move(-1) }, '↑'),
-          h('button', { type: 'button', class: 'small', 'aria-label': 'Next string', title: 'Next string (Alt+Down)', onclick: () => move(1) }, '↓'),
+          h('button', {
+            type: 'button',
+            class: 'small',
+            disabled: atQueueStart,
+            title: 'Previous string (Alt+Up)',
+            'aria-label': 'Previous string',
+            onclick: () => move(-1).catch(fail),
+          }, '↑'),
+          h('button', {
+            type: 'button',
+            class: 'small',
+            disabled: atQueueEnd,
+            title: 'Next string (Alt+Down)',
+            'aria-label': 'Next string',
+            onclick: () => move(1).catch(fail),
+          }, '↓'),
           h('button', { type: 'button', class: 'small editor-close', 'aria-label': 'Close editor', title: 'Close (Esc)', onclick: () => closeDrawer() }, '✕'))),
+      lockBanner,
       sourceHeader,
       h('div', { class: 'source-block-wrap' }, sourceBlock, selectionGlossaryBtn),
       u.twins > 1 ? h('div', { class: 'small muted', style: { marginTop: '4px' } }, `Identical text appears ${u.twins}× in the game — saving updates the untranslated copies too.`) : null,
@@ -2644,16 +2786,19 @@ export async function strings(params = {}) {
         taF),
       h('div', { style: { margin: '8px 0' } }, issuesEl),
       h('div', { class: 'row' },
-        h('button', { class: 'primary', onclick: () => save(true), title: 'Saves your text and marks it approved by you, then opens the next string (Ctrl/Cmd+Enter)' }, 'Approve & next'),
-        h('button', { onclick: () => save(undefined), title: 'Saves your text without approving it — come back to it later (Ctrl/Cmd+S)' }, 'Save'),
+        h('button', { type: 'button', class: 'primary', disabled: isLocked, onclick: () => save(true), title: isLocked ? `Locked by open task ${u.task_id}` : 'Saves your text and marks it approved by you, then opens the next string (Ctrl/Cmd+Enter)' }, 'Approve & next'),
+        h('button', { type: 'button', disabled: isLocked, onclick: () => save(undefined), title: isLocked ? `Locked by open task ${u.task_id}` : 'Saves your text without approving it — come back to it later (Ctrl/Cmd+S)' }, 'Save'),
         suggestBtn,
         u.status === 'skip'
-          ? h('button', { onclick: () => act('unskip') }, 'Un-skip')
-          : h('button', { onclick: () => act('skip') }, 'Skip'),
+          ? h('button', { type: 'button', disabled: isLocked, onclick: () => act('unskip') }, 'Un-skip')
+          : h('button', { type: 'button', disabled: isLocked, onclick: () => act('skip') }, 'Skip'),
         (u.target || (u.plural_forms && Object.values(u.plural_forms).some(Boolean)))
           ? h('button', {
+              type: 'button',
               class: 'danger',
+              disabled: isLocked,
               onclick: async () => {
+                if (isLocked) return;
                 if (await confirmDialog({
                   title: 'Reset translation?',
                   message: 'Clear this translation and send it back to the queue?',
@@ -2718,6 +2863,7 @@ export async function strings(params = {}) {
   }
 
   const go = async (keepView = false, { skipDirtyCheck = false } = {}) => {
+    cancelSearchDebounce();
     if (!skipDirtyCheck) {
       if (!(await confirmDiscardEditor('Reloading strings will discard them.'))) {
         syncAllControls();
@@ -2737,7 +2883,26 @@ export async function strings(params = {}) {
     load(true).catch(fail);
     return true;
   };
-  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  const searchBtn = h('button', {
+    type: 'button',
+    class: 'primary strings-search-btn',
+    onclick: () => go(),
+  }, 'Search');
+  q.addEventListener('input', () => {
+    cancelSearchDebounce();
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      // Typing never asks about unsaved edits: with a draft open, Enter or Search starts the search.
+      if (!editor.isConnected || editorDirtyCheck()) return;
+      go();
+    }, 300);
+  });
+  q.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      go();
+    }
+  });
   [fieldSel, statusSel, sortSel].forEach((el) => el.addEventListener('change', () => go()));
 
   filtersBtn.addEventListener('click', (e) => {
@@ -2917,7 +3082,7 @@ export async function strings(params = {}) {
       deleteViewBtn));
 
   const toolbar = h('div', { class: 'strings-toolbar', 'data-purpose': 'search-toolbar' },
-    q, fieldSel, statusSel, sortSel, filtersBtn, popoverEl);
+    q, searchBtn, fieldSel, statusSel, sortSel, filtersBtn, popoverEl);
 
   main.append(
     head('Strings', `${i.source_lang} → ${i.target_lang}`,
@@ -2939,7 +3104,7 @@ export async function strings(params = {}) {
             h('th', { class: 'col-check' }, headerCb),
             h('th', {}, i.source_lang),
             h('th', {}, i.target_lang),
-            h('th', { style: { width: '96px' } }, 'Status'))),
+            h('th', { style: { width: '104px' } }, 'Status'))),
           tbody),
         pager,
         bulkBar)),
