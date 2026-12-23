@@ -1150,6 +1150,19 @@ def _kill(proc: subprocess.Popen) -> None:
 
 
 # ---- the runner -----------------------------------------------------------------------------------
+def _call_with_supported_kwargs(fn, *args, **kwargs):
+    if not kwargs:
+        return fn(*args)
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **filtered)
+
+
 class Runner:
     def __init__(self, folder: Path, exe_override: dict[str, list[str]] | None = None):
         self.folder = Path(folder)
@@ -2582,9 +2595,10 @@ class Runner:
             return reply, model
 
     def _call(self, lane: int, engine: str, exe: list[str], model: str, prompt: str | prompts.PromptParts,
-              folder: Path) -> Reply:
+              folder: Path, phase: str = "") -> Reply:
         model = (model or "").strip()
         reservation_id: int | None = None
+        settings: dict = {}
         if api_engine.is_api(model):       # a fallback model reached over HTTP, not through the agent CLI
             settings = self._settings()
             if bool(settings.get("cli_only")):
@@ -2603,7 +2617,19 @@ class Runner:
                 return Reply(failure="budget", message=reason)
         try:
             if api_engine.is_api(model):
-                r = api_engine.call(model, prompt, self.stop_event)
+                raw_budget = settings.get("api_thinking_budget")
+                thinking_budget = None if raw_budget is None else (str(raw_budget).strip() or None)
+                raw_effort = settings.get("api_reasoning_effort")
+                reasoning_effort = None if raw_effort is None else (str(raw_effort).strip() or None)
+                r = _call_with_supported_kwargs(
+                    api_engine.call,
+                    model,
+                    prompt,
+                    self.stop_event,
+                    phase=phase,
+                    thinking_budget=thinking_budget,
+                    reasoning_effort=reasoning_effort,
+                )
                 cached = r.cached_in or r.cached_tokens
                 cache_write = max(0, int(getattr(r, "cache_write_in", 0) or 0))
                 reply = Reply(text=r.text, tokens_in=r.tokens_in + cache_write, tokens_out=r.tokens_out,
@@ -2725,7 +2751,9 @@ class Runner:
                 ch_ctx = ch["ctx"] if ch.get("ctx") is not None else ctx
                 prompt = self._prompt(project, phase, round_no, ch["items"], ch_ctx, sources, report, manifest, folder)
                 self.lanes[lane].update(state=f"round {round_no + 1}: {len(ch['items'])} lines", model=ch["model"])
-                reply = self._call(lane, engine, exe, ch["model"], prompt, folder)
+                reply = _call_with_supported_kwargs(
+                    self._call, lane, engine, exe, ch["model"], prompt, folder, phase=phase
+                )
                 tokens[0] += reply.tokens_in
                 tokens[1] += reply.tokens_out
                 if reply.failure == "stopped":

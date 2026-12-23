@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import email.utils
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -698,7 +699,122 @@ def _retry_after(headers, body: str = "") -> float | None:
     return _retry_from_body(body)
 
 
-def _build_request(provider: str, model_name: str, prompt: str | PromptParts, key: str) -> urllib.request.Request:
+_GEMINI_VERSION_RE = re.compile(r"^gemini-(\d+)(?:\.(\d+))?(?:-|$)")
+_GEMINI_PRO_RE = re.compile(r"^gemini-\d+(?:\.\d+)?-pro(?:-|$)")
+_GEMINI_PRO_MIN_THINKING_BUDGET = 128
+_GEMINI_REVIEW_DEFAULT_THINKING_BUDGET = 128
+_OPENAI_REASONING_PREFIXES = ("gpt-5", "o3", "o4")
+_OPENAI_KNOWN_PREFIXES = ("gpt-5", "gpt-4.1", "gpt-4o", "o1", "o3", "o4")
+_OPENAI_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high"})
+
+
+def _matches_model_prefix(target: str, prefixes: tuple[str, ...]) -> bool:
+    return any(target == p or target.startswith(p + "-") for p in prefixes)
+
+
+def _is_gemini_thinking_model(model_name: str) -> bool:
+    """Return True for Gemini 2.5+ models that support ``thinkingConfig``."""
+    target = _normalize_model_name(model_name, "gemini")
+    m = _GEMINI_VERSION_RE.match(target)
+    if not m:
+        return False
+    major = int(m.group(1))
+    minor = int(m.group(2) or 0)
+    return (major, minor) >= (2, 5)
+
+
+def _is_gemini_pro_model(model_name: str) -> bool:
+    """Return True for Gemini Pro models that reject ``thinkingBudget: 0``."""
+    target = _normalize_model_name(model_name, "gemini")
+    return bool(_GEMINI_PRO_RE.match(target))
+
+
+def _is_openai_reasoning_model(model_name: str) -> bool:
+    """Return True for OpenAI reasoning models (``gpt-5*``, ``o3*``, ``o4*``)."""
+    target = _normalize_model_name(model_name, "openai")
+    return _matches_model_prefix(target, _OPENAI_REASONING_PREFIXES)
+
+
+def _is_openai_cache_key_model(model_name: str) -> bool:
+    """Return True for recognized OpenAI models that accept ``prompt_cache_key``."""
+    target = _normalize_model_name(model_name, "openai")
+    if not target:
+        return False
+    return _matches_model_prefix(target, _OPENAI_KNOWN_PREFIXES) or price_for("openai", model_name) is not None
+
+
+def _parse_nonneg_int(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = int(text)
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _resolve_thinking_budget(
+    model_name: str,
+    phase: str = "",
+    thinking_budget: int | str | None = None,
+) -> int | None:
+    """Resolve Gemini 2.5+ ``thinkingBudget`` from caller override, env var, or model/phase defaults."""
+    if not _is_gemini_thinking_model(model_name):
+        return None
+    is_pro = _is_gemini_pro_model(model_name)
+    budget = _parse_nonneg_int(thinking_budget)
+    if budget is None:
+        budget = _parse_nonneg_int(os.environ.get("LOCALIE_API_THINKING_BUDGET"))
+    if budget is None:
+        if is_pro:
+            budget = _GEMINI_PRO_MIN_THINKING_BUDGET
+        elif (phase or "").strip().lower() == "review":
+            budget = _GEMINI_REVIEW_DEFAULT_THINKING_BUDGET
+        else:
+            budget = 0
+    if is_pro and budget < _GEMINI_PRO_MIN_THINKING_BUDGET:
+        budget = _GEMINI_PRO_MIN_THINKING_BUDGET
+    return budget
+
+
+def _resolve_reasoning_effort(
+    model_name: str,
+    reasoning_effort: str | None = None,
+) -> str | None:
+    """Resolve OpenAI ``reasoning_effort`` from caller override, env var, or default ``"low"``."""
+    if not _is_openai_reasoning_model(model_name):
+        return None
+    for raw in (reasoning_effort, os.environ.get("LOCALIE_API_REASONING_EFFORT")):
+        if raw is None:
+            continue
+        cleaned = str(raw).strip().lower()
+        if cleaned in _OPENAI_REASONING_EFFORTS:
+            return cleaned
+    return "low"
+
+
+def _openai_prompt_cache_key(static: str, phase: str = "") -> str:
+    """Return a deterministic OpenAI ``prompt_cache_key`` (<= 64 chars) from static prefix and phase."""
+    norm_phase = re.sub(r"[^a-z0-9_-]+", "", (phase or "").strip().lower())[:16] or "default"
+    digest = hashlib.sha256(f"{norm_phase}\0{static}".encode("utf-8")).hexdigest()[:32]
+    return f"localie:{norm_phase}:{digest}"
+
+
+def _build_request(
+    provider: str,
+    model_name: str,
+    prompt: str | PromptParts,
+    key: str,
+    *,
+    phase: str = "",
+    thinking_budget: int | str | None = None,
+    reasoning_effort: str | None = None,
+) -> urllib.request.Request:
     base = base_url(provider)
     headers = {"Content-Type": "application/json"}
     if isinstance(prompt, PromptParts):
@@ -716,7 +832,11 @@ def _build_request(provider: str, model_name: str, prompt: str | PromptParts, ke
             payload["systemInstruction"] = {"parts": [{"text": static}]}
         payload["contents"] = [{"role": "user", "parts": [{"text": dynamic}]}]
         payload["safetySettings"] = [{"category": c, "threshold": "BLOCK_NONE"} for c in _SAFETY_CATEGORIES]
-        payload["generationConfig"] = {"maxOutputTokens": MAX_OUTPUT_TOKENS}
+        gen_cfg: dict = {"maxOutputTokens": MAX_OUTPUT_TOKENS}
+        budget = _resolve_thinking_budget(model_name, phase=phase, thinking_budget=thinking_budget)
+        if budget is not None:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": budget}
+        payload["generationConfig"] = gen_cfg
     elif provider == "anthropic":
         url = f"{base}/v1/messages"
         headers["x-api-key"] = key
@@ -741,6 +861,11 @@ def _build_request(provider: str, model_name: str, prompt: str | PromptParts, ke
             "messages": messages,
             _openai_token_param(model_name): _output_token_limit("openai", model_name),
         }
+        effort = _resolve_reasoning_effort(model_name, reasoning_effort=reasoning_effort)
+        if effort is not None:
+            payload["reasoning_effort"] = effort
+        if static and _is_openai_cache_key_model(model_name):
+            payload["prompt_cache_key"] = _openai_prompt_cache_key(static, phase)
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     return urllib.request.Request(url, data=body, headers=headers, method="POST")
 
@@ -898,7 +1023,16 @@ def _abort_connection(conn: http.client.HTTPConnection) -> None:
         pass
 
 
-def call(model: str, prompt: str | PromptParts, stop: threading.Event | None = None, timeout: float = 600.0) -> ApiReply:
+def call(
+    model: str,
+    prompt: str | PromptParts,
+    stop: threading.Event | None = None,
+    timeout: float = 600.0,
+    *,
+    phase: str = "",
+    thinking_budget: int | str | None = None,
+    reasoning_effort: str | None = None,
+) -> ApiReply:
     """Call an API model once and return an ``ApiReply``; never raises."""
     try:
         provider, model_name = parse(model)
@@ -922,7 +1056,15 @@ def call(model: str, prompt: str | PromptParts, stop: threading.Event | None = N
     conn: http.client.HTTPConnection | None = None
     done = threading.Event()
     try:
-        req = _build_request(provider, model_name, prompt, key)
+        req = _build_request(
+            provider,
+            model_name,
+            prompt,
+            key,
+            phase=phase,
+            thinking_budget=thinking_budget,
+            reasoning_effort=reasoning_effort,
+        )
         conn, target, extra_headers = _open_connection(req.full_url, timeout)
         if stop is not None:
             active_conn = conn
