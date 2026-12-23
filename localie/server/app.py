@@ -1128,6 +1128,7 @@ def project_info(slug: str):
             "kinds": tasks.KIND_ORDER,
             "kind_labels": tasks.KIND_LABEL,
             "highlight": getattr(p.adapter, "HIGHLIGHT", None) or getattr(getattr(p.adapter, "PROTECTED", None), "pattern", ""),
+            "length_expansion": max(0.25, p.lang.expansion or 1.0),
             "default_models": {"antigravity": _default_antigravity_model()},
             "legacy_model": legacy_model,
             "runner": {"running": r.running(), "status": r.status, "message": r.message},

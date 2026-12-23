@@ -223,7 +223,9 @@ def similar_examples(project: Project, units: list, limit: int, max_chars: int |
             bonus = {"reviewed": 0.3, "checked": 0.1}.get(r["status"], 0)
             key = r["source_hash"] or str(r["id"])
             if key not in scored or scored[key][0] < sim + bonus:
-                scored[key] = (sim + bonus, dict(r))
+                item = dict(r)
+                item["similarity"] = max(0, min(100, round(sim * 100)))
+                scored[key] = (sim + bonus, item)
     ranked = sorted(scored.values(), key=lambda x: (-x[0], x[1]["id"]))
     picked: list[dict] = []
     total_chars = 0

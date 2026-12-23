@@ -873,6 +873,7 @@ def query_similar(
                                 "target": tgt,
                                 "status": r["status"],
                                 "project_slug": r["project_slug"],
+                                "similarity": max(0, min(100, round(sim * 100))),
                             },
                         )
     except sqlite3.Error:

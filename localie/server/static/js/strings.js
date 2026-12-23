@@ -1,5 +1,5 @@
 import {
-  api, confirmDialog, confirmDiscardChanges, fail, field, fill, fmt, h, head, main, modal, pill, registerDirtyGuard, renderDiff, rich, select, state, toast,
+  api, confirmDialog, confirmDiscardChanges, fail, field, fill, fmt, h, head, main, modal, pill, registerDirtyGuard, renderDiff, rich, select, state, toast, tokenRegex,
 } from './core.js';
 import { openAddTermModal } from './glossary.js';
 
@@ -1741,6 +1741,7 @@ export async function strings(params = {}) {
                 ta.value = draftForms[activeCat] || '';
                 ta.placeholder = pluralPlaceholder(activeCat);
                 syncPluralTabs();
+                updateLengthMeter();
                 ta.focus();
               },
             },
@@ -1765,6 +1766,51 @@ export async function strings(params = {}) {
       }
     }
     syncPluralTabs();
+
+    let activeTa = ta;
+    ta.addEventListener('focus', () => { activeTa = ta; });
+    taF.addEventListener('focus', () => { activeTa = taF; });
+
+    const stripMarkupForLength = (text) => {
+      const raw = text || '';
+      if (!raw) return '';
+      return raw.replace(tokenRegex(), ' ');
+    };
+    const lengthExp = Math.max(0.25, Number(i.length_expansion) || 1.0);
+    const ratioLimit = (u.kind === 'name' ? 2.2 : 2.8) * lengthExp;
+    const lengthCountsEl = h('span', { class: 'length-meter-counts' });
+    const lengthStatusEl = h('span', { class: 'length-meter-status' });
+    const lengthMeterEl = h('div', { class: 'length-meter', 'aria-live': 'polite' },
+      lengthCountsEl,
+      lengthStatusEl);
+
+    // A plural form is compared with the source text that has the same number of things.
+    const sourceForActiveForm = () => (isPlural && activeCat !== 'one' ? u.source_plural : u.source) || '';
+    const updateLengthMeter = () => {
+      const srcPlainLen = stripMarkupForLength(sourceForActiveForm()).length;
+      const tgtPlainLen = stripMarkupForLength(ta.value).length;
+      const hasTarget = ta.value.trim().length > 0;
+      const ratio = srcPlainLen > 0 ? tgtPlainLen / srcPlainLen : null;
+      const ratioText = (hasTarget && ratio !== null) ? ` · ${ratio.toFixed(1)}×` : '';
+      lengthCountsEl.textContent = `${tgtPlainLen} / ${srcPlainLen} chars${ratioText}`;
+
+      const tooLong = hasTarget && srcPlainLen >= 8 && tgtPlainLen > ratioLimit * srcPlainLen + 15;
+      const tooShort = hasTarget && u.kind !== 'book' && srcPlainLen >= 20 && tgtPlainLen < 0.35 * lengthExp * srcPlainLen;
+      const isWarn = tooLong || tooShort;
+      lengthMeterEl.classList.toggle('is-warn', isWarn);
+      lengthMeterEl.classList.toggle('is-ok', hasTarget && !isWarn);
+      if (tooLong) {
+        lengthStatusEl.textContent = '⚠ Too long (QA limit)';
+      } else if (tooShort) {
+        lengthStatusEl.textContent = '⚠ Too short (QA limit)';
+      } else if (hasTarget) {
+        lengthStatusEl.textContent = 'Within QA limit';
+      } else {
+        lengthStatusEl.textContent = '';
+      }
+    };
+    updateLengthMeter();
+
     const aiSuggestWrap = h('div', { class: 'ai-suggest-slot' });
     const issuesEl = h('div', { class: 'issues' });
     let currentLabels = [...(u.labels || [])];
@@ -1904,6 +1950,7 @@ export async function strings(params = {}) {
     const isEditorDirty = () => (isPlural ? pluralState() !== origPlurals : ta.value !== origTarget) || taF.value !== origTargetF || note.value !== origNote;
     const syncDirtyUI = () => {
       unsavedBadge.classList.toggle('hidden', !isEditorDirty());
+      updateLengthMeter();
     };
     editorDirtyCheck = isEditorDirty;
     resetEditorDraft = () => {
@@ -2057,6 +2104,48 @@ export async function strings(params = {}) {
       validate();
     });
     taF.addEventListener('input', validate);
+
+    const isTargetDirty = () => (isPlural
+      ? ta.value !== (JSON.parse(origPlurals)[pluralCats.findIndex((c) => c.category === activeCat)] || '')
+      : ta.value !== origTarget);
+
+    function afterTextChange() {
+      if (isPlural) {
+        draftForms[activeCat] = ta.value;
+        syncPluralTabs();
+      }
+      syncDirtyUI();
+      validate();
+    }
+
+    function insertAtCursor(text) {
+      const str = String(text ?? '');
+      if (!str || isLocked) return;
+      const el = activeTa.isConnected ? activeTa : ta;
+      const start = el.selectionStart ?? el.value.length;
+      const end = el.selectionEnd ?? start;
+      el.value = el.value.slice(0, start) + str + el.value.slice(end);
+      el.selectionStart = el.selectionEnd = start + str.length;
+      el.focus();
+      afterTextChange();
+    }
+
+    async function replaceTarget(newText, { title, message, confirmLabel = 'Replace' }) {
+      if (isLocked) return;
+      const next = String(newText ?? '');
+      if (ta.value !== next && isTargetDirty()) {
+        const ok = await confirmDialog({
+          title,
+          message,
+          confirmLabel,
+          danger: true,
+        });
+        if (!ok) return;
+      }
+      ta.value = next;
+      ta.focus();
+      afterTextChange();
+    }
 
     const sourceBlock = h('div', { class: isPlural ? 'plural-source-card' : 'text-block' });
     let lastSelectedPhrase = '';
@@ -2443,12 +2532,13 @@ export async function strings(params = {}) {
     }
 
     let showSourceDiff = Boolean(u.previous_source);
+    const tokenClick = isLocked ? null : { onTokenClick: insertAtCursor };
     const renderSourceBlock = () => {
       lastSelectedPhrase = '';
       selectionGlossaryBtn.classList.add('hidden');
       const singularContent = showSourceDiff && u.previous_source
         ? renderDiff(u.previous_source, u.source)
-        : rich(u.source);
+        : rich(u.source, undefined, tokenClick);
       if (isPlural) {
         fill(sourceBlock,
           h('div', { class: 'plural-source-row' },
@@ -2456,7 +2546,7 @@ export async function strings(params = {}) {
             h('div', { class: 'plural-source-text' }, singularContent)),
           h('div', { class: 'plural-source-row' },
             h('span', { class: 'plural-source-label' }, 'Plural'),
-            h('div', { class: 'plural-source-text' }, rich(u.source_plural))));
+            h('div', { class: 'plural-source-text' }, rich(u.source_plural, undefined, tokenClick))));
       } else {
         fill(sourceBlock, singularContent);
       }
@@ -2517,23 +2607,6 @@ export async function strings(params = {}) {
         },
       }, arrow, titleLabel);
 
-      function insertIntoEditor(text) {
-        if (!text) return;
-        if (!ta.value) {
-          ta.value = text;
-          ta.selectionStart = ta.selectionEnd = text.length;
-        } else {
-          const start = ta.selectionStart ?? ta.value.length;
-          const end = ta.selectionEnd ?? ta.value.length;
-          ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
-          const pos = start + text.length;
-          ta.selectionStart = ta.selectionEnd = pos;
-        }
-        ta.focus();
-        syncDirtyUI();
-        validate();
-      }
-
       async function copyText(text) {
         if (!text) return;
         try {
@@ -2586,9 +2659,9 @@ export async function strings(params = {}) {
                 h('button', {
                   type: 'button',
                   class: 'small',
-                  disabled: !insertText,
+                  disabled: isLocked || !insertText,
                   title: hit.target ? 'Insert translation into editor' : 'Insert source text into editor',
-                  onclick: () => insertIntoEditor(insertText),
+                  onclick: () => insertAtCursor(insertText),
                 }, 'Insert'),
                 h('button', {
                   type: 'button',
@@ -2697,6 +2770,17 @@ export async function strings(params = {}) {
       renderResults();
       return sectionEl;
     }
+    const copySourceBtn = h('button', {
+      type: 'button',
+      class: 'ghost small copy-aid-btn',
+      disabled: isLocked,
+      title: 'Copy source text into translation',
+      onclick: () => replaceTarget(sourceForActiveForm(), {
+        title: 'Replace unsaved edits?',
+        message: 'You have unsaved changes in the translation box. Copying the source text will replace your current draft.',
+        confirmLabel: 'Copy source',
+      }),
+    }, 'Copy source');
 
     const sourceDiffToggle = u.previous_source
       ? h('input', {
@@ -2723,8 +2807,11 @@ export async function strings(params = {}) {
               type: 'button',
               class: 'small ghost',
               onclick: () => act('dismiss_diff'),
-            }, 'Dismiss diff')))
-      : h('h3', {}, `Source (${i.source_lang})`);
+            }, 'Dismiss diff'),
+            copySourceBtn))
+      : h('div', { class: 'row between source-header' },
+          h('h3', { style: { margin: 0 } }, `Source (${i.source_lang})`),
+          copySourceBtn);
 
     const currentIdx = rows.findIndex((row) => row.id === u.id);
     const atQueueStart = rows.length === 0 || (currentIdx <= 0 && !prevCursor);
@@ -2772,9 +2859,25 @@ export async function strings(params = {}) {
       sourceHeader,
       h('div', { class: 'source-block-wrap' }, sourceBlock, selectionGlossaryBtn),
       u.twins > 1 ? h('div', { class: 'small muted', style: { marginTop: '4px' } }, `Identical text appears ${u.twins}× in the game — saving updates the untranslated copies too.`) : null,
-      u.ref ? h('details', {},
-        h('summary', { class: 'small muted', style: { cursor: 'pointer', marginTop: '8px' } }, 'Reference translation'),
-        h('div', { class: 'text-block small' }, rich(u.ref))) : null,
+      u.ref ? h('details', { class: 'ref-block' },
+        h('summary', { class: 'ref-summary small muted' },
+          h('span', { class: 'ref-summary-label' }, 'Reference translation'),
+          h('button', {
+            type: 'button',
+            class: 'ghost small ref-copy-btn',
+            disabled: isLocked,
+            title: 'Copy reference translation into target box',
+            onclick: (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              replaceTarget(u.ref || '', {
+                title: 'Replace unsaved edits?',
+                message: 'You have unsaved changes in the translation box. Copying the reference translation will replace your current draft.',
+                confirmLabel: 'Copy to target',
+              });
+            },
+          }, 'Copy to target')),
+        h('div', { class: 'text-block small ref-text' }, rich(u.ref))) : null,
       isPlural
         ? h('div', { class: 'plural-head' },
             h('h3', { style: { margin: 0 } }, `Translation (${i.target_lang})`),
@@ -2782,6 +2885,7 @@ export async function strings(params = {}) {
         : h('h3', {}, `Translation (${i.target_lang})`),
       pluralTabsEl,
       ta,
+      lengthMeterEl,
       aiSuggestWrap,
       h('details', { open: !!u.target_f },
         h('summary', { class: 'small muted', style: { cursor: 'pointer', margin: '6px 0' } }, 'Feminine variant for the player'),
@@ -2824,20 +2928,27 @@ export async function strings(params = {}) {
         h('h3', { style: { margin: '0 0 8px' } }, 'Labels'),
         editorLabelsEl),
       u.conversation
-        ? h('div', {},
+        ? h('div', { class: 'conv-section' },
             h('h3', {}, `Conversation · ${u.conversation.group}`),
             u.conversation.synopsis ? h('div', { class: 'small muted', style: { marginBottom: '6px' } }, u.conversation.synopsis) : null,
-            h('div', { class: 'text-block small', style: { whiteSpace: 'normal' } }, u.conversation.lines.map((x) => h('div', {
-              style: {
-                padding: '3px 0',
-                fontWeight: x.id === u.id ? '600' : '400',
-                borderLeft: x.id === u.id ? '3px solid var(--accent)' : '3px solid transparent',
-                paddingLeft: '6px',
-              },
-            },
-            h('span', { class: 'muted' }, `${x.speaker || '—'}: `),
-            rich(x.source),
-            x.target ? h('div', { class: 'muted' }, rich(x.target)) : null))))
+            h('div', { class: 'conv-list small' }, u.conversation.lines.map((x) => {
+              const isActive = x.id === u.id;
+              const content = h('div', { class: 'conv-row-content' },
+                h('div', { class: 'conv-row-line' },
+                  h('span', { class: isActive ? 'conv-speaker conv-speaker-active' : 'conv-speaker muted' }, `${x.speaker || '—'}: `),
+                  rich(x.source)),
+                x.target ? h('div', { class: 'conv-row-target muted' }, rich(x.target)) : null);
+              if (isActive) {
+                return h('div', { class: 'conv-row conv-row-active', 'aria-current': 'true' }, content);
+              }
+              return h('button', {
+                type: 'button',
+                class: 'conv-row conv-row-btn',
+                'data-unit-id': String(x.id),
+                title: `Open line by ${x.speaker || 'speaker'}`,
+                onclick: () => open(x.id).catch(fail),
+              }, content, h('span', { class: 'conv-chevron', 'aria-hidden': 'true' }, '›'));
+            })))
         : null,
       u.context ? h('div', { class: 'small muted', style: { marginTop: '6px' } }, `Stage note: ${u.context}`) : null,
       h('div', { class: 'glossary-section' },
@@ -2850,15 +2961,45 @@ export async function strings(params = {}) {
             onclick: () => openEditorAddTerm(),
           }, '+ Add term')),
         u.glossary.length
-          ? h('div', { class: 'glossary-chips' }, u.glossary.map((g) => h('span', { class: 'chip', title: [g.type, g.gender, g.note].filter(Boolean).join(' · ') },
-              h('b', {}, g.term), '→', g.keep_original ? g.term : g.translation,
-              g.status === 'proposed' ? h('span', { class: 'muted' }, '(proposed)') : null)))
+          ? h('div', { class: 'glossary-chips' }, u.glossary.map((g) => {
+              const insertText = (g.keep_original ? g.term : g.translation) || g.term;
+              const metaTitle = [g.type, g.gender, g.note, 'Click to insert at cursor'].filter(Boolean).join(' · ');
+              return h('button', {
+                type: 'button',
+                class: 'chip chip-btn glossary-chip-btn',
+                disabled: isLocked,
+                'data-term': insertText,
+                title: metaTitle,
+                onmousedown: (e) => e.preventDefault(),
+                onclick: () => insertAtCursor(insertText),
+              },
+              h('b', {}, g.term), h('span', { class: 'muted', 'aria-hidden': 'true' }, '→'), insertText,
+              g.status === 'proposed' ? h('span', { class: 'muted' }, '(proposed)') : null);
+            }))
           : h('div', { class: 'small muted' }, 'No matching glossary terms yet.')),
       buildConcordance(),
       u.similar.length
-        ? h('div', {},
+        ? h('div', { class: 'tm-section' },
             h('h3', {}, 'Similar translated lines'),
-            u.similar.map((s) => h('div', { class: 'small', style: { marginBottom: '6px' } }, h('div', { class: 'muted' }, s.source), h('div', {}, s.target))))
+            h('div', { class: 'tm-list' }, u.similar.map((s) => h('div', { class: 'tm-card' },
+              h('div', { class: 'tm-card-body' },
+                h('div', { class: 'tm-card-source small' },
+                  typeof s.similarity === 'number'
+                    ? h('span', { class: 'tm-sim-badge', title: `${s.similarity}% source similarity` }, `${s.similarity}%`)
+                    : null,
+                  h('span', { class: 'tm-diff muted' }, renderDiff(s.source || '', u.source || ''))),
+                h('div', { class: 'tm-card-target small' }, rich(s.target || ''))),
+              h('button', {
+                type: 'button',
+                class: 'small tm-apply-btn',
+                disabled: isLocked,
+                title: 'Apply this translation memory match to target',
+                onclick: () => replaceTarget(s.target || '', {
+                  title: 'Replace unsaved edits?',
+                  message: 'You have unsaved changes in the translation box. Applying this translation memory match will replace your current draft.',
+                  confirmLabel: 'Apply match',
+                }),
+              }, 'Apply')))))
         : null,
       buildHistory());
     ta.focus();
