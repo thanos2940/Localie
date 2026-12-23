@@ -494,3 +494,135 @@ def test_content_words_and_filtering_reject_stopwords_and_placeholders(project):
     kept = Runner._filter_examples(examples, [1], {1: "The silver blade glows brightly."})
     assert kept == [{"source": related_src, "target": "Ασημένια λεπίδα λάμπει."}]
 
+
+def test_glossary_prompt_parts_deduplicates_caps_and_reduces_bloat(project):
+    """glossary_prompt_parts excludes batch terms, caps known terms, strips tooltip/[proposed], and preserves static prefix."""
+    assert prompts.GLOSSARY_KNOWN_LIMIT == 50
+
+    conn = project.conn
+    with db.Tx(conn):
+        conn.execute("DELETE FROM glossary")
+        known_inserts = []
+        # 5 approved + 70 proposed known terms (75 total > GLOSSARY_KNOWN_LIMIT=50), all with bootstrap tooltip notes
+        for i in range(1, 6):
+            known_inserts.append((
+                f"ApprovedTerm{i:02d}", f"Εγκεκριμένος{i:02d}", "mechanic", "masculine", "approved", 0,
+                f"game keyword (tooltip Approved_{i:02d}); also written: Approveds{i:02d}", "", 500 - i, "[]",
+            ))
+        for i in range(1, 71):
+            note = (
+                f"game keyword (tooltip Prop_{i:02d}) | keep short"
+                if i == 1
+                else f"game keyword (tooltip Prop_{i:02d}); also written: Props{i:02d}"
+            )
+            known_inserts.append((
+                f"ProposedTerm{i:02d}", f"Προτεινόμενος{i:02d}", "mechanic", "masculine", "proposed", 0,
+                note, "", 400 - i, "[]",
+            ))
+        # Candidate rows: one overlaps an existing known term (case-insensitive) and has a tooltip-only note
+        known_inserts.append((
+            "FreshCandidate", None, "mechanic", "", "candidate", 0,
+            "game keyword (tooltip Fresh_Cand); also written: Fresh Candidates", "", 99, '["Use FreshCandidate now."]',
+        ))
+        conn.executemany(
+            "INSERT INTO glossary(term, translation, type, gender, status, keep_original, note, sense, freq, examples) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            known_inserts,
+        )
+
+    # Batch contains one overlapping term (different case) and one fresh candidate
+    rows = [
+        {
+            "term": "proposedterm02",
+            "translation": "Προτεινόμενος02",
+            "freq": 398,
+            "note": "game keyword (tooltip Prop_02); also written: Props02",
+            "sense": "",
+            "examples": '["Example for ProposedTerm02."]',
+        },
+        {
+            "term": "FreshCandidate",
+            "translation": None,
+            "freq": 99,
+            "note": "game keyword (tooltip Fresh_Cand); also written: Fresh Candidates",
+            "sense": "",
+            "examples": '["Use FreshCandidate now."]',
+        },
+    ]
+    parts = prompts.glossary_prompt_parts(project, rows, [1, 2])
+
+    # Static prefix remains byte-identical to _static(project, "glossary")
+    assert parts.static == prompts._static(project, "glossary")
+    assert parts.static.encode("utf-8") == prompts._static(project, "glossary").encode("utf-8")
+
+    # Known section is capped at GLOSSARY_KNOWN_LIMIT and excludes batch terms case-insensitively
+    known_section = parts.batch.split("## Candidate terms")[0]
+    known_lines = [line for line in known_section.splitlines() if line.startswith("- ")]
+    assert len(known_lines) == prompts.GLOSSARY_KNOWN_LIMIT
+    assert all(not line.lower().startswith("- proposedterm02 ") for line in known_lines)
+    assert any(line.startswith("- ApprovedTerm01 ") for line in known_lines)
+
+    # No [proposed] tags or bootstrap tooltip notes anywhere in dynamic batch; genuine note preserved
+    assert "[proposed]" not in parts.batch
+    assert "game keyword (tooltip" not in parts.batch
+    assert "— keep short" in known_section
+
+    # Candidate hint does not have a trailing ' · ' when clean_note() is empty
+    assert "#   seen in 99 strings\n" in parts.batch
+    assert "#   seen in 99 strings · " not in parts.batch
+
+    # Measure rendered character reduction vs legacy unstripped/uncapped (150 terms + [proposed] + raw tooltip notes)
+    legacy_known = conn.execute(
+        "SELECT term, translation, type, gender, status, keep_original, note, sense FROM glossary "
+        "WHERE status IN ('approved','proposed') ORDER BY status='approved' DESC, freq DESC LIMIT 150"
+    ).fetchall()
+    legacy_lines = [
+        f"- {k['term']} → {k['translation']}  ({k['type']}, {k['gender']})"
+        + ("  [proposed]" if k["status"] == "proposed" else "")
+        + (f" — {k['note']}" if k["note"] else "")
+        for k in legacy_known
+    ]
+    legacy_section = "## Terms already decided (keep the same style)\n" + "\n".join(legacy_lines)
+    assert len(known_section.strip()) < len(legacy_section) * 0.5
+
+
+def test_direct_translate_and_review_prompts_omit_proposed_and_tooltip_notes(project):
+    """Direct translate, review, and fix prompts omit [proposed] and bootstrap tooltip notes while keeping real notes."""
+    matches = [
+        {
+            "id": 1,
+            "term": "Attack Roll",
+            "translation": "Ρίψη Επίθεσης",
+            "type": "mechanic",
+            "gender": "feminine",
+            "status": "proposed",
+            "keep_original": 0,
+            "note": "game keyword (tooltip AttackRoll); also written: Attack Rolls",
+            "sense": "",
+        },
+        {
+            "id": 2,
+            "term": "Shar",
+            "translation": "Σαρ",
+            "type": "deity",
+            "gender": "feminine",
+            "status": "proposed",
+            "keep_original": 0,
+            "note": "game keyword (tooltip Deity_Shar) | indeclinable",
+            "sense": "",
+        },
+    ]
+    ctx = {"kinds": ["dialogue"], "speakers": ["Shadowheart"], "groups": ["g1"], "glossary": matches}
+    sources = {1: "Make an Attack Roll for Shar."}
+
+    t_parts = prompts.translate_prompt_parts(project, ctx, [1], sources)
+    r_parts = prompts.review_prompt_parts(project, ctx, [1], sources, {1: "Κάνε Ρίψη Επίθεσης για τη Σαρ."}, {})
+    f_parts = prompts.fix_prompt_parts(project, "translate", ctx, {"remaining": [1], "errors": {}}, sources, {})
+
+    for parts in (t_parts, r_parts, f_parts):
+        assert "[proposed]" not in parts.batch
+        assert "game keyword (tooltip" not in parts.batch
+        assert "- Attack Roll → Ρίψη Επίθεσης  (mechanic, feminine)" in parts.batch
+        assert "- Shar → Σαρ  (deity, feminine) — indeclinable" in parts.batch
+
+

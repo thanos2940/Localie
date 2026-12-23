@@ -16,6 +16,7 @@ from .project import Project
 from .tasks import KIND_LABEL, KIND_NOTES, KIND_ORDER, around_lines, escape, group_label
 
 ROLES = {"translate": "translating", "review": "reviewing the translation of", "glossary": "building the terminology for"}
+GLOSSARY_KNOWN_LIMIT = 50
 
 
 @dataclass(frozen=True)
@@ -338,20 +339,25 @@ def review_prompt(project: Project, ctx: dict, items: list[int], sources: dict[i
 
 def glossary_prompt_parts(project: Project, rows: list, items: list[int]) -> PromptParts:
     batch_parts: list[str] = []
-    known = project.conn.execute(
-        "SELECT term, translation, type, gender, status, keep_original, note, sense FROM glossary "
-        "WHERE status IN ('approved','proposed') ORDER BY status='approved' DESC, freq DESC LIMIT 150").fetchall()
-    if known:
-        batch_parts.append("## Terms already decided (keep the same style)\n" + "\n".join(glossary.brief_lines([dict(k) for k in known])))
     by_n = dict(zip(range(1, len(rows) + 1), rows))
+    batch_terms = {(by_n[n]["term"] or "").lower() for n in items}
+    known_rows = project.conn.execute(
+        "SELECT term, translation, type, gender, status, keep_original, note, sense FROM glossary "
+        "WHERE status IN ('approved','proposed') ORDER BY status='approved' DESC, freq DESC LIMIT ?",
+        (GLOSSARY_KNOWN_LIMIT + len(batch_terms),),
+    ).fetchall()
+    known = [dict(k) for k in known_rows if (k["term"] or "").lower() not in batch_terms][:GLOSSARY_KNOWN_LIMIT]
+    if known:
+        batch_parts.append("## Terms already decided (keep the same style)\n" + "\n".join(glossary.brief_lines(known)))
     lines = [f"## Candidate terms ({len(items)})"]
     for n in items:
         r = by_n[n]
         info = [f"seen in {r['freq']} strings"]
         if r["translation"]:
             info.append(f"currently {r['translation']}" + (f" (used as {r['sense']})" if r["sense"] else ""))
-        if glossary.clean_note(r["note"]):
-            info.append(glossary.clean_note(r["note"]))
+        cleaned_note = glossary.clean_note(r["note"])
+        if cleaned_note:
+            info.append(cleaned_note)
         lines.append(f"{n}| {r['term']}")
         lines.append(f"#   {' · '.join(info)}")
         for ex in json.loads(r["examples"] or "[]")[:2]:

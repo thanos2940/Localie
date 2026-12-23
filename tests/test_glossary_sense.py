@@ -187,3 +187,125 @@ def test_ingest_new_terms_duplicates_and_chunking(project):
     assert g["ExistingTerm520"]["translation"] == "Παλιός"
     assert "agent:batch suggested: Όρος520" in g["ExistingTerm520"]["note"]
     assert g["ExistingTerm524"]["translation"] == "Όρος524"
+
+
+def test_clean_note_strips_bootstrap_tooltip_and_preserves_genuine_notes():
+    assert glossary.clean_note(None) == ""
+    assert glossary.clean_note("") == ""
+    assert glossary.clean_note("game keyword (tooltip AttackRoll)") == ""
+    assert glossary.clean_note("game keyword (tooltip AttackRoll); also written: Attack Rolls") == ""
+    assert glossary.clean_note("indeclinable") == "indeclinable"
+    assert glossary.clean_note(
+        "game keyword (tooltip AttackRoll) | indeclinable | agent:x suggested: Ρίψη"
+    ) == "indeclinable"
+    assert glossary.clean_note(
+        "title, used before names | game keyword (tooltip Status_Blessed) | keep short"
+    ) == "title, used before names | keep short"
+
+
+def test_brief_lines_gates_proposed_tag_and_strips_tooltip_notes():
+    matches = [
+        {
+            "term": "Attack Roll",
+            "translation": "Ρίψη Επίθεσης",
+            "type": "mechanic",
+            "gender": "feminine",
+            "status": "proposed",
+            "keep_original": 0,
+            "note": "game keyword (tooltip AttackRoll); also written: Attack Rolls",
+            "sense": "",
+        },
+        {
+            "term": "Lady",
+            "translation": "Λαίδη",
+            "type": "title",
+            "gender": "feminine",
+            "status": "proposed",
+            "keep_original": 0,
+            "note": "game keyword (tooltip Title_Lady) | a goddess: Κυρά | agent:a suggested: Κυρία",
+            "sense": "a noblewoman's title",
+        },
+        {
+            "term": "XP",
+            "translation": "XP",
+            "type": "mechanic",
+            "gender": "",
+            "status": "approved",
+            "keep_original": 1,
+            "note": "keep Latin",
+            "sense": "",
+        },
+    ]
+
+    default_lines = glossary.brief_lines(matches)
+    assert all("[proposed]" not in line for line in default_lines)
+    assert all("game keyword (tooltip" not in line for line in default_lines)
+    assert all("suggested:" not in line for line in default_lines)
+    attack = next(line for line in default_lines if line.startswith("- Attack Roll"))
+    lady = next(line for line in default_lines if line.startswith("- Lady"))
+    xp = next(line for line in default_lines if line.startswith("- XP"))
+    assert attack == "- Attack Roll → Ρίψη Επίθεσης  (mechanic, feminine)"
+    assert "a goddess: Κυρά" in lady and "only as a noblewoman's title" in lady
+    assert xp == "- XP → XP  (mechanic) — keep Latin"
+
+    status_lines = glossary.brief_lines(matches, include_status=True)
+    attack_s = next(line for line in status_lines if line.startswith("- Attack Roll"))
+    lady_s = next(line for line in status_lines if line.startswith("- Lady"))
+    xp_s = next(line for line in status_lines if line.startswith("- XP"))
+    assert "  [proposed]" in attack_s
+    assert "  [proposed]" in lady_s
+    assert "[proposed]" not in xp_s
+    assert all("game keyword (tooltip" not in line for line in status_lines)
+
+
+def test_glossary_submit_clears_bootstrap_note_but_preserves_genuine_note_and_clean_hints(project):
+    project.conn.executemany(
+        "INSERT INTO glossary(term, translation, type, status, note, freq, examples, origin) VALUES (?,?,?,?,?,?,?,?)",
+        [
+            ("Advantage", None, "mechanic", "candidate",
+             "game keyword (tooltip Advantage); also written: Advantages", 12, '["Roll with Advantage."]', "bootstrap"),
+            ("Blessing", "Ευλογία", "spell", "candidate",
+             "genuine translator note", 10, '["Receive a Blessing."]', "human"),
+            ("Absolute", "Απόλυτο", "organization", "proposed",
+             "game keyword (tooltip Absolute)", 8, "[]", "bootstrap"),
+        ],
+    )
+    info = tasks.claim(project, kind="glossary", agent="test")
+    assert info is not None
+    work = Path(info["path"]) / tasks.GLOSSARY_WORK
+    text = work.read_text(encoding="utf-8")
+    # Tooltip-only note must not leak or leave a trailing ' · ' separator in candidate hints
+    assert "game keyword (tooltip" not in text
+    assert "#   seen in 12 strings\n" in text
+    assert "#   seen in 12 strings · " not in text
+    assert "genuine translator note" in text
+
+    out = []
+    for line in text.splitlines():
+        m = re.match(r"^(\d+)\| (.+)$", line)
+        if m and m.group(2) == "Advantage":
+            # Empty note submitted -> clears bootstrap tooltip note
+            line = f"{m.group(1)}| Πλεονέκτημα | mechanic | neuter | | "
+        elif m and m.group(2) == "Blessing":
+            # Empty note submitted -> preserves genuine translator note
+            line = f"{m.group(1)}| Ευλογία | spell | feminine | | "
+        elif m:
+            line = f"{m.group(1)}| -"
+        out.append(line)
+    work.write_text("\n".join(out) + "\n", encoding="utf-8")
+    assert tasks.submit(project, info["id"])["ok"]
+
+    rows = {r["term"]: dict(r) for r in project.conn.execute("SELECT * FROM glossary WHERE term IN ('Advantage', 'Blessing')")}
+    assert rows["Advantage"]["status"] == "proposed"
+    assert rows["Advantage"]["note"] == ""
+    assert rows["Blessing"]["status"] == "proposed"
+    assert rows["Blessing"]["note"] == "genuine translator note"
+
+    # Legacy translate BRIEF.md still shows [proposed] (since BRIEF.md explicitly defines it)
+    tr_info = tasks.claim(project, kind="translate", agent="test", unit_kind="dialogue", max_units=5)
+    assert tr_info is not None
+    brief_text = (Path(tr_info["path"]) / tasks.BRIEF).read_text(encoding="utf-8")
+    assert "- Absolute →" in brief_text
+    assert "[proposed]" in brief_text
+    assert "game keyword (tooltip" not in brief_text
+
