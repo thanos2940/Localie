@@ -296,6 +296,55 @@ def text_hash(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
 
+def normalize_game_dir(raw: str | Path | None) -> str:
+    """Normalize a game install directory path for stable cross-platform game grouping."""
+    text = str(raw or "").strip().strip('"')
+    if not text:
+        return ""
+    norm = text.replace("\\", "/")
+    while "//" in norm[2:]:
+        norm = norm[:2] + norm[2:].replace("//", "/")
+    norm = norm.rstrip("/")
+    if len(norm) == 2 and norm[1] == ":":
+        norm += "/"
+    return norm.lower()
+
+
+def compute_game_group(config: dict, folder: Path | None = None, game_name: str = "") -> str:
+    """Compute a deterministic, URL-safe game_group ID from adapter ID and normalized game_dir or title."""
+    adapter_id = str(config.get("game") or "generic").strip().lower() or "generic"
+    settings = config.get("settings") if isinstance(config.get("settings"), dict) else {}
+    norm_dir = normalize_game_dir(settings.get("game_dir") or config.get("game_dir") or "")
+    raw_title = str(config.get("game_title") or "").strip()
+    if not raw_title and adapter_id != "generic":
+        raw_title = str(game_name or "").strip()
+    fallback_name = str(config.get("name") or (folder.name if folder else "")).strip()
+    label = raw_title or fallback_name or adapter_id
+    if norm_dir:
+        key = f"{adapter_id}|dir|{norm_dir}"
+    elif raw_title:
+        key = f"{adapter_id}|title|{slugify(raw_title)}"
+    else:
+        key = f"{adapter_id}|name|{slugify(fallback_name)}"
+    prefix = slugify(label)[:32] or slugify(adapter_id) or "game"
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
+    return f"{prefix}-{digest}"
+
+
+def link_or_copy_file(src: Path, dst: Path) -> bool:
+    """Hardlink ``src`` to ``dst`` when supported, falling back cleanly to ``shutil.copy2``.
+
+    Returns True when a hardlink was created, False when a regular copy was made.
+    """
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst)
+        return True
+    except (OSError, NotImplementedError, AttributeError):
+        shutil.copy2(src, dst)
+        return False
+
+
 @dataclass
 class ProjectLoadError:
     """Structured error descriptor for a project folder that could not be opened."""
@@ -421,6 +470,27 @@ class Project:
     @property
     def name(self) -> str:
         return self.config["name"]
+
+    @property
+    def game_title(self) -> str:
+        title = str(self.config.get("game_title") or "").strip()
+        if title:
+            return title
+        if self.config.get("game") != "generic":
+            return self.adapter.GAME_NAME
+        man = getattr(self.adapter, "manifest", None)
+        if isinstance(man, dict):
+            man_title = str(man.get("title") or "").strip()
+            if man_title:
+                return man_title
+        return self.name
+
+    @property
+    def game_group(self) -> str:
+        existing = str(self.config.get("game_group") or "").strip()
+        if existing:
+            return existing
+        return compute_game_group(self.config, self.folder, self.adapter.GAME_NAME)
 
     @property
     def settings(self) -> dict:
@@ -550,6 +620,7 @@ class Project:
     def summary(self) -> dict:
         c = self.config
         return {"slug": self.slug, "name": c["name"], "game": c["game"], "game_name": self.adapter.GAME_NAME,
+                "game_title": self.game_title, "game_group": self.game_group,
                 "source_lang": c.get("source_lang", "English"), "target_lang": c["target_lang"],
                 "target_code": c["target_code"], "source_path": c.get("source_path", ""),
                 "reference_path": c.get("reference_path", ""), "created_at": c.get("created_at"),
@@ -560,7 +631,7 @@ class Project:
     def create(cls, name: str, game: str, target_lang: str, target_code: str,
                source_path: str = "", reference_path: str = "", source_lang: str = "English",
                extra_config: dict | None = None) -> "Project":
-        adapters.get(game)
+        adapter_cls = adapters.get(game)
         folder = PROJECTS_DIR / slugify(name)
         if folder.exists():
             raise FileExistsError(f"a project named '{folder.name}' already exists")
@@ -571,7 +642,13 @@ class Project:
                   "target_code": target_code, "source_path": source_path, "reference_path": reference_path,
                   "created_at": db.now(), "settings": dict(DEFAULT_SETTINGS)}
         if extra_config:
-            config.update(extra_config)
+            extra = dict(extra_config)
+            extra_settings = extra.pop("settings", None)
+            config.update(extra)
+            if isinstance(extra_settings, dict):
+                config["settings"] = {**config["settings"], **extra_settings}
+        if not config.get("game_group"):
+            config["game_group"] = compute_game_group(config, folder, getattr(adapter_cls, "GAME_NAME", ""))
         with _config_lock(folder):
             _write_project_config_atomic(folder / "project.json", config)
         style = next((s for s in (f"style_{target_code}_{game}.md", f"style_{target_code}.md")
@@ -980,3 +1057,223 @@ class Project:
         return {"total": total, "active": active, "done": done, "by_status": by_status, "by_kind": by_kind,
                 "words": words, "unique_left": unique_left, "glossary": gloss, "tasks": tasks, "flagged": flagged,
                 "stuck": stuck, "percent": round(100 * done / active, 2) if active else 0.0}
+
+
+_CLONE_SETTINGS_KEYS = ("game_dir", "game_source_file", "game_context_files", "work_dir")
+
+
+def clone_project_language(
+    src: Project,
+    target_lang: str,
+    target_code: str,
+    *,
+    name: str | None = None,
+    copy_context_guide: bool = True,
+    copy_glossary: bool = True,
+) -> dict:
+    """Create a sibling project for another target language by cloning source data from ``src``.
+
+    Hardlinks ``source/originals/`` when supported (falling back to regular copy), copies
+    ``source/manifest.json``, clones ``units`` source columns, ``dialogs``, ``context_guide.md``,
+    and optional untranslated ``glossary`` source terms. Never copies translations, ``history``,
+    ``tasks``, ``usage``, or ``style_rules.md``.
+    """
+    code = (target_code or "").strip().lower()
+    if not code:
+        raise ValueError("choose a target language")
+    lang_label = (target_lang or "").strip() or code
+    group_id = src.game_group
+
+    for item in Project.all_safe():
+        if not isinstance(item, Project):
+            continue
+        try:
+            if item.game_group == group_id and str(item.config.get("target_code") or "").strip().lower() == code:
+                raise FileExistsError(f"A {lang_label} ({code}) project already exists for this game.")
+        finally:
+            item.close()
+
+    base_title = src.game_title
+    explicit_name = (name or "").strip()
+    if explicit_name:
+        new_name = explicit_name
+    else:
+        new_name = f"{base_title} — {lang_label}"
+        if (PROJECTS_DIR / slugify(new_name)).exists():
+            new_name = f"{base_title} — {lang_label} ({code})"
+            suffix = 2
+            while (PROJECTS_DIR / slugify(new_name)).exists():
+                new_name = f"{base_title} — {lang_label} ({code} {suffix})"
+                suffix += 1
+
+    game_id = src.config["game"]
+    source_lang = src.config.get("source_lang", "English")
+    shared_settings = {k: src.settings[k] for k in _CLONE_SETTINGS_KEYS if src.settings.get(k)}
+    extra_config: dict = {
+        "game_group": group_id,
+        "game_title": base_title,
+        "settings": shared_settings,
+    }
+    if "engine" in src.config:
+        extra_config["engine"] = src.config["engine"]
+    if src.config.get("imported_at"):
+        extra_config["imported_at"] = src.config["imported_at"]
+
+    src_source_dir = src.folder / "source"
+    src_manifest = src_source_dir / "manifest.json"
+    if game_id == "generic" and src_manifest.is_file():
+        dst_source_path = "source/manifest.json"
+    else:
+        dst_source_path = src.config.get("source_path", "")
+
+    dst = Project.create(
+        new_name,
+        game_id,
+        lang_label,
+        code,
+        source_path=dst_source_path,
+        reference_path="",
+        source_lang=source_lang,
+        extra_config=extra_config,
+    )
+    dst_folder = dst.folder
+    try:
+        # 1. Copy context_guide.md if requested; style_rules.md is already initialized from DEFAULTS_DIR.
+        if copy_context_guide:
+            src_ctx = src.folder / "context_guide.md"
+            if src_ctx.is_file():
+                shutil.copy2(src_ctx, dst_folder / "context_guide.md")
+
+        # 2. Copy source/manifest.json (never hardlinked) and hardlink/copy source/originals/.
+        hardlinked = 0
+        copied = 0
+        if src_source_dir.is_dir():
+            dst_source_dir = dst_folder / "source"
+            dst_source_dir.mkdir(parents=True, exist_ok=True)
+            if src_manifest.is_file():
+                shutil.copy2(src_manifest, dst_source_dir / "manifest.json")
+            src_originals = src_source_dir / "originals"
+            if src_originals.is_dir():
+                dst_originals = dst_source_dir / "originals"
+                dst_originals.mkdir(parents=True, exist_ok=True)
+                for src_file in sorted(src_originals.rglob("*")):
+                    if not src_file.is_file():
+                        continue
+                    rel = src_file.relative_to(src_originals)
+                    if link_or_copy_file(src_file, dst_originals / rel):
+                        hardlinked += 1
+                    else:
+                        copied += 1
+
+        # 3. Clone units (source columns only), dialogs, and optional glossary source terms.
+        stamp = db.now()
+        src_conn = src.conn
+        dst_conn = dst.conn
+        unit_count = 0
+        dialog_count = 0
+        glossary_count = 0
+
+        with db.Tx(dst_conn):
+            dst_conn.execute("DROP TRIGGER IF EXISTS units_ai")
+            cur = src_conn.execute(
+                "SELECT uid, version, source, source_hash, kind, grp, ord, speaker, context, status "
+                "FROM units WHERE status != 'obsolete' ORDER BY id"
+            )
+            while True:
+                chunk = cur.fetchmany(5000)
+                if not chunk:
+                    break
+                rows = [
+                    (
+                        r["uid"],
+                        r["version"],
+                        r["source"],
+                        r["source_hash"],
+                        r["kind"],
+                        "skip" if (r["status"] == "skip" or r["kind"] in SKIP_KINDS) else "new",
+                        r["grp"],
+                        r["ord"],
+                        r["speaker"],
+                        r["context"],
+                        stamp,
+                    )
+                    for r in chunk
+                ]
+                dst_conn.executemany(
+                    "INSERT INTO units(uid, version, source, source_hash, kind, status, grp, ord, speaker, context, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    rows,
+                )
+                unit_count += len(rows)
+
+            db.rebuild_units_fts(dst_conn)
+
+            dialog_rows = [
+                (r["grp"], r["path"], r["synopsis"], r["trigger"], r["category"], r["lines"])
+                for r in src_conn.execute("SELECT grp, path, synopsis, trigger, category, lines FROM dialogs")
+            ]
+            if dialog_rows:
+                dst_conn.executemany(
+                    "INSERT INTO dialogs(grp, path, synopsis, trigger, category, lines) VALUES (?,?,?,?,?,?)",
+                    dialog_rows,
+                )
+                dialog_count = len(dialog_rows)
+
+            if copy_glossary:
+                gloss_rows = [
+                    (
+                        r["term"],
+                        r["type"],
+                        r["note"],
+                        "candidate",
+                        r["case_sensitive"],
+                        r["keep_original"],
+                        r["freq"],
+                        r["examples"],
+                        "cloned",
+                        stamp,
+                    )
+                    for r in src_conn.execute(
+                        "SELECT term, type, note, case_sensitive, keep_original, freq, examples "
+                        "FROM glossary WHERE status != 'rejected'"
+                    )
+                ]
+                if gloss_rows:
+                    dst_conn.executemany(
+                        "INSERT INTO glossary(term, type, note, status, case_sensitive, keep_original, freq, examples, origin, updated_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        gloss_rows,
+                    )
+                    glossary_count = len(gloss_rows)
+
+        db.create_units_fts_triggers(dst_conn)
+        dst.close()
+
+        # Re-open cleanly so GenericAdapter loads the copied manifest.json and fresh stats.
+        reopened = Project(dst_folder)
+        try:
+            st = reopened.stats()
+            return {
+                **reopened.summary(),
+                "percent": st["percent"],
+                "done": st["done"],
+                "active": st["active"],
+                "total": st["total"],
+                "by_status": st["by_status"],
+                "game_dir": reopened.settings.get("game_dir", ""),
+                "cloned": {
+                    "from": src.slug,
+                    "units": unit_count,
+                    "dialogs": dialog_count,
+                    "glossary": glossary_count,
+                    "hardlinked": hardlinked,
+                    "copied": copied,
+                    "context_guide": bool(copy_context_guide and (dst_folder / "context_guide.md").is_file()),
+                },
+            }
+        finally:
+            reopened.close()
+    except Exception:
+        dst.close()
+        delete_project(dst_folder)
+        raise

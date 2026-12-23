@@ -45,6 +45,7 @@ from ..core.project import (
     Project,
     ProjectLoadError,
     classify_project_error,
+    clone_project_language,
     delete_project,
     slugify,
 )
@@ -781,6 +782,156 @@ def create_from_scan(body: dict = Body(...)):
             res["started"] = start_translating(res["slug"], progress)
         return res
     return {"job": jobs.start("import", work, project=slug)}
+
+
+@app.post("/api/p/{slug}/add-language")
+def add_target_language(slug: str, body: dict = Body(...)):
+    """Create a sibling project for another target language by cloning source data from ``slug``."""
+    _require_project_dir(slug)
+    code = (body.get("target_code") or "").strip().lower()
+    if not code:
+        raise HTTPException(400, "choose a target language")
+    lang = (body.get("target_lang") or "").strip() or dict(TARGET_LANGUAGES).get(code) or code
+    name = (body.get("name") or "").strip() or None
+    copy_context_guide = bool(body.get("copy_context_guide", True))
+    copy_glossary = bool(body.get("copy_glossary", True))
+    with opened(slug) as p:
+        try:
+            return clone_project_language(
+                p,
+                lang,
+                code,
+                name=name,
+                copy_context_guide=copy_context_guide,
+                copy_glossary=copy_glossary,
+            )
+        except FileExistsError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/game-groups/{group_id}/rescan")
+def rescan_game_group(group_id: str, body: dict = Body(default={})):
+    """Sync a game patch across all healthy sibling projects in ``group_id`` by reading source files once."""
+    from ..core import gamefolder
+
+    slugs: list[str] = []
+    for item in Project.all_safe():
+        if not isinstance(item, Project):
+            continue
+        try:
+            if not _is_deleting(item.slug) and item.game_group == group_id:
+                slugs.append(item.slug)
+        finally:
+            item.close()
+
+    if not slugs:
+        raise HTTPException(404, f"no game group '{group_id}'")
+
+    payload = body if isinstance(body, dict) else {}
+    keep_uids = payload.get("keep_uids")
+    keep_all = bool(payload.get("keep_all", False))
+    exclude_uids = payload.get("exclude_uids")
+    keep_approvals = bool(payload.get("keep_approvals", False))
+
+    def work(progress):
+        opened_projects: list[Project] = []
+        try:
+            for s in slugs:
+                if _is_deleting(s):
+                    continue
+                try:
+                    opened_projects.append(proj(s))
+                except Exception:
+                    continue
+            if not opened_projects:
+                raise ValueError(f"no healthy projects available in game group '{group_id}'")
+
+            generic_projects = [p for p in opened_projects if p.config.get("game") == "generic"]
+            other_projects = [p for p in opened_projects if p.config.get("game") != "generic"]
+
+            all_changed: list[str] = []
+            seen_changed: set[str] = set()
+            per_project: list[dict] = []
+            errors: list[dict] = []
+
+            if generic_projects:
+                res = gamefolder.refresh_group(
+                    generic_projects,
+                    progress=progress,
+                    keep_uids=keep_uids,
+                    keep_all=keep_all,
+                    exclude_uids=exclude_uids,
+                    keep_approvals=keep_approvals,
+                )
+                for f in res.get("changed_files") or []:
+                    if f not in seen_changed:
+                        seen_changed.add(f)
+                        all_changed.append(f)
+                per_project.extend(res.get("projects") or [])
+                errors.extend(res.get("errors") or [])
+
+            if other_projects:
+                extracted_by_path: dict[str, list] = {}
+                for p in other_projects:
+                    try:
+                        src_path = p.resolve_source_path()
+                        if src_path is None or not src_path.is_file():
+                            raise FileNotFoundError(f"source file not found for '{p.slug}'")
+                        key = str(src_path.resolve())
+                        entries = extracted_by_path.get(key)
+                        if entries is None:
+                            progress(f"Reading {src_path.name}…")
+                            entries = p.adapter.extract(str(src_path))
+                            extracted_by_path[key] = entries
+                        progress(f"Updating {p.config['target_lang']} ({p.slug})…")
+                        imp = p.import_source(
+                            progress=progress,
+                            keep_uids=keep_uids,
+                            keep_all=keep_all,
+                            exclude_uids=exclude_uids,
+                            keep_approvals=keep_approvals,
+                            entries_override=entries,
+                        )
+                        changed_files = [src_path.name] if (imp.get("added") or imp.get("changed") or imp.get("obsolete")) else []
+                        for f in changed_files:
+                            if f not in seen_changed:
+                                seen_changed.add(f)
+                                all_changed.append(f)
+                        per_project.append({
+                            "slug": p.slug,
+                            "name": p.name,
+                            "target_code": p.config["target_code"],
+                            "target_lang": p.config["target_lang"],
+                            "changed_files": changed_files,
+                            "added": imp.get("added", 0),
+                            "changed": imp.get("changed", 0),
+                            "kept": imp.get("kept", 0),
+                            "obsolete": imp.get("obsolete", 0),
+                            "total": imp.get("total", 0),
+                        })
+                    except Exception as exc:
+                        errors.append({
+                            "slug": p.slug,
+                            "name": p.name,
+                            "target_code": p.config.get("target_code", ""),
+                            "target_lang": p.config.get("target_lang", ""),
+                            "error": str(exc),
+                        })
+
+            return {
+                "group_id": group_id,
+                "changed": all_changed,
+                "changed_files": all_changed,
+                "projects": per_project,
+                "errors": errors,
+            }
+        finally:
+            for p in opened_projects:
+                p.close()
+
+    return {"job": jobs.start("group-rescan", work), "group_id": group_id}
 
 
 @app.get("/api/p/{slug}/sections")

@@ -109,6 +109,36 @@ async function renderSidebar(page) {
     },
   }));
 
+  const langSw = $('#lang-switch');
+  if (langSw) {
+    const activeGroup = state.info?.game_group || healthy.find((p) => p.slug === state.slug)?.game_group;
+    const siblings = state.slug && activeGroup
+      ? healthy.filter((p) => p.game_group === activeGroup)
+      : [];
+    if (siblings.length > 1) {
+      const targetPage = PAGES[page] ? page : 'overview';
+      langSw.replaceChildren(
+        h('div', { class: 'lang-switch-wrap' },
+          h('label', { class: 'lang-switch-label', for: 'sibling-lang-select' }, 'Language'),
+          select(
+            siblings.map((p) => [p.slug, `${p.target_lang} (${p.target_code})`]),
+            state.slug,
+            {
+              id: 'sibling-lang-select',
+              'aria-label': 'Switch target language',
+              onchange: (e) => {
+                if (e.target.value && e.target.value !== state.slug) {
+                  location.hash = `#/p/${e.target.value}/${targetPage}`;
+                }
+              },
+            },
+          )),
+      );
+    } else {
+      langSw.replaceChildren();
+    }
+  }
+
   const nav = $('#nav');
   nav.replaceChildren();
   if (!state.slug || !state.info) {
