@@ -3,6 +3,24 @@ import {
 } from './core.js';
 import { openAddTermModal } from './glossary.js';
 
+function svgIcon(pathD, size = 14) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS(ns, 'path');
+  p.setAttribute('stroke-linecap', 'round');
+  p.setAttribute('stroke-linejoin', 'round');
+  p.setAttribute('d', pathD);
+  svg.append(p);
+  return svg;
+}
+
 export async function strings(params = {}) {
   const i = state.info;
   const parsedOffset = Math.max(0, Number.parseInt(params.offset, 10) || 0);
@@ -484,7 +502,7 @@ export async function strings(params = {}) {
         h('button', { type: 'button', onclick: () => closeFn() }, 'Cancel'),
         confirmBtn));
 
-    closeFn = modal('Ignore warnings', body, { narrow: true });
+    closeFn = modal('Ignore warnings', body, [], { narrow: true });
   }
 
   async function runBulkRestoreWarnings() {
@@ -1590,7 +1608,6 @@ export async function strings(params = {}) {
     }
 
     let showSourceDiff = Boolean(u.previous_source);
-    const sourceBlock = h('div', { class: 'text-block' });
     const renderSourceBlock = () => {
       fill(sourceBlock, showSourceDiff && u.previous_source ? renderDiff(u.previous_source, u.source) : rich(u.source));
     };

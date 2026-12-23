@@ -167,29 +167,130 @@ export async function apiDownload(path, fallbackName = 'download') {
   return filename;
 }
 
+function mountToastsHost(excludeDlg = null) {
+  const host = $('#toasts');
+  if (!host) return null;
+  const openDialogs = [...document.querySelectorAll('dialog.modal[open]')].filter((d) => d !== excludeDlg);
+  const target = openDialogs.at(-1) || document.body;
+  if (host.parentElement !== target) {
+    if (typeof host.hidePopover === 'function') {
+      try {
+        if (host.matches(':popover-open')) host.hidePopover();
+      } catch {
+        // Ignore
+      }
+    }
+    target.append(host);
+  }
+  return host;
+}
+
+function promoteToasts() {
+  const host = mountToastsHost();
+  if (!host || !host.childElementCount) return;
+  if (typeof host.showPopover !== 'function') return;
+  try {
+    if (typeof host.hidePopover === 'function' && host.matches(':popover-open')) {
+      host.hidePopover();
+    }
+    host.showPopover();
+  } catch {
+    // Ignore if popover promotion is unavailable in the current DOM state.
+  }
+}
+
+function syncToastsPopover() {
+  const host = $('#toasts');
+  if (!host || typeof host.hidePopover !== 'function') return;
+  if (!host.childElementCount) {
+    try {
+      if (host.matches(':popover-open')) host.hidePopover();
+    } catch {
+      // Ignore if popover cannot be hidden.
+    }
+  }
+}
+
 export function toast(msg, kind = '', opts = null) {
   const action = opts?.action;
-  const t = h('div', { class: `toast ${kind}${action ? ' with-action' : ''}`, role: 'status' },
-    h('span', { class: 'toast-msg' }, msg));
+  const t = h('div', {
+    class: `toast ${kind}${action ? ' with-action' : ''}`,
+    role: kind === 'error' ? 'alert' : 'status',
+  }, h('span', { class: 'toast-msg' }, msg));
   const ms = opts?.duration ?? (kind === 'error' ? 9000 : (action ? 7000 : 4500));
-  const timer = setTimeout(() => t.remove(), ms);
+
+  let timer = null;
+  let remaining = ms;
+  let startedAt = 0;
+  let dismissed = false;
+  let hovered = false;
+  let focused = false;
+  let actionPending = false;
+
+  const remove = () => {
+    if (dismissed) return;
+    dismissed = true;
+    clearTimeout(timer);
+    timer = null;
+    t.remove();
+    syncToastsPopover();
+  };
+
+  const pause = () => {
+    if (dismissed || timer === null) return;
+    clearTimeout(timer);
+    timer = null;
+    remaining = Math.max(0, remaining - (Date.now() - startedAt));
+  };
+
+  const resume = () => {
+    if (dismissed || actionPending || hovered || focused || timer !== null) return;
+    if (remaining <= 0) {
+      remove();
+      return;
+    }
+    startedAt = Date.now();
+    timer = setTimeout(remove, remaining);
+  };
+
+  t.addEventListener('mouseenter', () => { hovered = true; pause(); });
+  t.addEventListener('mouseleave', () => { hovered = false; resume(); });
+  t.addEventListener('focusin', () => { focused = true; pause(); });
+  t.addEventListener('focusout', (e) => {
+    if (e.relatedTarget && t.contains(e.relatedTarget)) return;
+    focused = false;
+    resume();
+  });
+
   if (action) {
     const btn = h('button', {
       type: 'button',
       class: 'toast-action',
       onclick: async () => {
-        clearTimeout(timer);
+        actionPending = true;
+        pause();
         btn.disabled = true;
         try {
           await action.onClick();
         } finally {
-          t.remove();
+          remove();
         }
       },
     }, action.label);
     t.append(btn);
   }
+
+  const closeBtn = h('button', {
+    type: 'button',
+    class: 'toast-close',
+    'aria-label': 'Dismiss notification',
+    onclick: remove,
+  }, '×');
+  t.append(closeBtn);
+
   $('#toasts').append(t);
+  promoteToasts();
+  resume();
   return t;
 }
 
@@ -359,6 +460,17 @@ let modalSeq = 0;
 const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export function modal(title, body, actions = [], opts = {}) {
+  if (
+    actions &&
+    !Array.isArray(actions) &&
+    !(actions instanceof Node) &&
+    typeof actions === 'object' &&
+    (!opts || (typeof opts === 'object' && Object.keys(opts).length === 0))
+  ) {
+    opts = actions;
+    actions = [];
+  }
+  opts = opts || {};
   const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const titleId = `localie-modal-title-${++modalSeq}`;
   let backdropDown = false;
@@ -367,11 +479,19 @@ export function modal(title, body, actions = [], opts = {}) {
   const getFocusable = () => [...dlg.querySelectorAll(FOCUSABLE_SELECTOR)]
     .filter((el) => el instanceof HTMLElement && !el.hasAttribute('disabled') && (el.offsetParent !== null || el === document.activeElement));
 
+  const restoreToasts = () => {
+    const host = dlg.querySelector('#toasts');
+    if (!host) return;
+    mountToastsHost(dlg);
+    if (host.childElementCount) promoteToasts();
+  };
+
   const close = () => {
     if (closed) return;
     closed = true;
     if (dlg.open) dlg.close();
     else {
+      restoreToasts();
       dlg.remove();
       if (prevFocus && prevFocus.isConnected) prevFocus.focus();
       opts.onClose?.();
@@ -433,6 +553,7 @@ export function modal(title, body, actions = [], opts = {}) {
 
   dlg.addEventListener('close', () => {
     closed = true;
+    restoreToasts();
     dlg.remove();
     if (prevFocus && prevFocus.isConnected) prevFocus.focus();
     opts.onClose?.();
@@ -440,6 +561,7 @@ export function modal(title, body, actions = [], opts = {}) {
 
   document.body.append(dlg);
   dlg.showModal();
+  promoteToasts();
   if (opts.initialFocus && typeof opts.initialFocus.focus === 'function') {
     opts.initialFocus.focus();
   } else {
@@ -447,6 +569,7 @@ export function modal(title, body, actions = [], opts = {}) {
     if (first) first.focus();
     else dlg.focus();
   }
+  close.close = close;
   return close;
 }
 

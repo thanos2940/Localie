@@ -413,7 +413,7 @@ export function openEnvironmentModal() {
         const loginCmd = (agent.login_command || fb.login_command || '').trim();
         const verifyAction = buildVerifyAction(agent.name, {
           onVerified: (updated) => draw(updated),
-          onNavigate: () => dlgHandle?.close?.(),
+          onNavigate: () => dlgHandle?.(),
         });
         let detailRow = null;
         if (status === 'auth_error' || status === 'unreachable') {
