@@ -859,6 +859,18 @@ def test_call_rejects_oversized_2xx_response_without_reading_full_stream(clean_e
         thread.join(timeout=2)
 
 
+def test_output_cap_leaves_room_for_reasoning_and_gpt5_minor_versions():
+    def body(provider, model):
+        return json.loads(api._build_request(provider, model, "hello", "k", max_tokens=256).data)
+
+    # Reasoning tokens count as output: the cap must not eat the answer itself.
+    assert body("openai", "gpt-5.1")["max_completion_tokens"] == 256 + api._REASONING_HEADROOM_TOKENS
+    assert body("openai", "gpt-5.1")["reasoning_effort"] == "low"
+    assert body("openai", "gpt-4o-mini")["max_tokens"] == 256
+    pro = body("gemini", "gemini-2.5-pro")["generationConfig"]
+    assert pro["maxOutputTokens"] == 256 + pro["thinkingConfig"]["thinkingBudget"]
+
+
 def test_max_tokens_override_and_anthropic_cache_static_toggle(fake_server):
     _, recorded, queue = fake_server
     parts = PromptParts(static="STATIC CONTEXT", dynamic="1| Hello")

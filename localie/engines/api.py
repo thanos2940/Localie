@@ -554,7 +554,7 @@ def _openai_token_param(model_name: str) -> str:
     """Return the OpenAI chat-completions output token parameter name for ``model_name``."""
     target = _normalize_model_name(model_name, "openai")
     for prefix in _OPENAI_COMPLETION_TOKEN_PREFIXES:
-        if target == prefix or target.startswith(prefix + "-"):
+        if target == prefix or target.startswith((prefix + "-", prefix + ".")):
             return "max_completion_tokens"
     return "max_tokens"
 
@@ -736,7 +736,7 @@ _OPENAI_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high
 
 
 def _matches_model_prefix(target: str, prefixes: tuple[str, ...]) -> bool:
-    return any(target == p or target.startswith(p + "-") for p in prefixes)
+    return any(target == p or target.startswith((p + "-", p + ".")) for p in prefixes)
 
 
 def _is_gemini_thinking_model(model_name: str) -> bool:
