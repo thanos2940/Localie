@@ -864,14 +864,16 @@ def test_import_endpoints_offload_to_threadpool(tmp_path, isolated_projects):
                 format="",
             )
             assert res2["created"] == 1
+            return res2["propagation_job"]
         finally:
             stop = True
             await task
 
-    asyncio.run(_run())
-    deadline = time.monotonic() + 10
-    while _checked_out(p) and time.monotonic() < deadline:      # the glossary change is still being applied
-        time.sleep(0.02)
+    job_id = asyncio.run(_run())
+    deadline = time.monotonic() + 30
+    while server.jobs.get(job_id)["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.02)            # the glossary change is still being applied
+    assert server.jobs.get(job_id)["status"] == "done"
     assert _checked_out(p) == 0
 
 
