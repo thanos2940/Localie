@@ -471,3 +471,180 @@ def test_similar_examples_includes_cross_project_tm_prioritizing_local_reviewed(
     finally:
         p_sib.close()
         p_cur.close()
+
+
+def test_normalize_source_lang_preserves_bcp47_subtags():
+    assert tm.normalize_source_lang("English") == "en"
+    assert tm.normalize_source_lang("Chinese") == "zh"
+    assert tm.normalize_source_lang("") == "en"
+    assert tm.normalize_source_lang(None) == "en"
+    assert tm.normalize_source_lang("zh-CN") == "zh-cn"
+    assert tm.normalize_source_lang("zh_CN") == "zh-cn"
+    assert tm.normalize_source_lang("zh-Hans-CN") == "zh-hans-cn"
+    assert tm.normalize_source_lang("zh_Hans_CN") == "zh-hans-cn"
+    assert tm.normalize_source_lang("en-US") == "en-us"
+    assert tm.normalize_source_lang("pt-BR") == "pt-br"
+
+
+@pytest.mark.parametrize(
+    ("src_lang", "tgt_code", "expected_src", "expected_tgt", "src_text", "tgt_text"),
+    [
+        ("zh-CN", "zh-TW", "zh-cn", "zh-tw", "欢迎来到酒馆。", "歡迎來到酒館。"),
+        ("en-US", "en-GB", "en-us", "en-gb", "Check your armor color.", "Check your armour colour."),
+        ("pt-BR", "pt-PT", "pt-br", "pt-pt", "Você encontrou uma tela.", "Encontraste um ecrã."),
+        ("en", "en-GB", "en", "en-gb", "Favorite harbor.", "Favourite harbour."),
+        ("zh_Hans_CN", "zh_Hant_TW", "zh-hans-cn", "zh-hant-tw", "游戏开始", "遊戲開始"),
+    ],
+)
+def test_tmx_roundtrip_preserves_regional_same_base_pairs(
+    src_lang, tgt_code, expected_src, expected_tgt, src_text, tgt_text
+):
+    raw_tmx = interchange.build_tmx(
+        [{"uid": "u1", "source": src_text, "target": tgt_text}],
+        src_lang,
+        tgt_code,
+    )
+    root = ET.fromstring(raw_tmx.decode("utf-8"))
+    header = root.find("header")
+    assert header is not None
+    assert header.attrib["srclang"] == expected_src
+    tuvs = root.findall("./body/tu/tuv")
+    assert len(tuvs) == 2
+    assert tuvs[0].attrib["{http://www.w3.org/XML/1998/namespace}lang"] == expected_src
+    assert tuvs[1].attrib["{http://www.w3.org/XML/1998/namespace}lang"] == expected_tgt
+
+    parsed = interchange.parse_tmx(raw_tmx, src_lang, tgt_code)
+    assert len(parsed) == 1
+    assert parsed[0]["uid"] == "u1"
+    assert parsed[0]["source"] == src_text
+    assert parsed[0]["target"] == tgt_text
+
+
+def test_tmx_same_base_rejects_third_regional_variant_and_keeps_cross_base_fallback():
+    # Same-base pair (zh-CN -> zh-TW): zh-HK must NOT match zh-TW when base fallback is disabled
+    tmx_zh = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<tmx version="1.4"><header srclang="zh-CN" datatype="plaintext"/><body>'
+        '<tu tuid="u1">'
+        '<tuv xml:lang="zh-CN"><seg>欢迎</seg></tuv>'
+        '<tuv xml:lang="zh-HK"><seg>歡迎光臨</seg></tuv>'
+        '</tu>'
+        '<tu tuid="u2">'
+        '<tuv xml:lang="zh-CN"><seg>再见</seg></tuv>'
+        '<tuv xml:lang="zh-TW"><seg>再見</seg></tuv>'
+        '</tu>'
+        '</body></tmx>'
+    ).encode("utf-8")
+    valid = interchange.parse_tmx(tmx_zh, "zh-CN", "zh-TW")
+    assert len(valid) == 1
+    assert valid[0]["uid"] == "u2"
+    assert valid[0]["source"] == "再见"
+    assert valid[0]["target"] == "再見"
+
+    all_recs = interchange.parse_tmx(tmx_zh, "zh-CN", "zh-TW", include_invalid=True)
+    assert len(all_recs) == 2
+    assert all_recs[0]["uid"] == "u1"
+    assert "Missing target segment (zh-tw)" in all_recs[0]["error"]
+
+    # Cross-base pair (en -> el): regional tags en-US and el-GR still match via base-language fallback
+    tmx_cross = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<tmx version="1.4"><header srclang="en" datatype="plaintext"/><body>'
+        '<tu tuid="c1">'
+        '<tuv xml:lang="en-US"><seg>Welcome</seg></tuv>'
+        '<tuv xml:lang="el-GR"><seg>Καλώς ήρθες</seg></tuv>'
+        '</tu>'
+        '</body></tmx>'
+    ).encode("utf-8")
+    cross = interchange.parse_tmx(tmx_cross, "en", "el")
+    assert len(cross) == 1
+    assert cross[0]["source"] == "Welcome"
+    assert cross[0]["target"] == "Καλώς ήρθες"
+
+
+def test_tmx_regional_same_base_api_roundtrip_and_dtd_rejection(tmp_path, isolated_projects, client):
+    p = Project.create(
+        "Regional ZH",
+        "bg3",
+        "Traditional Chinese",
+        "zh-TW",
+        source_lang="zh-CN",
+    )
+    try:
+        from localie.core.project import text_hash
+
+        stamp = db.now()
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, target, status, origin, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                ("z1", 1, "欢迎来到酒馆。", text_hash("欢迎来到酒馆。"), "ui", "歡迎來到酒館。", "reviewed", "human", stamp),
+            )
+            p.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, status, updated_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                ("z2", 1, "再见，旅人。", text_hash("再见，旅人。"), "ui", "new", stamp),
+            )
+        tm.sync_project(p)
+
+        exp = client.get(f"/api/p/{p.slug}/interchange/export?format=tmx&scope=translated", headers=_headers())
+        assert exp.status_code == 200
+        exp_root = ET.fromstring(exp.content.decode("utf-8"))
+        assert exp_root.find("header").attrib["srclang"] == "zh-cn"
+
+        upload_tmx = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<tmx version="1.4"><header srclang="zh-CN" datatype="plaintext"/><body>'
+            '<tu tuid="z2">'
+            '<tuv xml:lang="zh-CN"><seg>再见，旅人。</seg></tuv>'
+            '<tuv xml:lang="zh-TW"><seg>再見，旅人。</seg></tuv>'
+            '</tu>'
+            '</body></tmx>'
+        ).encode("utf-8")
+
+        tm_imp = client.post(
+            f"/api/p/{p.slug}/tm/import",
+            files={"file": ("zh.tmx", upload_tmx, "application/x-tmx+xml")},
+            data={"dry_run": "false"},
+            headers=_headers(),
+        )
+        assert tm_imp.status_code == 200
+        assert tm_imp.json()["imported"] == 1
+
+        str_imp = client.post(
+            f"/api/p/{p.slug}/interchange/import",
+            files={"file": ("zh.tmx", upload_tmx, "application/x-tmx+xml")},
+            data={"conflict_mode": "fill_empty", "dry_run": "false"},
+            headers=_headers(),
+        )
+        assert str_imp.status_code == 200
+        assert str_imp.json()["updated"] == 1
+        assert p.conn.execute("SELECT target FROM units WHERE uid='z2'").fetchone()["target"] == "再見，旅人。"
+
+        dtd_tmx = (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            b'<!DOCTYPE tmx [<!ENTITY boom "PAYLOAD">]>\n'
+            b'<tmx version="1.4"><header srclang="zh-CN" datatype="plaintext"/><body>'
+            b'<tu tuid="z2"><tuv xml:lang="zh-CN"><seg>&boom;</seg></tuv>'
+            b'<tuv xml:lang="zh-TW"><seg>ok</seg></tuv></tu></body></tmx>'
+        )
+        r_tm = client.post(
+            f"/api/p/{p.slug}/tm/import",
+            files={"file": ("dtd.tmx", dtd_tmx, "application/x-tmx+xml")},
+            data={"dry_run": "true"},
+            headers=_headers(),
+        )
+        assert r_tm.status_code == 400
+        assert "DTD" in r_tm.json()["detail"]
+
+        r_str = client.post(
+            f"/api/p/{p.slug}/interchange/import",
+            files={"file": ("dtd.tmx", dtd_tmx, "application/x-tmx+xml")},
+            data={"conflict_mode": "fill_empty", "dry_run": "true"},
+            headers=_headers(),
+        )
+        assert r_str.status_code == 400
+        assert "DTD" in r_str.json()["detail"]
+    finally:
+        p.close()
+

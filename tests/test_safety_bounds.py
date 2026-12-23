@@ -316,6 +316,69 @@ def test_tbx_and_xliff_dtd_payloads_rejected_immediately():
     with pytest.raises(ValueError, match="DTD"):
         interchange._parse_xliff_import(xxe_xliff)
 
+    # TMX DTD / entity expansion payload rejected
+    tmx_bomb = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<!DOCTYPE tmx [<!ENTITY a "{base}">]>\n'
+        '<tmx version="1.4"><header srclang="en" datatype="plaintext"/><body>'
+        f'<tu tuid="u1"><tuv xml:lang="en"><seg>Hi</seg></tuv>'
+        f'<tuv xml:lang="el"><seg>{refs}</seg></tuv></tu>'
+        '</body></tmx>'
+    ).encode("utf-8")
+    with pytest.raises(ValueError, match="DTD"):
+        interchange.parse_tmx(tmx_bomb, "en", "el")
+
+    # TMX external entity reference also rejected
+    xxe_tmx = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE tmx [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>\n'
+        '<tmx version="1.4"><header srclang="en" datatype="plaintext"/><body>'
+        '<tu tuid="u1"><tuv xml:lang="en"><seg>Hi</seg></tuv>'
+        '<tuv xml:lang="el"><seg>&xxe;</seg></tuv></tu>'
+        '</body></tmx>'
+    ).encode("utf-8")
+    with pytest.raises(ValueError, match="DTD"):
+        interchange.parse_tmx(xxe_tmx, "en", "el")
+
+
+def test_tmx_dtd_payloads_rejected_by_api_endpoints(tmp_path, isolated_projects, client):
+    slug, _ = _seed_generic_project(tmp_path, isolated_projects)
+    tmx_dtd = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<!DOCTYPE tmx [<!ENTITY boom "expanded">]>\n'
+        b'<tmx version="1.4"><header srclang="en" datatype="plaintext"/><body>'
+        b'<tu tuid="u1"><tuv xml:lang="en"><seg>Hello</seg></tuv>'
+        b'<tuv xml:lang="el"><seg>&boom;</seg></tuv></tu>'
+        b'</body></tmx>'
+    )
+    tmx_xxe = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<!DOCTYPE tmx [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>\n'
+        b'<tmx version="1.4"><header srclang="en" datatype="plaintext"/><body>'
+        b'<tu tuid="u1"><tuv xml:lang="en"><seg>Hello</seg></tuv>'
+        b'<tuv xml:lang="el"><seg>&xxe;</seg></tuv></tu>'
+        b'</body></tmx>'
+    )
+
+    for payload in (tmx_dtd, tmx_xxe):
+        r_tm = client.post(
+            f"/api/p/{slug}/tm/import",
+            files={"file": ("evil.tmx", payload, "application/x-tmx+xml")},
+            data={"dry_run": "true"},
+            headers=_headers(),
+        )
+        assert r_tm.status_code == 400
+        assert "DTD" in r_tm.json()["detail"]
+
+        r_interchange = client.post(
+            f"/api/p/{slug}/interchange/import",
+            files={"file": ("evil.tmx", payload, "application/x-tmx+xml")},
+            data={"conflict_mode": "fill_empty", "dry_run": "true"},
+            headers=_headers(),
+        )
+        assert r_interchange.status_code == 400
+        assert "DTD" in r_interchange.json()["detail"]
+
 
 # ---- Requirement 5: _detect_glossary_format whitespace guard ---------------------------------
 
