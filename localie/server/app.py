@@ -36,6 +36,7 @@ from ..adapters.bg3 import lslib
 from ..core import build as builder
 from ..core import context, db, estimate, gamefiles, glossary, interchange, langs, markup, plurals, prompts, qa, retention, risk, sections, tasks, tm, workspace_glossary
 from ..formats.base import FormatError
+from ..core.atomic import atomic_write_text
 from ..core.project import (
     DEFAULT_SETTINGS,
     EXPORT_MIN_STATUSES,
@@ -4041,7 +4042,7 @@ def task_save_file(slug: str, task_id: str, body: dict = Body(...)):
         info = tasks.task_info(p, task_id)
         if info["status"] != "open":
             raise ValueError("task is not open")
-        (Path(info["path"]) / name).write_text(body.get("text", ""), encoding="utf-8")
+        atomic_write_text(Path(info["path"]) / name, body.get("text", ""))
         return {"ok": True}
 
 

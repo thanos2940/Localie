@@ -42,6 +42,31 @@ LZ4_INSTALL_HINT = (
     "'.venv\\Scripts\\python.exe -m pip install lz4'"
 )
 
+DEFAULT_MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024  # 256 MiB for archive members
+DEFAULT_MAX_INDEX_BYTES = 64 * 1024 * 1024          # 64 MiB for archive indexes
+_DECOMPRESS_CHUNK_SIZE = 65536
+
+
+def _resolve_max_size(max_size: int | None, codec: str) -> int:
+    limit = DEFAULT_MAX_DECOMPRESSED_BYTES if max_size is None else max_size
+    if limit < 0:
+        raise ArchiveCorruptError(f"invalid {codec} max output size ({limit})")
+    return limit
+
+
+def bounded_expected_size(
+    declared: int,
+    limit: int | None = None,
+    what: str = "payload",
+) -> int:
+    """Validate that a declared uncompressed size is non-negative and within ``limit``."""
+    cap = DEFAULT_MAX_DECOMPRESSED_BYTES if limit is None else limit
+    if declared < 0 or declared > cap:
+        raise ArchiveCorruptError(
+            f"{what}: declared uncompressed size {declared} exceeds maximum allowed size ({cap} bytes)"
+        )
+    return declared
+
 
 class BoundedReader:
     """Bounds-checked binary reader over either a byte buffer or a seekable binary stream.
@@ -238,28 +263,80 @@ def _verify_decompressed_size(out: bytes, expected_size: int | None, codec: str)
     return out
 
 
-def zstd_decompress(data: bytes, size: int | None = None, expected_size: int | None = None) -> bytes:
+# ---- optional codecs ---------------------------------------------------------------------------
+def _limits(expected_size: int | None, max_size: int | None, codec: str) -> int:
+    """The most bytes a stream may unpack to: its declared size when that is known, never above ``max_size``."""
+    limit = _resolve_max_size(max_size, codec)
+    if expected_size is None:
+        return limit
+    if expected_size < 0:
+        raise ArchiveCorruptError(f"invalid {codec} expected size ({expected_size})")
+    if expected_size > limit:
+        raise ArchiveCorruptError(
+            f"{codec} declared size {expected_size} exceeds maximum output size ({limit} bytes)"
+        )
+    return expected_size
+
+
+def _too_big(codec: str, limit: int) -> ArchiveCorruptError:
+    return ArchiveCorruptError(f"{codec} decompression exceeded maximum output size ({limit} bytes)")
+
+
+def _read_bounded(reader, limit: int, codec: str) -> bytes:
+    out = bytearray()
+    while chunk := reader.read(min(_DECOMPRESS_CHUNK_SIZE, limit + 1 - len(out))):
+        out += chunk
+        if len(out) > limit:
+            raise _too_big(codec, limit)
+    return bytes(out)
+
+
+def zstd_decompress(
+    data: bytes,
+    size: int | None = None,
+    expected_size: int | None = None,
+    max_size: int | None = None,
+) -> bytes:
+    limit = _limits(expected_size, max_size, "Zstandard")
+    if size is not None:
+        if size < 0:
+            raise ArchiveCorruptError(f"invalid Zstandard uncompressed size ({size})")
+        if size > _resolve_max_size(max_size, "Zstandard"):
+            raise ArchiveCorruptError(
+                f"Zstandard declared size {size} exceeds maximum output size ({limit} bytes)"
+            )
+        if size > 0:
+            limit = min(limit, size)
     try:
         from compression import zstd  # Python 3.14+
     except ImportError:
         zstd = None
-    if zstd is not None:
-        if expected_size is not None and expected_size < 0:
-            raise ArchiveCorruptError(f"invalid Zstandard expected size ({expected_size})")
+    zstandard = None
+    if zstd is None:
         try:
-            out = zstd.decompress(data)
-        except Exception as exc:
-            raise ArchiveCorruptError(f"Zstandard decompression failed: {exc}") from None
-        return _verify_decompressed_size(out, expected_size, "Zstandard")
+            import zstandard
+        except ImportError:
+            raise ArchiveMissingCodecError(ZSTD_INSTALL_HINT) from None
+    if not data:
+        raise ArchiveCorruptError("Zstandard decompression failed: empty input")
     try:
-        import zstandard
-    except ImportError:
-        raise ArchiveMissingCodecError(ZSTD_INSTALL_HINT) from None
-    if (size is not None and size < 0) or (expected_size is not None and expected_size < 0):
-        raise ArchiveCorruptError("invalid Zstandard expected size")
-    max_size = size if size is not None else expected_size
-    try:
-        out = zstandard.ZstdDecompressor().decompress(data, max_output_size=max_size or 0)
+        if zstd is not None:
+            d = zstd.ZstdDecompressor()
+            buf, out = data, b""
+            while True:
+                out += d.decompress(buf, max_length=limit + 1 - len(out))
+                if len(out) > limit:
+                    raise _too_big("Zstandard", limit)
+                buf = b""
+                if d.eof:
+                    break
+                if getattr(d, "needs_input", True):
+                    raise ArchiveCorruptError("Zstandard decompression failed: truncated stream")
+        else:
+            with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data)) as reader:
+                out = _read_bounded(reader, limit, "Zstandard")
+    except ArchiveCorruptError:
+        raise
     except Exception as exc:
         raise ArchiveCorruptError(f"Zstandard decompression failed: {exc}") from None
     return _verify_decompressed_size(out, expected_size, "Zstandard")
@@ -287,23 +364,31 @@ def has_lz4() -> bool:
         return False
 
 
-def lz4_frame_decompress(data: bytes, expected_size: int | None = None) -> bytes:
+def lz4_frame_decompress(data: bytes, expected_size: int | None = None, max_size: int | None = None) -> bytes:
+    limit = _limits(expected_size, max_size, "LZ4")
     try:
         import lz4.frame
     except ImportError:
         raise ArchiveMissingCodecError(LZ4_INSTALL_HINT) from None
-    if expected_size is not None and expected_size < 0:
-        raise ArchiveCorruptError(f"invalid LZ4 expected size ({expected_size})")
+    if not data:
+        raise ArchiveCorruptError("LZ4 decompression failed: empty input")
     try:
-        out = lz4.frame.decompress(data)
+        with lz4.frame.open(io.BytesIO(data), mode="rb") as reader:
+            out = _read_bounded(reader, limit, "LZ4")
+    except ArchiveCorruptError:
+        raise
     except Exception as exc:
         raise ArchiveCorruptError(f"LZ4 decompression failed: {exc}") from None
     return _verify_decompressed_size(out, expected_size, "LZ4")
 
 
 def lz4_block_decompress(
-    data: bytes, uncompressed_size: int, expected_size: int | None = None
+    data: bytes,
+    uncompressed_size: int,
+    expected_size: int | None = None,
+    max_size: int | None = None,
 ) -> bytes:
+    limit = _resolve_max_size(max_size, "LZ4")
     try:
         import lz4.block
     except ImportError:
@@ -312,6 +397,10 @@ def lz4_block_decompress(
         raise ArchiveCorruptError(f"invalid LZ4 uncompressed size ({uncompressed_size})")
     if expected_size is not None and expected_size < 0:
         raise ArchiveCorruptError(f"invalid LZ4 expected size ({expected_size})")
+    if uncompressed_size > limit:
+        raise ArchiveCorruptError(
+            f"LZ4 block size {uncompressed_size} exceeds maximum output size ({limit} bytes)"
+        )
     try:
         out = lz4.block.decompress(data, uncompressed_size=uncompressed_size)
     except Exception as exc:
@@ -319,35 +408,54 @@ def lz4_block_decompress(
     return _verify_decompressed_size(out, expected_size, "LZ4")
 
 
-def lzma1_decompress(data: bytes, size: int, expected_size: int | None = None) -> bytes:
+def lzma1_decompress(
+    data: bytes, size: int, expected_size: int | None = None, max_size: int | None = None
+) -> bytes:
     """LZMA 'alone' data without its 8-byte size field (5 property bytes, then the stream)."""
+    limit = _resolve_max_size(max_size, "LZMA")
     if size < 0 or len(data) < 5:
         raise ArchiveCorruptError("LZMA decompression failed: truncated stream header")
     if expected_size is not None and expected_size < 0:
         raise ArchiveCorruptError(f"invalid LZMA expected size ({expected_size})")
+    if size > limit:
+        raise ArchiveCorruptError(
+            f"LZMA declared size {size} exceeds maximum output size ({limit} bytes)"
+        )
     alone = data[:5] + struct.pack("<Q", size) + data[5:]
     try:
-        out = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(alone)
+        out = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(alone, max_length=size + 1)
     except (lzma.LZMAError, ValueError, OSError) as exc:
         raise ArchiveCorruptError(f"LZMA decompression failed: {exc}") from None
+    if len(out) > size:
+        raise _too_big("LZMA", size)
     return _verify_decompressed_size(out, expected_size, "LZMA")
 
 
-def inflate(data: bytes, raw: bool = False, expected_size: int | None = None) -> bytes:
-    if expected_size is not None and expected_size < 0:
-        raise ArchiveCorruptError(f"invalid zlib expected size ({expected_size})")
+def inflate(
+    data: bytes, raw: bool = False, expected_size: int | None = None, max_size: int | None = None
+) -> bytes:
+    limit = _limits(expected_size, max_size, "zlib")
     try:
-        out = zlib.decompress(data, -15 if raw else zlib.MAX_WBITS)
+        d = zlib.decompressobj(-15 if raw else zlib.MAX_WBITS)
+        out = d.decompress(data, limit + 1)
+        if len(out) <= limit:
+            out += d.flush()
     except zlib.error as exc:
         raise ArchiveCorruptError(f"zlib decompression failed: {exc}") from None
+    if len(out) > limit:
+        raise _too_big("zlib", limit)
+    if not d.eof:
+        raise ArchiveCorruptError("zlib decompression failed: truncated stream")
     return _verify_decompressed_size(out, expected_size, "zlib")
 
 
-def gzip_decompress(data: bytes, expected_size: int | None = None) -> bytes:
-    if expected_size is not None and expected_size < 0:
-        raise ArchiveCorruptError(f"invalid gzip expected size ({expected_size})")
+def gzip_decompress(data: bytes, expected_size: int | None = None, max_size: int | None = None) -> bytes:
+    limit = _limits(expected_size, max_size, "gzip")
     try:
-        out = gzip.decompress(data)
+        with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as reader:
+            out = _read_bounded(reader, limit, "gzip")
+    except ArchiveCorruptError:
+        raise
     except (OSError, EOFError, zlib.error) as exc:
         raise ArchiveCorruptError(f"gzip decompression failed: {exc}") from None
     return _verify_decompressed_size(out, expected_size, "gzip")

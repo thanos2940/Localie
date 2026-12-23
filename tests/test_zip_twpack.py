@@ -197,7 +197,7 @@ def test_zip_read_wraps_errors_as_archive_error(tmp_path: Path, monkeypatch: pyt
 
     with ZipArchive(zp) as ar:
         for exc_cls in (zipfile.BadZipFile, RuntimeError, OSError):
-            monkeypatch.setattr(ar.zf, "read", lambda _info, e=exc_cls: (_ for _ in ()).throw(e("boom")))
+            monkeypatch.setattr(ar.zf, "open", lambda _info, e=exc_cls: (_ for _ in ()).throw(e("boom")))
             with pytest.raises(ArchiveError, match="boom"):
                 ar.read("a.txt")
 
@@ -293,7 +293,7 @@ def test_zip_read_wraps_corrupt_deflate_lzma_and_eof_as_corrupt_error(
             ar.read("lzma.txt")
 
         # EOFError is also wrapped as ArchiveCorruptError
-        monkeypatch.setattr(ar.zf, "read", lambda _info: (_ for _ in ()).throw(EOFError("unexpected eof")))
+        monkeypatch.setattr(ar.zf, "open", lambda _info: (_ for _ in ()).throw(EOFError("unexpected eof")))
         with pytest.raises(ArchiveCorruptError, match="unexpected eof"):
             ar.read("ok.txt")
 
@@ -454,7 +454,7 @@ def test_twpack_read_wraps_codec_and_struct_errors(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(
         twpack_mod,
         "lz4_frame_decompress",
-        lambda _b, **_kw: (_ for _ in ()).throw(ModuleNotFoundError("No module named 'lz4'")),
+        lambda _b, *_a, **_kw: (_ for _ in ()).throw(ModuleNotFoundError("No module named 'lz4'")),
     )
     with pytest.raises(ArchiveError, match="lz4"):
         TotalWarPack(p_lz4).read("c.bin")

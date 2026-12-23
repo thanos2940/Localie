@@ -14,9 +14,11 @@ import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import base as _base
 from . import oodle, ueaes
 from .base import (LZ4_INSTALL_HINT, Archive, ArchiveCorruptError, ArchiveError, BoundedReader,
-                   Member, gzip_decompress, has_lz4, inflate, lz4_block_decompress, norm)
+                   Member, bounded_expected_size, gzip_decompress, has_lz4, inflate,
+                   lz4_block_decompress, norm)
 
 MAGIC = 0x5A6F12E1
 # footer size -> versions it can hold
@@ -336,6 +338,8 @@ class UnrealPak(Archive):
                     raw = r.read_at(e.offset + e.header_size, read_size, f"member {name}")
                     return ueaes.decrypt(raw, self.key)[:e.size]
                 return r.read_at(e.offset + e.header_size, e.size, f"member {name}")
+            limit = _base.DEFAULT_MAX_DECOMPRESSED_BYTES
+            bounded_expected_size(e.usize, limit, f"{self.path.name}: {name}")
             out = bytearray()
             left = e.usize
             for start, end in e.blocks:
@@ -353,6 +357,8 @@ class UnrealPak(Archive):
                     raw = ueaes.decrypt(enc_raw, self.key)[:block_len]
                 else:
                     raw = r.read_at(base + start, block_len, f"member {name} block")
+                if left <= 0:
+                    raise ArchiveCorruptError(f"{self.path.name}: {name} has unexpected extra compressed block")
                 want = min(e.block_size or left, left)
                 if want <= 0:
                     raise ArchiveCorruptError(

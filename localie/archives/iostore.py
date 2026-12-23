@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -11,10 +12,12 @@ import tempfile
 from pathlib import Path
 
 from .. import paths
+from ..core.atomic import reject_symlink, staged_file
+from . import base as _base
 from . import oodle, ueaes
 from .base import (LZ4_INSTALL_HINT, ZSTD_INSTALL_HINT, Archive, ArchiveCorruptError, ArchiveError,
                    ArchiveMissingCompanionError, ArchiveUnsupportedVersionError, BoundedReader, Member,
-                   has_lz4, has_zstd, inflate, norm)
+                   bounded_expected_size, has_lz4, has_zstd, inflate, norm)
 
 MAGIC = b"-==--==--==--==-"
 PACKAGE = 1               # chunk kind: export bundle data (UE 5.0+)
@@ -246,6 +249,8 @@ class IoStore:
             data = ueaes.decrypt(enc_data, self.key)[:stored]
         else:
             data = br.read_at(part_off, stored, f"block {n}")
+        limit = _base.DEFAULT_MAX_DECOMPRESSED_BYTES
+        bounded_expected_size(size, limit, f"{self.path.name}: block {n}")
         if method == 0:
             if len(data) < size:
                 raise ArchiveCorruptError(f"{self.path.name}: truncated uncompressed block {n}")
@@ -254,7 +259,7 @@ class IoStore:
         if name == "oodle":
             return oodle.decompress(data, size)
         if name == "zlib":
-            out = inflate(data)
+            out = inflate(data, max_size=limit)
             if len(out) != size:
                 raise ArchiveCorruptError(
                     f"{self.path.name}: zlib block {n} decompressed to {len(out)} bytes (expected {size})"
@@ -271,6 +276,7 @@ class IoStore:
             length = min(length, limit)
         if length == 0:
             return b""
+        bounded_expected_size(length, _base.DEFAULT_MAX_DECOMPRESSED_BYTES, f"{self.path.name}: chunk {chunk}")
         first, last = offset // self.block_size, (offset + length - 1) // self.block_size
         data = b"".join(self._block(n) for n in range(first, last + 1))
         start = offset % self.block_size
@@ -369,12 +375,59 @@ def _run_retoc(retoc: str, args: list[str]) -> str:
 
 
 class IoStoreRollbackError(RuntimeError):
-    """Rolling back a partially replaced IoStore ``.ucas`` failed; ``.localie-prev`` is preserved."""
+    """Rolling back a partially replaced IoStore ``.ucas`` failed; the previous snapshot is preserved."""
 
-    def __init__(self, message: str, *, original_error: OSError, rollback_error: OSError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        original_error: OSError,
+        rollback_error: OSError,
+        prev_path: Path | None = None,
+    ):
         super().__init__(message)
         self.original_error = original_error
         self.rollback_error = rollback_error
+        self.prev_path = prev_path
+
+
+def _snapshot_exclusive(src: Path) -> Path:
+    """Create an exclusive sibling snapshot of ``src`` via hard link with exclusive copy fallback."""
+    for _ in range(32):
+        candidate = src.with_name(f".{src.name}.{secrets.token_hex(6)}.prev")
+        try:
+            os.link(src, candidate)
+            return candidate
+        except FileExistsError:
+            continue
+        except OSError:
+            break
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=src.parent,
+            prefix=f".{src.name}.",
+            suffix=".prev",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            with open(src, "rb") as sf:
+                shutil.copyfileobj(sf, tf, 1 << 20)
+            tf.flush()
+            try:
+                os.fsync(tf.fileno())
+            except OSError:
+                pass
+        try:
+            shutil.copystat(src, tmp_path)
+        except OSError:
+            pass
+        return tmp_path
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def replace_iostore_pair(
@@ -385,35 +438,31 @@ def replace_iostore_pair(
 ) -> None:
     """Replace an IoStore ``.ucas``/``.utoc`` pair transactionally with rollback on ``.utoc`` failure.
 
-    Snapshots any existing ``out_ucas`` to a sibling ``.localie-prev`` file (hard link with copy
-    fallback) before replacing ``out_ucas`` and then ``out_utoc``. If replacing ``out_utoc`` raises
-    ``PermissionError`` or another ``OSError``, restores ``out_ucas`` from ``.localie-prev`` (or
-    unlinks ``out_ucas`` if no prior file existed), removes temporary files, and raises ``GameLocked``
-    (or ``IoStoreRollbackError`` if rollback itself fails, preserving ``.localie-prev``).
+    Snapshots any existing ``out_ucas`` to an exclusive sibling ``.prev`` file (hard link with
+    exclusive copy fallback) before replacing ``out_ucas`` and then ``out_utoc``. If replacing
+    ``out_utoc`` raises ``PermissionError`` or another ``OSError``, restores ``out_ucas`` from the
+    snapshot (or unlinks ``out_ucas`` if no prior file existed), removes temporary files, and raises
+    ``GameLocked`` (or ``IoStoreRollbackError`` if rollback itself fails, preserving the snapshot).
     """
     from ..core.gamefiles import GameLocked
     stage_ucas = Path(stage_ucas)
     stage_utoc = Path(stage_utoc)
-    out_ucas = Path(out_ucas)
-    out_utoc = Path(out_utoc)
+    out_ucas = reject_symlink(out_ucas)
+    out_utoc = reject_symlink(out_utoc)
     out_ucas.parent.mkdir(parents=True, exist_ok=True)
     out_utoc.parent.mkdir(parents=True, exist_ok=True)
-    prev_ucas = out_ucas.with_name(out_ucas.name + ".localie-prev")
+    prev_ucas: Path | None = None
 
     def _cleanup_temps(*, keep_prev: bool = False) -> None:
-        if not keep_prev:
+        if not keep_prev and prev_ucas is not None:
             prev_ucas.unlink(missing_ok=True)
         stage_ucas.unlink(missing_ok=True)
         stage_utoc.unlink(missing_ok=True)
 
-    prev_ucas.unlink(missing_ok=True)
     had_prev = False
     if out_ucas.is_file():
         try:
-            try:
-                os.link(out_ucas, prev_ucas)
-            except OSError:
-                shutil.copy2(out_ucas, prev_ucas)
+            prev_ucas = _snapshot_exclusive(out_ucas)
             had_prev = True
         except PermissionError:
             _cleanup_temps()
@@ -434,12 +483,13 @@ def replace_iostore_pair(
     def _rollback_ucas() -> OSError | None:
         rb_err: OSError | None = None
         try:
-            if had_prev and prev_ucas.is_file():
+            if had_prev and prev_ucas is not None and prev_ucas.is_file():
                 try:
                     os.replace(prev_ucas, out_ucas)
                 except PermissionError:
                     raise
                 except OSError:
+                    reject_symlink(out_ucas)
                     shutil.copy2(prev_ucas, out_ucas)
                     prev_ucas.unlink(missing_ok=True)
             else:
@@ -455,7 +505,7 @@ def replace_iostore_pair(
     except OSError as exc:
         rb_err = _rollback_ucas()
         if rb_err is not None:
-            if had_prev:
+            if had_prev and prev_ucas is not None:
                 msg = (
                     f"failed to replace {out_utoc.name} ({exc}) and failed to roll back {out_ucas.name} "
                     f"({rb_err}); previous snapshot preserved at {prev_ucas.name}"
@@ -465,7 +515,12 @@ def replace_iostore_pair(
                     f"failed to replace {out_utoc.name} ({exc}) and failed to remove partial {out_ucas.name} "
                     f"({rb_err})"
                 )
-            raise IoStoreRollbackError(msg, original_error=exc, rollback_error=rb_err) from exc
+            raise IoStoreRollbackError(
+                msg,
+                original_error=exc,
+                rollback_error=rb_err,
+                prev_path=prev_ucas if had_prev else None,
+            ) from exc
         if isinstance(exc, PermissionError):
             msg = f"{out_utoc.name} is in use — is the game running?"
         else:
@@ -475,7 +530,8 @@ def replace_iostore_pair(
         _rollback_ucas()
         raise
 
-    prev_ucas.unlink(missing_ok=True)
+    if prev_ucas is not None:
+        prev_ucas.unlink(missing_ok=True)
 
 
 def write_patch_iostore(
@@ -542,15 +598,20 @@ def write_patch_iostore(
                 if check.read(member) != expected_data:
                     raise ArchiveError("the IoStore patch container did not verify")
 
-        out_utoc.parent.mkdir(parents=True, exist_ok=True)
-        stage_utoc = out_utoc.with_name(out_utoc.name + ".localie-tmp")
-        stage_ucas = out_ucas.with_name(out_ucas.name + ".localie-tmp")
-        try:
-            shutil.copy2(tmp_utoc, stage_utoc)
-            shutil.copy2(tmp_ucas, stage_ucas)
-        except BaseException:
-            stage_ucas.unlink(missing_ok=True)
-            stage_utoc.unlink(missing_ok=True)
-            raise
-        replace_iostore_pair(stage_ucas, stage_utoc, out_ucas, out_utoc)
+        with staged_file(out_utoc) as stage_utoc, staged_file(out_ucas) as stage_ucas:
+            with open(tmp_utoc, "rb") as sf, open(stage_utoc, "wb") as df:
+                shutil.copyfileobj(sf, df, 1 << 20)
+                df.flush()
+                try:
+                    os.fsync(df.fileno())
+                except OSError:
+                    pass
+            with open(tmp_ucas, "rb") as sf, open(stage_ucas, "wb") as df:
+                shutil.copyfileobj(sf, df, 1 << 20)
+                df.flush()
+                try:
+                    os.fsync(df.fileno())
+                except OSError:
+                    pass
+            replace_iostore_pair(stage_ucas, stage_utoc, out_ucas, out_utoc)
     return {"path": str(out_utoc), "chunks": len(chunks), "mount": manifest["mount_point"]}

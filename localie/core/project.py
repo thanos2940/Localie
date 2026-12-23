@@ -12,7 +12,6 @@ import re
 import shutil
 import sqlite3
 import struct
-import tempfile
 import threading
 import time
 import unicodedata
@@ -23,6 +22,7 @@ from typing import Callable, Iterable
 from .. import adapters
 from ..paths import DEFAULTS_DIR, PROJECTS_DIR
 from . import db, langs, plurals
+from .atomic import atomic_write_text
 
 STUCK_AFTER = 3  # failed batches after which the runner leaves a string to a person
 _VOCAB: dict[tuple, set[str]] = {}
@@ -48,33 +48,8 @@ def _config_lock(folder: Path) -> threading.RLock:
 
 
 def _write_project_config_atomic(config_path: Path, config: dict) -> None:
-    """Write ``project.json`` via a sibling temp file, fsync, and atomic ``os.replace``."""
-    payload = json.dumps(config, indent=2, ensure_ascii=False)
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(config_path.parent), prefix=".project.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    fd_closed = False
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fd_closed = True
-            fh.write(payload)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, config_path)
-    except BaseException:
-        if not fd_closed:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    """Replace ``project.json`` in one step, so that a reader never sees half of it."""
+    atomic_write_text(config_path, json.dumps(config, indent=2, ensure_ascii=False))
 
 
 def update_project_config(
@@ -622,7 +597,7 @@ class Project:
         return p.read_text(encoding="utf-8") if p.is_file() else ""
 
     def write_text(self, name: str, text: str) -> None:
-        self.path(name).write_text(text, encoding="utf-8")
+        atomic_write_text(self.path(name), text)
 
     def summary(self) -> dict:
         c = self.config

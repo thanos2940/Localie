@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import struct
 
+from . import base as _base
 from .base import (LZ4_INSTALL_HINT, Archive, ArchiveCorruptError, ArchiveError,
-                   ArchiveUnsupportedVersionError, BoundedReader, Member, has_lz4, inflate,
-                   lz4_frame_decompress, norm)
+                   ArchiveUnsupportedVersionError, BoundedReader, Member, bounded_expected_size,
+                   has_lz4, inflate, lz4_frame_decompress, norm)
 
 
 class BsaArchive(Archive):
@@ -85,8 +86,10 @@ class BsaArchive(Archive):
         if len(data) < 4:
             raise ArchiveCorruptError(f"{self.path.name}: {name} compressed payload is truncated")
         usize = struct.unpack_from("<I", data)[0]
+        limit = _base.DEFAULT_MAX_DECOMPRESSED_BYTES
+        bounded_expected_size(usize, limit, f"{self.path.name}: {name}")
         body = data[4:]
-        out = lz4_frame_decompress(body) if self.version == 105 else inflate(body)
+        out = lz4_frame_decompress(body, max_size=limit) if self.version == 105 else inflate(body, max_size=limit)
         if len(out) < usize:
             raise ArchiveCorruptError(
                 f"{self.path.name}: {name} decompressed to {len(out)} bytes (expected {usize})"
@@ -156,10 +159,12 @@ class Ba2Archive(Archive):
             data = r.read_at(off, packed or size, f"member {name}")
         if not packed:
             return data
+        limit = _base.DEFAULT_MAX_DECOMPRESSED_BYTES
+        bounded_expected_size(size, limit, f"{self.path.name}: {name}")
         if self.compression == "lz4" or data[:4] == b"\x04\x22\x4d\x18":
-            out = lz4_frame_decompress(data)
+            out = lz4_frame_decompress(data, max_size=limit)
         else:
-            out = inflate(data)
+            out = inflate(data, max_size=limit)
         if len(out) < size:
             raise ArchiveCorruptError(
                 f"{self.path.name}: {name} decompressed to {len(out)} bytes (expected {size})"

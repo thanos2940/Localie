@@ -16,9 +16,10 @@ import struct
 import tempfile
 from pathlib import Path
 
+from . import base as _base
 from .base import (LZ4_INSTALL_HINT, ZSTD_INSTALL_HINT, Archive, ArchiveCorruptError, ArchiveError,
-                   ArchiveUnsupportedVersionError, BoundedReader, Member, has_lz4, has_zstd,
-                   lz4_frame_decompress, lzma1_decompress, norm, zstd_decompress)
+                   ArchiveUnsupportedVersionError, BoundedReader, Member, bounded_expected_size, has_lz4,
+                   has_zstd, lz4_frame_decompress, lzma1_decompress, norm, zstd_decompress)
 
 F_TIMESTAMPS, F_ENC_INDEX, F_ENC_DATA, F_BIG_HEADER = 0x40, 0x80, 0x10, 0x100
 _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
@@ -104,12 +105,15 @@ class TotalWarPack(Archive):
             raise ArchiveCorruptError(f"{self.path.name}: {name} compressed payload is truncated")
         try:
             (usize,) = struct.unpack_from("<I", data)
+            limit = _base.DEFAULT_MAX_DECOMPRESSED_BYTES
+            bounded_expected_size(usize, limit, f"{self.path.name}: {name}")
+            cap = min(usize, limit) if usize > 0 else limit
             body = data[4:]
             if body[:4] == _ZSTD_MAGIC:
-                return zstd_decompress(body, usize, expected_size=usize)
+                return zstd_decompress(body, usize, expected_size=usize, max_size=cap)
             if body[:4] == _LZ4_MAGIC:
-                return lz4_frame_decompress(body, expected_size=usize)
-            return lzma1_decompress(body, usize, expected_size=usize)
+                return lz4_frame_decompress(body, expected_size=usize, max_size=cap)
+            return lzma1_decompress(body, usize, expected_size=usize, max_size=cap)
         except ArchiveError:
             raise
         except (struct.error, ValueError, IndexError, ModuleNotFoundError, OSError, lzma.LZMAError) as exc:
