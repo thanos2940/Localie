@@ -781,8 +781,8 @@ def import_workspace_tm_tmx(
     """Validate and (when ``dry_run=False``) import a TMX 1.4b file into workspace tm.db."""
     if not data or not data.strip():
         raise ValueError("uploaded TMX file is empty")
-    src_code, tgt_code = tm.project_lang_pair(project)
-    segments = parse_tmx(data, src_code, tgt_code, include_invalid=True)
+    _, tgt_code = tm.project_lang_pair(project)
+    segments = parse_tmx(data, _source_lang_code(project), tgt_code, include_invalid=True)
     stem = slugify(filename.rsplit(".", 1)[0]) if filename else "import"
     source_slug = f"tmx:{stem}"
     return tm.import_entries(

@@ -1389,3 +1389,149 @@ def test_unit_suggest_missing_model_cli_only_budget_and_404(tmp_path: Path, monk
     finally:
         runner.drop(slug)
 
+
+def test_unit_suggest_default_empty_cli_model_and_cli_first_priority(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(runner, "antigravity_models", lambda force=False: [])
+    monkeypatch.setattr(runner, "engine_command", lambda eng: ["claude"] if eng == "claude" else None)
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, model="")
+    try:
+        with server.opened(slug) as p:
+            p.update_settings({"cli_only": True, "api_fallbacks": ""})
+            uid = p.conn.execute("SELECT id FROM units LIMIT 1").fetchone()["id"]
+            folder = p.folder
+
+        rn = runner.get(folder)
+        rn.config.update(engine="claude", model="", fallback_models=[])
+        assert rn._models("translate", p.settings) == [""]
+
+        cli_calls: list[tuple[str, list[str], str]] = []
+        api_calls: list[str] = []
+
+        def fake_cli_call(engine, exe, model, prompt, cwd, stop, **kw):
+            cli_calls.append((engine, list(exe), model))
+            return runner.Reply(text="1| Γεια σου από CLI", tokens_in=12, tokens_out=6, seconds=0.05)
+
+        def fake_api_call(model, prompt, stop=None, timeout=600.0):
+            api_calls.append(model)
+            return server.api_engine.ApiReply(text="1| Από API")
+
+        monkeypatch.setattr(runner, "call_model", fake_cli_call)
+        monkeypatch.setattr(server.api_engine, "available", lambda m: True)
+        monkeypatch.setattr(server.api_engine, "call", fake_api_call)
+
+        # 1. CLI-only project with default empty CLI model "" succeeds instead of HTTP 400
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 200
+        data = json.loads(body)
+        assert data["suggestion"] == "Γεια σου από CLI"
+        assert data["model"] == "default"
+        assert cli_calls == [("claude", ["claude"], "")]
+        assert api_calls == []
+
+        # 2. With API fallback also configured, CLI model "" is still used first without touching paid API
+        with server.opened(slug) as p:
+            p.update_settings({"cli_only": False, "api_fallbacks": "api:gemini:gemini-2.5-flash"})
+        status2, body2 = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status2 == 200
+        assert json.loads(body2)["suggestion"] == "Γεια σου από CLI"
+        assert len(cli_calls) == 2
+        assert api_calls == []
+    finally:
+        runner.drop(slug)
+
+
+def test_unit_suggest_enforces_usage_logging_unpriced_cap_reservations_and_pauses(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(runner, "antigravity_models", lambda force=False: [])
+    monkeypatch.setattr(runner, "engine_command", lambda eng: None)
+    slug, _, _, _ = _make_generic_project(tmp_path, monkeypatch, model="")
+    try:
+        priced = "api:gemini:gemini-2.5-flash"
+        unpriced = "api:openai:deepseek-chat"
+        with server.opened(slug) as p:
+            p.update_settings({
+                "cli_only": False,
+                "api_fallbacks": priced,
+                "budget_cost_project": 1.0,
+            })
+            uid = p.conn.execute("SELECT id FROM units LIMIT 1").fetchone()["id"]
+            folder = p.folder
+
+        monkeypatch.setattr(server.api_engine, "available", lambda m: True)
+        api_calls: list[str] = []
+
+        def fake_api_call(model, prompt, stop=None, timeout=600.0):
+            api_calls.append(model)
+            return server.api_engine.ApiReply(
+                text="1| Μετάφραση API",
+                tokens_in=120,
+                tokens_out=45,
+                cached_in=30,
+                cost_usd=0.0042,
+                cost_unknown=False,
+                seconds=0.12,
+            )
+
+        monkeypatch.setattr(server.api_engine, "call", fake_api_call)
+
+        # 1. Completed inline API suggestion records exact tokens & USD cost in SQLite usage and updates session
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 200
+        assert json.loads(body)["suggestion"] == "Μετάφραση API"
+        rn = runner.get(folder)
+        assert rn.session["calls"] == 1
+        assert rn.session["tokens_in"] == 120
+        assert rn.session["tokens_out"] == 45
+        assert rn.session["cached_in"] == 30
+        assert abs(rn.session["cost_usd"] - 0.0042) < 1e-9
+        assert rn._reserved_spend()["in_flight"] == 0
+        with server.opened(slug) as p:
+            row = p.conn.execute(
+                "SELECT engine, model, calls, tokens_in, tokens_out, cached_in, cost_usd, unpriced_tokens "
+                "FROM usage WHERE engine='api' AND model=?",
+                (priced,),
+            ).fetchone()
+            assert row is not None
+            assert row["calls"] == 1
+            assert row["tokens_in"] == 120
+            assert row["tokens_out"] == 45
+            assert row["cached_in"] == 30
+            assert abs(row["cost_usd"] - 0.0042) < 1e-9
+            assert row["unpriced_tokens"] == 0
+
+        # 2. Unpriced API model is blocked when budget_cost_project > 0 with standard unpriced-cap message
+        with server.opened(slug) as p:
+            p.update_settings({"api_fallbacks": unpriced, "budget_cost_project": 0.50})
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 400
+        err = (json.loads(body).get("detail") or json.loads(body).get("error") or "")
+        assert "Blocked unpriced API model" in err
+        assert unpriced in err
+        assert len(api_calls) == 1
+
+        # 3. Active in-flight reservation saturating configured token cap rejects with HTTP 400 (fail-fast)
+        with server.opened(slug) as p:
+            p.update_settings({"api_fallbacks": priced, "budget_cost_project": 0.0, "budget_tokens_project": 500})
+        res_id, reason, saturated = rn._reserve_api_budget(priced, "in-flight batch prompt")
+        assert res_id is not None and reason == "" and saturated is False
+        try:
+            status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+            assert status == 400
+            err = (json.loads(body).get("detail") or json.loads(body).get("error") or "")
+            assert "reserved" in err.lower()
+            assert len(api_calls) == 1
+        finally:
+            rn._release_api_reservation(res_id)
+
+        # 4. Paused CLI model in self.pauses is skipped so inline suggestion fails over to next available model
+        monkeypatch.setattr(runner, "engine_command", lambda eng: ["agy"] if eng == "antigravity" else None)
+        with server.opened(slug) as p:
+            p.update_settings({"api_fallbacks": priced, "budget_tokens_project": 0, "budget_cost_project": 0.0})
+        rn.config.update(engine="antigravity", model="gemini-cli-1", fallback_models=[])
+        rn._pause("gemini-cli-1", 600, "quota exhausted")
+        status, body = _call("POST", f"/api/p/{slug}/units/{uid}/suggest", headers=AUTH)
+        assert status == 200
+        assert json.loads(body)["model"] == priced
+        assert len(api_calls) == 2
+    finally:
+        runner.drop(slug)
+
