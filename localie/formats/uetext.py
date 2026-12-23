@@ -66,6 +66,8 @@ class UnrealAssetTextFormat(Format):
     markup_help = (LocresFormat.markup_help + " Marks like /*N*/, /*C*/ and /**/ separate the parts of one text "
                    "(a name, a comment, a page): keep each of them exactly where it is.")
     install = "patch-pak"
+    validate_markup = LocresFormat.validate_markup
+    extract_translatable = LocresFormat.extract_translatable
 
     def sniff(self, name: str, head: bytes) -> float:
         return 0.99 if head.startswith(MARK) else 0.0

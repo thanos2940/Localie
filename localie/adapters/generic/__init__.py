@@ -166,10 +166,68 @@ class GenericAdapter:
         self._free_breaks = {r["id"] for r in self.manifest.get("resources", [])
                              if formats.get(r["format"]).free_line_breaks}
         fids = sorted({r["format"] for r in self.manifest.get("resources", [])}) or ["json"]
+        self._formats = [formats.get(fid) for fid in fids]
+        self._markup_validators = self._collect_markup_validators(self._formats)
+        self._text_extractors = self._collect_text_extractors(self._formats)
         self.PROTECTED = formats.protected_pattern(fids)
         self.HIGHLIGHT = self.PROTECTED.pattern
         self.MARKUP_HELP = formats.markup_help(fids)
         self.GAME_NAME = self.manifest.get("title") or config.get("name") or GAME_NAME
+
+    @staticmethod
+    def _collect_markup_validators(fmts: list[fbase.Format]) -> tuple:
+        validators = []
+        seen: set = set()
+        for fmt in fmts:
+            fn = type(fmt).validate_markup
+            if fn is fbase.Format.validate_markup:
+                if fbase.PH_PRINTF not in fmt.placeholders:
+                    continue
+                key = (fn, True)
+            else:
+                key = (fn, False)
+            if key not in seen:
+                seen.add(key)
+                validators.append(fmt.validate_markup)
+        return tuple(validators)
+
+    @staticmethod
+    def _collect_text_extractors(fmts: list[fbase.Format]) -> tuple:
+        extractors = []
+        seen: set = set()
+        for fmt in fmts:
+            fn = type(fmt).extract_translatable
+            if fn is fbase.Format.extract_translatable or fn in seen:
+                continue
+            seen.add(fn)
+            extractors.append(fmt.extract_translatable)
+        return tuple(extractors)
+
+    def validate_markup(self, source: str, target: str) -> tuple[list[dict], set[str]]:
+        if not self._markup_validators:
+            return [], set()
+        issues: list[dict] = []
+        seen_issues: set[tuple[str, str, str]] = set()
+        handled: set[str] = set()
+        for fn in self._markup_validators:
+            res = fn(source, target)
+            if not res:
+                continue
+            fmt_issues, fmt_handled = res
+            for item in fmt_issues:
+                sig = (item["level"], item["code"], item["msg"])
+                if sig not in seen_issues:
+                    seen_issues.add(sig)
+                    issues.append(item)
+            if fmt_handled:
+                handled.update(fmt_handled)
+        return issues, handled
+
+    def extract_translatable(self, text: str) -> str:
+        out = text
+        for fn in self._text_extractors:
+            out = fn(out)
+        return out
 
     def _resolve_manifest_path(self, path: str | Path | None) -> Path:
         if not path:
@@ -249,7 +307,7 @@ class GenericAdapter:
         t = (text or "").strip()
         if not t:
             return "empty"
-        visible = self.PROTECTED.sub(" ", t)
+        visible = self.PROTECTED.sub(" ", self.extract_translatable(t))
         if not re.search(r"[^\W\d_]", visible):
             return "empty"
         v = visible.strip()
