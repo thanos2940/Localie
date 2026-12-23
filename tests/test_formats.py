@@ -116,7 +116,8 @@ def test_jsonspan_duplicate_keys_first_wins():
 def test_json_note_fields_precedence_modes_and_byte_preservation():
     fmt = formats.get("json")
 
-    # Whitespace-only description falls back to comment (precedence over note), and note keys are excluded
+    # Whitespace-only description falls back to comment (precedence over note) on message wrappers,
+    # non-text sibling strings (paths, colors) do not disable wrapper detection, and non-string note keys fall back.
     src = (
         '{\n'
         '  // keep this comment and formatting\n'
@@ -124,8 +125,9 @@ def test_json_note_fields_precedence_modes_and_byte_preservation():
         '    "description": "   \\t  ",\n'
         '    "comment": "  Card tooltip  ",\n'
         '    "note": "Lower priority note",\n'
-        '    "title": "Fireball",\n'
-        '    "body": "Deals 10 damage",\n'
+        '    "icon": "ui/fireball.png",\n'
+        '    "color": "#ff6600",\n'
+        '    "text": "Fireball",\n'
         '  },\n'
         '  "typed": {\n'
         '    "description": 42,\n'
@@ -137,27 +139,25 @@ def test_json_note_fields_precedence_modes_and_byte_preservation():
     opts = fmt.detect(src, "cards.jsonc")
     entries = fmt.read(src, opts)
     assert [(e.key, e.text, e.note) for e in entries] == [
-        ("card.title", "Fireball", "Card tooltip"),
-        ("card.body", "Deals 10 damage", "Card tooltip"),
+        ("card.text", "Fireball", "Card tooltip"),
         ("typed.label", "Confirm", "From context"),
     ]
     assert fmt.write(src, {}, opts) == src
-    out = fmt.write(src, {"card.title": "Πύρινη σφαίρα"}, opts)
+    out = fmt.write(src, {"card.text": "Πύρινη σφαίρα"}, opts)
     expected = src.replace(b'"Fireball"', '"Πύρινη σφαίρα"'.encode("utf-8"))
     assert out == expected
 
-    # records mode with blank-note fallback and multiple fields sharing one cached note
+    # records mode with blank-note fallback on single-message wrappers
     records = (
         '[\n'
-        '  {"id": "q1", "description": "  ", "note": "Quest header", "title": "Lost Ring", "body": "Find the ring."},\n'
-        '  {"id": "q2", "title": "Open Gate"}\n'
+        '  {"id": "q1", "description": "  ", "note": "Quest header", "icon": "ui/ring.png", "text": "Lost Ring"},\n'
+        '  {"id": "q2", "text": "Open Gate"}\n'
         ']\n'
     ).encode("utf-8")
     entries, out, opts = roundtrip("json", "quests.json", records)
     assert opts["mode"] == "records"
     by = {e.key: e for e in entries}
-    assert by["[q1].title"].note == "Quest header"
-    assert by["[q1].body"].note == "Quest header"
+    assert by["[q1].text"].note == "Quest header"
     assert "[q1].note" not in by and "[q1].description" not in by
 
     # langfield mode preserves sibling languages and note fields untouched
@@ -172,6 +172,124 @@ def test_json_note_fields_precedence_modes_and_byte_preservation():
     parsed = json.loads(out)
     assert parsed["greet"]["de"] == "Hallo"
     assert parsed["greet"]["comment"] == "Greeting"
+
+
+def test_json_extracts_player_facing_description_and_notes_fields():
+    # Nested game objects with player-facing description/notes/context
+    nested = json.dumps({
+        "fireball": {
+            "title": "Fireball",
+            "description": "Hurls a blazing sphere.",
+            "notes": "Ignites flammable surfaces.",
+            "context": "Evocation spell",
+        },
+        "button": {
+            "text": "Fireball",
+            "label": "Cast",
+            "description": "Click to cast.",
+        },
+        "mixed": {
+            "title": "Spellbook",
+            "text": "Open spellbook",
+            "description": "Shows learned spells.",
+        },
+        "priced": {
+            "id": "sword_01",
+            "value": "100",
+            "description": "A sharp iron blade.",
+        },
+    }, indent=2).encode("utf-8")
+    entries, out, _ = roundtrip("json", "spells.json", nested)
+    keys = [e.key for e in entries]
+    assert keys == [
+        "fireball.title",
+        "fireball.description",
+        "fireball.notes",
+        "fireball.context",
+        "button.text",
+        "button.label",
+        "button.description",
+        "mixed.title",
+        "mixed.text",
+        "mixed.description",
+        "priced.description",
+    ]
+    parsed = json.loads(out)
+    assert parsed["fireball"]["description"] == "Ελ Hurls a blazing sphere."
+    assert parsed["fireball"]["notes"] == "Ελ Ignites flammable surfaces."
+    assert parsed["button"]["description"] == "Ελ Click to cast."
+    assert parsed["priced"]["value"] == "100"
+    assert parsed["priced"]["description"] == "Ελ A sharp iron blade."
+
+    # records arrays with multiple player-facing fields
+    records = json.dumps([
+        {
+            "id": "q1",
+            "title": "Lost Ring",
+            "description": "Find the ring in the ruins.",
+            "notes": "Optional side quest",
+            "context": "Act I",
+        },
+        {
+            "id": "q2",
+            "title": "Open Gate",
+            "description": "Pull the rusty lever.",
+        },
+    ], indent=2).encode("utf-8")
+    entries, out, opts = roundtrip("json", "quests.json", records)
+    assert opts["mode"] == "records"
+    assert [e.key for e in entries] == [
+        "[q1].title",
+        "[q1].description",
+        "[q1].notes",
+        "[q1].context",
+        "[q2].title",
+        "[q2].description",
+    ]
+    parsed = json.loads(out)
+    assert parsed[0]["description"] == "Ελ Find the ring in the ruins."
+    assert parsed[0]["notes"] == "Ελ Optional side quest"
+
+    # Flat UI catalog with keys named description/note/notes/context
+    flat = json.dumps({
+        "title": "Settings",
+        "description": "Adjust audio and video.",
+        "note": "Restart required",
+        "notes": "Saved automatically",
+        "context": "Main menu",
+    }, indent=2).encode("utf-8")
+    entries, out, _ = roundtrip("json", "ui.json", flat)
+    assert [e.key for e in entries] == ["title", "description", "note", "notes", "context"]
+    parsed = json.loads(out)
+    assert parsed["description"] == "Ελ Adjust audio and video."
+    assert parsed["note"] == "Ελ Restart required"
+
+    # Description-only objects
+    desc_only = json.dumps({
+        "rusty_key": {"description": "A rusty iron key."},
+        "quest_note": {"id": "qn1", "description": "Defeat the goblin king."},
+    }, indent=2).encode("utf-8")
+    entries, out, _ = roundtrip("json", "items.json", desc_only)
+    assert [e.key for e in entries] == ["rusty_key.description", "quest_note.description"]
+    parsed = json.loads(out)
+    assert parsed["rusty_key"]["description"] == "Ελ A rusty iron key."
+    assert parsed["quest_note"]["description"] == "Ελ Defeat the goblin king."
+
+    # Chrome / WebExtension message + description wrapper keeps description as translator note
+    webext = json.dumps({
+        "greet": {
+            "message": "Welcome, $USER$!",
+            "description": "Greeting on the home screen",
+            "placeholders": {"user": {"content": "$1"}},
+        },
+    }, indent=2).encode("utf-8")
+    entries, out, _ = roundtrip("json", "messages.json", webext)
+    assert [(e.key, e.text, e.note) for e in entries] == [
+        ("greet.message", "Welcome, $USER$!", "Greeting on the home screen"),
+    ]
+    parsed = json.loads(out)
+    assert parsed["greet"]["message"] == "Ελ Welcome, $USER$!"
+    assert parsed["greet"]["description"] == "Greeting on the home screen"
 
 
 def test_json_flat_catalog_linear_scaling():
