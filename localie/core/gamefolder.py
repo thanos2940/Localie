@@ -23,7 +23,7 @@ from typing import Callable
 
 from .. import archives, formats
 from ..adapters import generic
-from . import db, fontfix, markup
+from . import db, fontfix, markup, pathguard
 from .atomic import atomic_write_bytes, atomic_write_text, replace_file, snapshot_file, staged_file
 from .build import collect_texts, hard_qa_error_counts
 from .gamefiles import GameLocked, _acquire_lock, atomic_copy  # noqa: F401  (the runner waits and retries on it)
@@ -50,6 +50,14 @@ def create_project(name: str, target_lang: str, target_code: str, game_dir: str,
     from ..formats import language
     if not resources:
         raise ValueError("choose at least one file to translate")
+    target_code = pathguard.validate_target_code(target_code)
+    for i, r in enumerate(resources, 1):
+        if not r.get("format"):
+            continue
+        resolve_in_game_dir(Path(game_dir), r.get("path"))
+        pathguard.validate_resource_id(r.get("id") or f"r{i:02d}")
+    for ref in reference or []:
+        resolve_in_game_dir(Path(game_dir), ref.get("path"))
     p = Project.create(name, "generic", target_lang, target_code, source_lang=language.name(source_lang),
                        extra_config={"engine": engine, "game_title": title, "settings": {"game_dir": str(game_dir)}})
     try:
@@ -89,12 +97,14 @@ def import_reference_resources(p: Project, game_dir: str, refs: list[dict], prog
     for r in man["resources"]:
         by_set.setdefault(r.get("set_tag") or _tag(r), r)
     texts: dict[str, str] = {}
+    game_root = Path(game_dir)
     for ref in refs:
+        resolve_in_game_dir(game_root, ref.get("path"))
         target = by_set.get(_tag(ref))
         if not target:
             continue
         try:
-            data = generic.read_resource_bytes(Path(game_dir), ref)
+            data = generic.read_resource_bytes(game_root, ref)
             opts = {**(ref.get("options") or {}), "view": "written"}
             entries = list(formats.get(ref["format"]).read(data, opts))
             if not entries:
@@ -130,14 +140,32 @@ def _targets(p: Project) -> dict:
     return out
 
 
+def _sibling_in_game_dir(game_dir: Path, resolved_target: Path, suffix: str) -> Path:
+    resolved_game_dir = Path(game_dir).resolve()
+    rel_norm = str(resolved_target.relative_to(resolved_game_dir)).replace("\\", "/")
+    return resolve_in_game_dir(game_dir, rel_norm + suffix)
+
+
 def _patch_pak_path(game_dir: Path, pak_rel: str, code: str) -> Path:
-    return game_dir / Path(pak_rel).parent / "~mods" / f"Localie_{code}_P.pak"
+    safe_code = pathguard.validate_target_code(code)
+    pak_path = resolve_in_game_dir(game_dir, pak_rel)
+    resolved_game_dir = Path(game_dir).resolve()
+    pak_parent_rel = pak_path.parent.relative_to(resolved_game_dir)
+    rel_out = (pak_parent_rel / "~mods" / f"Localie_{safe_code}_P.pak").as_posix()
+    return resolve_in_game_dir(game_dir, rel_out)
 
 
 def _patch_iostore_paths(game_dir: Path, utoc_rel: str, code: str) -> tuple[Path, Path, Path]:
-    mods = game_dir / Path(utoc_rel).parent / "~mods"
-    stem = f"Localie_{code}_P"
-    return mods / f"{stem}.utoc", mods / f"{stem}.ucas", mods / f"{stem}.pak"
+    safe_code = pathguard.validate_target_code(code)
+    utoc_path = resolve_in_game_dir(game_dir, utoc_rel)
+    resolved_game_dir = Path(game_dir).resolve()
+    utoc_parent_rel = utoc_path.parent.relative_to(resolved_game_dir)
+    stem = f"Localie_{safe_code}_P"
+    return (
+        resolve_in_game_dir(game_dir, (utoc_parent_rel / "~mods" / f"{stem}.utoc").as_posix()),
+        resolve_in_game_dir(game_dir, (utoc_parent_rel / "~mods" / f"{stem}.ucas").as_posix()),
+        resolve_in_game_dir(game_dir, (utoc_parent_rel / "~mods" / f"{stem}.pak").as_posix()),
+    )
 
 
 def _patch_pak_fonts(font_map: dict, rel: str, problems: list[str]) -> tuple[dict[str, bytes], int]:
@@ -287,31 +315,13 @@ def _write_pak_atomic(out: Path, pak_files: dict[str, bytes], mount: str, versio
 
 
 def resolve_in_game_dir(game_dir: Path, rel: str) -> Path:
-    if not isinstance(rel, str) or not rel or "\x00" in rel:
-        raise ValueError(f"invalid game path: {rel!r}")
-    cleaned = rel.replace("\\", "/")
-    if cleaned.startswith("/"):
-        raise ValueError(f"game path escapes game folder: {rel!r}")
-    if len(cleaned) >= 2 and cleaned[0].isascii() and cleaned[0].isalpha() and cleaned[1] == ":":
-        raise ValueError(f"game path escapes game folder: {rel!r}")
-    if any(part == ".." for part in cleaned.split("/")):
-        raise ValueError(f"game path escapes game folder: {rel!r}")
-    root = Path(game_dir).resolve()
-    target = (root / cleaned).resolve()
-    if target == root or not target.is_relative_to(root):
-        raise ValueError(f"game path escapes game folder: {rel!r}")
-    return target
+    return pathguard.resolve_contained_relative(game_dir, rel, allow_root=False, label="game path")
 
 
 def _loose_path(game_dir: Path, archive_rel: str, member: str) -> Path:
-    if "\x00" in archive_rel or "\x00" in member:
-        raise ValueError(f"invalid loose path: {member!r}")
-    root = game_dir.resolve()
-    rel_archive = archive_rel.replace("\\", "/")
-    rel_member = member.replace("\\", "/")
-    if len(rel_member) >= 2 and rel_member[0].isascii() and rel_member[0].isalpha() and rel_member[1] == ":":
-        raise ValueError(f"loose path escapes game folder: {member!r}")
-    target = (root / Path(rel_archive).parent / rel_member).resolve()
+    archive_path = resolve_in_game_dir(game_dir, archive_rel)
+    root = Path(game_dir).resolve()
+    target = pathguard.resolve_contained_relative(archive_path.parent, member, allow_root=False, label="loose path")
     if target == root or not target.is_relative_to(root):
         raise ValueError(f"loose path escapes game folder: {member!r}")
     return target
@@ -319,25 +329,25 @@ def _loose_path(game_dir: Path, archive_rel: str, member: str) -> Path:
 
 def status(p: Project) -> dict:
     game_dir = Path(p.settings.get("game_dir") or p.adapter.manifest.get("game_dir") or "")
+    resolved_game_dir = game_dir.resolve()
     last = db.get_meta(p.conn, "game_export") or {}
     files = []
     for (install, rel), res in _targets(p).items():
-        live = game_dir / rel
+        live = resolve_in_game_dir(game_dir, rel)
         info = {"path": rel, "install": install, "resources": [r["id"] for r in res],
                 "members": [r.get("member") for r in res if r.get("member")],
                 "strings": sum(r.get("strings", 0) for r in res), "exists": live.is_file()}
         if install in ("replace", "archive"):
-            info["backup"] = live.with_name(live.name + BACKUP).is_file()
+            info["backup"] = _sibling_in_game_dir(game_dir, live, BACKUP).is_file()
         if install == "patch-pak":
             out = _patch_pak_path(game_dir, rel, p.config["target_code"])
-            info["writes"] = str(out.relative_to(game_dir))
+            info["writes"] = str(out.relative_to(resolved_game_dir))
             info["installed"] = out.is_file()
         if install == "patch-iostore":
             utoc_out, ucas_out, pak_out = _patch_iostore_paths(game_dir, rel, p.config["target_code"])
-            info["writes"] = str(utoc_out.relative_to(game_dir))
+            info["writes"] = str(utoc_out.relative_to(resolved_game_dir))
             info["installed"] = utoc_out.is_file() and ucas_out.is_file() and pak_out.is_file()
         if install == "loose":
-            resolved_game_dir = game_dir.resolve()
             loose_paths = [_loose_path(game_dir, rel, r["member"]) for r in res]
             info["writes"] = [str(p_out.relative_to(resolved_game_dir)) for p_out in loose_paths]
             info["installed"] = all(p_out.is_file() for p_out in loose_paths)
@@ -474,7 +484,9 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             if sep:
                 texts_by_res.setdefault(rid, {})[uid] = text
 
+    resolved_game_dir = game_dir.resolve()
     for (install, rel), res in _targets(p).items():
+        live = resolve_in_game_dir(game_dir, rel)
         progress(f"Writing {rel}…")
         new = {}
         for r in res:
@@ -482,14 +494,14 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             data, lost = _write_resource(p, r, base, scoped)
             new[r["id"]] = data
             not_stored.update(lost)
-        live = game_dir / rel
         if install in ("replace", "archive") and not live.is_file():
             problems.append(f"{rel}: not found in the game folder — is the game folder right?")
             continue
         try:
             if install == "replace":
                 r = res[0]
-                backup = live.with_name(live.name + BACKUP)
+                backup = _sibling_in_game_dir(game_dir, live, BACKUP)
+                _sibling_in_game_dir(game_dir, live, ".localie-tmp")
                 if not backup.is_file():
                     if not _original_ok(live, r["sha1"], None):
                         problems.append(f"{rel}: the game's file changed since the project was made (a patch?) — re-scan the game")
@@ -509,7 +521,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                 _checkpoint_commit(rel, target_sha1)
             elif install == "archive":
                 facts = res[0].get("archive") or {}
-                backup = live.with_name(live.name + BACKUP)
+                backup = _sibling_in_game_dir(game_dir, live, BACKUP)
                 if not backup.is_file():
                     if facts.get("sha1") and not _original_ok(live, facts["sha1"], None):
                         problems.append(f"{rel}: the game's archive changed since the project was made — re-scan the game")
@@ -556,7 +568,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             elif install == "patch-pak":
                 facts = res[0].get("archive") or {}
                 out = _patch_pak_path(game_dir, rel, code)
-                out_rel = str(out.relative_to(game_dir)).replace("\\", "/")
+                out_rel = str(out.relative_to(resolved_game_dir)).replace("\\", "/")
                 mount = facts.get("mount", "../../../")
                 pak_version = min(int(facts.get("pak_version") or 8), 9)
                 batch = patch_pak_batches.get(out)
@@ -597,7 +609,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             elif install == "patch-iostore":
                 facts = res[0].get("archive") or {}
                 utoc_out, ucas_out, pak_out = _patch_iostore_paths(game_dir, rel, code)
-                utoc_rel = str(utoc_out.relative_to(game_dir)).replace("\\", "/")
+                utoc_rel = str(utoc_out.relative_to(resolved_game_dir)).replace("\\", "/")
                 mount = facts.get("mount", "../../../")
                 toc_version = facts.get("toc_version", "PerfectHashWithOverflow")
                 batch = patch_iostore_batches.get(utoc_out)
@@ -704,7 +716,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
         ucas_out = batch["ucas_out"]
         pak_out = batch["pak_out"]
         utoc_key = batch["utoc_rel"]
-        ucas_key = str(ucas_out.relative_to(game_dir)).replace("\\", "/")
+        ucas_key = str(ucas_out.relative_to(resolved_game_dir)).replace("\\", "/")
         utoc_out.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=utoc_out.parent, prefix=".localie-iostore-") as stage_dir:
             stage_utoc = Path(stage_dir) / utoc_out.name
@@ -745,7 +757,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                 _checkpoint_commit(ucas_key, ucas_sha1)
                 _checkpoint_commit(utoc_key, utoc_sha1)
         if pak_out not in wrote_patch_pak and pak_out not in patch_pak_batches:
-            pak_key = str(pak_out.relative_to(game_dir)).replace("\\", "/")
+            pak_key = str(pak_out.relative_to(resolved_game_dir)).replace("\\", "/")
             extra_fonts, n_fonts = _patch_pak_fonts(font_map, batch["rels"][0], problems)
             fonts_applied += n_fonts
             _promote_if_live_matches(pak_key, pak_out)
@@ -923,12 +935,12 @@ def restore(p: Project) -> dict:
             done_set.add(key)
             _persist_progress(key)
     for (install, rel), res in _targets(p).items():
-        live = game_dir / rel
+        live = resolve_in_game_dir(game_dir, rel)
         try:
             if install in ("replace", "archive"):
                 if rel in done_set:
                     continue
-                backup = live.with_name(live.name + BACKUP)
+                backup = _sibling_in_game_dir(game_dir, live, BACKUP)
                 if backup.is_file():
                     atomic_copy(backup, live, f"{live.name} is in use — close the game first.")
                     done.append(rel)
@@ -936,26 +948,23 @@ def restore(p: Project) -> dict:
                     _persist_progress(rel)
             elif install == "patch-pak":
                 out = _patch_pak_path(game_dir, rel, p.config["target_code"])
-                key = str(out.relative_to(game_dir)).replace("\\", "/")
+                key = str(out.relative_to(resolved_game_dir)).replace("\\", "/")
                 if out.is_file():
                     out.unlink()
-                    done.append(str(out.relative_to(game_dir)))
+                    done.append(str(out.relative_to(resolved_game_dir)))
                     _persist_progress(key)
             elif install == "patch-iostore":
                 for p_out in _patch_iostore_paths(game_dir, rel, p.config["target_code"]):
-                    key = str(p_out.relative_to(game_dir)).replace("\\", "/")
+                    key = str(p_out.relative_to(resolved_game_dir)).replace("\\", "/")
                     if p_out.is_file():
                         p_out.unlink()
-                        done.append(str(p_out.relative_to(game_dir)))
+                        done.append(str(p_out.relative_to(resolved_game_dir)))
                         _persist_progress(key)
                     for snap in p_out.parent.glob(f".{p_out.name}.*.prev"):
                         if not snap.is_symlink():
                             snap.unlink(missing_ok=True)
-                    legacy_prev = p_out.with_name(p_out.name + ".localie-prev")
-                    if not legacy_prev.is_symlink():
-                        legacy_prev.unlink(missing_ok=True)
+                    _sibling_in_game_dir(game_dir, p_out, ".localie-prev").unlink(missing_ok=True)
             elif install == "loose":
-                resolved_game_dir = game_dir.resolve()
                 for r in res:
                     out = _loose_path(game_dir, rel, r["member"])
                     key = str(out.relative_to(resolved_game_dir)).replace("\\", "/")
@@ -1084,14 +1093,15 @@ def _refresh_locked(
     # Phase 1: read and hash every resource; backups, cached originals and the manifest stay as they are.
     for r in staged_man["resources"]:
         rel = r["path"]
-        live = game_dir / rel
+        live = resolve_in_game_dir(game_dir, rel)
+        orig_path = pathguard.resolve_contained_relative(base, r.get("original"), label="manifest original")
         source = live
         backup_replaced = False
         if r.get("install") in ("replace", "archive"):
             if rel in backup_decisions:
                 source, backup_replaced = backup_decisions[rel]
             else:
-                backup = live.with_name(live.name + BACKUP)
+                backup = _sibling_in_game_dir(game_dir, live, BACKUP)
                 if backup.is_file() and live.is_file():
                     live_sha1 = _sha1_file(live)
                     known_ours = {s for s in (last_files.get(rel), last_pending.get(rel)) if s}
@@ -1130,7 +1140,7 @@ def _refresh_locked(
             if dry_run:
                 overrides[r["id"]] = data
             else:
-                original_updates.append((base / r["original"], data))
+                original_updates.append((orig_path, data))
                 r["sha1"] = digest
             changed.append(r.get("member") or rel)
         if not dry_run and r.get("member") and source == live:
@@ -1305,11 +1315,11 @@ def _refresh_group_locked(
     new_originals: set[str] = set()         # paths whose backup was replaced by the game's new file
     for rk, r in unique_resources.items():
         rel = r["path"]
-        live = game_dir / rel
+        live = resolve_in_game_dir(game_dir, rel)
         source = sources.get(rel)
         if source is None:
             source = live
-            backup = live.with_name(live.name + BACKUP)
+            backup = _sibling_in_game_dir(game_dir, live, BACKUP)
             if r.get("install") in ("replace", "archive") and backup.is_file() and live.is_file():
                 live_sha1 = _sha1_file(live)
                 orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
@@ -1366,7 +1376,7 @@ def _refresh_group_locked(
                 if chunk_id:
                     r.setdefault("options", {})["chunk_id"] = chunk_id
                 if digest != r.get("sha1"):
-                    dst_orig = base / r["original"]
+                    dst_orig = pathguard.resolve_contained_relative(base, r.get("original"), label="manifest original")
                     undo.remember(dst_orig)
                     canon = written_canonical.get(rk)
                     if canon is None:

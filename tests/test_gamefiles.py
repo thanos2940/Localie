@@ -313,3 +313,123 @@ def test_build_install_and_restore_use_atomic_copy_and_gamelocked(setup, monkeyp
     assert any(name.startswith(f".{live.name}.") and name.endswith(".tmp") and dst == live for name, dst in seen)
     assert live.read_bytes() == orig
 
+
+def test_gamefiles_settings_and_paths_containment(setup, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from localie.server import app as server
+
+    p, game, live = setup
+    monkeypatch.setattr(server, "PROJECTS_DIR", tmp_path / "projects")
+    headers = {"X-Localie-Token": server.API_TOKEN}
+    client = TestClient(server.app, base_url="http://127.0.0.1:8765", raise_server_exceptions=False)
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_pak = outside_dir / "secret.pak"
+    outside_pak.write_bytes(b"SECRET_PAK")
+
+    # 1. Valid default sibling Localie-work, game_dir, and project folder work_dir are accepted
+    default_work = bg3.default_work_dir(game)
+    assert gamefiles.paths(p)["work"] == default_work.resolve()
+
+    for valid_work in (str(default_work), str(default_work / "sub"), str(game), str(game / "tmp"), str(p.folder), str(p.folder / "scratch")):
+        resp = client.put(f"/api/p/{p.slug}/game", headers=headers, json={"work_dir": valid_work})
+        assert resp.status_code == 200, f"expected 200 for valid work_dir={valid_work!r}, got {resp.status_code}: {resp.text}"
+
+    # Valid source and context files inside game_dir (absolute or relative) are accepted
+    resp = client.put(
+        f"/api/p/{p.slug}/game",
+        headers=headers,
+        json={
+            "game_source_file": str(live),
+            "game_context_files": f"{game / 'Data' / 'Gustav.pak'};Data/Shared.pak",
+            "work_dir": "",
+        },
+    )
+    assert resp.status_code == 200
+
+    # Valid project still exports and restores cleanly using default sibling Localie-work
+    translate_all(p)
+    exp = gamefiles.export_to_game(p)
+    assert exp["counts"]["translated"] >= 15
+    rest = gamefiles.restore_original(p)
+    assert rest["restored"] == str(live)
+
+    # 2. Invalid game_source_file, game_context_files, and work_dir rejected by PUT /api/p/{slug}/game
+    bad_source_values = [
+        str(outside_pak),
+        "../outside/secret.pak",
+        "..\\outside\\secret.pak",
+        "C:/Windows/win.ini",
+        "C:\\Windows\\win.ini",
+        "Data/bad\x00.pak",
+        str(game),
+    ]
+    bad_work_values = [
+        str(outside_dir),
+        "../outside",
+        "..\\outside",
+        "C:/Windows/Temp",
+        "work\x00dir",
+    ]
+
+    sym_source = game / "Data" / "sym_escape.pak"
+    sym_work_in_game = game / "sym_work"
+    try:
+        sym_source.symlink_to(outside_pak)
+        sym_work_in_game.symlink_to(outside_dir, target_is_directory=True)
+        bad_source_values.append(str(sym_source))
+        bad_source_values.append("Data/sym_escape.pak")
+        bad_work_values.append(str(sym_work_in_game))
+    except OSError:
+        pass
+
+    for bad_src in bad_source_values:
+        r_src = client.put(f"/api/p/{p.slug}/game", headers=headers, json={"game_source_file": bad_src})
+        assert r_src.status_code == 400, f"expected 400 for game_source_file={bad_src!r}"
+        r_ctx = client.put(f"/api/p/{p.slug}/game", headers=headers, json={"game_context_files": f"{game / 'Data' / 'Gustav.pak'};{bad_src}"})
+        assert r_ctx.status_code == 400, f"expected 400 for game_context_files={bad_src!r}"
+
+    for bad_work in bad_work_values:
+        r_work = client.put(f"/api/p/{p.slug}/game", headers=headers, json={"work_dir": bad_work})
+        assert r_work.status_code == 400, f"expected 400 for work_dir={bad_work!r}"
+
+    # 3. Tampered settings on disk are rejected by paths(), ensure_original(), export_to_game(), restore_original()
+    orig_settings = dict(p.settings)
+    try:
+        for bad_src in bad_source_values:
+            p.settings["game_source_file"] = bad_src
+            with pytest.raises(ValueError):
+                gamefiles.paths(p)
+            with pytest.raises(ValueError):
+                gamefiles.ensure_original(p)
+            with pytest.raises(ValueError):
+                gamefiles.export_to_game(p)
+            with pytest.raises(ValueError):
+                gamefiles.restore_original(p)
+            assert outside_pak.read_bytes() == b"SECRET_PAK"
+
+        p.settings.update(orig_settings)
+        for bad_work in bad_work_values:
+            p.settings["work_dir"] = bad_work
+            with pytest.raises(ValueError):
+                gamefiles.paths(p)
+
+        # Symlinked default Localie-work pointing outside must also be rejected
+        p.settings.update(orig_settings)
+        p.settings["work_dir"] = ""
+        if not default_work.exists():
+            try:
+                default_work.symlink_to(outside_dir, target_is_directory=True)
+            except OSError:
+                pass
+            else:
+                with pytest.raises(ValueError, match="escapes"):
+                    gamefiles.paths(p)
+                default_work.unlink()
+    finally:
+        p.settings.update(orig_settings)
+        db.close_all_pools()
+
+

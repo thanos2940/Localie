@@ -5,6 +5,7 @@ from collections.abc import Iterator
 import csv
 import io
 import json
+from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat

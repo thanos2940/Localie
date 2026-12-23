@@ -779,11 +779,11 @@ def scan_game(body: dict = Body(...)):
 @app.post("/api/projects/from-scan")
 def create_from_scan(body: dict = Body(...)):
     """A project from a scan: the chosen resources are copied out of the game and imported."""
-    from ..core import gamefolder
+    from ..core import gamefolder, pathguard
     name = (body.get("name") or "").strip()
     if not name:
         raise ValueError("give the project a name")
-    code = (body.get("target_code") or "").strip().lower()
+    code = pathguard.validate_target_code((body.get("target_code") or "").strip().lower())
     lang = body.get("target_lang") or dict(TARGET_LANGUAGES).get(code) or code
     game_dir = (body.get("game_dir") or "").strip()
     if not Path(game_dir).is_dir():
@@ -792,6 +792,13 @@ def create_from_scan(body: dict = Body(...)):
     resources = [r for r in body.get("resources") or [] if r.get("format") and not r.get("engine_text")]
     if not resources:
         raise ValueError("choose at least one file to translate")
+    for i, r in enumerate(resources, 1):
+        pathguard.resolve_contained_relative(game_dir, r.get("path"), label="game resource path")
+        if r.get("id") is not None and r.get("id") != "":
+            pathguard.validate_resource_id(r["id"])
+    references = body.get("reference") or []
+    for ref in references:
+        pathguard.resolve_contained_relative(game_dir, ref.get("path"), label="reference resource path")
     slug = slugify(name)
     if (PROJECTS_DIR / slug).exists():
         raise FileExistsError(f"a project named '{name}' already exists")
@@ -963,7 +970,7 @@ def rescan_game_group(group_id: str, body: dict = Body(default={})):
             for p in opened_projects:
                 p.close()
 
-    return {"job": jobs.start("group-rescan", work), "group_id": group_id}
+    return {"job": jobs.start("group-rescan", work, project=None), "group_id": group_id}
 
 
 @app.get("/api/p/{slug}/sections")
@@ -4144,6 +4151,7 @@ def game_settings(slug: str, body: dict = Body(...)):
     if changes.get("export_qa_gate") not in (None, *EXPORT_QA_GATES):
         raise ValueError(f"export_qa_gate must be one of {', '.join(EXPORT_QA_GATES)}")
     with opened(slug) as p:
+        gamefiles.validate_settings(p, {**p.settings, **changes})
         p.update_settings(changes)
         return gamefiles.status(p)
 

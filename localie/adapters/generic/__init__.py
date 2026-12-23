@@ -18,6 +18,7 @@ import struct
 from pathlib import Path
 
 from ... import archives, formats
+from ...core import pathguard
 from ...formats import base as fbase
 from ...formats import language
 from . import sequence
@@ -65,7 +66,7 @@ def _safe(name: str) -> str:
 
 def read_resource_bytes(game_dir: Path, res: dict) -> bytes:
     """The resource's current bytes in the game (a loose file or an archive member)."""
-    path = Path(game_dir) / res["path"]
+    path = pathguard.resolve_contained_relative(game_dir, res.get("path"), label="game resource path")
     if not res.get("member"):
         return path.read_bytes()
     with archives.open_archive(path, res.get("container") or None,
@@ -79,20 +80,25 @@ def create_manifest(project_folder: Path, game_dir: str | Path, resources: list[
     game_dir = Path(game_dir)
     src = Path(project_folder) / "source"
     originals = src / "originals"
-    originals.mkdir(parents=True, exist_ok=True)
-    out = []
-    archive_info: dict[str, dict] = {}
+    prepared: list[tuple[int, dict, Path, str, str, Path]] = []
     for i, r in enumerate(resources, 1):
         if not r.get("format"):
             continue
-        full = (game_dir / r["path"]).resolve()
-        if game_dir.resolve() not in full.parents:
-            raise ValueError(f"{r['path']} is outside the game folder")
+        full = pathguard.resolve_contained_relative(game_dir, r.get("path"), label="game resource path")
+        rid = pathguard.validate_resource_id(r.get("id") or f"r{i:02d}")
+        name, orig_target = pathguard.build_original_path(originals, rid, r.get("member") or r["path"])
+        prepared.append((i, r, full, rid, name, orig_target))
+    if not prepared:
+        raise ValueError("no readable resources were chosen")
+    originals.mkdir(parents=True, exist_ok=True)
+    out = []
+    archive_info: dict[str, dict] = {}
+    for i, r, full, rid, name, orig_target in prepared:
         progress(f"Copying {r.get('member') or r['path']} ({i}/{len(resources)})…")
         data = read_resource_bytes(game_dir, r)
-        rid = r.get("id") or f"r{i:02d}"
-        name = f"{rid}__{_safe(Path(r.get('member') or r['path']).name)}"
-        (originals / name).write_bytes(data)
+        # Re-verify containment after originals directory exists so symlinked targets cannot escape.
+        _, checked_target = pathguard.build_original_path(originals, rid, r.get("member") or r["path"])
+        checked_target.write_bytes(data)
         entry = {"id": rid, "path": r["path"], "member": r.get("member", ""), "container": r.get("container", ""),
                  "format": r["format"], "options": dict(r.get("options") or {}), "language": r.get("language"),
                  "original": f"originals/{name}", "sha1": sha1(data), "install": r.get("install") or "replace",
@@ -105,8 +111,6 @@ def create_manifest(project_folder: Path, game_dir: str | Path, resources: list[
                 archive_info[r["path"]] = _archive_facts(game_dir, r)
             entry["archive"] = archive_info[r["path"]]
         out.append(entry)
-    if not out:
-        raise ValueError("no readable resources were chosen")
     manifest = {"version": 1, "title": title, "engine": engine, "game_dir": str(game_dir), "source_lang": source_lang,
                 "resources": out}
     if any(r["format"] == "renpy" for r in out):
@@ -129,7 +133,7 @@ def renpy_speakers(game_dir: Path) -> dict[str, str]:
 
 
 def _archive_facts(game_dir: Path, r: dict) -> dict:
-    path = Path(game_dir) / r["path"]
+    path = pathguard.resolve_contained_relative(game_dir, r.get("path"), label="game archive path")
     st = path.stat()
     facts = {"size": st.st_size, "mtime": st.st_mtime}
     if st.st_size <= 1 << 30:
@@ -249,7 +253,7 @@ class GenericAdapter:
                 return overrides[r["id"]]
             if r["original"] in overrides:
                 return overrides[r["original"]]
-        return (base / r["original"]).read_bytes()
+        return pathguard.resolve_contained_relative(base, r["original"], label="manifest original").read_bytes()
 
     def extract(self, path, written: bool | None = None, overrides: dict[str, bytes] | None = None) -> list[Unit]:
         man_path = self._resolve_manifest_path(path)
@@ -634,7 +638,8 @@ class GenericAdapter:
             own = by_res.get(r["id"], {})
             data = self.translated_bytes(r, base, texts, _own=own)
             name = Path(r["original"]).name
-            (files / name).write_bytes(data)
+            out_file = pathguard.resolve_contained_relative(files, name, label="build output file")
+            out_file.write_bytes(data)
             replaced += len(own)
             entries += r.get("strings", 0)
             new_resources.append({**r, "original": f"files/{name}"})
@@ -680,7 +685,8 @@ class GenericAdapter:
             )
             assert verified_bytes is not None
             name = Path(r["original"]).name
-            (files / name).write_bytes(verified_bytes)
+            out_file = pathguard.resolve_contained_relative(files, name, label="build output file")
+            out_file.write_bytes(verified_bytes)
             replaced += len(kept_own)
             entries += r.get("strings", 0)
             not_stored.update(lost)
@@ -717,7 +723,7 @@ class GenericAdapter:
         return gamefiles.restore_original(project)
 
     def install_target(self, game_dir: Path, file_name: str) -> Path:   # used by single-file install only
-        return Path(game_dir) / file_name
+        return pathguard.resolve_contained_relative(game_dir, file_name, label="install target")
 
     def detect_game_dirs(self) -> list[str]:
         d = self.manifest.get("game_dir")
