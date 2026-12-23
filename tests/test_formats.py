@@ -386,6 +386,173 @@ def test_po_keyed_godot_style_and_mo():
     assert [e.key for e in entries] == ["Bye", "Hello"]
 
 
+def test_po_strips_fuzzy_flags_on_written_entries():
+    po = (
+        '#, fuzzy\r\n'
+        'msgid ""\r\n'
+        'msgstr "Content-Type: text/plain; charset=UTF-8\\n"\r\n'
+        '\r\n'
+        '#, fuzzy\r\n'
+        'msgid "Start"\r\n'
+        'msgstr "Old Start"\r\n'
+        '\r\n'
+        '#, fuzzy, c-format\r\n'
+        'msgid "Hello %s"\r\n'
+        'msgstr "Old %s"\r\n'
+        '\r\n'
+        '#, fuzzy\r\n'
+        'msgid "Confirm"\r\n'
+        'msgstr "Existing"\r\n'
+        '\r\n'
+        '#, fuzzy\r\n'
+        'msgid "Untouched"\r\n'
+        'msgstr "Keep fuzzy"\r\n'
+        '\r\n'
+        '#, fuzzy-custom\r\n'
+        'msgid "Custom"\r\n'
+        'msgstr "Old custom"\r\n'
+        '\r\n'
+        '#, fuzzy, python-format\r\n'
+        'msgid "%d item"\r\n'
+        'msgid_plural "%d items"\r\n'
+        'msgstr[0] "1 old"\r\n'
+        'msgstr[1] "%d old"\r\n'
+    ).encode("utf-8")
+    fmt = formats.get("po")
+    opts = fmt.detect(po, "en.po")
+    assert fmt.write(po, {}, opts) == po
+
+    out = fmt.write(po, {
+        "Start": "Έναρξη",
+        "Hello %s": "Γεια %s",
+        "Confirm": "Existing",          # same text as existing msgstr, still clears fuzzy
+        "Custom": "Προσαρμοσμένο",
+        "%d item": "%d αντικείμενο",
+        "%d item#plural": "%d αντικείμενα",
+    }, opts).decode("utf-8")
+
+    # Header fuzzy stays intact
+    assert out.startswith('#, fuzzy\r\nmsgid ""\r\n')
+    # Single-flag #, fuzzy removed for written entries (including unchanged Confirm)
+    assert '#, fuzzy\r\nmsgid "Start"' not in out
+    assert 'msgid "Start"\r\nmsgstr "Έναρξη"\r\n' in out
+    assert '#, fuzzy\r\nmsgid "Confirm"' not in out
+    assert 'msgid "Confirm"\r\nmsgstr "Existing"\r\n' in out
+    # Multi-flag preserves non-fuzzy flags and original CRLF line endings
+    assert '#, c-format\r\nmsgid "Hello %s"\r\nmsgstr "Γεια %s"\r\n' in out
+    assert '#, python-format\r\nmsgid "%d item"\r\n' in out
+    assert 'msgstr[0] "%d αντικείμενο"\r\nmsgstr[1] "%d αντικείμενα"\r\n' in out
+    # Untouched entry keeps #, fuzzy; non-exact token fuzzy-custom stays intact
+    assert '#, fuzzy\r\nmsgid "Untouched"\r\nmsgstr "Keep fuzzy"\r\n' in out
+    assert '#, fuzzy-custom\r\nmsgid "Custom"\r\nmsgstr "Προσαρμοσμένο"\r\n' in out
+
+
+def test_po_obsolete_boundaries_without_blank_lines():
+    po = (
+        'msgid "Live before"\n'
+        'msgstr "Before tr"\n'
+        '#~ msgid "Old entry 1"\n'
+        '#~ msgstr "Old1 tr"\n'
+        'msgid "Live after"\n'
+        'msgstr "After tr"\n'
+        '\n'
+        '#. obsolete note that must not leak\n'
+        '#, fuzzy\n'
+        '#~ msgid "Old entry 2"\n'
+        '#~ msgstr "Old2 tr"\n'
+        'msgid "After commented obsolete"\n'
+        'msgstr "Clean tr"\n'
+    ).encode("utf-8")
+    entries, out, opts = roundtrip("po", "en.po", po)
+    assert "source" not in opts
+    by = {e.key: e for e in entries}
+    assert list(by) == ["Live before", "Live after", "After commented obsolete"]
+    assert by["After commented obsolete"].note == ""
+    text = out.decode("utf-8")
+    assert '#~ msgid "Old entry 1"\n#~ msgstr "Old1 tr"\n' in text
+    assert 'msgid "Live before"\nmsgstr "Ελ Live before"\n' in text
+    assert 'msgid "Live after"\nmsgstr "Ελ Live after"\n' in text
+    assert 'msgid "After commented obsolete"\nmsgstr "Ελ After commented obsolete"\n' in text
+    assert '#, fuzzy\n#~ msgid "Old entry 2"\n' in text
+
+
+def test_po_keyed_with_msgctxt_plurals_and_notes():
+    keyed = (
+        '#. Main action button\n'
+        '#: ui/menu.gd:10\n'
+        'msgctxt "verb"\n'
+        'msgid "PLAY"\n'
+        'msgstr "Play"\n'
+        '\n'
+        'msgctxt "noun"\n'
+        'msgid "PLAY"\n'
+        'msgstr "A play"\n'
+        '\n'
+        '#. Inventory counter\n'
+        'msgid "ITEM_COUNT"\n'
+        'msgid_plural "ITEM_COUNT_PLURAL"\n'
+        'msgstr[0] "1 item"\n'
+        'msgstr[1] "%d items"\n'
+        '\n'
+        'msgctxt "shop"\n'
+        'msgid "COIN_COUNT"\n'
+        'msgid_plural "COIN_COUNT_PLURAL"\n'
+        'msgstr[0] "1 coin"\n'
+        'msgstr[1] "%d coins"\n'
+    ).encode("utf-8")
+    entries, out, opts = roundtrip("po", "en.po", keyed)
+    assert opts["source"] == "msgstr"
+    by = {e.key: e for e in entries}
+    assert set(by) == {
+        "verb|PLAY",
+        "noun|PLAY",
+        "ITEM_COUNT",
+        "ITEM_COUNT#plural",
+        "shop|COIN_COUNT",
+        "shop|COIN_COUNT#plural",
+    }
+    assert by["verb|PLAY"].text == "Play"
+    assert by["noun|PLAY"].text == "A play"
+    assert "key: PLAY" in by["verb|PLAY"].note
+    assert "context: verb" in by["verb|PLAY"].note
+    assert "Main action button" in by["verb|PLAY"].note
+    assert "ui/menu.gd:10" in by["verb|PLAY"].note
+    assert by["ITEM_COUNT"].text == "1 item"
+    assert by["ITEM_COUNT#plural"].text == "%d items"
+    assert "key: ITEM_COUNT" in by["ITEM_COUNT"].note
+    assert "Inventory counter" in by["ITEM_COUNT"].note
+    assert by["shop|COIN_COUNT"].text == "1 coin"
+    assert by["shop|COIN_COUNT#plural"].text == "%d coins"
+
+    text = out.decode("utf-8")
+    assert 'msgctxt "verb"\nmsgid "PLAY"\nmsgstr "Ελ Play"\n' in text
+    assert 'msgctxt "noun"\nmsgid "PLAY"\nmsgstr "Ελ A play"\n' in text
+    assert 'msgstr[0] "Ελ 1 item"\nmsgstr[1] "Ελ %d items"\n' in text
+    assert 'msgstr[0] "Ελ 1 coin"\nmsgstr[1] "Ελ %d coins"\n' in text
+
+
+def test_po_keyed_detect_plural_heavy_catalog():
+    plural_only = (
+        'msgid "ITEM_COUNT"\n'
+        'msgid_plural "ITEM_COUNT_PLURAL"\n'
+        'msgstr[0] "1 item"\n'
+        'msgstr[1] "%d items"\n'
+        '\n'
+        'msgid "GOLD_COUNT"\n'
+        'msgid_plural "GOLD_COUNT_PLURAL"\n'
+        'msgstr[0] "1 gold"\n'
+        'msgstr[1] "%d gold"\n'
+    ).encode("utf-8")
+    entries, _, opts = roundtrip("po", "en.po", plural_only)
+    assert opts["source"] == "msgstr"
+    assert [e.key for e in entries] == [
+        "ITEM_COUNT",
+        "ITEM_COUNT#plural",
+        "GOLD_COUNT",
+        "GOLD_COUNT#plural",
+    ]
+
+
 def _mo(pairs):
     pairs = sorted(pairs)
     n = len(pairs)
