@@ -235,7 +235,6 @@ def ensure_original(project: Project, candidate: str | None = None) -> dict:
     p = paths(project)
     if not p:
         raise ValueError("set the game folder first")
-    game_dir = project.settings["game_dir"]
     backup = p["backup"]
     made = None
     if not (backup.is_file() and file_language(project, backup) == "source"):
@@ -249,6 +248,26 @@ def ensure_original(project: Project, candidate: str | None = None) -> dict:
                              f"was given. Restore it (Steam/GOG 'verify game files'), or pick an original copy.")
     project.update_config({"source_path": str(backup)})
     return {"backup": str(backup), "copied_from": made}
+
+
+def export_status(written_files: list[str], problems: list[str], fonts_applied: int = 0) -> str:
+    """Compute normalized export outcome status: 'ok', 'partial', or 'failed'."""
+    if not problems:
+        return "ok"
+    if written_files or fonts_applied > 0:
+        return "partial"
+    return "failed"
+
+
+def export_destination(written_files: list[str], fallback: str) -> str:
+    """Human-readable destination summary for an export run."""
+    if len(written_files) == 1:
+        return written_files[0]
+    if 1 < len(written_files) <= 3:
+        return ", ".join(written_files)
+    if len(written_files) > 3:
+        return f"{len(written_files)} files in {fallback}"
+    return str(fallback)
 
 
 def export_to_game(project: Project, fallback: str | None = None, reason: str = "manual",
@@ -291,8 +310,21 @@ def export_to_game(project: Project, fallback: str | None = None, reason: str = 
             except PermissionError:
                 raise GameLocked(f"{live.name} is in use — is the game running? The export will be retried later.") from None
         st = live.stat()
-        info = {"at": db.now(), "path": str(live), "size": st.st_size, "mtime": st.st_mtime, "counts": counts,
-                "reason": reason, "entries": report["entries"]}
+        written_files = [str(live)]
+        problems: list[str] = []
+        info = {
+            "at": db.now(),
+            "path": str(live),
+            "size": st.st_size,
+            "mtime": st.st_mtime,
+            "counts": counts,
+            "reason": reason,
+            "entries": report["entries"],
+            "status": export_status(written_files, problems),
+            "written_files": written_files,
+            "destination": export_destination(written_files, str(live)),
+            "problems": problems,
+        }
         db.set_meta(project.conn, "last_export", info)
         result.update(info)
         return result
@@ -306,7 +338,6 @@ def restore_original(project: Project, *, wait: bool = False) -> dict:
         p = paths(project)
         if not p or not p["backup"].is_file():
             raise FileNotFoundError("no backup of the original next to the game's file")
-        game_dir = project.settings["game_dir"]
         atomic_copy(p["backup"], p["source"], f"{p['source'].name} is in use — close the game first.")
         db.set_meta(project.conn, "last_export", None)
         return {"restored": str(p["source"])}

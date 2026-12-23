@@ -245,14 +245,18 @@ def cmd_auto(args):
         from .core import gamefiles
         try:
             exp = gamefiles.export_to_game(p, progress=print)
-            dest = exp.get("path") or ", ".join(exp.get("files", {}).keys()) or str(folder)
-            print(f"Exported {exp['counts']['translated']:,} translated strings to {dest}.")
         except gamefiles.GameLocked as exc:
             print(f"Not exported: {exc}", file=sys.stderr)
+            p.close()
             sys.exit(3)
         except gamefiles.ExportBlockedError as exc:
             print(f"Not exported: {exc}", file=sys.stderr)
+            p.close()
             sys.exit(4)
+        rc = _report_export(exp, fallback_dest=str(folder))
+        if rc:
+            p.close()
+            sys.exit(rc)
 
     print(f"Project: {p.name}")
     print("Open the GUI with: localie gui")
@@ -306,11 +310,34 @@ def cmd_context(args):
     print(f"Linked {r['lines']:,} strings to {r['dialogs']:,} conversations; speakers named for {r['named_pct']}%.")
 
 
+def _report_export(res: dict, fallback_dest: str = "") -> int:
+    problems = list(res.get("problems") or [])
+    written = list(res.get("written_files") or [])
+    fonts_applied = int(res.get("fonts_applied") or 0)
+    status = res.get("status") or ("ok" if not problems else ("partial" if written or fonts_applied > 0 else "failed"))
+    dest = res.get("destination") or res.get("path") or ", ".join(written) or fallback_dest
+    translated = (res.get("counts") or {}).get("translated", 0)
+    for prob in problems:
+        print(f"Export problem: {prob}", file=sys.stderr)
+    if status == "failed":
+        print(f"Export failed: no files were written ({len(problems)} problem(s)).", file=sys.stderr)
+        return 1
+    if status == "partial":
+        print(
+            f"Partially exported {translated:,} translated strings to {dest} ({len(problems)} problem(s)).",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"Exported {translated:,} translated strings to {dest}.")
+    return 0
+
+
 def cmd_export(args):
     from .core import gamefiles
+    p = _p(args)
     try:
         r = gamefiles.export_to_game(
-            _p(args),
+            p,
             fallback=args.fallback,
             progress=print,
             min_status=getattr(args, "min_status", None),
@@ -322,8 +349,11 @@ def cmd_export(args):
     except gamefiles.ExportBlockedError as exc:
         print(f"Not exported: {exc}", file=sys.stderr)
         sys.exit(4)
-    dest = r.get("path") or ", ".join((r.get("files") or {}).keys())
-    print(f"Exported {r['counts']['translated']:,} translated strings to {dest}.")
+    finally:
+        p.close()
+    rc = _report_export(r)
+    if rc:
+        sys.exit(rc)
 
 
 def _rewrite_moved_source_path(orig_proj: Path, dest_proj: Path) -> None:

@@ -26,7 +26,13 @@ from ..adapters import generic
 from . import db, fontfix, markup, pathguard
 from .atomic import atomic_write_bytes, atomic_write_text, replace_file, snapshot_file, staged_file
 from .build import collect_texts, hard_qa_error_counts
-from .gamefiles import GameLocked, _acquire_lock, atomic_copy  # noqa: F401  (the runner waits and retries on it)
+from .gamefiles import (  # noqa: F401  (the runner waits and retries on GameLocked)
+    GameLocked,
+    _acquire_lock,
+    atomic_copy,
+    export_destination,
+    export_status,
+)
 from .project import Project
 
 BACKUP = ".localie-original"
@@ -423,6 +429,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
     last = db.get_meta(p.conn, "game_export") or {}
     written: dict[str, str] = dict(last.get("files") or {})
     pending: dict[str, str] = dict(last.get("pending") or {})
+    current_written: list[str] = []
     problems = []
     not_stored: dict[str, str | None] = {}
     code = p.config["target_code"]
@@ -438,6 +445,10 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
     patch_iostore_batches: dict[Path, dict] = {}
     started_at = last.get("at") or db.now()
 
+    def _record_written(key: str) -> None:
+        if key not in current_written:
+            current_written.append(key)
+
     def _save_checkpoint(*, in_progress: bool) -> dict:
         state = {
             "at": started_at if in_progress else db.now(),
@@ -450,6 +461,10 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
             "not_stored": sorted(not_stored)[:500],
             "fonts_applied": fonts_applied,
         }
+        if not in_progress:
+            state["status"] = export_status(current_written, problems, fonts_applied)
+            state["written_files"] = list(current_written)
+            state["destination"] = export_destination(current_written, str(game_dir))
         db.set_meta(p.conn, "game_export", state)
         return state
 
@@ -474,6 +489,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
     def _checkpoint_commit(key: str, sha1: str) -> None:
         written[key] = sha1
         pending.pop(key, None)
+        _record_written(key)
         db.commit_export_file(p.conn, key, sha1)
 
     has_colon_rid = any(":" in r["id"] for r in man.get("resources", []))
@@ -861,7 +877,7 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                         f"they were left in the original language (see Quality checks: “{FORMAT_LABEL}”)")
         _flag_not_stored(p, not_stored)
     info = _save_checkpoint(in_progress=False)
-    db.set_meta(p.conn, "last_export", {"at": info["at"], "counts": counts, "reason": reason})
+    db.set_meta(p.conn, "last_export", {"at": info["at"], "counts": counts, "reason": reason, "status": info["status"]})
     return info
 
 

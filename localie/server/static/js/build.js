@@ -91,6 +91,14 @@ export function summarizeGenericExport(r) {
   const skipped = skippedNote(r);
   const problems = Array.isArray(r?.problems) ? r.problems.filter(Boolean) : [];
   const fnote = r?.fonts_applied ? ` (+ ${r.fonts_applied} font replacement${r.fonts_applied > 1 ? 's' : ''})` : '';
+  const wrote = (r?.written_files || []).length > 0 || Boolean(r?.fonts_applied);
+  if (r?.status === 'failed' || (!r?.status && problems.length > 0 && r?.written_files && !wrote)) {
+    return {
+      kind: 'error',
+      problems,
+      toastMessage: `Export failed: no files were written${problems.length ? ` (${fmt(problems.length)} problem${problems.length === 1 ? '' : 's'}). Review details in Export into the game` : ''}.`,
+    };
+  }
   if (problems.length > 0) {
     return {
       kind: 'warn',
@@ -717,7 +725,7 @@ function genericGamePage(g, body) {
           },
         }, 'Put the originals back'),
         exportStatus),
-      last?.problems?.length ? h('div', { class: 'stack', style: { marginTop: '8px' } }, last.problems.map((p) => h('div', { class: 'issue warning' }, p))) : null,
+      last?.problems?.length ? h('div', { class: 'stack', style: { marginTop: '8px' } }, last.problems.map((p) => h('div', { class: `issue ${last.status === 'failed' ? 'error' : 'warning'}` }, p))) : null,
       h('p', { class: 'small muted', style: { marginTop: '8px' } }, last
         ? `Last export: ${last.at.replace('T', ' ').slice(0, 19)} — ${formatLastExportCounts(last.counts)} (${last.reason})${last.fonts_applied ? ` · ${last.fonts_applied} font(s) patched` : ''}.`
         : 'Not exported yet.'),
@@ -729,13 +737,32 @@ function genericGamePage(g, body) {
       try {
         const fd = await api(`/p/${slug}/fonts`);
         const missing = fd.fonts || [];
+        const diagnostics = fd.diagnostics || [];
+        const scanStatus = fd.scan_status || (diagnostics.length ? (missing.length ? 'partial' : 'failed') : 'complete');
         const lib = fd.library || [];
         const reps = { ...(fd.replacements || {}) };
         const fontStatus = h('span', { class: 'progress-msgs' });
+        const diagBanners = diagnostics.length
+          ? h('div', { class: 'issues', style: { marginBottom: missing.length ? '10px' : '0' } },
+              diagnostics.map((d) => {
+                const cls = d.code === 'truncated' ? 'warning' : (scanStatus === 'failed' ? 'error' : 'warning');
+                return h('div', { class: `issue ${cls}` }, d.message || d.code || 'Font scan diagnostic');
+              }))
+          : null;
         if (!missing.length) {
-          fill(fontsCard,
-            h('h2', {}, 'Fonts & glyph compatibility'),
-            h('div', { class: 'issue ok' }, `All checked game fonts support ${fd.script} letters (or no replaceable .ufont/.ttf/.otf fonts were found).`));
+          if (diagnostics.length) {
+            fill(fontsCard,
+              h('h2', {}, 'Fonts & glyph compatibility'),
+              h('div', { class: 'small muted', style: { marginBottom: '8px' } },
+                scanStatus === 'failed'
+                  ? 'Font scan could not complete — compatibility could not be verified.'
+                  : 'Font scan finished with warnings — some fonts could not be checked.'),
+              diagBanners);
+          } else {
+            fill(fontsCard,
+              h('h2', {}, 'Fonts & glyph compatibility'),
+              h('div', { class: 'issue ok' }, `All checked game fonts support ${fd.script} letters (or no replaceable .ufont/.ttf/.otf fonts were found).`));
+          }
           return;
         }
         const selects = new Map();
@@ -794,6 +821,7 @@ function genericGamePage(g, body) {
               h('button', { class: 'primary', onclick: autoMatch }, 'Auto-match with AI'),
               h('button', { onclick: (e) => runAction(e.target, saveFonts) }, 'Save font choices'),
               fontStatus)),
+          diagBanners,
           h('table', {},
             h('thead', {}, h('tr', {}, h('th', {}, 'Game font'), h('th', { style: { width: '110px' } }, 'Coverage'), h('th', {}, 'Replacement font'))),
             h('tbody', {}, frows)));
