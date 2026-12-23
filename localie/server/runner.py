@@ -2848,6 +2848,7 @@ class Runner:
         tokens = [0, 0]
         blocked: set[int] = set()
         block_calls = 0
+        reviewed_items: set[int] = set(items_all) if (phase == "review" and manifest.get("reviewed_round")) else set()
         producers: dict[int, tuple[str, str]] = {}
         interrupted = False
         first = {"sent": 0, "back": 0, "chars": 0, "plain": True, "truncated": False}   # the first answer of a translation batch, for the batch size
@@ -2919,6 +2920,8 @@ class Runner:
                             salvaged_ids = {n for n, upd in updates.items() if "text" in upd}
                             if salvaged_ids:
                                 salvaged = True
+                                if phase == "review" and round_no == 0:
+                                    reviewed_items.update(salvaged_ids)
                                 remaining_items = [n for n in ch["items"] if n not in salvaged_ids]
                                 self.log(
                                     f"Lane {lane + 1}: salvaged {len(salvaged_ids)}/{len(ch['items'])} streamed line(s)"
@@ -2991,9 +2994,11 @@ class Runner:
                     tasks.mark_kept(updates, sources, project.adapter, project.vocab())
                 chunk_engine = "api" if api_engine.is_api(ch["model"]) else engine
                 if phase == "review" and round_no == 0:
-                    manifest["reviewed_round"] = True
-                    (folder / tasks.MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
-                    for n in ch["items"]:
+                    seen = ch["items"]
+                    if reply.truncated:      # a cut-off reply says nothing about the lines after its last one
+                        seen = seen[:max((seen.index(n) + 1 for n in updates if n in seen), default=0)]
+                    reviewed_items.update(seen)
+                    for n in seen:
                         producers[n] = (chunk_engine, ch["model"])
                 if updates:
                     tasks.apply_lines(folder, phase, updates)
@@ -3006,6 +3011,14 @@ class Runner:
                          f"({_human(reply.seconds)}, {reply.tokens_in:,} in / {reply.tokens_out:,} out).")
                 if not updates and phase != "review":
                     self.log(f"Lane {lane + 1}: the reply had no usable lines: {reply.text[:200]!r}", "warn")
+            if (
+                phase == "review"
+                and round_no == 0
+                and not manifest.get("reviewed_round")
+                and (set(items_all) - blocked) <= reviewed_items
+            ):
+                manifest["reviewed_round"] = True
+                manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
             if interrupted or self.stop_event.is_set():
                 break
             if (round_no + 1 < total_rounds
@@ -3019,9 +3032,18 @@ class Runner:
                 break
             prev_todo_len = len(todo)
         stopped = interrupted or self.stop_event.is_set()
-        res = tasks.submit(project, task_id, partial=True, agent=f"{engine}/{model or 'default'}",
-                           count_untranslated=not stopped, blocked=blocked or None)
-        saved_lines = [n for n in items_all if n in res["lines"] and n not in blocked and (phase == "glossary" or n not in res["errors"])]
+        if stopped and phase == "review" and not reviewed_items and not blocked:
+            tasks.release(project, task_id)
+            self.log(f"Lane {lane + 1}: released {task_id} back to the queue.", "ok")
+            return
+        res = tasks.submit(
+            project, task_id, partial=True, agent=f"{engine}/{model or 'default'}",
+            count_untranslated=not stopped, blocked=blocked or None,
+            reviewed=reviewed_items if phase == "review" else None,
+        )
+        saved_lines = res.get("saved_lines")
+        if saved_lines is None:
+            saved_lines = [n for n in items_all if n in res["lines"] and n not in blocked and (phase == "glossary" or n not in res["errors"])]
         default_producer = ("api" if api_engine.is_api(model) else engine, model)
         saved_by: dict[tuple[str, str], int] = {}
         for n in saved_lines:

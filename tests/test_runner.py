@@ -1723,9 +1723,19 @@ def test_exit_zero_prose_refusal_triggers_after_block(project, monkeypatch, phas
 
 
 def test_review_phase_empty_updates_does_not_trigger_prose_refusal(project, monkeypatch):
-    project.conn.execute("UPDATE units SET target='Ελληνικά', status='translated', origin='agent:x' WHERE status='new'")
+    from localie.core import db
+    from .fake_agy import greekify
+
+    with db.Tx(project.conn):
+        rows = project.conn.execute("SELECT id, source FROM units WHERE status='new'").fetchall()
+        project.conn.executemany(
+            "UPDATE units SET target=?, status='translated', origin='agent:x' WHERE id=?",
+            [(greekify(row["source"]), row["id"]) for row in rows],
+        )
     info = tasks.claim(project, kind="review", agent="test", max_units=3, commands=False)
     task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    claimed_ids = list(manifest["items"].values())
 
     r = Runner(project.folder, exe_override={"antigravity": FAKE})
     r.lanes[0] = {}
@@ -1738,11 +1748,14 @@ def test_review_phase_empty_updates_does_not_trigger_prose_refusal(project, monk
         return []
 
     monkeypatch.setattr(r, "_after_block", spy_after_block)
-    monkeypatch.setattr(
-        r, "_call", lambda *a, **kw: runner_mod.Reply(text="OK — I cannot translate any changes needed.", failure="")
-    )
+    monkeypatch.setattr(r, "_call", lambda *a, **kw: runner_mod.Reply(text="OK", failure=""))
     r._batch(project, 0, task, "review", "gemini-3.7-flash-low")
     assert after_block_called is False
+    placeholders = ",".join("?" * len(claimed_ids))
+    checked = project.conn.execute(
+        f"SELECT count(*) FROM units WHERE id IN ({placeholders}) AND status='checked'", claimed_ids
+    ).fetchone()[0]
+    assert checked == len(claimed_ids)
 def test_after_block_skips_paused_primary_during_bisection_and_retries(project):
     r = Runner(project.folder, exe_override={"antigravity": FAKE})
     r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
@@ -2144,6 +2157,354 @@ def test_runner_pick_and_lane_tick_resolve_models_at_most_once(project, monkeypa
     r.draining.clear()
     r._lane(0)
     assert len(calls) == 1
+
+
+def test_review_prose_refusal_triggers_after_block_and_failover(project, monkeypatch):
+    from localie.core import db
+    from .fake_agy import greekify
+
+    with db.Tx(project.conn):
+        rows = project.conn.execute("SELECT id, source FROM units WHERE status='new'").fetchall()
+        project.conn.executemany(
+            "UPDATE units SET target=?, status='translated', origin='agent:x' WHERE id=?",
+            [(greekify(row["source"]), row["id"]) for row in rows],
+        )
+    info = tasks.claim(project, kind="review", agent="test", max_units=3, commands=False)
+    task = project.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+    manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+    claimed_ids = list(manifest["items"].values())
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.lanes[0] = {}
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=["claude-sonnet-4-6"])
+    models_seen: list[str] = []
+
+    def fake_call(lane, engine, exe, model, prompt, cwd):
+        models_seen.append(model)
+        if model == "gemini-3.7-flash-low":
+            return runner_mod.Reply(
+                text="I'm sorry, I cannot fulfill this request as it goes against my safety guidelines.",
+                failure="",
+                tokens_in=90,
+                tokens_out=20,
+            )
+        return runner_mod.Reply(text="OK", failure="", tokens_in=90, tokens_out=10)
+
+    monkeypatch.setattr(r, "_call", fake_call)
+    r._batch(project, 0, task, "review", "gemini-3.7-flash-low")
+
+    assert models_seen == ["gemini-3.7-flash-low", "claude-sonnet-4-6"]
+    logs = " ".join(e["text"] for e in r.log_lines)
+    assert "refused in plain text" in logs
+    placeholders = ",".join("?" * len(claimed_ids))
+    checked = project.conn.execute(
+        f"SELECT count(*) FROM units WHERE id IN ({placeholders}) AND status='checked'", claimed_ids
+    ).fetchone()[0]
+    assert checked == len(claimed_ids)
+
+
+def test_review_prose_refusal_without_fallback_never_marks_refused_lines_checked(tmp_path, monkeypatch):
+    from localie.core import db
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    pak = make_english_pak(
+        tmp_path / "English.pak",
+        [
+            ("r1", "The quiet road leads to the old harbour town."),
+            ("r2", "A lantern glows softly above the tavern door."),
+        ],
+    )
+    p = Project.create("Review Refusal Block", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        p.update_settings({"review_share": 100, "antigravity_fallbacks": "", "api_fallbacks": ""})
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Ελληνική μετάφραση.', "
+                "status='translated', origin='agent:test', risk=80"
+            )
+        info = tasks.claim(p, kind="review", agent="test", max_units=2, commands=False)
+        task = p.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.lanes[0] = {}
+        r.config.update(engine="antigravity", model="gemini-3.7-flash-low", fallback_models=[])
+        monkeypatch.setattr(
+            r,
+            "_call",
+            lambda *a, **kw: runner_mod.Reply(
+                text="I'm sorry, I cannot fulfill this request due to safety guidelines.",
+                failure="",
+                tokens_in=50,
+                tokens_out=15,
+            ),
+        )
+        r._batch(p, 0, task, "review", "gemini-3.7-flash-low")
+
+        rows = p.conn.execute("SELECT status, attempts, flags FROM units").fetchall()
+        assert all(row["status"] == "translated" for row in rows)
+        assert all(row["attempts"] == runner_mod.MAX_ATTEMPTS for row in rows)
+        assert all('"blocked"' in (row["flags"] or "") for row in rows)
+        saved_usage = p.conn.execute("SELECT coalesce(sum(saved), 0) FROM usage").fetchone()[0]
+        assert saved_usage == 0
+        assert r.unexported == 0
+    finally:
+        p.close()
+
+
+def test_review_hard_stop_before_reply_releases_without_penalties_or_usage(tmp_path, monkeypatch):
+    from localie.core import db
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    pak = make_english_pak(
+        tmp_path / "English.pak",
+        [
+            ("s1", "First line for review."),
+            ("s2", "Second line for review."),
+            ("s3", "Third line for review."),
+        ],
+    )
+    p = Project.create("Review Stop Before Reply", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        p.update_settings({"review_share": 100})
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Μετάφραση γραμμής.', "
+                "status='translated', origin='agent:test', risk=80"
+            )
+        info = tasks.claim(p, kind="review", agent="test", max_units=3, commands=False)
+        task = p.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.lanes[0] = {}
+        r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+
+        def stopped_call(*args, **kwargs):
+            r.stop(now=True)
+            return runner_mod.Reply(failure="stopped", message="stopped")
+
+        monkeypatch.setattr(r, "_call", stopped_call)
+        r._batch(p, 0, task, "review", "fake-1")
+
+        task_status = p.conn.execute("SELECT status FROM tasks WHERE id=?", (info["id"],)).fetchone()[0]
+        assert task_status == "released"
+        rows = p.conn.execute("SELECT status, attempts, task_id FROM units").fetchall()
+        assert all(row["status"] == "translated" and row["attempts"] == 0 and row["task_id"] is None for row in rows)
+        saved_usage = p.conn.execute("SELECT coalesce(sum(saved), 0) FROM usage").fetchone()[0]
+        assert saved_usage == 0
+        assert r.unexported == 0
+    finally:
+        p.close()
+
+
+def test_review_hard_stop_mid_bisection_saves_only_reviewed_subchunk(tmp_path, monkeypatch):
+    import re
+    from localie.core import db, tm
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    pak = make_english_pak(
+        tmp_path / "English.pak",
+        [
+            ("u1", "Alpha line one."),
+            ("u2", "Beta line two."),
+            ("u3", "Gamma line three."),
+            ("u4", "Delta line four."),
+            ("u4_twin", "Delta line four."),
+        ],
+    )
+    p = Project.create("Review Stop Mid Bisect", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        p.update_settings({"review_share": 100, "antigravity_fallbacks": "", "api_fallbacks": ""})
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Ελληνική μετάφραση.', "
+                "status='translated', origin='agent:test', risk=90 WHERE uid IN ('u1','u2','u3')"
+            )
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Ελληνική μετάφραση.', "
+                "status='translated', origin='agent:test', risk=70 WHERE uid = 'u4'"
+            )
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Ελληνική μετάφραση.', "
+                "status='translated', origin='propagated', risk=70 WHERE uid = 'u4_twin'"
+            )
+        info = tasks.claim(p, kind="review", agent="test", max_units=4, commands=False)
+        task = p.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+        manifest = json.loads((Path(task["path"]) / tasks.MANIFEST).read_text(encoding="utf-8"))
+        id_to_uid = {
+            row["id"]: row["uid"]
+            for row in p.conn.execute("SELECT id, uid FROM units")
+        }
+        line_to_uid = {int(k): id_to_uid[v] for k, v in manifest["items"].items()}
+
+        synced_unit_ids: list[int] = []
+        monkeypatch.setattr(tm, "sync_unit_ids", lambda proj, uids: synced_unit_ids.extend(uids))
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.lanes[0] = {}
+        r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+        calls: list[list[int]] = []
+
+        def fake_call(lane, engine, exe, model, prompt, cwd):
+            matched = [int(m.group(1)) for m in re.finditer(r"^(\d+) EN: ", prompt.dynamic, re.M)]
+            calls.append(matched)
+            if len(calls) == 1:
+                # Force safety bisection of the 4-line review batch into [1, 2] and [3, 4]
+                return runner_mod.Reply(
+                    text="I cannot fulfill this request due to safety guidelines.",
+                    failure="",
+                    tokens_in=60,
+                    tokens_out=15,
+                )
+            if len(calls) == 2:
+                # First half completes cleanly
+                return runner_mod.Reply(text="OK", failure="", tokens_in=40, tokens_out=5)
+            # Hard stop interrupts second half before completion
+            r.stop(now=True)
+            return runner_mod.Reply(failure="stopped", message="stopped")
+
+        monkeypatch.setattr(r, "_call", fake_call)
+        r._batch(p, 0, task, "review", "fake-1")
+
+        assert len(calls) == 3
+        first_half = set(calls[1])
+        second_half = set(calls[2])
+        assert len(first_half) == 2 and len(second_half) == 2
+
+        rows = {
+            row["uid"]: row
+            for row in p.conn.execute("SELECT id, uid, status, attempts, task_id FROM units")
+        }
+        for n in first_half:
+            uid = line_to_uid[n]
+            assert rows[uid]["status"] == "checked"
+            assert rows[uid]["attempts"] == 0
+        for n in second_half:
+            uid = line_to_uid[n]
+            assert rows[uid]["status"] == "translated"
+            assert rows[uid]["attempts"] == 0
+            assert rows[uid]["task_id"] is None
+
+        # Twin of unreviewed u4 must NOT be propagated to checked
+        u4_line = next(n for n, u in line_to_uid.items() if u == "u4")
+        assert u4_line in second_half
+        assert rows["u4_twin"]["status"] == "translated"
+
+        # TM sync only ran for saved unit IDs
+        expected_saved_ids = {manifest["items"][str(n)] for n in first_half}
+        assert set(synced_unit_ids) == expected_saved_ids
+
+        # Saved usage and unexported only count the 2 reviewed lines
+        saved_usage = p.conn.execute("SELECT coalesce(sum(saved), 0) FROM usage").fetchone()[0]
+        assert saved_usage == len(first_half)
+        assert r.unexported == len(first_half)
+    finally:
+        p.close()
+
+
+def test_review_transient_error_mid_bisection_withholds_reviewed_round(tmp_path, monkeypatch):
+    import re
+    from localie.core import db
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner_mod, "PROJECTS_DIR", tmp_path / "projects")
+    pak = make_english_pak(
+        tmp_path / "English.pak",
+        [
+            ("e1", "First line."),
+            ("e2", "Second line."),
+            ("e3", "Third line."),
+            ("e4", "Fourth line."),
+        ],
+    )
+    p = Project.create("Review Transient Bisect", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        p.update_settings({"review_share": 100, "antigravity_fallbacks": "", "api_fallbacks": ""})
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Ελληνικά.', "
+                "status='translated', origin='agent:test', risk=80"
+            )
+        info = tasks.claim(p, kind="review", agent="test", max_units=4, commands=False)
+        task = p.conn.execute("SELECT * FROM tasks WHERE id=?", (info["id"],)).fetchone()
+        manifest_path = Path(task["path"]) / tasks.MANIFEST
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        r.lanes[0] = {}
+        r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+        step = {"n": 0}
+
+        def fake_call_fail(lane, engine, exe, model, prompt, cwd):
+            step["n"] += 1
+            if step["n"] == 1:
+                return runner_mod.Reply(
+                    text="I cannot fulfill this request due to safety guidelines.",
+                    failure="",
+                )
+            if step["n"] == 2:
+                return runner_mod.Reply(text="OK", failure="")
+            return runner_mod.Reply(failure="rate", message="rate limit")
+
+        monkeypatch.setattr(r, "_call", fake_call_fail)
+        r._batch(p, 0, task, "review", "fake-1")
+
+        # Task stays open and manifest["reviewed_round"] must NOT be True yet
+        assert p.conn.execute("SELECT status FROM tasks WHERE id=?", (info["id"],)).fetchone()[0] == "open"
+        manifest_after = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert not manifest_after.get("reviewed_round")
+
+        # Resuming the open task must still review all 4 lines instead of skipping round 0
+        resumed_calls: list[list[int]] = []
+
+        def fake_call_resume(lane, engine, exe, model, prompt, cwd):
+            matched = [int(m.group(1)) for m in re.finditer(r"^(\d+) EN: ", prompt.dynamic, re.M)]
+            resumed_calls.append(matched)
+            return runner_mod.Reply(text="OK", failure="")
+
+        monkeypatch.setattr(r, "_call", fake_call_resume)
+        r._batch(p, 0, task, "review", "fake-1")
+
+        assert len(resumed_calls) == 1 and len(resumed_calls[0]) == 4
+        checked = p.conn.execute("SELECT count(*) FROM units WHERE status='checked'").fetchone()[0]
+        assert checked == 4
+    finally:
+        p.close()
+
+
+def test_tasks_submit_review_default_reviewed_none_preserves_backward_compat(tmp_path, monkeypatch):
+    from localie.core import db
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    pak = make_english_pak(
+        tmp_path / "English.pak",
+        [
+            ("b1", "One line."),
+            ("b2", "Two line."),
+        ],
+    )
+    p = Project.create("Review Default Submit", "bg3", "Greek", "el", source_path=str(pak))
+    try:
+        p.import_source()
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET kind='rules', grp=NULL, target='Ελληνικά.', "
+                "status='translated', origin='agent:test', risk=80"
+            )
+        info = tasks.claim(p, kind="review", agent="manual", max_units=2, commands=False)
+        res = tasks.submit(p, info["id"], agent="manual")
+        assert res["ok"] is True
+        assert res["saved"] == 2
+        assert res["released"] == 0
+        checked = p.conn.execute("SELECT count(*) FROM units WHERE status='checked'").fetchone()[0]
+        assert checked == 2
+    finally:
+        p.close()
 
 
 def test_run_batch_defers_when_all_models_paused_preserving_salvaged_lines_and_probe(project, monkeypatch):
