@@ -573,6 +573,17 @@ def _output_token_limit(provider: str, model_name: str) -> int:
     return min(MAX_OUTPUT_TOKENS, cap) if cap is not None else MAX_OUTPUT_TOKENS
 
 
+_REASONING_HEADROOM_TOKENS = 4096
+
+
+def _capped_output(limit: int, max_tokens: int | None, thinking: int = 0) -> int:
+    """``limit`` lowered to a caller's ``max_tokens``. Reasoning counts as output too, so ``thinking``
+    tokens are added on top: a small cap must never eat the answer itself."""
+    if max_tokens is None or max_tokens <= 0:
+        return limit
+    return min(limit, int(max_tokens) + max(0, thinking))
+
+
 def calculate_cost(
     provider: str,
     model_name: str,
@@ -826,6 +837,8 @@ def _build_request(
     model_name: str,
     prompt: str | PromptParts,
     key: str,
+    max_tokens: int | None = None,
+    cache_static: bool = True,
     *,
     phase: str = "",
     thinking_budget: int | str | None = None,
@@ -851,8 +864,8 @@ def _build_request(
             payload["systemInstruction"] = {"parts": [{"text": p} for p in prefix_blocks]}
         payload["contents"] = [{"role": "user", "parts": [{"text": dynamic}]}]
         payload["safetySettings"] = [{"category": c, "threshold": "BLOCK_NONE"} for c in _SAFETY_CATEGORIES]
-        gen_cfg: dict = {"maxOutputTokens": MAX_OUTPUT_TOKENS}
         budget = _resolve_thinking_budget(model_name, phase=phase, thinking_budget=thinking_budget)
+        gen_cfg: dict = {"maxOutputTokens": _capped_output(MAX_OUTPUT_TOKENS, max_tokens, budget or 0)}
         if budget is not None:
             gen_cfg["thinkingConfig"] = {"thinkingBudget": budget}
         payload["generationConfig"] = gen_cfg
@@ -862,7 +875,7 @@ def _build_request(
         headers["anthropic-version"] = "2023-06-01"
         payload = {
             "model": model_name,
-            "max_tokens": _output_token_limit("anthropic", model_name),
+            "max_tokens": _capped_output(_output_token_limit("anthropic", model_name), max_tokens),
         }
         if prefix_blocks:
             threshold = cache_min_tokens("anthropic", model_name) or DEFAULT_ANTHROPIC_CACHE_MIN_TOKENS
@@ -871,7 +884,7 @@ def _build_request(
             for text in prefix_blocks:
                 cum_chars += len(text)
                 block: dict = {"type": "text", "text": text}
-                if round(cum_chars / CHARS_PER_TOKEN_IN) >= threshold:
+                if cache_static and round(cum_chars / CHARS_PER_TOKEN_IN) >= threshold:
                     block["cache_control"] = {"type": "ephemeral"}
                 system_blocks.append(block)
             payload["system"] = system_blocks
@@ -887,7 +900,9 @@ def _build_request(
         payload = {
             "model": model_name,
             "messages": messages,
-            _openai_token_param(model_name): _output_token_limit("openai", model_name),
+            _openai_token_param(model_name): _capped_output(
+                _output_token_limit("openai", model_name), max_tokens,
+                _REASONING_HEADROOM_TOKENS if _is_openai_reasoning_model(model_name) else 0),
         }
         effort = _resolve_reasoning_effort(model_name, reasoning_effort=reasoning_effort)
         if effort is not None:
@@ -1056,6 +1071,8 @@ def call(
     prompt: str | PromptParts,
     stop: threading.Event | None = None,
     timeout: float = 600.0,
+    max_tokens: int | None = None,
+    cache_static: bool = True,
     *,
     phase: str = "",
     thinking_budget: int | str | None = None,
@@ -1089,6 +1106,8 @@ def call(
             model_name,
             prompt,
             key,
+            max_tokens=max_tokens,
+            cache_static=cache_static,
             phase=phase,
             thinking_budget=thinking_budget,
             reasoning_effort=reasoning_effort,

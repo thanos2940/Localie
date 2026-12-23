@@ -173,6 +173,51 @@ def test_generic_french_review_static_exceeds_cache_floor_and_excludes_notes_fro
         p.close()
 
 
+def test_suggest_prompt_parts_is_compact_and_scoped_to_single_kind(project):
+    ctx = {
+        "glossary": [],
+        "examples": [{"source": "Watch your step.", "target": "Πρόσεχε πού πατάς."}],
+        "kinds": ["dialogue"],
+        "speakers": ["Shadowheart"],
+        "groups": ["conv_1"],
+        "notes": ["whispers"],
+        "note_label": "stage",
+        "dialogs": {},
+        "group_label": "Conversation",
+        "group_titles": {"conv_1": "Camp"},
+        "genders": {"Shadowheart": "feminine"},
+        "refs": [],
+        "around": {},
+    }
+    source = "Careful now, the shadows are moving."
+    s_parts = prompts.suggest_prompt_parts(project, ctx, source, "dialogue")
+    t_parts = prompts.translate_prompt_parts(project, ctx, [1], {1: source})
+
+    # Compact prompt includes language pair, game name, context guide, style rules, markup, and ONLY dialogue kind note
+    assert project.adapter.GAME_NAME in s_parts.static
+    assert "English" in s_parts.static and "Greek" in s_parts.static
+    assert "## Game context\n" in s_parts.static
+    assert "## Greek style rules\n" in s_parts.static
+    assert project.adapter.MARKUP_HELP in s_parts.static
+    assert project.adapter.KIND_NOTES["dialogue"] in s_parts.static
+    assert "1.f|" in s_parts.static or "N.f|" in s_parts.static
+
+    # Omits the other five KIND_NOTES, bulk conversation/section notes, multi-line alignment rules, and + term
+    for other_kind in ("name", "rules", "description", "narration", "book"):
+        assert project.adapter.KIND_NOTES[other_kind] not in s_parts.static
+    assert prompts.CONVERSATION_NOTES not in s_parts.static
+    assert prompts.SECTION_NOTES not in s_parts.static
+    assert "+ term |" not in s_parts.static
+    assert "Never skip, merge, split or reorder lines" not in s_parts.static
+
+    # Dynamic part contains examples and the single line
+    assert "Watch your step." in s_parts.dynamic
+    assert "1| Careful now, the shadows are moving." in s_parts.dynamic
+
+    # Static prompt is strictly smaller than batch translate prompt
+    assert len(s_parts.static) < len(t_parts.static)
+
+
 def test_prompt_parts_shared_prefix_in_combined_and_joined():
     parts = PromptParts(static="STATIC", batch="BATCH", shared="SHARED")
     assert parts.static == "STATIC"

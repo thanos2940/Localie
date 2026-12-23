@@ -1197,6 +1197,11 @@ def _kill(proc: subprocess.Popen) -> None:
 
 
 # ---- the runner -----------------------------------------------------------------------------------
+def _setting_text(settings: dict, key: str) -> str | None:
+    raw = settings.get(key)
+    return None if raw is None else (str(raw).strip() or None)
+
+
 def _call_with_supported_kwargs(fn, *args, **kwargs):
     if not kwargs:
         return fn(*args)
@@ -1658,7 +1663,12 @@ class Runner:
             return True
         return api_engine.price_for(provider, model_name) is None
 
-    def _estimate_api_call(self, model: str, prompt: str | prompts.PromptParts) -> dict:
+    def _estimate_api_call(
+        self,
+        model: str,
+        prompt: str | prompts.PromptParts,
+        max_tokens: int | None = None,
+    ) -> dict:
         """Conservative pre-call token and USD estimate for an API request."""
         if isinstance(prompt, prompts.PromptParts):
             total_chars = len(prompt.static) + len(prompt.shared) + len(prompt.dynamic)
@@ -1673,6 +1683,8 @@ class Runner:
             recent = list(self._api_recent_out)
         recent_out = math.ceil(sum(recent) / len(recent)) if recent else 0
         tokens_out = max(API_RESERVATION_OUT_FLOOR, recent_out, dynamic_out)
+        if max_tokens is not None and max_tokens > 0:
+            tokens_out = min(tokens_out, int(max_tokens))
         total_tokens = tokens_in + tokens_out
 
         cost_usd: float | None = None
@@ -1771,6 +1783,7 @@ class Runner:
         model: str,
         prompt: str | prompts.PromptParts,
         settings: dict | None = None,
+        max_tokens: int | None = None,
     ) -> tuple[int | None, str, bool]:
         """Atomically check committed + reserved API spend under ``self.lock`` and record a reservation.
 
@@ -1779,7 +1792,7 @@ class Runner:
         reservations saturate the remaining headroom.
         """
         s = self._settings() if settings is None else settings
-        est = self._estimate_api_call(model, prompt)
+        est = self._estimate_api_call(model, prompt, max_tokens=max_tokens)
         blocked_status: dict | None = None
         unpause_status: dict | None = None
         with self.lock:
@@ -2477,8 +2490,36 @@ class Runner:
                          f"line(s) but kept counting) — {slip['dropped']} answers are asked again.", "warn")
         return fixed
 
-    def _record_call_usage(self, engine: str, model: str, reply: Reply) -> None:
-        """Update in-memory session counters and persist token/cost usage to SQLite."""
+    def _prepare_api_call(
+        self,
+        model: str,
+        prompt: str | prompts.PromptParts,
+        settings: dict,
+        *,
+        log_prefix: str = "",
+        max_tokens: int | None = None,
+    ) -> tuple[int | None, Reply | None]:
+        """Enforce API-only policies (cli_only, unpriced cost cap, atomic budget reservation)."""
+        if bool(settings.get("cli_only")):
+            msg = f"Blocked API model {model} because 'CLI only' is enabled."
+            self.log(f"{log_prefix}: {msg}" if log_prefix else msg, "warn")
+            return None, Reply(failure="error", message=msg)
+        lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
+        if lim_proj_cost > 0 and not _is_priced_api_model(model):
+            msg = _unpriced_cap_message(model, lim_proj_cost)
+            with self.lock:
+                self._budget_paused.add(model)
+            self.log(f"{log_prefix}: {msg}." if log_prefix else f"{msg}.", "warn")
+            return None, Reply(failure="budget", message=msg)
+        reservation_id, reason, _saturated = self._reserve_api_budget(
+            model, prompt, settings=settings, max_tokens=max_tokens
+        )
+        if reservation_id is None:
+            return None, Reply(failure="budget", message=reason)
+        return reservation_id, None
+
+    def _record_call_usage(self, engine: str, model: str, reply: Reply, *, record_recent_out: bool = True) -> None:
+        """Update in-memory session totals and persist per-day usage counts to SQLite."""
         cost = float(reply.cost_usd or 0.0)
         cached_val = reply.cached_in or reply.cached_tokens
         unpriced = (reply.tokens_in + reply.tokens_out + cached_val) if (engine == "api" and reply.cost_unknown) else 0
@@ -2488,7 +2529,7 @@ class Runner:
             self.session["cached_in"] += cached_val
             self.session["tokens_out"] += reply.tokens_out
             self.session["cost_usd"] += cost
-            if engine == "api" and reply.tokens_out > 0:
+            if engine == "api" and reply.tokens_out > 0 and record_recent_out:
                 self._api_recent_out.append(int(reply.tokens_out))
         self._usage(
             engine,
@@ -2553,6 +2594,8 @@ class Runner:
         settings: dict | None = None,
         timeout: float = 45.0,
         cwd: Path | None = None,
+        max_tokens: int | None = None,
+        cache_static: bool = True,
     ) -> tuple[Reply, str]:
         """Select an eligible model and execute a single interactive prompt with full runner guardrails.
 
@@ -2640,11 +2683,24 @@ class Runner:
                         self._budget_paused.add(model)
                     self.log(f"{msg}.", "warn")
                     return Reply(failure="budget", message=msg), model
-                reservation_id, reason, _saturated = self._reserve_api_budget(model, prompt, settings=s)
+                reservation_id, reason, _saturated = self._reserve_api_budget(
+                    model, prompt, settings=s, max_tokens=max_tokens
+                )
                 if reservation_id is None:
                     return Reply(failure="budget", message=reason), model
                 try:
-                    r = api_engine.call(model, prompt, stop_ev, timeout=call_timeout)
+                    r = _call_with_supported_kwargs(
+                        api_engine.call,
+                        model,
+                        prompt,
+                        stop_ev,
+                        timeout=call_timeout,
+                        max_tokens=max_tokens,
+                        cache_static=cache_static,
+                        phase=phase,
+                        thinking_budget=_setting_text(s, "api_thinking_budget"),
+                        reasoning_effort=_setting_text(s, "api_reasoning_effort"),
+                    )
                     cached = r.cached_in or r.cached_tokens
                     cache_write = max(0, int(getattr(r, "cache_write_in", 0) or 0))
                     reply = Reply(
@@ -2661,7 +2717,7 @@ class Runner:
                         message=r.message,
                         wait=r.wait,
                     )
-                    self._record_call_usage("api", model, reply)
+                    self._record_call_usage("api", model, reply, record_recent_out=False)
                 finally:
                     if reservation_id is not None:
                         self._release_api_reservation(reservation_id)
@@ -2696,36 +2752,24 @@ class Runner:
         model = (model or "").strip()
         reservation_id: int | None = None
         settings: dict = {}
-        if api_engine.is_api(model):       # a fallback model reached over HTTP, not through the agent CLI
+        is_api = api_engine.is_api(model)
+        if is_api:       # a fallback model reached over HTTP, not through the agent CLI
             settings = self._settings()
-            if bool(settings.get("cli_only")):
-                msg = f"Blocked API model {model} because 'CLI only' is enabled."
-                self.log(f"Lane {lane + 1}: {msg}", "warn")
-                return Reply(failure="error", message=msg)
-            lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
-            if lim_proj_cost > 0 and not _is_priced_api_model(model):
-                msg = _unpriced_cap_message(model, lim_proj_cost)
-                with self.lock:
-                    self._budget_paused.add(model)
-                self.log(f"Lane {lane + 1}: {msg}.", "warn")
-                return Reply(failure="budget", message=msg)
-            reservation_id, reason, _saturated = self._reserve_api_budget(model, prompt)
-            if reservation_id is None:
-                return Reply(failure="budget", message=reason)
+            reservation_id, blocked = self._prepare_api_call(
+                model, prompt, settings, log_prefix=f"Lane {lane + 1}"
+            )
+            if blocked is not None:
+                return blocked
         try:
-            if api_engine.is_api(model):
-                raw_budget = settings.get("api_thinking_budget")
-                thinking_budget = None if raw_budget is None else (str(raw_budget).strip() or None)
-                raw_effort = settings.get("api_reasoning_effort")
-                reasoning_effort = None if raw_effort is None else (str(raw_effort).strip() or None)
+            if is_api:
                 r = _call_with_supported_kwargs(
                     api_engine.call,
                     model,
                     prompt,
                     self.stop_event,
                     phase=phase,
-                    thinking_budget=thinking_budget,
-                    reasoning_effort=reasoning_effort,
+                    thinking_budget=_setting_text(settings, "api_thinking_budget"),
+                    reasoning_effort=_setting_text(settings, "api_reasoning_effort"),
                 )
                 cached = r.cached_in or r.cached_tokens
                 cache_write = max(0, int(getattr(r, "cache_write_in", 0) or 0))
@@ -2751,7 +2795,7 @@ class Runner:
                 finally:
                     with self.lock:
                         self.procs.pop(lane, None)
-            self._record_call_usage(engine, model, reply)
+            self._record_call_usage(engine, model, reply, record_recent_out=True)
         finally:
             if reservation_id is not None:
                 self._release_api_reservation(reservation_id)

@@ -859,6 +859,42 @@ def test_call_rejects_oversized_2xx_response_without_reading_full_stream(clean_e
         thread.join(timeout=2)
 
 
+def test_max_tokens_override_and_anthropic_cache_static_toggle(fake_server):
+    _, recorded, queue = fake_server
+    parts = PromptParts(static="STATIC CONTEXT", dynamic="1| Hello")
+
+    # Gemini with explicit max_tokens
+    queue.append((200, {}, {"candidates": [{"content": {"parts": [{"text": "1| Γεια"}]}, "finishReason": "STOP"}]}))
+    r_gem = call("api:gemini:gemini-2.5-flash", parts, max_tokens=320, cache_static=False)
+    assert r_gem.failure == ""
+    assert recorded[-1][2]["generationConfig"]["maxOutputTokens"] == 320
+
+    # Anthropic with cache_static=False -> omits cache_control
+    queue.append((200, {}, {"content": [{"type": "text", "text": "1| Γεια"}], "stop_reason": "end_turn"}))
+    r_ant_no_cache = call("api:anthropic:claude-sonnet-4-5", parts, max_tokens=512, cache_static=False)
+    assert r_ant_no_cache.failure == ""
+    ant_body_no_cache = recorded[-1][2]
+    assert ant_body_no_cache["max_tokens"] == 512
+    assert ant_body_no_cache["system"] == [{"type": "text", "text": "STATIC CONTEXT"}]
+    assert "cache_control" not in ant_body_no_cache["system"][0]
+
+    # Anthropic with default cache_static=True -> includes ephemeral cache_control
+    queue.append((200, {}, {"content": [{"type": "text", "text": "1| Γεια"}], "stop_reason": "end_turn"}))
+    r_ant_cached = call("api:anthropic:claude-sonnet-4-5", parts, max_tokens=512)
+    assert r_ant_cached.failure == ""
+    ant_body_cached = recorded[-1][2]
+    assert ant_body_cached["max_tokens"] == 512
+    assert ant_body_cached["system"] == [
+        {"type": "text", "text": "STATIC CONTEXT", "cache_control": {"type": "ephemeral"}}
+    ]
+
+    # OpenAI with explicit max_tokens
+    queue.append((200, {}, {"choices": [{"message": {"content": "1| Γεια"}, "finish_reason": "stop"}]}))
+    r_oai = call("api:openai:gpt-4o-mini", parts, max_tokens=256, cache_static=False)
+    assert r_oai.failure == ""
+    assert recorded[-1][2]["max_tokens"] == 256
+
+
 def test_cache_min_tokens_lookup():
     assert api.cache_min_tokens("anthropic", "claude-sonnet-4-5") == 1024
     assert api.cache_min_tokens("anthropic", "anthropic/claude-sonnet-4-5-20250929") == 1024
