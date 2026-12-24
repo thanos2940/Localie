@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from localie.core import db, glossary, interchange, qa, tasks, tm, workspace_glossary
+from localie.core import db, glossary, interchange, prompts, qa, tasks, tm, workspace_glossary
 from localie.core.project import Project
 from localie.server import app as server
 
@@ -351,3 +351,157 @@ def test_workspace_export_has_every_term_(tmp_path):
             for n in range(1203)])
     data, _, _, count = interchange.export_workspace_glossary("en", "el", projects_dir=tmp_path)
     assert count == 1203 and data.decode("utf-8-sig").count("Όρος") == 1203
+
+
+def test_speaker_genders_uses_workspace_glossary_and_respects_opt_out(tmp_path, isolated_projects):
+    p = _create_project(tmp_path, "Inheriting Speaker Project", [("h001", "Stay close, friend.")])
+    try:
+        workspace_glossary.add_entry(
+            {
+                "source_lang": "en",
+                "target_code": "el",
+                "term": "Shadowheart",
+                "translation": "Σκιόκαρδη",
+                "type": "character",
+                "gender": "feminine",
+            },
+            projects_dir=isolated_projects,
+        )
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET speaker='Shadowheart' WHERE uid='h001'")
+        units = p.conn.execute("SELECT * FROM units").fetchall()
+
+        assert tasks._speaker_genders(p, units) == {"Shadowheart": "feminine"}
+
+        # Opting out hides workspace character genders
+        p.update_settings({"use_workspace_glossary": False})
+        assert tasks._speaker_genders(p, units) == {}
+    finally:
+        p.close()
+
+
+def test_decided_prompts_and_claim_glossary_use_workspace_glossary(tmp_path, isolated_projects):
+    p = _create_project(tmp_path, "Inheriting Glossary Task", [("h001", "Shadowheart walks to Moonrise Towers.")])
+    try:
+        workspace_glossary.add_entry(
+            {
+                "source_lang": "en",
+                "target_code": "el",
+                "term": "Shadowheart",
+                "translation": "Σκιόκαρδη",
+                "type": "character",
+                "gender": "feminine",
+            },
+            projects_dir=isolated_projects,
+        )
+        workspace_glossary.add_entry(
+            {
+                "source_lang": "en",
+                "target_code": "el",
+                "term": "Emerald Grove",
+                "translation": "Σμαραγδένιο Άλσος",
+                "type": "location",
+            },
+            projects_dir=isolated_projects,
+        )
+        stamp = db.now()
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, status, freq, origin, updated_at) VALUES (?,?,?,?,?,?)",
+                ("Shadowheart", "", "candidate", 100, "bootstrap", stamp),
+            )
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, status, freq, origin, updated_at) VALUES (?,?,?,?,?,?)",
+                ("Emerald Grove", "", "candidate", 90, "bootstrap", stamp),
+            )
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, status, freq, origin, updated_at) VALUES (?,?,?,?,?,?)",
+                ("Moonrise Towers", "", "candidate", 10, "bootstrap", stamp),
+            )
+
+        assert prompts._any_decided(p, {"shadowheart"}) is True
+        assert prompts._any_decided(p, {"moonrise towers"}) is False
+
+        decided = prompts.glossary_decided_section(p)
+        assert "Shadowheart → Σκιόκαρδη" in decided
+        assert "Emerald Grove → Σμαραγδένιο Άλσος" in decided
+
+        # claim_glossary skips high-freq candidates already approved in workspace glossary
+        claimed = tasks.claim_glossary(p, agent="test", max_units=1, commands=False)
+        assert claimed is not None
+        work_text = (Path(claimed["path"]) / tasks.GLOSSARY_WORK).read_text(encoding="utf-8")
+        assert "1| Moonrise Towers" in work_text
+        assert "Shadowheart" not in work_text
+        assert "Emerald Grove" not in work_text
+
+        # _write_glossary_workspace includes approved workspace terms as decided context
+        brief_text = (Path(claimed["path"]) / tasks.BRIEF).read_text(encoding="utf-8")
+        assert "Shadowheart → Σκιόκαρδη" in brief_text
+        assert "Emerald Grove → Σμαραγδένιο Άλσος" in brief_text
+        tasks.release(p, claimed["id"])
+
+        # When use_workspace_glossary is disabled, decided section is empty and Shadowheart is claimed
+        p.update_settings({"use_workspace_glossary": False})
+        assert prompts._any_decided(p, {"shadowheart"}) is False
+        assert prompts.glossary_decided_section(p) == ""
+        claimed_off = tasks.claim_glossary(p, agent="test", max_units=1, commands=False)
+        assert claimed_off is not None
+        work_off = (Path(claimed_off["path"]) / tasks.GLOSSARY_WORK).read_text(encoding="utf-8")
+        assert "1| Shadowheart" in work_off
+        tasks.release(p, claimed_off["id"])
+    finally:
+        p.close()
+
+
+def test_usable_rows_precedence_workspace_beats_local_proposed_but_not_explicit_overrides(tmp_path, isolated_projects):
+    p = _create_project(tmp_path, "Precedence Project", [("h001", "Shadowheart checks Inventory at Camp near Save Point.")])
+    try:
+        for term, tr in [
+            ("Shadowheart", "Σκιόκαρδη"),
+            ("Inventory", "Αποθέματα"),
+            ("Save Point", "Σημείο Αποθήκευσης"),
+            ("Camp", "Κατασκήνωση"),
+        ]:
+            workspace_glossary.add_entry(
+                {"source_lang": "en", "target_code": "el", "term": term, "translation": tr},
+                projects_dir=isolated_projects,
+            )
+
+        stamp = db.now()
+        with db.Tx(p.conn):
+            # Unapproved local proposal must NOT shadow approved workspace entry
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, status, origin, updated_at) VALUES (?,?,?,?,?)",
+                ("Shadowheart", "Σκιά", "proposed", "agent:test", stamp),
+            )
+            # Local approved overrides workspace
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, status, origin, updated_at) VALUES (?,?,?,?,?)",
+                ("Inventory", "Απόθεμα", "approved", "human", stamp),
+            )
+            # Local rejected suppresses workspace
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, status, origin, updated_at) VALUES (?,?,?,?,?)",
+                ("Save Point", "", "rejected", "human", stamp),
+            )
+            # Explicit local_override (even if proposed) overrides workspace
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, status, origin, updated_at) VALUES (?,?,?,?,?)",
+                ("Camp", "Στρατόπεδο", "proposed", "local_override", stamp),
+            )
+
+        rows = glossary.usable_rows(p.conn, project=p)
+        by_term = {r["term"]: r for r in rows}
+        assert len([r for r in rows if r["term"].lower() == "shadowheart"]) == 1
+        assert by_term["Shadowheart"]["translation"] == "Σκιόκαρδη"
+        assert by_term["Shadowheart"]["id"] < 0
+
+        assert by_term["Inventory"]["translation"] == "Απόθεμα"
+        assert by_term["Inventory"]["id"] > 0
+
+        assert "Save Point" not in by_term
+
+        assert by_term["Camp"]["translation"] == "Στρατόπεδο"
+        assert by_term["Camp"]["id"] > 0
+    finally:
+        p.close()

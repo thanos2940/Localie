@@ -362,11 +362,12 @@ def _speaker_genders(project: Project, units: list) -> dict:
     names = sorted({u["speaker"] for u in units if u["speaker"] and not u["speaker"].startswith(("Player", "Narrator"))})
     if not names:
         return {}
-    rows = project.conn.execute(
-        f"SELECT term, gender FROM glossary WHERE gender IS NOT NULL AND gender != '' AND status IN ('approved','proposed') "
-        f"AND lower(term) IN ({','.join('?' * len(names))})", [n.lower() for n in names]).fetchall()
-    by_term = {r["term"].lower(): r["gender"] for r in rows}
-    return {n: by_term[n.lower()] for n in names if n.lower() in by_term}
+    by_term = {
+        (r.get("term") or "").strip().lower(): r["gender"]
+        for r in glossary.usable_rows(project.conn, project=project)
+        if (r.get("gender") or "").strip() and (r.get("term") or "").strip()
+    }
+    return {n: by_term[n.strip().lower()] for n in names if n.strip().lower() in by_term}
 
 
 AROUND = 2  # translated lines shown before/after a line whose conversation is not all in the batch
@@ -1333,8 +1334,17 @@ def _write_glossary_workspace(project: Project, task_id: str, rows: list, comman
     conn = project.conn
     c = project.config
     lang = c["target_lang"]
-    known = conn.execute("SELECT term, translation, type, gender, status, keep_original, note, sense FROM glossary "
-                         "WHERE status IN ('approved','proposed') ORDER BY status='approved' DESC, freq DESC LIMIT 400").fetchall()
+    batch_terms = {(r["term"] or "").strip().lower() for r in rows}
+    known_rows = [
+        k for k in glossary.usable_rows(conn, project=project)
+        if (k.get("term") or "").strip().lower() not in batch_terms
+    ]
+    known_rows.sort(key=lambda k: (
+        0 if k.get("status") == "approved" else 1,
+        -int(k.get("freq") or 0),
+        (k.get("term") or "").lower(),
+    ))
+    known = known_rows[:400]
     brief = [f"# Build the glossary — {project.adapter.GAME_NAME} — {c.get('source_lang', 'English')} → {lang}\n",
              f"Task `{task_id}` · {len(rows)} candidate terms, most frequent first.\n",
              "## How to do this task\n",
@@ -1371,7 +1381,7 @@ def _write_glossary_workspace(project: Project, task_id: str, rows: list, comman
         brief += ["## Style rules (for reference)\n", style, ""]
     if known:
         brief.append("## Terms already in the glossary (stay consistent with their style)\n")
-        brief.extend(glossary.brief_lines([dict(k) for k in known]))
+        brief.extend(glossary.brief_lines(known))
     (staging / BRIEF).write_text("\n".join(brief) + "\n", encoding="utf-8")
     lines = _header(project, task_id, len(rows), "glossary candidates")
     lines.append("# Replace each term with:  translation | type | gender | note | used as     ('=' or '= | type | ...' keep as is, '-' reject)")
@@ -1407,11 +1417,32 @@ def claim_glossary(project: Project, agent: str = "manual", max_units: int | Non
     if max_attempts is not None:
         where.append("attempts < ?")
         params.append(max_attempts)
-    params.append(max_units)
-    rows = conn.execute(
-        f"SELECT * FROM glossary WHERE {' AND '.join(where)} ORDER BY freq DESC, term LIMIT ?",
-        params,
-    ).fetchall()
+    ws_keys: set[str] = set()
+    if project.settings.get("use_workspace_glossary", True):
+        from . import workspace_glossary
+        ws_keys = {
+            (w.get("term") or "").strip().lower()
+            for w in workspace_glossary.list_usable_for_project(project)
+            if (w.get("term") or "").strip()
+        }
+    if ws_keys:
+        rows = []
+        cursor = conn.execute(
+            f"SELECT * FROM glossary WHERE {' AND '.join(where)} ORDER BY freq DESC, term",
+            params,
+        )
+        for r in cursor:
+            if (r["term"] or "").strip().lower() in ws_keys:
+                continue
+            rows.append(r)
+            if len(rows) >= max_units:
+                break
+    else:
+        params.append(max_units)
+        rows = conn.execute(
+            f"SELECT * FROM glossary WHERE {' AND '.join(where)} ORDER BY freq DESC, term LIMIT ?",
+            params,
+        ).fetchall()
     if not rows:
         return None
     task_id = _new_task_id(conn, "glossary")

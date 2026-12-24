@@ -309,6 +309,41 @@ def list_usable_for_project(project: project_mod.Project) -> list[dict]:
     return out
 
 
+def terms_by_language_pair(
+    projects_dir: Path | None = None,
+    *,
+    source_lang: str = "",
+    target_code: str = "",
+) -> dict[tuple[str, str], list[str]]:
+    """Return workspace glossary term texts grouped by ``(source_lang, target_code)``."""
+    path = glossary_db_path(projects_dir=projects_dir)
+    if not path.is_file():
+        return {}
+    where = ["(trim(translation) != '' OR keep_original=1)"]
+    params: list[str] = []
+    if source_lang.strip():
+        where.append("source_lang=?")
+        params.append(tm.normalize_source_lang(source_lang))
+    if target_code.strip():
+        where.append("target_code=?")
+        params.append(tm.normalize_target_code(target_code))
+    by_pair: dict[tuple[str, str], list[str]] = {}
+    try:
+        with db.pooled(path, initialize=False) as conn:
+            init_workspace_glossary(conn)
+            rows = conn.execute(
+                f"SELECT source_lang, target_code, term FROM workspace_glossary WHERE {' AND '.join(where)}",
+                params,
+            ).fetchall()
+            for r in rows:
+                term = (r["term"] or "").strip()
+                if term:
+                    by_pair.setdefault((r["source_lang"], r["target_code"]), []).append(term)
+    except sqlite3.Error:
+        return {}
+    return by_pair
+
+
 def workspace_stats(project: project_mod.Project) -> dict:
     """Return workspace glossary stats and contributing projects for the project's language pair."""
     src_lang, tgt_code = tm.project_lang_pair(project)

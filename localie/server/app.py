@@ -3588,6 +3588,52 @@ def _schedule_glossary_propagation(slug: str, terms) -> str | None:
     return jobs.coalesce(f"glossary_propagate:{slug}", "glossary-propagate", clean, work, project=slug)
 
 
+def _fanout_workspace_glossary_propagation(
+    source_lang: str,
+    target_code: str,
+    terms,
+    *,
+    projects_dir: Path | None = None,
+    exclude_slugs: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, str]:
+    """Schedule coalesced glossary propagation for inheriting projects matching ``(source_lang, target_code)``."""
+    clean = list(dict.fromkeys(str(t or "").strip() for t in terms if str(t or "").strip()))
+    if not clean:
+        return {}
+    src_norm = tm.normalize_source_lang(source_lang)
+    tgt_norm = tm.normalize_target_code(target_code)
+    base = Path(projects_dir) if projects_dir is not None else PROJECTS_DIR
+    if not base.is_dir():
+        return {}
+    scheduled: dict[str, str] = {}
+    for d in sorted(base.iterdir()):
+        if not d.is_dir():
+            continue
+        slug = d.name
+        if slug in exclude_slugs or _is_deleting(slug):
+            continue
+        cfg_path = d / "project.json"
+        if not cfg_path.is_file():
+            continue
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        p_src = tm.normalize_source_lang(cfg.get("source_lang", "English"))
+        p_tgt = tm.normalize_target_code(cfg.get("target_code", "el"))
+        if (p_src, p_tgt) != (src_norm, tgt_norm):
+            continue
+        settings = cfg.get("settings")
+        if isinstance(settings, dict) and not settings.get("use_workspace_glossary", True):
+            continue
+        job_id = _schedule_glossary_propagation(slug, clean)
+        if job_id:
+            scheduled[slug] = job_id
+    return scheduled
+
+
 @app.get("/api/p/{slug}/glossary/workspace")
 def glossary_workspace_list(
     slug: str,
@@ -3619,6 +3665,8 @@ def glossary_workspace_list(
         ):
             local_by_key[(r["term"] or "").strip().lower()] = dict(r)
 
+        stale_counts = glossary.get_stale_counts(p.conn)
+        use_ws = bool(stats.get("use_workspace_glossary", True))
         enriched = []
         for w in data["rows"]:
             local = local_by_key.get(w["term_key"])
@@ -3628,10 +3676,14 @@ def glossary_workspace_list(
                 override_state = "rejected" if local["status"] == "rejected" else "own" if own else "overridden"
             else:
                 override_state = "inherited"
+            stale_count = stale_counts.get(str(-int(w["id"])), 0) if use_ws else 0
+            if not stale_count and local is not None and local["status"] != "rejected":
+                stale_count = stale_counts.get(str(local["id"]), 0)
             enriched.append({
                 **w,
                 "override_state": override_state,
                 "local_row": local,
+                "stale_count": stale_count,
             })
         counts = {r[0]: r[1] for r in p.conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
         counts["workspace"] = stats["total_terms"]
@@ -3652,31 +3704,77 @@ def glossary_workspace_settings(slug: str, body: dict = Body(...)):
     for key in ("share_glossary", "use_workspace_glossary"):
         if key in body:
             changes[key] = bool(body[key])
+    synced_share = 0
     with opened(slug) as p:
         prev_share = bool(p.settings.get("share_glossary", True))
+        prev_use = bool(p.settings.get("use_workspace_glossary", True))
+        src_lang, tgt_code = tm.project_lang_pair(p)
+        projects_dir = p.folder.parent
         if changes:
             p.update_settings(changes)
+        new_use = bool(p.settings.get("use_workspace_glossary", True))
         if changes.get("share_glossary") and not prev_share:
             try:
-                workspace_glossary.sync_project(p)
+                synced_share = workspace_glossary.sync_project(p)
             except Exception:
-                pass
-        return workspace_glossary.workspace_stats(p)
+                synced_share = 0
+        stats = workspace_glossary.workspace_stats(p)
+    use_changed = new_use != prev_use
+    ws_terms: list[str] = []
+    if use_changed or synced_share > 0:
+        by_pair = workspace_glossary.terms_by_language_pair(
+            projects_dir, source_lang=src_lang, target_code=tgt_code,
+        )
+        ws_terms = by_pair.get((src_lang, tgt_code), [])
+    job_id = _schedule_glossary_propagation(slug, ws_terms) if (use_changed and ws_terms) else None
+    jobs_map = (
+        _fanout_workspace_glossary_propagation(
+            src_lang, tgt_code, ws_terms, projects_dir=projects_dir, exclude_slugs={slug},
+        )
+        if (synced_share > 0 and ws_terms)
+        else {}
+    )
+    if job_id:
+        stats["propagation_job"] = job_id
+    if jobs_map:
+        stats["propagation_jobs"] = jobs_map
+    return stats
 
 
 @app.post("/api/p/{slug}/glossary/workspace/sync")
 def glossary_workspace_sync(slug: str, body: dict = Body(default={})):
     all_projects = bool(body.get("all_projects", True))
     with opened(slug) as p:
+        src_lang, tgt_code = tm.project_lang_pair(p)
+        projects_dir = p.folder.parent
         if all_projects:
-            rebuilt = workspace_glossary.rebuild_workspace_glossary(p.folder.parent)
+            rebuilt = workspace_glossary.rebuild_workspace_glossary(projects_dir)
             synced = rebuilt["entries"]
             projects_synced = rebuilt["projects"]
         else:
             synced = workspace_glossary.sync_project(p, force=bool(body.get("force", False)))
             projects_synced = 1 if synced > 0 else 0
         stats = workspace_glossary.workspace_stats(p)
-        return {"ok": True, "synced": synced, "projects_synced": projects_synced, **stats}
+    jobs_map: dict[str, str] = {}
+    if all_projects:
+        for (pair_src, pair_tgt), pair_terms in workspace_glossary.terms_by_language_pair(projects_dir).items():
+            jobs_map.update(
+                _fanout_workspace_glossary_propagation(pair_src, pair_tgt, pair_terms, projects_dir=projects_dir)
+            )
+    elif synced > 0:
+        pair_terms = workspace_glossary.terms_by_language_pair(
+            projects_dir, source_lang=src_lang, target_code=tgt_code,
+        ).get((src_lang, tgt_code), [])
+        jobs_map.update(
+            _fanout_workspace_glossary_propagation(src_lang, tgt_code, pair_terms, projects_dir=projects_dir)
+        )
+    return {
+        "ok": True,
+        "synced": synced,
+        "projects_synced": projects_synced,
+        **stats,
+        **({"propagation_jobs": jobs_map} if jobs_map else {}),
+    }
 
 
 @app.post("/api/p/{slug}/glossary/workspace/override")
@@ -4018,17 +4116,31 @@ def workspace_glossary_add(body: dict = Body(...)):
         row = workspace_glossary.add_entry(body, projects_dir=PROJECTS_DIR)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
-    return {"ok": True, "row": row, "total_all": workspace_glossary.total_workspace_count(PROJECTS_DIR)}
+    jobs_map = _fanout_workspace_glossary_propagation(
+        row["source_lang"], row["target_code"], [row["term"]], projects_dir=PROJECTS_DIR,
+    )
+    return {
+        "ok": True,
+        "row": row,
+        "total_all": workspace_glossary.total_workspace_count(PROJECTS_DIR),
+        **({"propagation_jobs": jobs_map} if jobs_map else {}),
+    }
 
 
 @app.post("/api/workspace/glossary/sync")
 def workspace_glossary_sync():
     rebuilt = workspace_glossary.rebuild_workspace_glossary(PROJECTS_DIR)
+    jobs_map: dict[str, str] = {}
+    for (pair_src, pair_tgt), pair_terms in workspace_glossary.terms_by_language_pair(PROJECTS_DIR).items():
+        jobs_map.update(
+            _fanout_workspace_glossary_propagation(pair_src, pair_tgt, pair_terms, projects_dir=PROJECTS_DIR)
+        )
     return {
         "ok": True,
         "projects": rebuilt["projects"],
         "entries": rebuilt["entries"],
         "total_all": workspace_glossary.total_workspace_count(PROJECTS_DIR),
+        **({"propagation_jobs": jobs_map} if jobs_map else {}),
     }
 
 
@@ -4049,6 +4161,7 @@ def workspace_glossary_export(source_lang: str = "", target_code: str = "", form
 
 @app.put("/api/workspace/glossary/{entry_id}")
 def workspace_glossary_edit(entry_id: int, body: dict = Body(...)):
+    before = workspace_glossary.get_entry(entry_id, projects_dir=PROJECTS_DIR)
     try:
         updated = workspace_glossary.update_entry(entry_id, body, projects_dir=PROJECTS_DIR)
     except ValueError as exc:
@@ -4057,15 +4170,34 @@ def workspace_glossary_edit(entry_id: int, body: dict = Body(...)):
         raise HTTPException(409, "a workspace glossary entry for that term already exists in this language pair") from None
     if updated is None:
         raise HTTPException(404, f"workspace glossary entry {entry_id} not found")
+    if before is not None and any(before.get(k) != updated.get(k) for k in _PROPAGATE_FIELDS if k in body):
+        jobs_map = _fanout_workspace_glossary_propagation(
+            updated["source_lang"],
+            updated["target_code"],
+            [before["term"], updated["term"]],
+            projects_dir=PROJECTS_DIR,
+        )
+        if jobs_map:
+            updated["propagation_jobs"] = jobs_map
     return updated
 
 
 @app.delete("/api/workspace/glossary/{entry_id}")
 def workspace_glossary_delete(entry_id: int):
+    before = workspace_glossary.get_entry(entry_id, projects_dir=PROJECTS_DIR)
     deleted = workspace_glossary.delete_entry(entry_id, projects_dir=PROJECTS_DIR)
     if not deleted:
         raise HTTPException(404, f"workspace glossary entry {entry_id} not found")
-    return {"ok": True, "total_all": workspace_glossary.total_workspace_count(PROJECTS_DIR)}
+    jobs_map: dict[str, str] = {}
+    if before is not None:
+        jobs_map = _fanout_workspace_glossary_propagation(
+            before["source_lang"], before["target_code"], [before["term"]], projects_dir=PROJECTS_DIR,
+        )
+    return {
+        "ok": True,
+        "total_all": workspace_glossary.total_workspace_count(PROJECTS_DIR),
+        **({"propagation_jobs": jobs_map} if jobs_map else {}),
+    }
 
 
 # ---- tasks & agents -----------------------------------------------------------------------

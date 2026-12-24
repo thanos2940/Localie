@@ -308,7 +308,7 @@ def _case_ok(term: str, span: list[str]) -> bool:
 
 def usable_rows(conn: sqlite3.Connection, project=None) -> list[dict]:
     local_rows = [dict(r) for r in conn.execute(
-        "SELECT id, term, translation, type, gender, note, sense, status, case_sensitive, keep_original FROM glossary "
+        "SELECT id, term, translation, type, gender, note, sense, status, case_sensitive, keep_original, origin, freq FROM glossary "
         "WHERE status IN ('approved','proposed') AND (translation IS NOT NULL AND translation != '' OR keep_original=1)")]
     if project is None or not project.settings.get("use_workspace_glossary", True):
         return local_rows
@@ -318,9 +318,25 @@ def usable_rows(conn: sqlite3.Connection, project=None) -> list[dict]:
         return local_rows
     local_override_keys = {
         (r[0] or "").strip().lower()
-        for r in conn.execute("SELECT term FROM glossary WHERE status IN ('approved', 'proposed', 'rejected')")
+        for r in conn.execute(
+            "SELECT term FROM glossary "
+            "WHERE status IN ('approved', 'rejected') "
+            "OR (status = 'proposed' AND coalesce(origin, '') = 'local_override')"
+        )
     }
-    merged = list(local_rows)
+    ws_keys = {
+        (w.get("term") or "").strip().lower()
+        for w in ws_rows
+        if (w.get("term") or "").strip()
+    }
+    merged = [
+        r for r in local_rows
+        if not (
+            r.get("status") == "proposed"
+            and (r.get("origin") or "") != "local_override"
+            and (r.get("term") or "").strip().lower() in ws_keys
+        )
+    ]
     for w in ws_rows:
         if (w.get("term") or "").strip().lower() not in local_override_keys:
             merged.append(w)
@@ -771,7 +787,7 @@ def propagate(
     target_norms = {_key(_TOKEN.findall(t)) for t in term_texts if _TOKEN.findall(t)}
     active_target_ids = {
         r["id"] for r in active_rows
-        if r["id"] > 0 and _TOKEN.findall(r["term"]) and _key(_TOKEN.findall(r["term"])) in target_norms
+        if r["id"] != 0 and _TOKEN.findall(r["term"]) and _key(_TOKEN.findall(r["term"])) in target_norms
     }
     all_matching_ids = {
         r["id"] for r in conn.execute("SELECT id, term FROM glossary")
@@ -852,11 +868,19 @@ def propagate(
     def _update_stale_meta() -> None:
         stale = get_stale_counts(conn)
         if stale:
-            existing_ids = {
+            existing_local_ids = {
                 str(r[0]) for r in conn.execute("SELECT id FROM glossary")
             }
+            active_ws_ids = (
+                {str(r["id"]) for r in active_rows if r["id"] < 0}
+                if project is not None
+                else None
+            )
             for k in list(stale):
-                if k not in existing_ids:
+                if k.startswith("-"):
+                    if active_ws_ids is not None and k not in active_ws_ids:
+                        stale.pop(k, None)
+                elif k not in existing_local_ids:
                     stale.pop(k, None)
         for gid in inactive_target_ids:
             stale.pop(str(gid), None)
