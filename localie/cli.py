@@ -424,7 +424,7 @@ def cmd_move_data(args):
     import shutil
 
     from .core import tm
-    from .paths import PROJECTS_DIR, save_config
+    from .paths import ConfigCorruptError, PROJECTS_DIR, inspect_config, save_config
 
     new = Path(args.folder).resolve()
     old = PROJECTS_DIR.resolve()
@@ -434,6 +434,13 @@ def cmd_move_data(args):
     if new.is_relative_to(old) or old.is_relative_to(new):
         raise ValueError(
             f"Destination folder '{new}' and current projects folder '{old}' cannot be nested inside each other."
+        )
+
+    cfg_status = inspect_config()
+    if cfg_status.state == "corrupt":
+        raise ConfigCorruptError(
+            f"Refusing to overwrite corrupt {cfg_status.path.name}: {cfg_status.error}. "
+            f"Run 'localie doctor --repair-config' to back it up and reset it."
         )
 
     projects = [
@@ -489,6 +496,7 @@ def cmd_move_data(args):
                     dst_file.unlink(missing_ok=True)
                     raise
                 moved_files.append((src_file, dst_file))
+        save_config(projects_dir=str(new))
     except Exception:
         for _, dest in moved:
             shutil.rmtree(dest, ignore_errors=True)
@@ -496,7 +504,6 @@ def cmd_move_data(args):
             dest_file.unlink(missing_ok=True)
         raise
 
-    save_config(projects_dir=str(new))
     for proj, _ in moved:
         shutil.rmtree(proj)
     if has_tm_db:
@@ -654,6 +661,25 @@ def doctor_report() -> list[dict]:
         "fix_instruction": None if pdir_writable else f"Create or make writable: {pdir}",
     })
 
+    # Localie config file (localie.json): missing or valid JSON object
+    cfg_status = paths.inspect_config()
+    cfg_ok = cfg_status.state != "corrupt"
+    if cfg_status.state == "valid":
+        cfg_detail = f"{cfg_status.path} (valid)"
+    elif cfg_status.state == "missing":
+        cfg_detail = f"{cfg_status.path} (not created yet)"
+    else:
+        cfg_detail = f"{cfg_status.path} ({cfg_status.error})"
+    cfg_repair_cmd = "localie doctor --repair-config"
+    report.append({
+        "name": "localie_config",
+        "ok": cfg_ok,
+        "detail": cfg_detail,
+        "fix": "" if cfg_ok else cfg_repair_cmd,
+        "fix_command": None if cfg_ok else cfg_repair_cmd,
+        "fix_instruction": None,
+    })
+
     # LSLib (localie.paths.LSLIB_DIVINE) for BG3
     lslib = Path(paths.LSLIB_DIVINE)
     lslib_ok = lslib.is_file()
@@ -717,8 +743,24 @@ def cmd_clean(args):
 
 def cmd_doctor(args):
     """Check Python version, optional packages, and external tools."""
+    from . import paths
+
+    if getattr(args, "repair_config", False):
+        result = paths.repair_config()
+        if result.repaired:
+            print(f"Backed up corrupt {result.config_path.name} to {result.backup_path}")
+            print(f"Reset {result.config_path} to an empty configuration ({{}}).")
+        else:
+            print(f"{result.config_path} is {result.state}; no repair needed.")
+        return
+
     for c in doctor_report():
-        status = "ok" if c["ok"] else "missing"
+        if c["ok"]:
+            status = "ok"
+        elif c["name"] == "localie_config":
+            status = "error"
+        else:
+            status = "missing"
         fix = f" — {c['fix']}" if (not c["ok"] and c.get("fix")) else ""
         print(f"{status:7}  {c['name']:30} {c['detail']}{fix}")
 
@@ -794,6 +836,11 @@ def main(argv=None):
     cl.add_argument("--no-compact", action="store_true", help="skip compacting the database (faster)")
     cl.set_defaults(fn=cmd_clean)
     d = sub.add_parser("doctor", help="check Python, optional packages, and tools")
+    d.add_argument(
+        "--repair-config",
+        action="store_true",
+        help="back up a corrupt localie.json and reset it to an empty configuration",
+    )
     d.set_defaults(fn=cmd_doctor)
     mv = sub.add_parser("move-data", help="move all projects to another folder (e.g. a bigger disk)")
     mv.add_argument("folder")

@@ -4,12 +4,15 @@ from __future__ import annotations
 import base64
 import binascii
 import ctypes
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import os
 import re
 import shutil
 import tempfile
 from pathlib import Path
+from typing import Literal
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_FILE = ROOT / "localie.json"
@@ -40,6 +43,31 @@ _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 
 class SecretDecryptError(ValueError):
     """Raised when a DPAPI-encrypted secret in localie.json cannot be decrypted."""
+
+
+class ConfigCorruptError(ValueError):
+    """Raised when localie.json exists on disk but cannot be parsed as a JSON object."""
+
+
+@dataclass(frozen=True)
+class ConfigStatus:
+    """Structured result of inspecting localie.json without modifying it."""
+
+    state: Literal["missing", "valid", "corrupt"]
+    path: Path
+    data: dict
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ConfigRepairResult:
+    """Result of running quarantine-and-reset repair on localie.json."""
+
+    repaired: bool
+    state: Literal["missing", "valid", "corrupt"]
+    config_path: Path
+    backup_path: Path | None = None
+    error: str | None = None
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -286,18 +314,58 @@ def _protect_config_keys(cfg: dict) -> dict:
     return {**cfg, "keys": protected}
 
 
-def load_config() -> dict:
+def inspect_config(path: Path | None = None) -> ConfigStatus:
+    """Inspect ``localie.json`` read-only and classify it as missing, valid, or corrupt."""
+    target = CONFIG_FILE if path is None else Path(path)
     try:
-        return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+        raw_text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ConfigStatus(state="missing", path=target, data={}, error=None)
+    except UnicodeDecodeError as exc:
+        return ConfigStatus(
+            state="corrupt",
+            path=target,
+            data={},
+            error=f"invalid UTF-8 in {target.name}: {exc}",
+        )
+    except OSError as exc:
+        return ConfigStatus(
+            state="corrupt",
+            path=target,
+            data={},
+            error=f"could not read {target.name}: {exc}",
+        )
+
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        return ConfigStatus(
+            state="corrupt",
+            path=target,
+            data={},
+            error=f"invalid JSON in {target.name}: {exc}",
+        )
+
+    if not isinstance(parsed, dict):
+        return ConfigStatus(
+            state="corrupt",
+            path=target,
+            data={},
+            error=f"invalid {target.name}: expected a JSON object, got {type(parsed).__name__}",
+        )
+
+    return ConfigStatus(state="valid", path=target, data=parsed, error=None)
 
 
-def save_config(**changes) -> dict:
-    cfg = _protect_config_keys({**load_config(), **changes})
-    payload = json.dumps(cfg, indent=2)
-    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(CONFIG_FILE.parent), prefix=".localie.", suffix=".tmp")
+def load_config() -> dict:
+    """Load ``localie.json`` as a dict, returning ``{}`` when missing or corrupt without modifying disk."""
+    return dict(inspect_config().data)
+
+
+def _atomic_write_restricted(target: Path, payload: bytes) -> None:
+    """Atomically write ``payload`` to ``target`` with owner-only permissions (0o600 / Windows DACL)."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
         if not _is_windows():
@@ -310,22 +378,22 @@ def save_config(**changes) -> dict:
                 _restrict_windows_acl(tmp_path)
             except OSError:
                 pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "wb") as fh:
             fh.write(payload)
             fh.flush()
             try:
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        os.replace(tmp_path, CONFIG_FILE)
+        os.replace(tmp_path, target)
         if not _is_windows():
             try:
-                os.chmod(CONFIG_FILE, 0o600)
+                os.chmod(target, 0o600)
             except OSError:
                 pass
         else:
             try:
-                _restrict_windows_acl(CONFIG_FILE)
+                _restrict_windows_acl(target)
             except OSError:
                 pass
     except BaseException:
@@ -334,12 +402,62 @@ def save_config(**changes) -> dict:
         except OSError:
             pass
         raise
+
+
+def save_config(**changes) -> dict:
+    status = inspect_config()
+    if status.state == "corrupt":
+        raise ConfigCorruptError(
+            f"Refusing to overwrite corrupt {status.path.name}: {status.error}. "
+            f"Run 'localie doctor --repair-config' to back it up and reset it."
+        )
+    cfg = _protect_config_keys({**status.data, **changes})
+    payload = json.dumps(cfg, indent=2).encode("utf-8")
+    _atomic_write_restricted(CONFIG_FILE, payload)
     return cfg
+
+
+def repair_config(path: Path | None = None) -> ConfigRepairResult:
+    """Quarantine a corrupt ``localie.json`` to a restricted backup and atomically reset it to ``{}``."""
+    status = inspect_config(path)
+    if status.state != "corrupt":
+        return ConfigRepairResult(
+            repaired=False,
+            state=status.state,
+            config_path=status.path,
+            backup_path=None,
+            error=None,
+        )
+
+    raw_bytes = status.path.read_bytes()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup_path = status.path.parent / f"{status.path.name}.corrupt.{stamp}.bak"
+    counter = 1
+    while backup_path.exists():
+        backup_path = status.path.parent / f"{status.path.name}.corrupt.{stamp}.{counter}.bak"
+        counter += 1
+
+    _atomic_write_restricted(backup_path, raw_bytes)
+    _atomic_write_restricted(status.path, json.dumps({}, indent=2).encode("utf-8"))
+    return ConfigRepairResult(
+        repaired=True,
+        state="corrupt",
+        config_path=status.path,
+        backup_path=backup_path,
+        error=status.error,
+    )
 
 
 def _projects_dir() -> Path:
     """LOCALIE_PROJECTS, else localie.json's projects_dir (e.g. on a bigger disk), else ./projects."""
-    return Path(os.environ.get("LOCALIE_PROJECTS") or load_config().get("projects_dir") or ROOT / "projects")
+    env_dir = os.environ.get("LOCALIE_PROJECTS")
+    if env_dir:
+        return Path(env_dir)
+    cfg = load_config()
+    cfg_dir = cfg.get("projects_dir") if isinstance(cfg, dict) else None
+    if isinstance(cfg_dir, str) and cfg_dir.strip():
+        return Path(cfg_dir)
+    return ROOT / "projects"
 
 
 PROJECTS_DIR = _projects_dir()

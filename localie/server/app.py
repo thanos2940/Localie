@@ -393,6 +393,7 @@ def index():
 _DOCTOR_GROUP_BY_NAME = {
     "Python": "runtime",
     "projects_dir": "storage",
+    "localie_config": "storage",
     "antigravity": "agents",
     "claude": "agents",
     "gemini": "agents",
@@ -612,7 +613,10 @@ def save_provider(provider: str, body: dict = Body(...)):
     if not changed:
         raise HTTPException(400, "enter an API key or base URL to save")
 
-    paths.save_config(keys=keys)
+    try:
+        paths.save_config(keys=keys)
+    except paths.ConfigCorruptError as exc:
+        raise HTTPException(400, str(exc))
     with _PROVIDER_CACHE_LOCK:
         _PROVIDER_TEST_CACHE.pop(("api", p), None)
     return api_engine.provider_info(p)
@@ -630,7 +634,10 @@ def delete_provider(provider: str):
     keys.pop(f"{p}_base_url", None)
     if p == "gemini":
         keys.pop("google_api_key", None)
-    paths.save_config(keys=keys)
+    try:
+        paths.save_config(keys=keys)
+    except paths.ConfigCorruptError as exc:
+        raise HTTPException(400, str(exc))
     with _PROVIDER_CACHE_LOCK:
         _PROVIDER_TEST_CACHE.pop(("api", p), None)
     return api_engine.provider_info(p)
