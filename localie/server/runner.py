@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -2155,11 +2156,17 @@ class Runner:
         return floor
 
     # ---- work selection ---------------------------------------------------------------------------
+    @staticmethod
+    def _min_positive_wait(waits: Iterable[float]) -> float:
+        """Return the shortest positive wait across candidate checks, or ``0.0`` when none are positive."""
+        positive = [w for w in waits if w > 0]
+        return min(positive) if positive else 0.0
+
     def _next(self, project: Project, lane: int, settings: dict | None = None,
               live_models: list[str] | None = None) -> tuple:
         """(task_row, phase, wait, model) — unfinished batches of this runner first, then new work by phase.
         ``wait`` > 0 means there may be work but its models are paused."""
-        wait = 0.0
+        waits: list[float] = []
         with self.lock:
             if self._no_new_work():
                 return None, None, 0.0, None
@@ -2183,7 +2190,7 @@ class Runner:
                         continue
                 model, w = self._pick(t["kind"], lane, settings=s, check_quota=False, live_models=live_models)
                 if model is None:
-                    wait = max(wait, w)
+                    waits.append(w)
                     continue
                 with self.lock:
                     if t["id"] in self.held or self._no_new_work():
@@ -2195,7 +2202,7 @@ class Runner:
             for phase in self.config["phases"]:
                 model, w = self._pick(phase, lane, settings=s, check_quota=False, live_models=live_models)
                 if model is None:
-                    wait = max(wait, w)
+                    waits.append(w)
                     continue
                 size = self._batch_size(model, settings=s) if phase == "translate" else (int(self.config.get("batch_units") or 0) or None)
                 with self.lock:
@@ -2242,7 +2249,7 @@ class Runner:
                 self._release_probe(model, lane)
                 raise
             return project.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone(), phase, 0.0, model
-        return None, None, wait, None
+        return None, None, self._min_positive_wait(waits), None
 
     def _release_probe(self, model: str | None, lane: int) -> None:
         with self.lock:
@@ -2272,8 +2279,8 @@ class Runner:
                     break
                 phase_models = [self._pick(p, settings=settings, live_models=live_models) for p in self.config["phases"]]
                 if all(m is None for m, _ in phase_models):
-                    positive_waits = [w for _, w in phase_models if w > 0]
-                    if not positive_waits:
+                    wait = self._min_positive_wait(w for _, w in phase_models)
+                    if wait <= 0:
                         budget = self._check_budget(settings, live_models=live_models)
                         msg = budget["reason"] if budget["blocked"] else ""
                         if not msg:
@@ -2288,7 +2295,6 @@ class Runner:
                         msg = msg or self._no_models_message(settings)
                         self._finish("stopped", msg, "warn")
                         break
-                    wait = min(positive_waits)
                     with self.lock:
                         has_reserved = bool(self._api_reservations)
                         if not has_reserved:
@@ -2343,16 +2349,25 @@ class Runner:
             try:
                 todo = guides.missing(project) if self.config.get("auto_guides", True) else []
                 if todo and project.conn.execute("SELECT 1 FROM units LIMIT 1").fetchone():
-                    engine = self.config["engine"]
-                    exe = self.exe_override.get(engine) or engine_command(engine)
+                    s = self._settings()
+                    live_models = self._live_antigravity_models()
                     for what in todo:
-                        model, _ = self._pick("translate")
-                        if model is None or self.stop_event.is_set() or self.draining.is_set():
+                        if self.stop_event.is_set() or self.draining.is_set():
                             break
                         label = guides.LABEL[what]
-                        self.lanes[0].update(state=f"writing the {label}", model=model)
-                        self.log(f"Writing the {label} for this project (once, with {model or 'default model'})…")
-                        reply = self._call(0, engine, exe, model, guides.prompt(project, what), self.folder)
+                        reply, _model = self._call_with_failover(
+                            "translate",
+                            guides.prompt(project, what),
+                            lane=0,
+                            state=f"writing the {label}",
+                            on_attempt=lambda m, lbl=label: self.log(
+                                f"Writing the {lbl} for this project (once, with {m or 'default model'})…"
+                            ),
+                            settings=s,
+                            live_models=live_models,
+                        )
+                        if reply is None:
+                            break
                         if not reply.failure and guides.save(project, what, reply.text):
                             self.log(f"The {label} is written: read and edit it on the Context & style page.", "ok")
                         else:
@@ -2384,28 +2399,16 @@ class Runner:
                             {"at": db.now(), "used_ai": False, "model": "", "count": 0})
                 self.log("Font check: all detected game fonts support the target script.")
                 return
-            engine = self.config["engine"]
-            exe = self.exe_override.get(engine) or engine_command(engine)
-
             def _call_ai(prompt: str) -> tuple[str, str]:
-                now = time.time()
-                live_models = self._live_antigravity_models()
-                candidates: list[str] = []
-                first, _ = self._pick("translate", live_models=live_models)
-                if first is not None:
-                    candidates.append(first)
-                for m in self._models("translate", live_models=live_models):
-                    if m not in candidates and self.pauses.get(m or "default", 0) <= now:
-                        candidates.append(m)
-                for model in candidates:
-                    if self.stop_event.is_set() or self.draining.is_set():
-                        break
-                    if not api_engine.is_api(model) and not exe:
-                        continue
-                    self.lanes[0].update(state="matching game fonts", model=model)
-                    reply = self._call(0, engine, exe, model, prompt, self.folder)
-                    if not reply.failure and reply.text:
-                        return reply.text, model or ""
+                reply, model = self._call_with_failover(
+                    "translate",
+                    prompt,
+                    lane=0,
+                    state="matching game fonts",
+                    require_text=True,
+                )
+                if reply is not None and not reply.failure and reply.text:
+                    return reply.text, model or ""
                 return "", ""
 
             res = fontfix.match_with_ai(project, missing_fonts=missing, call_fn=_call_ai)
@@ -2523,26 +2526,43 @@ class Runner:
             quota_hits=int(reply.failure == "quota"),
         )
 
-    def _pause_from_single_failure(self, reply: Reply, model: str) -> None:
-        """Record a quota or auth pause from an interactive single call without mutating ``self.recovering``."""
+    def _record_failure_pause(
+        self,
+        reply: Reply,
+        model: str,
+        *,
+        touch_recovering: bool = True,
+        refresh_quota: bool = False,
+        pause_cli_auth: bool = True,
+    ) -> bool:
+        """Record a pause for ``quota``, ``rate``, or ``auth`` failures consistently across batch and non-batch paths.
+
+        Returns ``True`` when the failure was handled by recording (or observing) a pause.
+        Set ``touch_recovering=False`` for interactive calls so batch-lane probe ownership is never mutated.
+        """
+        kind = reply.failure
         key = model or "default"
-        if reply.failure == "auth":
+        if kind == "auth":
+            if not pause_cli_auth and not api_engine.is_api(model):
+                return False
             self._pause(
                 model,
                 24 * 3600,
                 f"{key} cannot be used ({reply.message[:160]})",
-                touch_recovering=False,
+                touch_recovering=touch_recovering,
             )
-            return
-        if reply.failure == "quota":
+            return True
+        if kind == "quota":
             with self.lock:
                 if self.pauses.get(key, 0) > time.time():
-                    return
+                    return True  # another lane already reported this quota stop
                 self.session["quota_hits"] += 1
                 streak = self.quota_streak.get(key, 0) + 1
                 self.quota_streak[key] = streak
             members = [model]
             if self.config.get("engine") == "antigravity" and not api_engine.is_api(model):
+                if refresh_quota:
+                    self.quota_status(force=True)
                 group, members = self._quota_group(model)
                 until = (exhausted_until(group) or exhausted_until(group, 0.10)) if group else None
                 if until and until > time.time():
@@ -2551,9 +2571,9 @@ class Runner:
                         until - time.time() + QUOTA_MARGIN,
                         f"Quota reached — {group['name']} refills at the time Antigravity reports",
                         group=members,
-                        touch_recovering=False,
+                        touch_recovering=touch_recovering,
                     )
-                    return
+                    return True
             wait = reply.wait + QUOTA_MARGIN if reply.wait is not None else min(3600, 600 * 2 ** (streak - 1))
             how = "reset time from the error" if reply.wait is not None else "no reset time given; backing off"
             self._pause(
@@ -2561,8 +2581,81 @@ class Runner:
                 wait,
                 f"Quota reached ({how}): {reply.message[:160]}",
                 group=members,
-                touch_recovering=False,
+                touch_recovering=touch_recovering,
             )
+            return True
+        if kind == "rate":
+            wait = reply.wait + 5 if reply.wait is not None else 90
+            self._pause(
+                model,
+                wait,
+                f"Rate limited: {reply.message[:160]}",
+                touch_recovering=touch_recovering,
+            )
+            return True
+        return False
+
+    def _call_with_failover(
+        self,
+        phase: str,
+        prompt: str | prompts.PromptParts,
+        *,
+        lane: int = 0,
+        state: str = "",
+        on_attempt: Callable[[str], None] | None = None,
+        settings: dict | None = None,
+        live_models: list[str] | None = None,
+        check_quota: bool = True,
+        require_text: bool = False,
+    ) -> tuple[Reply | None, str]:
+        """Run a non-batch runner prompt with quota checks, candidate guardrails, pause recording, and fallback retries."""
+        if self.stop_event.is_set() or self.draining.is_set():
+            return None, ""
+        s = self._settings() if settings is None else settings
+        if live_models is None:
+            live_models = self._live_antigravity_models()
+        if check_quota:
+            self._check_quota(phase, settings=s, live_models=live_models)
+        engine = self.config["engine"]
+        exe = self.exe_override.get(engine) or engine_command(engine)
+        tried: set[str] = set()
+        last_reply: Reply | None = None
+        last_model = ""
+
+        while not (self.stop_event.is_set() or self.draining.is_set()):
+            sel = self._select_candidates(
+                phase,
+                s,
+                live_models=live_models,
+                lane=None,
+                require_available=False,
+                exclude=tried,
+            )
+            if sel["selected"] is None:
+                break
+            model, _call_engine, _call_exe = sel["selected"]
+            model = (model or "").strip()
+            key = model or "default"
+            if not api_engine.is_api(model) and not exe:
+                tried.add(key)
+                continue
+            if state and lane in self.lanes:
+                self.lanes[lane].update(state=state, model=model)
+            if on_attempt is not None:
+                on_attempt(model)
+            reply = self._call(lane, engine, exe, model, prompt, self.folder)
+            last_reply = reply
+            last_model = model
+            if not reply.failure and (reply.text or not require_text):
+                return reply, model
+            if reply.failure in ("quota", "rate", "auth"):
+                self._record_failure_pause(reply, model, touch_recovering=True, refresh_quota=False)
+                tried.add(key)
+                continue
+            if reply.failure == "stopped":
+                break
+            tried.add(key)
+        return last_reply, last_model
 
     def call_single(
         self,
@@ -2717,8 +2810,8 @@ class Runner:
 
             if not reply.failure:
                 return reply, model
-            if reply.failure in ("quota", "auth"):
-                self._pause_from_single_failure(reply, model)
+            if reply.failure in ("quota", "rate", "auth"):
+                self._record_failure_pause(reply, model, touch_recovering=False, refresh_quota=False)
                 tried.add(model or "default")
                 last_reply = reply
                 last_model = model
@@ -3274,38 +3367,11 @@ class Runner:
         kind = reply.failure
         if kind in ("stopped", "budget"):
             return
-        key = model or "default"
-        if kind == "auth" and api_engine.is_api(model):
-            # a missing or rejected API key takes this one fallback out, not the whole run
-            self._pause(model, 24 * 3600, f"{model} cannot be used ({reply.message[:160]})")
+        if self._record_failure_pause(reply, model, touch_recovering=True, refresh_quota=True, pause_cli_auth=False):
             return
         if kind == "auth":
             self._finish("error", f"{ENGINES[self.config['engine']]} is not signed in or not allowed: {reply.message[:200]} "
                                   f"Sign in (run the CLI once in a terminal), then start again.", "error")
-            return
-        if kind == "quota":
-            with self.lock:
-                if self.pauses.get(key, 0) > time.time():
-                    return  # another lane already reported this quota stop
-                self.session["quota_hits"] += 1
-                streak = self.quota_streak.get(key, 0) + 1
-                self.quota_streak[key] = streak
-            members = [model]
-            if self.config.get("engine") == "antigravity" and not api_engine.is_api(model):  # ask when it refills, for the whole quota group
-                self.quota_status(force=True)
-                group, members = self._quota_group(model)
-                until = (exhausted_until(group) or exhausted_until(group, 0.10)) if group else None
-                if until and until > time.time():
-                    self._pause(model, until - time.time() + QUOTA_MARGIN,
-                                f"Quota reached — {group['name']} refills at the time Antigravity reports", group=members)
-                    return
-            wait = reply.wait + QUOTA_MARGIN if reply.wait is not None else min(3600, 600 * 2 ** (streak - 1))
-            how = "reset time from the error" if reply.wait is not None else "no reset time given; backing off"
-            self._pause(model, wait, f"Quota reached ({how}): {reply.message[:160]}", group=members)
-            return
-        if kind == "rate":
-            wait = reply.wait + 5 if reply.wait is not None else 90
-            self._pause(model, wait, f"Rate limited: {reply.message[:160]}")
             return
         self.consecutive_errors += 1
         self.log(f"Lane {lane + 1}: {task_id} failed ({reply.message[:300]}).", "error")

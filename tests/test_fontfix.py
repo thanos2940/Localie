@@ -1535,4 +1535,82 @@ def test_unity_styled_dynamic_fallback_end_to_end_scan_match_rebuild_verify(tmp_
         db.close_all_pools()
 
 
+def test_runner_prepare_fonts_checks_quota_records_pause_and_fails_over(tmp_path: Path, monkeypatch):
+    import time
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    loc_dir = game_dir / "localization"
+    loc_dir.mkdir(parents=True)
+    (loc_dir / "en.json").write_text(json.dumps({
+        "menu_play": "Play the game",
+        "menu_opts": "Open game options",
+    }), encoding="utf-8")
+
+    rep = scanner.scan(game_dir, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("FontFailoverTest", "Greek", "el", str(game_dir),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        (p.folder / "context_guide.md").write_text("# Context\n\nA dark mystery game.\n" * 12, encoding="utf-8")
+        (p.folder / "style_rules.md").write_text("- **Tone**: Natural Greek.\n" * 12, encoding="utf-8")
+        p.update_settings({"antigravity_fallbacks": "fallback-font-model", "api_fallbacks": ""})
+
+        missing = [
+            {
+                "key": "Game_Data/resources.assets::font:671",
+                "path": "Game_Data/resources.assets",
+                "member": "Font/PerfectDOSVGA437 (671)",
+                "container": "unity",
+                "install": "unity-font",
+                "action": "replace_font",
+                "path_id": 671,
+                "name": "Perfect DOS VGA 437",
+                "coverage": 0.0,
+            }
+        ]
+        calls: list[str] = []
+        quota_checks: list[str] = []
+
+        def fake_call_model(engine, exe, model, prompt, cwd, stop, on_proc=lambda _: None):
+            calls.append(model)
+            if model == "primary-font-model":
+                return runner.Reply(failure="rate", message="HTTP 429", wait=20.0)
+            return runner.Reply(text=json.dumps({
+                missing[0]["key"]: {"font_id": "press-start-2p", "reason": "DOS pixel match"}
+            }))
+
+        monkeypatch.setattr(fontfix, "scan_project_fonts", lambda proj, progress=lambda m: None: missing)
+        monkeypatch.setattr(runner, "engine_command", lambda e: ["fake-cli"] if e == "antigravity" else None)
+        monkeypatch.setattr(runner, "antigravity_models", lambda force=False, exe=None: [])
+        monkeypatch.setattr(runner, "call_model", fake_call_model)
+
+        r = runner.Runner(p.folder, exe_override={"antigravity": ["fake-cli"]})
+        r.config.update(engine="antigravity", model="primary-font-model", fallback_models=["fallback-font-model"])
+        r.lanes[0] = {"state": "starting"}
+
+        orig_check_quota = r._check_quota
+
+        def spy_check_quota(phase, settings=None, live_models=None):
+            quota_checks.append(phase)
+            return orig_check_quota(phase, settings=settings, live_models=live_models)
+
+        monkeypatch.setattr(r, "quota_status", lambda force=False: None)
+        monkeypatch.setattr(r, "_check_quota", spy_check_quota)
+
+        before = time.time()
+        r._prepare(p)
+
+        assert quota_checks == ["translate"]
+        assert calls == ["primary-font-model", "fallback-font-model"]
+        assert before + 20.0 <= r.pauses.get("primary-font-model", 0) <= before + 30.0
+        saved = fontfix.saved_replacements(p)
+        assert saved[missing[0]["key"]]["font_id"] == "press-start-2p"
+        prep = db.get_meta(p.conn, fontfix.PREPARED_META_KEY)
+        assert prep and prep["used_ai"] is True and prep["model"] == "fallback-font-model"
+    finally:
+        p.close()
+
+
 

@@ -3346,4 +3346,119 @@ def test_safety_block_failover_does_not_trip_zero_progress_exit(project, monkeyp
     assert rows and all(row["status"] == "translated" for row in rows)
 
 
+@pytest.mark.parametrize("failure_kind,wait_val", [("quota", 120.0), ("rate", 15.0)])
+def test_prepare_fails_over_on_quota_and_rate_without_retrying_exhausted_model(
+    project, monkeypatch, failure_kind, wait_val
+):
+    from localie.core import guides
+
+    (project.folder / guides.FILES["context"]).write_text(guides.TEMPLATE_MARK + "\n", encoding="utf-8")
+    (project.folder / guides.FILES["style"]).write_text(f"<!-- {guides.DEFAULT_STYLE_MARK} -->\n", encoding="utf-8")
+    assert set(guides.missing(project)) == {"context", "style"}
+    project.update_settings({"antigravity_fallbacks": "fallback-model", "api_fallbacks": ""})
+
+    calls: list[str] = []
+
+    def fake_call_model(eng, exe, model, prompt, folder, stop_event, on_proc=None):
+        calls.append(model)
+        if model == "primary-model":
+            return runner_mod.Reply(failure=failure_kind, message=f"{failure_kind} hit", wait=wait_val, seconds=0.01)
+        text = prompt.combined if isinstance(prompt, prompts.PromptParts) else str(prompt)
+        return runner_mod.Reply(text=_fake_cli_reply(text), tokens_in=20, tokens_out=20, seconds=0.01)
+
+    monkeypatch.setattr(runner_mod, "call_model", fake_call_model)
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False, exe=None: [])
+
+    r = Runner(project.folder, exe_override={"antigravity": ["fake-cli"]})
+    monkeypatch.setattr(r, "quota_status", lambda force=False: None)
+    r.config.update(engine="antigravity", model="primary-model", fallback_models=["fallback-model"], auto_fonts=False)
+    r.lanes[0] = {"state": "starting"}
+
+    before = time.time()
+    r._prepare(project)
+
+    assert r.ready.is_set()
+    assert calls == ["primary-model", "fallback-model", "fallback-model"]
+    assert guides.missing(project) == []
+    paused_until = r.pauses.get("primary-model", 0)
+    assert paused_until > before
+    if failure_kind == "rate":
+        assert before + wait_val <= paused_until <= before + wait_val + 10.0
+
+
+def test_prepare_checks_quota_up_front_before_calling_exhausted_model(project, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from localie.core import guides
+
+    (project.folder / guides.FILES["context"]).write_text(guides.TEMPLATE_MARK + "\n", encoding="utf-8")
+    assert "context" in guides.missing(project)
+    project.update_settings({"antigravity_fallbacks": "claude-sonnet-4-6", "api_fallbacks": ""})
+
+    reset_iso = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+    quota_payload = {
+        "groups": [
+            {
+                "name": "Gemini Models",
+                "buckets": [{"window": "5h", "remaining_fraction": 0.0, "reset_time": reset_iso}],
+            }
+        ],
+        "fetched": time.time(),
+    }
+
+    calls: list[str] = []
+
+    def fake_call_model(eng, exe, model, prompt, folder, stop_event, on_proc=None):
+        calls.append(model)
+        text = prompt.combined if isinstance(prompt, prompts.PromptParts) else str(prompt)
+        return runner_mod.Reply(text=_fake_cli_reply(text), tokens_in=20, tokens_out=20, seconds=0.01)
+
+    monkeypatch.setattr(runner_mod, "call_model", fake_call_model)
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False, exe=None: [])
+
+    r = Runner(project.folder, exe_override={"antigravity": ["fake-cli"]})
+    monkeypatch.setattr(r, "quota_status", lambda force=False: quota_payload)
+    r.config.update(engine="antigravity", model="gemini-2.5-pro", fallback_models=["claude-sonnet-4-6"], auto_fonts=False)
+    r.lanes[0] = {"state": "starting"}
+
+    r._prepare(project)
+
+    assert r.ready.is_set()
+    assert calls == ["claude-sonnet-4-6"]
+    assert r.pauses.get("gemini-2.5-pro", 0) > time.time()
+    assert "context" not in guides.missing(project)
+
+
+def test_next_returns_shortest_positive_wait_across_open_tasks_and_phases(project, monkeypatch):
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": "",
+    })
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False, exe=None: [])
+
+    r = Runner(project.folder, exe_override={"antigravity": ["fake-cli"]})
+    monkeypatch.setattr(r, "quota_status", lambda force=False: None)
+    r.config.update(
+        engine="antigravity",
+        model="translate-model",
+        review_model="review-model",
+        fallback_models=[],
+        phases=["translate", "review"],
+    )
+
+    # Claim an open runner task for translate so _next checks both open tasks and configured phases.
+    info = tasks.claim(project, kind="translate", agent="runner:antigravity/translate-model",
+                       unit_kind="rules", max_units=1, commands=False)
+    assert info is not None
+
+    # Translate is paused for 3600s, while review is being probed by lane 0 (5.0s wait for lane 1).
+    r.pauses["translate-model"] = time.time() + 3600.0
+    r.recovering["review-model"] = 0
+
+    task, phase, wait, model = r._next(project, lane=1)
+    assert task is None
+    assert phase is None
+    assert model is None
+    assert wait == pytest.approx(5.0)
+
+
 
