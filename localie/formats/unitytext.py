@@ -67,11 +67,18 @@ class UnityTextFormat(Format):
         validate_schema(doc, {"type": str, "rows": list}, "unitytext",
                         optional={"lang": str, "languages": list})
         for idx, lang_item in enumerate(doc.get("languages", [])):
-            validate_schema(lang_item, {}, "unitytext", optional={"code": str, "name": str},
+            validate_schema(lang_item, {}, "unitytext",
+                            optional={"code": str, "name": str, "raw_code": str, "index": int},
                             context=f"languages[{idx}]")
+            if "index" in lang_item and lang_item["index"] < 0:
+                raise FormatError(f"unitytext: field 'index' in languages[{idx}] must be non-negative")
         for idx, row in enumerate(doc["rows"]):
             validate_schema(row, {"o": int, "p": str, "v": str}, "unitytext",
-                            optional={"l": str, "n": str}, context=f"rows[{idx}]")
+                            optional={"l": str, "n": str, "li": int, "ti": int, "f": int},
+                            context=f"rows[{idx}]")
+            for coord in ("li", "ti", "f"):
+                if coord in row and row[coord] < 0:
+                    raise FormatError(f"unitytext: field {coord!r} in rows[{idx}] must be non-negative")
         return doc
 
     def detect(self, data: bytes, name: str, source_lang: str = "en") -> dict:
@@ -83,11 +90,60 @@ class UnityTextFormat(Format):
             opts["language"] = doc["lang"]
         elif langs:
             opts["languages"] = langs
-            if source_lang in langs:
-                opts["language"] = source_lang
+            src_raw = (source_lang or "").strip().lower().replace("_", "-")
+            src_norm = language.from_token(source_lang, short_ok=True) or src_raw
+            if doc["type"] == "i2":
+                slot_indices = {r["li"] for r in rows if "li" in r}
+                if slot_indices:
+                    slot_entries: list[tuple[int, str, str]] = []
+                    for idx, lang_item in enumerate(doc.get("languages", [])):
+                        slot_idx = lang_item.get("index", idx)
+                        if slot_idx not in slot_indices:
+                            continue
+                        code = lang_item.get("code") or ""
+                        raw_code = (lang_item.get("raw_code") or "").strip().lower().replace("_", "-")
+                        slot_entries.append((slot_idx, code, raw_code))
+                    chosen_slot: tuple[int, str, str] | None = None
+                    if src_raw:
+                        for entry in slot_entries:
+                            if entry[2] and entry[2] == src_raw:
+                                chosen_slot = entry
+                                break
+                    if chosen_slot is None:
+                        for entry in slot_entries:
+                            if entry[1] in (source_lang, src_norm):
+                                chosen_slot = entry
+                                break
+                    if chosen_slot is None and slot_entries:
+                        chosen_slot = slot_entries[0]
+                    if chosen_slot is not None:
+                        opts["lang_index"] = chosen_slot[0]
+                        opts["language"] = chosen_slot[1] or (source_lang if source_lang in langs else langs[0])
+                    else:
+                        if source_lang in langs:
+                            opts["language"] = source_lang
+                        elif src_norm in langs:
+                            opts["language"] = src_norm
+                        else:
+                            opts["language"] = langs[0]
+                        for r in rows:
+                            if "li" in r and r.get("l") == opts["language"]:
+                                opts["lang_index"] = r["li"]
+                                break
+                else:
+                    if source_lang in langs:
+                        opts["language"] = source_lang
+                    elif src_norm in langs:
+                        opts["language"] = src_norm
+                    else:
+                        listed = [l.get("code") for l in doc.get("languages", []) if l.get("code") in langs]
+                        opts["language"] = (listed or langs)[0]
             else:
-                listed = [l.get("code") for l in doc.get("languages", []) if l.get("code") in langs]
-                opts["language"] = (listed or langs)[0]
+                if source_lang in langs:
+                    opts["language"] = source_lang
+                else:
+                    listed = [l.get("code") for l in doc.get("languages", []) if l.get("code") in langs]
+                    opts["language"] = (listed or langs)[0]
         if doc["type"] == "mono":
             stats: dict[str, list[int]] = {}
             for r in rows:
@@ -110,11 +166,17 @@ class UnityTextFormat(Format):
     def _selected(self, doc: dict, opts: dict):
         """(row, key) for the rows that are entries, in document order."""
         lang = opts.get("language")
+        lang_index = opts.get("lang_index") if doc["type"] == "i2" else None
+        if isinstance(lang_index, bool) or not isinstance(lang_index, int):
+            lang_index = None
         fields = set(opts["fields"]) if doc["type"] == "mono" and "fields" in opts else None
         keys = []
         chosen = []
         for r in doc["rows"]:
-            if r.get("l") and lang and r["l"] != lang:
+            if doc["type"] == "i2" and lang_index is not None and "li" in r:
+                if r["li"] != lang_index:
+                    continue
+            elif r.get("l") and lang and r["l"] != lang:
                 continue
             if fields is not None and pattern(r["p"]) not in fields:
                 continue

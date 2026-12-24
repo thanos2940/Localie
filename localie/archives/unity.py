@@ -542,12 +542,27 @@ class UnityAssets(Archive):
             fidx = self._obj_file_idx(obj)
             tree = self._tree(obj, spec["nodes"])
             src = tree.get("mSource") if isinstance(tree.get("mSource"), dict) else tree
-            langs = [{"name": l.get("Name", ""), "code": _i2_code(l)} for l in src.get("mLanguages", [])]
+            langs = [
+                {
+                    "index": i,
+                    "name": l.get("Name") or "",
+                    "code": _i2_code(l),
+                    "raw_code": l.get("Code") or "",
+                }
+                for i, l in enumerate(src.get("mLanguages", []))
+            ]
             doc["languages"] = langs
-            for term in src.get("mTerms", []):
-                for i, text in enumerate(term.get("Languages", [])):
-                    if i < len(langs) and isinstance(text, str) and text.strip():
-                        row = {"o": obj.path_id, "p": term.get("Term", ""), "l": langs[i]["code"], "v": text}
+            for ti, term in enumerate(src.get("mTerms", [])):
+                for li, text in enumerate(term.get("Languages", [])):
+                    if li < len(langs) and isinstance(text, str) and text.strip():
+                        row = {
+                            "o": obj.path_id,
+                            "p": term.get("Term", ""),
+                            "l": langs[li]["code"],
+                            "li": li,
+                            "ti": ti,
+                            "v": text,
+                        }
                         if multi:
                             row["f"] = fidx
                         rows.append(row)
@@ -643,14 +658,81 @@ class UnityAssets(Archive):
             n = 0
             if spec["type"] == "i2":
                 src = tree.get("mSource") if isinstance(tree.get("mSource"), dict) else tree
-                codes = [_i2_code(l) for l in src.get("mLanguages", [])]
-                terms = {t.get("Term", ""): t for t in src.get("mTerms", [])}
+                m_langs = src.get("mLanguages", [])
+                m_terms = src.get("mTerms", [])
+                codes = [_i2_code(l) for l in m_langs]
+                terms_by_name: dict[str, list[int]] = {}
+                for idx, t in enumerate(m_terms):
+                    terms_by_name.setdefault(t.get("Term", ""), []).append(idx)
+                slots_by_code: dict[str, list[int]] = {}
+                for idx, code in enumerate(codes):
+                    slots_by_code.setdefault(code, []).append(idx)
+                legacy_pair_pos: dict[tuple[str, str], int] = {}
+                legacy_pair_cache: dict[tuple[str, str], list[tuple[int, int]]] = {}
+                legacy_term_pos: dict[tuple[str, int], int] = {}
+                legacy_lang_pos: dict[tuple[int, str], int] = {}
                 for row in rows:
-                    term = terms.get(row["p"])
-                    if term is not None and row.get("l") in codes:
-                        i = codes.index(row["l"])
-                        if i < len(term["Languages"]) and term["Languages"][i] != row["v"]:
-                            term["Languages"][i] = row["v"]
+                    has_ti = "ti" in row
+                    has_li = "li" in row
+                    ti: int | None = None
+                    li: int | None = None
+                    if has_ti and has_li:
+                        raw_ti, raw_li = row["ti"], row["li"]
+                        if (isinstance(raw_ti, int) and not isinstance(raw_ti, bool)
+                                and isinstance(raw_li, int) and not isinstance(raw_li, bool)
+                                and 0 <= raw_ti < len(m_terms) and 0 <= raw_li < len(m_langs)
+                                and m_terms[raw_ti].get("Term", "") == row["p"]):
+                            ti, li = raw_ti, raw_li
+                    elif has_ti:
+                        raw_ti = row["ti"]
+                        if (isinstance(raw_ti, int) and not isinstance(raw_ti, bool)
+                                and 0 <= raw_ti < len(m_terms)
+                                and m_terms[raw_ti].get("Term", "") == row["p"]):
+                            lang_code = row.get("l", "")
+                            cand_slots = slots_by_code.get(lang_code, [])
+                            pos = legacy_lang_pos.get((raw_ti, lang_code), 0)
+                            t_langs = m_terms[raw_ti].get("Languages", [])
+                            while pos < len(cand_slots):
+                                cand_li = cand_slots[pos]
+                                pos += 1
+                                if cand_li < len(t_langs) and isinstance(t_langs[cand_li], str) and t_langs[cand_li].strip():
+                                    ti, li = raw_ti, cand_li
+                                    break
+                            legacy_lang_pos[(raw_ti, lang_code)] = pos
+                    elif has_li:
+                        raw_li = row["li"]
+                        if (isinstance(raw_li, int) and not isinstance(raw_li, bool)
+                                and 0 <= raw_li < len(m_langs)):
+                            cand_terms = terms_by_name.get(row["p"], [])
+                            pos = legacy_term_pos.get((row["p"], raw_li), 0)
+                            while pos < len(cand_terms):
+                                cand_ti = cand_terms[pos]
+                                pos += 1
+                                t_langs = m_terms[cand_ti].get("Languages", [])
+                                if raw_li < len(t_langs) and isinstance(t_langs[raw_li], str) and t_langs[raw_li].strip():
+                                    ti, li = cand_ti, raw_li
+                                    break
+                            legacy_term_pos[(row["p"], raw_li)] = pos
+                    else:
+                        lang_code = row.get("l", "")
+                        pkey = (row["p"], lang_code)
+                        if pkey not in legacy_pair_cache:
+                            pairs: list[tuple[int, int]] = []
+                            for cand_ti in terms_by_name.get(row["p"], []):
+                                t_langs = m_terms[cand_ti].get("Languages", [])
+                                for cand_li in slots_by_code.get(lang_code, []):
+                                    if cand_li < len(t_langs) and isinstance(t_langs[cand_li], str) and t_langs[cand_li].strip():
+                                        pairs.append((cand_ti, cand_li))
+                            legacy_pair_cache[pkey] = pairs
+                        pairs = legacy_pair_cache[pkey]
+                        pos = legacy_pair_pos.get(pkey, 0)
+                        if pos < len(pairs):
+                            ti, li = pairs[pos]
+                            legacy_pair_pos[pkey] = pos + 1
+                    if ti is not None and li is not None:
+                        t_langs = m_terms[ti].get("Languages", [])
+                        if li < len(t_langs) and t_langs[li] != row["v"]:
+                            t_langs[li] = row["v"]
                             n += 1
             elif spec["type"] == "stringtable":
                 entries = {str(e.get("m_Id")): e for e in tree.get("m_TableData", [])}
