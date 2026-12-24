@@ -1,4 +1,4 @@
-import { api, confirmDialog, fail, fmt, h, head, main, runJob, state, toast } from './core.js';
+import { api, confirmDialog, fail, fmt, h, head, main, runJob, state, tableWrap, toast } from './core.js';
 
 export function formatCheckedAt(iso, nowMs = Date.now()) {
   if (!iso) return '';
@@ -73,7 +73,7 @@ export async function qaPage() {
         : null,
       h('div', { class: 'card', style: { marginTop: '14px' } },
         h('h2', {}, 'Issues by type'),
-        h('table', {},
+        tableWrap(h('table', {},
           h('thead', {}, h('tr', {},
             h('th', {}, 'Issue'),
             h('th', {}, 'Severity'),
@@ -105,7 +105,7 @@ export async function qaPage() {
                     onclick: (e) => sendBack(e.target, code, label),
                   }, 'Translate again')
                 : null));
-          })))));
+          }))), { label: 'Issues by type' })));
   }
 
   async function sendBack(btn, code, label) {
