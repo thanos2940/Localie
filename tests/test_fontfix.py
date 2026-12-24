@@ -147,7 +147,9 @@ def test_match_with_ai_and_patch_pak_export(tmp_path: Path, monkeypatch):
         assert restored["restored"]
         assert not patch_pak.is_file()
     finally:
+        runner.drop(res["slug"])
         p.close()
+        db.close_all_pools()
 
 
 def test_runner_prepare_runs_auto_fonts_once(tmp_path: Path, monkeypatch):
@@ -1580,7 +1582,7 @@ def _make_font_match_project(tmp_path: Path, monkeypatch, name: str = "FontGuard
 def test_match_with_ai_enforces_cli_only_and_paused_api_model(tmp_path: Path, monkeypatch):
     import time
 
-    p, _slug, missing = _make_font_match_project(tmp_path, monkeypatch, "FontCliOnly")
+    p, slug, missing = _make_font_match_project(tmp_path, monkeypatch, "FontCliOnly")
     try:
         paused_api = "api:gemini:gemini-2.5-flash"
         p.update_settings({"cli_only": True, "api_fallbacks": paused_api})
@@ -1622,6 +1624,7 @@ def test_match_with_ai_enforces_cli_only_and_paused_api_model(tmp_path: Path, mo
         assert api_calls == []
         assert out2["used_ai"] is False
     finally:
+        runner.drop(slug)
         p.close()
         db.close_all_pools()
 
@@ -1629,7 +1632,7 @@ def test_match_with_ai_enforces_cli_only_and_paused_api_model(tmp_path: Path, mo
 def test_match_with_ai_respects_pause_and_budget_and_logs_usage(tmp_path: Path, monkeypatch):
     import time
 
-    p, _slug, missing = _make_font_match_project(tmp_path, monkeypatch, "FontPauseBudget")
+    p, slug, missing = _make_font_match_project(tmp_path, monkeypatch, "FontPauseBudget")
     try:
         api_model = "api:gemini:gemini-2.5-flash"
         p.update_settings({
@@ -1694,6 +1697,7 @@ def test_match_with_ai_respects_pause_and_budget_and_logs_usage(tmp_path: Path, 
         assert out_budget["model"] == ""
         assert out_budget["matched"][missing[0]["key"]]["font_id"] == "alegreya-sc-bold"
     finally:
+        runner.drop(slug)
         p.close()
         db.close_all_pools()
 
@@ -1701,7 +1705,8 @@ def test_match_with_ai_respects_pause_and_budget_and_logs_usage(tmp_path: Path, 
 def test_match_with_ai_timeout_stops_slow_cli_and_isolates_batch_lane(tmp_path: Path, monkeypatch):
     import time
 
-    p, _slug, missing = _make_font_match_project(tmp_path, monkeypatch, "FontTimeout")
+    p, slug, missing = _make_font_match_project(tmp_path, monkeypatch, "FontTimeout")
+    rn = None
     try:
         p.update_settings({"cli_only": True})
         monkeypatch.setattr(runner, "engine_command", lambda e: ["fake-agy"] if e == "antigravity" else None)
@@ -1734,6 +1739,9 @@ def test_match_with_ai_timeout_stops_slow_cli_and_isolates_batch_lane(tmp_path: 
         assert rn.procs.get(0) is sentinel_proc
         assert rn.recovering.get("slow-cli") == 0
     finally:
+        if rn is not None:
+            rn.procs.pop(0, None)
+        runner.drop(slug)
         p.close()
         db.close_all_pools()
 
@@ -1816,8 +1824,5 @@ def test_post_fonts_match_api_closes_db_during_call_single_and_logs_usage(tmp_pa
                 "tokens_out": 30,
             }
     finally:
+        runner.drop(slug)
         db.close_all_pools()
-
-
-
-
