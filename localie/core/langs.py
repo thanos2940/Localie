@@ -153,6 +153,27 @@ def fuzzy_tokens(
     return tokens
 
 
+TM_ENGLISH_STOPWORDS: frozenset[str] = frozenset(
+    (
+        "the and you for are not but was has had her him his she its our out who how why can may all any too "
+        "did don won now yet nor off "
+        "that this with have from they them their there what when where which would could should about "
+        "your yours been were will just like into than then only some more very also here want know "
+        "above across after again against ain almost along already although always among amongst another "
+        "anybody anyhow anyone anything anyway aren around away back because before behind being below "
+        "beneath beside besides between beyond both certainly couldn didn does doesn doing done down during "
+        "each either else enough even ever every everybody everyone everything except few fewer furthermore "
+        "hadn hasn haven having hence hers herself himself however indeed inside instead isn itself least "
+        "less let lets many maybe might moreover most much must myself near neither never nobody none "
+        "nothing often once onto other others otherwise ours ourselves outside over own perhaps please "
+        "quite rather really same self shall shouldn since somebody someone something sometimes soon still "
+        "such surely theirs themselves therefore these they though through throughout till toward towards "
+        "twice under unless until upon via wasn well weren whatever whenever whereas wherever whether "
+        "while whilst whoever whom whose within without wouldn yourself yourselves"
+    ).split()
+)
+
+
 def fts_query_terms(
     tokens: set[str] | list[str],
     *,
@@ -162,7 +183,7 @@ def fts_query_terms(
     """Select and fold segmented-script tokens for FTS5 word-level queries."""
     folded: list[str] = []
     seen: set[str] = set()
-    for w in sorted(tokens, key=len, reverse=True):
+    for w in sorted(tokens, key=lambda t: (-len(t), t)):
         if _UNSEGMENTED_CHAR.search(w):
             continue
         if w.isascii():
@@ -177,6 +198,29 @@ def fts_query_terms(
             if len(folded) >= max_terms:
                 break
     return folded
+
+
+def fts_conjunctive_query(terms: list[str], *, max_terms: int = 4) -> str | None:
+    """Build a selective FTS5 query intersecting pairs of the most informative terms."""
+    core = terms[:max_terms]
+    if len(core) < 2:
+        return None
+    pairs = [
+        f'("{core[i]}" AND "{core[j]}")'
+        for i in range(len(core))
+        for j in range(i + 1, len(core))
+    ]
+    return "source : (" + " OR ".join(pairs) + ")"
+
+
+def fts_fallback_query(terms: list[str], *, max_terms: int = 2) -> str | None:
+    """Build a small bounded FTS5 probe over the most informative terms."""
+    core = terms[:max_terms]
+    if not core:
+        return None
+    if len(core) == 1:
+        return f'source : "{core[0]}"'
+    return "source : (" + " OR ".join(f'"{w}"' for w in core) + ")"
 
 GREEK_SUFFIXES = get("el").suffixes
 
