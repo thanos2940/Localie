@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections import Counter, defaultdict
+import threading
+from collections import Counter, OrderedDict, defaultdict
 from functools import lru_cache
+from pathlib import Path
 from typing import Callable, Iterable
 
 from . import db, langs, risk
@@ -327,8 +329,100 @@ def usable_rows(conn: sqlite3.Connection, project=None) -> list[dict]:
     return merged
 
 
+_MATCHER_CACHE_MAX = 16
+_MATCHER_CACHE: OrderedDict[str, tuple[tuple, tuple[Matcher, frozenset[str]]]] = OrderedDict()
+_MATCHER_LOCK = threading.Lock()
+_MATCHER_LOCKS: dict[str, threading.Lock] = {}
+
+
+def clear_matcher_cache(folder: Path | str | None = None, *, drop_lock: bool = False) -> None:
+    """Drop cached compiled glossary bundles (for one project folder, or all projects if None)."""
+    with _MATCHER_LOCK:
+        if folder is None:
+            _MATCHER_CACHE.clear()
+            if drop_lock:
+                _MATCHER_LOCKS.clear()
+            return
+        key = str(Path(folder))
+        _MATCHER_CACHE.pop(key, None)
+        if drop_lock:
+            _MATCHER_LOCKS.pop(key, None)
+
+
+def _build_bundle(conn: sqlite3.Connection, ordinary: set[str] | None = None, project=None) -> tuple[Matcher, frozenset[str]]:
+    rows = usable_rows(conn, project=project)
+    keep = frozenset(r["term"] for r in rows if r.get("keep_original"))
+    return Matcher(rows, ordinary), keep
+
+
+def _matcher_cache_key(project, ordinary: set[str] | None) -> tuple | None:
+    from . import project as project_mod, workspace_glossary
+
+    folder = getattr(project, "folder", None)
+    if folder is None:
+        return None
+    folder_path = Path(folder)
+    proj_db_ver = project_mod._db_version(folder_path / "localie.db")
+    if proj_db_ver is None:
+        return None
+    use_ws = bool(project.settings.get("use_workspace_glossary", True))
+    ws_db_ver = project_mod._db_version(workspace_glossary.glossary_db_path(project)) if use_ws else None
+    cfg = getattr(project, "config", None) or {}
+    lang_pair = (cfg.get("source_lang", "English"), cfg.get("target_code", ""))
+    if ordinary is None:
+        vocab_ver: tuple = ("none",)
+    elif ordinary is project_mod.cached_vocab(project):
+        vocab_ver = ("vocab", cfg.get("imported_at"), id(ordinary))
+    else:
+        vocab_ver = ("custom", frozenset(ordinary))
+    return (str(folder_path), use_ws, lang_pair, proj_db_ver, ws_db_ver, vocab_ver)
+
+
+def matcher_bundle(
+    conn: sqlite3.Connection,
+    ordinary: set[str] | None = None,
+    project=None,
+) -> tuple[Matcher, frozenset[str]]:
+    """Return ``(Matcher, keep_original_terms)`` for a project, cached by DB/setting/vocab versions.
+
+    Bypasses the cache when ``project`` is omitted, ``conn`` is inside an uncommitted transaction,
+    or the project database file cannot be fingerprinted.
+    """
+    if project is None or conn.in_transaction:
+        return _build_bundle(conn, ordinary, project=project)
+    cache_key = _matcher_cache_key(project, ordinary)
+    if cache_key is None:
+        return _build_bundle(conn, ordinary, project=project)
+    folder_key = cache_key[0]
+
+    with _MATCHER_LOCK:
+        hit = _MATCHER_CACHE.get(folder_key)
+        if hit is not None and hit[0] == cache_key:
+            _MATCHER_CACHE.move_to_end(folder_key)
+            return hit[1]
+        proj_lock = _MATCHER_LOCKS.setdefault(folder_key, threading.Lock())
+
+    with proj_lock:
+        cache_key = _matcher_cache_key(project, ordinary)
+        if cache_key is None:
+            return _build_bundle(conn, ordinary, project=project)
+        with _MATCHER_LOCK:
+            hit = _MATCHER_CACHE.get(folder_key)
+            if hit is not None and hit[0] == cache_key:
+                _MATCHER_CACHE.move_to_end(folder_key)
+                return hit[1]
+
+        bundle = _build_bundle(conn, ordinary, project=project)
+        with _MATCHER_LOCK:
+            _MATCHER_CACHE[folder_key] = (cache_key, bundle)
+            _MATCHER_CACHE.move_to_end(folder_key)
+            while len(_MATCHER_CACHE) > max(1, int(_MATCHER_CACHE_MAX)):
+                _MATCHER_CACHE.popitem(last=False)
+        return bundle
+
+
 def matcher(conn: sqlite3.Connection, ordinary: set[str] | None = None, project=None) -> Matcher:
-    return Matcher(usable_rows(conn, project=project), ordinary)
+    return matcher_bundle(conn, ordinary, project=project)[0]
 
 
 @lru_cache(maxsize=8192)
