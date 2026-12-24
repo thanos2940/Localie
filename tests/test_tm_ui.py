@@ -21,8 +21,15 @@ def _require_node() -> str:
 def test_tm_js_passes_syntax_check() -> None:
     node = _require_node()
     tm_js = STATIC_DIR / "js" / "tm.js"
-    proc = subprocess.run([node, "--check", str(tm_js)], capture_output=True, text=True)
-    assert proc.returncode == 0, f"Syntax error in tm.js: {proc.stderr}"
+    proc = subprocess.run(
+        [node, "--input-type=module", "--check"],
+        input=tm_js.read_bytes(),
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Syntax error in tm.js: {proc.stderr.decode('utf-8', errors='replace')}"
+    )
 
 
 def test_tm_ui_interchange_columns_busy_state_modals_select_all_and_retry() -> None:
@@ -457,7 +464,14 @@ results.selectAllWhenAllInvalid = {{
 console.log(JSON.stringify(results));
 """
 
-    proc = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
+    proc = subprocess.run(
+        [node, "--input-type=module"],
+        input=script,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
     assert proc.returncode == 0, f"Node test failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
     data = json.loads(proc.stdout.strip())
 
