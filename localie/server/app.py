@@ -77,6 +77,32 @@ async def lifespan(_app):
 app = FastAPI(title="Localie", version=__version__, lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 log = logging.getLogger(__name__)
+_SYNC_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/][^\s'\":,;]+|(?<![\w.])/(?:[^\s'\":,;]+/)+[^\s'\":,;]+)")
+
+
+def _safe_sync_error(exc: Exception) -> str:
+    if isinstance(exc, OSError) and getattr(exc, "strerror", None):
+        msg = str(exc.strerror).strip()
+    else:
+        msg = (str(exc) or exc.__class__.__name__).splitlines()[0].strip()
+    return _SYNC_PATH_RE.sub("<path>", msg) or exc.__class__.__name__
+
+
+def _sync_failure(target: str, operation: str, slug: str, exc: Exception) -> dict:
+    log.warning(
+        "Shared %s %s failed for project '%s': %s",
+        target,
+        operation,
+        slug,
+        exc,
+        exc_info=True,
+    )
+    label = "TM" if target == "tm" else "glossary"
+    return {
+        "target": target,
+        "operation": operation,
+        "message": f"Shared {label} {operation} failed: {_safe_sync_error(exc)}",
+    }
 
 API_TOKEN = secrets.token_urlsafe(24)                 # new on every start; the page carries it to the API
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
@@ -2424,6 +2450,7 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                     "origin='propagated', updated_at=? WHERE source_hash=? AND coalesce(source_plural, '') = coalesce(?, '') "
                     "AND id != ? AND task_id IS NULL AND (status='new' OR origin='propagated')",
                     (target, target_f, plural_forms_json, stamp, r["source_hash"], r["source_plural"], uid)).rowcount
+        sync_warning = None
         if status == "reviewed" and target.strip() and p.settings.get("share_tm", True):
             try:
                 tm.sync_units(p, [{
@@ -2434,12 +2461,14 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                     "origin": "human",
                     "updated_at": stamp,
                 }])
-            except Exception:
-                pass
+            except Exception as exc:
+                sync_warning = _sync_failure("tm", "sync_units", slug, exc)
         res = {"ok": True, "status": status, "issues": issues, "dismissed_issues": dismissed_issues,
                "propagated": propagated, "history_id": prev_history_id, "plural_forms": cleaned_plurals}
         if norm_labels is not None:
             res["labels"] = sorted(norm_labels)
+        if sync_warning is not None:
+            res["sync_warning"] = sync_warning
         return res
 
 
@@ -3327,6 +3356,8 @@ def units_bulk(slug: str, body: schemas.UnitsBulkRequest):
         skipped_untranslated = 0
         updated = 0
         share_tm = bool(p.settings.get("share_tm", True)) if action == "approve" else False
+        tm_sync_failed_chunks = 0
+        tm_sync_first_exc: Exception | None = None
         for page in pages:
             unlocked = []
             for r in page:
@@ -3382,8 +3413,10 @@ def units_bulk(slug: str, body: schemas.UnitsBulkRequest):
                                     for r in synced_chunk
                                 ],
                             )
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            tm_sync_failed_chunks += 1
+                            if tm_sync_first_exc is None:
+                                tm_sync_first_exc = exc
             elif action == "reset":
                 for i in range(0, len(unlocked), write_chunk):
                     chunk = unlocked[i:i + write_chunk]
@@ -3418,6 +3451,23 @@ def units_bulk(slug: str, body: schemas.UnitsBulkRequest):
         res = {"ok": True, "action": action, "updated": updated, "skipped_locked": skipped_locked}
         if action == "approve":
             res["skipped_untranslated"] = skipped_untranslated
+            if tm_sync_failed_chunks > 0 and tm_sync_first_exc is not None:
+                log.warning(
+                    "Shared tm sync_units failed for project '%s' (%d chunk(s)): %s",
+                    slug,
+                    tm_sync_failed_chunks,
+                    tm_sync_first_exc,
+                    exc_info=tm_sync_first_exc,
+                )
+                res["sync_warning"] = {
+                    "target": "tm",
+                    "operation": "sync_units",
+                    "failed_chunks": tm_sync_failed_chunks,
+                    "message": (
+                        f"Shared TM sync_units failed for {tm_sync_failed_chunks} chunk(s): "
+                        f"{_safe_sync_error(tm_sync_first_exc)}"
+                    ),
+                }
         return res
 
 
@@ -3656,12 +3706,16 @@ def glossary_workspace_settings(slug: str, body: dict = Body(...)):
         prev_share = bool(p.settings.get("share_glossary", True))
         if changes:
             p.update_settings(changes)
+        sync_warning = None
         if changes.get("share_glossary") and not prev_share:
             try:
                 workspace_glossary.sync_project(p)
-            except Exception:
-                pass
-        return workspace_glossary.workspace_stats(p)
+            except Exception as exc:
+                sync_warning = _sync_failure("glossary", "sync_project", slug, exc)
+        stats = workspace_glossary.workspace_stats(p)
+        if sync_warning is not None:
+            stats["sync_warning"] = sync_warning
+        return stats
 
 
 @app.post("/api/p/{slug}/glossary/workspace/sync")
@@ -3742,6 +3796,7 @@ def glossary_add(slug: str, body: schemas.GlossaryAddRequest):
     case_sensitive = int(
         body.case_sensitive if body.case_sensitive is not None else (ctype in glossary.CASE_SENSITIVE_TYPES)
     )
+    sync_warning = None
     with opened(slug) as p:
         try:
             cur = p.conn.execute(
@@ -3754,12 +3809,16 @@ def glossary_add(slug: str, body: schemas.GlossaryAddRequest):
         if status == "approved" and (translation.strip() or keep_original):
             try:
                 workspace_glossary.sync_term_ids(p, [int(cur.lastrowid)])
-            except Exception:
-                pass
+            except Exception as exc:
+                sync_warning = _sync_failure("glossary", "sync_term_ids", slug, exc)
     job_id = None
     if status in glossary.USABLE and (translation.strip() or keep_original):
         job_id = _schedule_glossary_propagation(slug, [term])
-    return {"ok": True, **({"propagation_job": job_id} if job_id else {})}
+    return {
+        "ok": True,
+        **({"propagation_job": job_id} if job_id else {}),
+        **({"sync_warning": sync_warning} if sync_warning else {}),
+    }
 
 
 @app.put("/api/p/{slug}/glossary/{gid}")
@@ -3787,8 +3846,8 @@ def glossary_edit(slug: str, gid: int, body: schemas.GlossaryEditRequest):
         if after.get("status") == "approved" and ((after.get("translation") or "").strip() or after.get("keep_original")):
             try:
                 workspace_glossary.sync_terms(p, [after])
-            except Exception:
-                pass
+            except Exception as exc:
+                after["sync_warning"] = _sync_failure("glossary", "sync_terms", slug, exc)
         if any(before.get(k) != after.get(k) for k in _PROPAGATE_FIELDS if k in sets):
             affected = [before["term"], after["term"]]
     job_id = _schedule_glossary_propagation(slug, affected) if affected else None
@@ -3804,6 +3863,7 @@ def glossary_bulk(slug: str, body: schemas.GlossaryBulkRequest):
     action = body.action
     affected: list[str] = []
     count = 0
+    sync_warning = None
     with opened(slug) as p:
         if action == "delete":
             if unique_ids:
@@ -3819,8 +3879,8 @@ def glossary_bulk(slug: str, body: schemas.GlossaryBulkRequest):
                     glossary.clear_stale_counts(p.conn, unique_ids)
                 try:
                     workspace_glossary.delete_origin_terms(p, affected)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    sync_warning = _sync_failure("glossary", "delete_origin_terms", slug, exc)
             count = len(ids)
         elif action in glossary.STATUSES:
             if unique_ids:
@@ -3839,8 +3899,8 @@ def glossary_bulk(slug: str, body: schemas.GlossaryBulkRequest):
                 if action == "approved":
                     try:
                         workspace_glossary.sync_term_ids(p, unique_ids)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        sync_warning = _sync_failure("glossary", "sync_term_ids", slug, exc)
             count = len(ids)
         elif action == "approve_all_proposed":
             approved_ids = [r[0] for r in p.conn.execute("SELECT id FROM glossary WHERE status='proposed'")]
@@ -3851,10 +3911,15 @@ def glossary_bulk(slug: str, body: schemas.GlossaryBulkRequest):
             if approved_ids:
                 try:
                     workspace_glossary.sync_term_ids(p, approved_ids)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    sync_warning = _sync_failure("glossary", "sync_term_ids", slug, exc)
     job_id = _schedule_glossary_propagation(slug, affected) if affected else None
-    return {"ok": True, "count": count, **({"propagation_job": job_id} if job_id else {})}
+    return {
+        "ok": True,
+        "count": count,
+        **({"propagation_job": job_id} if job_id else {}),
+        **({"sync_warning": sync_warning} if sync_warning else {}),
+    }
 
 
 @app.post("/api/p/{slug}/glossary/bootstrap")
@@ -3931,8 +3996,8 @@ async def glossary_import(
             if not dry_run:
                 try:
                     workspace_glossary.sync_project(p)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    imported["sync_warning"] = _sync_failure("glossary", "sync_project", slug, exc)
             return imported
 
     res = await asyncio.to_thread(_work)
@@ -4428,12 +4493,16 @@ def tm_settings(slug: str, body: dict = Body(...)):
         prev_share = bool(p.settings.get("share_tm", True))
         if changes:
             p.update_settings(changes)
+        sync_warning = None
         if changes.get("share_tm") and not prev_share:
             try:
                 tm.sync_project(p)
-            except Exception:
-                pass
-        return tm.workspace_stats(p)
+            except Exception as exc:
+                sync_warning = _sync_failure("tm", "sync_project", slug, exc)
+        stats = tm.workspace_stats(p)
+        if sync_warning is not None:
+            stats["sync_warning"] = sync_warning
+        return stats
 
 
 @app.post("/api/p/{slug}/tm/sync")

@@ -3020,6 +3020,10 @@ class Runner:
             count_untranslated=not stopped, blocked=blocked or None,
             reviewed=reviewed_items if phase == "review" else None,
         )
+        sync_warning = res.get("sync_warning")
+        if sync_warning:
+            warn_msg = sync_warning.get("message") if isinstance(sync_warning, dict) else str(sync_warning)
+            self.log(f"Lane {lane + 1}: {warn_msg}", "warn")
         saved_lines = res.get("saved_lines")
         if saved_lines is None:
             saved_lines = [n for n in items_all if n in res["lines"] and n not in blocked and (phase == "glossary" or n not in res["errors"])]
