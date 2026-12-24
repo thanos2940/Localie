@@ -751,7 +751,8 @@ class BulkImportValidator:
         usable = glossary.usable_rows(project.conn, project=project)
         keep_original = {g["term"] for g in usable if g["keep_original"]}
         vocab = project.vocab()
-        self.val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep_original, vocab=vocab)
+        self.val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep_original, vocab=vocab,
+                                      source_lang=project.source_lang)
         self.matcher = glossary.Matcher(usable, vocab)
         self.free = getattr(project.adapter, "free_line_breaks", None)
         self.stored_as = getattr(project.adapter, "stored_as", None)
@@ -780,6 +781,7 @@ class BulkImportValidator:
             kind,
             strict_breaks=not (self.free and self.free(uid)),
             ctx=self.val_ctx,
+            source_lang=self.project.source_lang,
         )
         tgt_stripped = target.strip()
         if tgt_stripped and tgt_stripped != source.strip():

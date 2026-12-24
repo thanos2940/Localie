@@ -1564,9 +1564,10 @@ def check(project: Project, task_id: str | None = None) -> dict:
                 report["lines"][n].update(
                     text=langs.primary_plural_text(kept_forms, project.lang.plural_categories), forms=kept_forms)
             plain = project.adapter.PROTECTED.sub(" ", u["source"])
-            if len(plain.split()) >= 3 and langs.looks_like_english(plain, vocab):
+            src_lang = project.source_lang
+            if langs.is_substantial_phrase(plain) and langs.looks_like_source_prose(plain, src_lang, vocab):
                 kept_warns = [markup.issue(markup.WARNING, "kept",
-                                           "left unchanged although it looks like English — check it")]
+                                           f"left unchanged although it looks like {src_lang.name} — check it")]
                 active_warns, dropped_warns = qa.partition_issues(kept_warns, dismissed_by_unit.get(uid))
                 if active_warns:
                     report["warnings"][n] = active_warns
@@ -1585,7 +1586,8 @@ def check(project: Project, task_id: str | None = None) -> dict:
 
         def _validate(source: str, translation: str, kind_: str = u["kind"], strict_: bool = strict) -> list[dict]:
             return markup.validate(source, translation, project.adapter, project.lang, kind_,
-                                   allow_latin=keep, vocab=vocab, strict_breaks=strict_)
+                                   allow_latin=keep, vocab=vocab, strict_breaks=strict_,
+                                   source_lang=project.source_lang)
 
         issues = plurals.check_forms(u, forms, _validate) if forms else _validate(u["source"], text)
         if e.get("f"):
@@ -2005,15 +2007,25 @@ def parse_reply(text: str, allowed: set[int] | None = None, *, truncated: bool =
     return updates, terms
 
 
-def mark_kept(updates: dict[int, dict], sources: dict[int, str], adapter, vocab: set[str] | None = None) -> int:
-    """A model that returns a line unchanged means 'keep it' when the original is not English prose
+def mark_kept(
+    updates: dict[int, dict],
+    sources: dict[int, str],
+    adapter,
+    vocab: set[str] | None = None,
+    source_lang: langs.Language | None = None,
+) -> int:
+    """A model that returns a line unchanged means 'keep it' when the original is not source-language prose
     (key names, Latin incantations, codes): record that as '=' so it is not mistaken for unfinished."""
-    from .langs import looks_like_english
+    from .langs import looks_like_source_prose
     kept = 0
     for n, upd in updates.items():
         text = upd.get("text")
         src = sources.get(n, "")
-        if text is not None and text.strip() == src.strip() and not looks_like_english(adapter.PROTECTED.sub(" ", src), vocab):
+        if (
+            text is not None
+            and text.strip() == src.strip()
+            and not looks_like_source_prose(adapter.PROTECTED.sub(" ", src), source_lang, vocab)
+        ):
             upd["text"] = "="
             kept += 1
     return kept

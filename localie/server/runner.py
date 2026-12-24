@@ -2886,7 +2886,8 @@ class Runner:
                         updates, terms = tasks.parse_reply(safe_text, allowed=set(ch["items"]))
                         if updates or terms:
                             if phase != "glossary" and updates:
-                                tasks.mark_kept(updates, sources, project.adapter, project.vocab())
+                                tasks.mark_kept(updates, sources, project.adapter, project.vocab(),
+                                                source_lang=project.source_lang)
                             chunk_engine = "api" if api_engine.is_api(ch["model"]) else engine
                             if updates:
                                 tasks.apply_lines(folder, phase, updates)
@@ -2969,7 +2970,8 @@ class Runner:
                     if reply.truncated:
                         first["truncated"] = True
                 if phase != "glossary":
-                    tasks.mark_kept(updates, sources, project.adapter, project.vocab())
+                    tasks.mark_kept(updates, sources, project.adapter, project.vocab(),
+                                    source_lang=project.source_lang)
                 chunk_engine = "api" if api_engine.is_api(ch["model"]) else engine
                 if phase == "review" and round_no == 0:
                     seen = ch["items"]
