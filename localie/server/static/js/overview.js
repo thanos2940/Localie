@@ -212,15 +212,30 @@ export async function overview() {
   if (i.game === 'generic') {
     const partsEl = h('div', { class: 'card', style: { marginTop: '14px' } }, h('h2', {}, 'What is translated'), h('div', { class: 'muted small' }, 'Loading…'));
     main.append(partsEl);
+    let partsBusy = false;
     const drawParts = async () => {
       const { sections } = await api(`/p/${state.slug}/sections`);
       if (!sections.length) { partsEl.remove(); return; }
       const flip = async (ids, skip) => {
+        if (partsBusy) return;
+        partsBusy = true;
+        const controls = [...partsEl.querySelectorAll('input[type="checkbox"], button')];
+        const prevDisabled = controls.map((el) => el.disabled);
+        controls.forEach((el) => { el.disabled = true; });
+        let refreshed = false;
         try {
           const r = await api(`/p/${state.slug}/sections`, { method: 'POST', body: { ids, skip } });
           toast(`${fmt(r.changed)} strings ${skip ? 'switched off' : 'switched on'}.`, 'ok');
           await drawParts();
-        } catch (err) { fail(err); }
+          refreshed = true;
+        } catch (err) {
+          fail(err);
+        } finally {
+          partsBusy = false;
+          if (!refreshed) {
+            controls.forEach((el, idx) => { el.disabled = prevDisabled[idx]; });
+          }
+        }
       };
       const off = sections.filter((x) => x.skipped && !x.todo);
       const suggested = sections.filter((x) => x.suggest_skip && x.todo);

@@ -750,6 +750,21 @@ def _review_index_with_attempts(conn: sqlite3.Connection) -> None:
     )
 
 
+SECTION_KEY_EXPR = (
+    "CASE WHEN grp IS NOT NULL AND grp != '' THEN grp "
+    "WHEN instr(uid, ':') > 0 THEN 'file:' || substr(uid, 1, instr(uid, ':') - 1) "
+    "ELSE 'file:' || uid END"
+)
+
+
+def _section_covering_index(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS ix_units_section_cov "
+        f"ON units(({SECTION_KEY_EXPR}), status, kind, task_id, grp, uid) "
+        f"WHERE status != 'obsolete'"
+    )
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -776,6 +791,7 @@ MIGRATIONS = [
     _unit_labels,
     _review_index_with_attempts,
     _plural_target_sync,
+    _section_covering_index,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
