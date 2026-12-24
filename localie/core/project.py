@@ -770,13 +770,14 @@ class Project:
         history_counts: dict[int, int] | None = None
         markup_mod = None
         glossary_mod = None
+        qa_mod = None
         risk_mod = None
 
         def _ensure_qa(need_glossary: bool = False) -> None:
-            nonlocal qa_ready, val_ctx, matcher, free, markup_mod, glossary_mod, risk_mod
+            nonlocal qa_ready, val_ctx, matcher, free, markup_mod, glossary_mod, qa_mod, risk_mod
             if not qa_ready:
-                from . import glossary as _glossary, markup as _markup, risk as _risk
-                markup_mod, glossary_mod, risk_mod = _markup, _glossary, _risk
+                from . import glossary as _glossary, markup as _markup, qa as _qa, risk as _risk
+                markup_mod, glossary_mod, qa_mod, risk_mod = _markup, _glossary, _qa, _risk
                 vocab = self.vocab()
                 keep_orig = {r["term"] for r in glossary_mod.usable_rows(conn, project=self) if r["keep_original"]}
                 val_ctx = markup_mod.context(self.adapter, self.lang, allow_latin=keep_orig, vocab=vocab)
@@ -797,32 +798,20 @@ class Project:
         def _validate_changed(src_text: str, src_plural: str | None, tgt_text: str, row, kind_val: str, *,
                               include_glossary: bool) -> list[dict]:
             _ensure_qa(need_glossary=include_glossary)
-            forms = plurals.parse(row["plural_forms"]) if src_plural else {}
-            if forms:
-                return plurals.check_forms(
-                    {"source": src_text, "source_plural": src_plural}, forms,
-                    lambda source, text: _validate_text(source, text, row["uid"], kind_val, include_glossary))
-            return _validate_text(src_text, tgt_text, row["uid"], kind_val, include_glossary)
-
-        def _validate_text(src_text: str, tgt_text: str, uid: str, kind_val: str, include_glossary: bool) -> list[dict]:
-            issues = markup_mod.validate(
-                src_text, tgt_text, self.adapter, self.lang, kind_val,
-                strict_breaks=not (free and free(uid)),
-                ctx=val_ctx,
+            return qa_mod.validate_unit(
+                row,
+                self,
+                source=src_text,
+                source_plural=src_plural,
+                target=tgt_text,
+                kind=kind_val,
+                val_ctx=val_ctx,
+                matcher=matcher,
+                free=free,
+                include_glossary=include_glossary,
+                include_kept=True,
+                check_stored=False,
             )
-            src_stripped = src_text.strip()
-            tgt_stripped = tgt_text.strip()
-            if tgt_stripped == src_stripped and any(i["code"] == "untranslated" for i in issues):
-                issues = [i for i in issues if i["code"] not in ("untranslated", "kept")]
-                issues.append(markup_mod.issue(
-                    markup_mod.WARNING, "kept",
-                    "left unchanged — check that it should stay in the original language",
-                ))
-            if include_glossary and tgt_stripped != src_stripped:
-                hits = matcher.find(src_text)
-                if hits:
-                    issues += glossary_mod.check_terms(tgt_text, hits, self.lang)
-            return issues
 
         for e in entries:
             seen.add(e.uid)

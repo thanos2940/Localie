@@ -8,8 +8,10 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from typing import Callable, Iterable
 
-from . import db, langs, risk
+from . import db, langs, plurals, risk
 from .markup import WARNING, issue
+
+_UNSET = object()
 
 STALE_META_KEY = "glossary_stale"
 
@@ -393,6 +395,48 @@ def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[
     return out
 
 
+def check_unit_terms(
+    unit,
+    matches: list[dict],
+    lang: langs.Language,
+    *,
+    target: str | None = None,
+    plural_forms: dict[str, str] | str | None | object = _UNSET,
+    target_f: str | None | object = _UNSET,
+) -> list[dict]:
+    """Check glossary terms across all plural forms (if plural) and feminine variant (if present)."""
+    if not matches:
+        return []
+    keys = unit.keys()
+    src = unit["source"] if "source" in keys else ""
+    src_pl = (unit["source_plural"] if "source_plural" in keys else None) or ""
+    tgt = (unit["target"] if "target" in keys else None) if target is None else target
+    raw_pf = (unit["plural_forms"] if "plural_forms" in keys else None) if plural_forms is _UNSET else plural_forms
+    tgt_f = (unit["target_f"] if "target_f" in keys else None) if target_f is _UNSET else target_f
+
+    out: list[dict] = []
+    if src_pl:
+        if isinstance(raw_pf, str):
+            forms = plurals.parse(raw_pf)
+        elif isinstance(raw_pf, dict):
+            forms = {str(k): str(v) for k, v in raw_pf.items() if v}
+        else:
+            forms = {}
+        if not forms and tgt and tgt.strip():
+            forms = {lang.primary_plural_category: tgt}
+        multi = len(forms) > 1 or len(lang.plural_categories) > 1
+        for cat, text in forms.items():
+            for i in check_terms(text, matches, lang):
+                out.append(dict(i, msg=f"{cat}: {i['msg']}") if multi else i)
+    else:
+        out.extend(check_terms(tgt or "", matches, lang))
+
+    if isinstance(tgt_f, str) and tgt_f.strip() and tgt_f.strip() != (src or "").strip():
+        for i in check_terms(tgt_f, matches, lang):
+            out.append(dict(i, msg=f"feminine: {i['msg']}"))
+    return out
+
+
 def clean_note(note: str | None) -> str:
     """The note without internal bootstrap tooltip metadata or other agents' suggestions (kept for people, not for prompts)."""
     parts = [x.strip() for x in re.split(r"\s*\|\s*", note or "")]
@@ -631,7 +675,7 @@ def _fts_query(term: str) -> str | None:
             stems.append(s if len(s) >= 2 else x)
         else:
             stems.append(x)
-    return "source : (" + " AND ".join(f'"{x}" *' for x in stems) + ")"
+    return "{source source_plural} : (" + " AND ".join(f'"{x}" *' for x in stems) + ")"
 
 
 def _parse_flags(raw: str | None) -> list[dict]:
@@ -693,38 +737,56 @@ def term_usage(
     if query:
         try:
             candidates = conn.execute(
-                "SELECT u.id, u.uid, u.source, u.target, u.status FROM units_fts f JOIN units u ON u.id=f.rowid "
+                "SELECT u.id, u.uid, u.source, u.source_plural, u.target, u.target_f, u.plural_forms, u.status "
+                "FROM units_fts f JOIN units u ON u.id=f.rowid "
                 "WHERE units_fts MATCH ? AND u.status != 'obsolete' ORDER BY u.id", (query,)).fetchall()
         except sqlite3.OperationalError:
             return
     elif langs.has_unsegmented_script(term):
         if row.get("case_sensitive"):
             candidates = conn.execute(
-                "SELECT id, uid, source, target, status FROM units "
-                "WHERE status != 'obsolete' AND instr(source, ?) > 0 ORDER BY id LIMIT ?",
-                (term, _UNSEGMENTED_CANDIDATE_LIMIT),
+                "SELECT id, uid, source, source_plural, target, target_f, plural_forms, status FROM units "
+                "WHERE status != 'obsolete' AND (instr(source, ?) > 0 OR instr(coalesce(source_plural, ''), ?) > 0) "
+                "ORDER BY id LIMIT ?",
+                (term, term, _UNSEGMENTED_CANDIDATE_LIMIT),
             ).fetchall()
         else:
             candidates = conn.execute(
-                "SELECT id, uid, source, target, status FROM units "
-                "WHERE status != 'obsolete' AND instr(lower(source), ?) > 0 ORDER BY id LIMIT ?",
-                (term.lower(), _UNSEGMENTED_CANDIDATE_LIMIT),
+                "SELECT id, uid, source, source_plural, target, target_f, plural_forms, status FROM units "
+                "WHERE status != 'obsolete' "
+                "AND (instr(lower(source), ?) > 0 OR instr(lower(coalesce(source_plural, '')), ?) > 0) "
+                "ORDER BY id LIMIT ?",
+                (term.lower(), term.lower(), _UNSEGMENTED_CANDIDATE_LIMIT),
             ).fetchall()
     else:
         return
     for r in candidates:
-        hits = m.find(r["source"])
+        hits = m.find(plurals.source_line(r))
         if not hits:
             continue
         used = None
         if r["target"]:
-            if r["target"].strip() == r["source"].strip() and not row.get("keep_original"):
+            is_kept = _unit_is_kept(r, lang)
+            if is_kept and not row.get("keep_original"):
                 used = "context"
             elif hits[0]["ambiguous"] and not hits[0]["in_tag"]:
                 used = "context"
             else:
-                used = not check_terms(r["target"], hits, lang)
+                used = not check_unit_terms(r, hits, lang)
         yield r, used
+
+
+def _unit_is_kept(u, lang: langs.Language) -> bool:
+    source = u["source"] or ""
+    target = u["target"] or ""
+    src_pl = (u["source_plural"] if "source_plural" in u.keys() else None) or ""
+    if not src_pl:
+        return target.strip() == source.strip()
+    forms = plurals.parse(u["plural_forms"]) if "plural_forms" in u.keys() else {}
+    if not forms:
+        return target.strip() == source.strip()
+    src_forms = plurals.source_forms(u, lang)
+    return all((forms.get(c) or "").strip() == (src_forms.get(c) or "").strip() for c in lang.plural_categories)
 
 
 def propagate(
@@ -785,7 +847,7 @@ def propagate(
         if query:
             try:
                 rows = conn.execute(
-                    "SELECT u.id, u.source, u.target, u.status, u.flags "
+                    "SELECT u.id, u.source, u.source_plural, u.target, u.target_f, u.plural_forms, u.status, u.flags "
                     "FROM units_fts f JOIN units u ON u.id = f.rowid "
                     "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') "
                     "AND u.target IS NOT NULL",
@@ -795,11 +857,12 @@ def propagate(
                 continue
         elif langs.has_unsegmented_script(t):
             rows = conn.execute(
-                "SELECT id, source, target, status, flags FROM units "
+                "SELECT id, source, source_plural, target, target_f, plural_forms, status, flags FROM units "
                 "WHERE status IN ('translated','checked','reviewed') "
-                "AND target IS NOT NULL AND instr(lower(source), ?) > 0 "
+                "AND target IS NOT NULL "
+                "AND (instr(lower(source), ?) > 0 OR instr(lower(coalesce(source_plural, '')), ?) > 0) "
                 "ORDER BY id LIMIT ?",
-                (t.lower(), _UNSEGMENTED_CANDIDATE_LIMIT),
+                (t.lower(), t.lower(), _UNSEGMENTED_CANDIDATE_LIMIT),
             ).fetchall()
         else:
             continue
@@ -807,7 +870,7 @@ def propagate(
             candidates[r["id"]] = r
 
     dismissed_by_unit = db.active_dismissed_codes_batch(
-        conn, [(u["id"], u["target"]) for u in candidates.values()]
+        conn, [(u["id"], u["target"], u["plural_forms"], u["target_f"]) for u in candidates.values()]
     )
 
     flag_updates: list[tuple[str | None, int]] = []
@@ -816,24 +879,22 @@ def propagate(
     cleared = 0
 
     for u in candidates.values():
-        source = u["source"]
-        target = u["target"]
         old_flags = _parse_flags(u["flags"])
         had_glossary = any(isinstance(f, dict) and f.get("code") == "glossary" for f in old_flags)
         other_flags = [f for f in old_flags if not (isinstance(f, dict) and f.get("code") == "glossary")]
         dismissed_codes = dismissed_by_unit.get(u["id"], set())
 
-        if (target or "").strip() == (source or "").strip() or "glossary" in dismissed_codes:
+        if _unit_is_kept(u, lang) or "glossary" in dismissed_codes:
             new_glossary: list[dict] = []
         else:
-            hits = full_matcher.find(source)
+            hits = full_matcher.find(plurals.source_line(u))
             new_glossary = [
-                f for f in check_terms(target, hits, lang)
+                f for f in check_unit_terms(u, hits, lang)
                 if not (f.get("level") == WARNING and f.get("code") in dismissed_codes)
             ]
             for h in hits:
                 if h["id"] in active_target_ids and not (h.get("ambiguous") and not h.get("in_tag")):
-                    if check_terms(target, [h], lang):
+                    if check_unit_terms(u, [h], lang):
                         stale_counts[h["id"]] += 1
 
         new_flags = other_flags + new_glossary

@@ -1364,14 +1364,14 @@ def put_doc(slug: str, name: str, body: schemas.DocPutRequest):
 # ---- strings ----------------------------------------------------------------------------------
 STATUS_GROUPS = {"todo": ("new", "claimed"), "done": TRANSLATED}
 _UNIT_FTS_COLS = {
-    "both": ("source", "target", "ref"),
-    "source": ("source",),
+    "both": ("source", "source_plural", "target", "ref"),
+    "source": ("source", "source_plural"),
     "target": ("target",),
     "ref": ("ref",),
 }
 _CONCORDANCE_FTS_COLS = {
-    "both": ("source", "target"),
-    "source": ("source",),
+    "both": ("source", "source_plural", "target"),
+    "source": ("source", "source_plural"),
     "target": ("target",),
 }
 
@@ -1450,13 +1450,15 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
         if code:
             where.append(
                 "EXISTS (SELECT 1 FROM dismissed_flags df "
-                "WHERE df.unit_id = u.id AND df.code = ? AND df.target_hash = target_hash(u.target))"
+                "WHERE df.unit_id = u.id AND df.code = ? "
+                "AND df.target_hash = target_hash(u.target, u.plural_forms, u.target_f))"
             )
             params.append(code)
         else:
             where.append(
                 "EXISTS (SELECT 1 FROM dismissed_flags df "
-                "WHERE df.unit_id = u.id AND df.target_hash = target_hash(u.target))"
+                "WHERE df.unit_id = u.id "
+                "AND df.target_hash = target_hash(u.target, u.plural_forms, u.target_f))"
             )
     elif code:
         where.append("u.id IN (SELECT unit_id FROM unit_flags WHERE code = ?)")
@@ -1482,8 +1484,8 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
                 like = f"%{langs.fold(q)}%"
                 parts = []
                 if "source" in cols:
-                    parts.append("fold(u.source) LIKE ?")
-                    params.append(like)
+                    parts.append("(fold(u.source) LIKE ? OR fold(coalesce(u.source_plural, '')) LIKE ?)")
+                    params.extend([like, like])
                 if "target" in cols:
                     parts.append("fold(coalesce(u.target, '')) LIKE ?")
                     params.append(like)
@@ -1757,19 +1759,21 @@ def _unit_raw_issues(
     p: Project, r, matches=None, *, keep: set[str] | None = None, matcher=None,
     val_ctx: markup.ValidationContext | None = None, check_stored: bool = True,
 ) -> list[dict]:
-    """Compute raw QA issues for a saved unit row, including kept-unchanged conversion and stored QA-only flags."""
+    """Compute raw QA issues for a saved unit row, including plural forms, target_f, kept-unchanged conversion, and stored QA-only flags."""
     target = r["target"] or ""
     if not target:
         return []
-    issues = _validate(
-        p, r["source"], target, r["kind"], matches, uid=r["uid"],
-        keep=keep, matcher=matcher, val_ctx=val_ctx, check_stored=check_stored,
+    issues = qa.validate_unit(
+        r,
+        p,
+        matches=matches,
+        keep=keep,
+        matcher=matcher,
+        val_ctx=val_ctx,
+        include_glossary=True,
+        include_kept=True,
+        check_stored=check_stored,
     )
-    src_stripped = (r["source"] or "").strip()
-    tgt_stripped = target.strip()
-    if tgt_stripped == src_stripped and any(i["code"] == "untranslated" for i in issues):
-        issues = [i for i in issues if i["code"] not in ("untranslated", "kept", "glossary")]
-        issues.append(markup.issue(markup.WARNING, "kept", "left unchanged — check that it should stay in the original language"))
     stored = risk._parse_flags(r["flags"]) or []
     have_codes = {i["code"] for i in issues}
     for s in stored:
@@ -1780,10 +1784,16 @@ def _unit_raw_issues(
 
 
 def _partition_unit_issues(
-    conn, unit_id: int, target: str | None, raw_issues: list[dict]
+    conn,
+    unit_id: int,
+    target: str | None,
+    raw_issues: list[dict],
+    *,
+    plural_forms: str | dict[str, str] | None = None,
+    target_f: str | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Split raw_issues into (active, dismissed) and include any hash-matching dismissed QA-only codes."""
-    dismissed_codes = qa.active_dismissed_codes(conn, unit_id, target)
+    dismissed_codes = qa.active_dismissed_codes(conn, unit_id, target, plural_forms, target_f)
     active, dismissed = qa.partition_issues(raw_issues, dismissed_codes)
     present_dismissed = {i["code"] for i in dismissed}
     active_error_codes = {i["code"] for i in active if i.get("level") == markup.ERROR}
@@ -1799,7 +1809,7 @@ def unit_detail(slug: str, uid: int):
         r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
             raise HTTPException(404)
-        m = glossary.matcher(p.conn, p.vocab(), project=p).find(r["source"])
+        m = glossary.matcher(p.conn, p.vocab(), project=p).find(plurals.source_line(r))
         hist = p.conn.execute(
             "SELECT id, target, target_f, plural_forms, status, origin, at, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
             (uid,),
@@ -1824,7 +1834,10 @@ def unit_detail(slug: str, uid: int):
         twins = p.conn.execute("SELECT count(*) FROM units WHERE source_hash=?", (r["source_hash"],)).fetchone()[0]
         similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid] if r["kind"] != "name" else []
         raw_issues = _unit_raw_issues(p, r, m) if r["target"] else []
-        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, r["target"], raw_issues)
+        issues, dismissed_issues = _partition_unit_issues(
+            p.conn, uid, r["target"], raw_issues,
+            plural_forms=r["plural_forms"], target_f=r["target_f"],
+        )
         conversation = None
         if r["grp"]:
             d = p.conn.execute("SELECT synopsis, trigger FROM dialogs WHERE grp=?", (r["grp"],)).fetchone()
@@ -1879,8 +1892,8 @@ def concordance(slug: str, q: str = "", field: str = "both",
             like = f"%{_escape_like(folded_q)}%"
             parts: list[str] = []
             if "source" in cols:
-                parts.append("fold(u.source) LIKE ? ESCAPE '\\'")
-                params.append(like)
+                parts.append("(fold(u.source) LIKE ? ESCAPE '\\' OR fold(coalesce(u.source_plural, '')) LIKE ? ESCAPE '\\')")
+                params.extend([like, like])
             if "target" in cols:
                 parts.append("fold(coalesce(u.target, '')) LIKE ? ESCAPE '\\'")
                 params.append(like)
@@ -1922,45 +1935,55 @@ def _trim_breaks(text: str, source: str) -> str:
 def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid: str | None = None,
               *, keep: set[str] | None = None, matcher=None, vocab: set[str] | None = None,
               val_ctx: markup.ValidationContext | None = None,
-              check_stored: bool = True) -> list[dict]:
+              check_stored: bool = True, include_kept: bool = False) -> list[dict]:
     """Issues for one translation; with ``uid`` also what depends on the string's file: whether its line
     breaks are free (subtitles) and whether the file format can hold the text as written."""
-    free = getattr(p.adapter, "free_line_breaks", None)
-    strict_breaks = not (uid and free and free(uid))
-    if val_ctx is not None:
-        issues = markup.validate(source, target, p.adapter, p.lang, kind,
-                                 strict_breaks=strict_breaks, ctx=val_ctx)
-    else:
-        if keep is None:
-            keep = {g["term"] for g in glossary.usable_rows(p.conn, project=p) if g["keep_original"]}
-        if vocab is None:
-            vocab = p.vocab()
-        issues = markup.validate(source, target, p.adapter, p.lang, kind, allow_latin=keep, vocab=vocab,
-                                 strict_breaks=strict_breaks)
-    if check_stored:
-        stored_as = getattr(p.adapter, "stored_as", None)
-        if uid and stored_as and target.strip() and target.strip() != source.strip():
-            issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
-    if matches is None:
-        m = matcher if matcher is not None else glossary.matcher(p.conn, vocab, project=p)
-        matches = m.find(source)
-    return issues + glossary.check_terms(target, matches, p.lang)
+    return qa.validate_unit(
+        {"uid": uid, "source": source, "kind": kind},
+        p,
+        target=target,
+        matches=matches,
+        keep=keep,
+        matcher=matcher,
+        vocab=vocab,
+        val_ctx=val_ctx,
+        include_glossary=True,
+        include_kept=include_kept,
+        check_stored=check_stored,
+    )
 
 
-def _validate_unit_text(p: Project, unit, target: str, forms: dict[str, str] | None = None, matches=None) -> list[dict]:
-    """Issues of a new translation of ``unit``; with plural ``forms``, of each of them."""
-    if not forms or not unit["source_plural"]:
-        return _validate(p, unit["source"], target, unit["kind"], matches, uid=unit["uid"])
-    keep = {g["term"] for g in glossary.usable_rows(p.conn, project=p) if g["keep_original"]}
-    vocab = p.vocab()
-    if matches is None:
-        matches = glossary.matcher(p.conn, vocab, project=p).find(plurals.source_line(unit))
-    issues = plurals.check_forms(unit, forms, lambda source, text: _validate(
-        p, source, text, unit["kind"], [], uid=unit["uid"], keep=keep, vocab=vocab, check_stored=False))
-    stored_as = getattr(p.adapter, "stored_as", None)
-    if stored_as:
-        issues += [markup.format_issue(x) for x in stored_as({unit["uid"]: plurals.complete(forms, p.lang)}).values()]
-    return issues + glossary.check_terms(" ".join(forms.values()), matches, p.lang)
+def _validate_unit_text(
+    p: Project,
+    unit,
+    target: str,
+    forms: dict[str, str] | None = None,
+    matches=None,
+    *,
+    target_f: str | None = None,
+    val_ctx: markup.ValidationContext | None = None,
+    matcher=None,
+    check_stored: bool = True,
+) -> list[dict]:
+    """Issues of a new translation of ``unit``; with plural ``forms`` and optional ``target_f``."""
+    if not forms and not unit["source_plural"] and not (target_f and target_f.strip()):
+        return _validate(
+            p, unit["source"], target, unit["kind"], matches, uid=unit["uid"],
+            val_ctx=val_ctx, matcher=matcher, check_stored=check_stored, include_kept=True,
+        )
+    return qa.validate_unit(
+        unit,
+        p,
+        target=target,
+        plural_forms=forms,
+        target_f=target_f,
+        matches=matches,
+        val_ctx=val_ctx,
+        matcher=matcher,
+        include_glossary=True,
+        include_kept=True,
+        check_stored=check_stored,
+    )
 
 
 @app.post("/api/p/{slug}/units/{uid}/validate")
@@ -1976,11 +1999,12 @@ def validate_unit(slug: str, uid: int, body: dict = Body(...)):
             cleaned_pf = {str(k): str(v) for k, v in raw_pf.items() if isinstance(v, str) and v.strip()}
             if not target and cleaned_pf:
                 target = langs.primary_plural_text(cleaned_pf, p.lang.plural_categories)
-        raw_issues = _validate_unit_text(p, r, target, cleaned_pf)
-        if body.get("target_f"):
-            raw_issues += [dict(i, msg="feminine: " + i["msg"]) for i in
-                           markup.validate(r["source"], body["target_f"], p.adapter, p.lang, r["kind"]) if i["level"] == "error"]
-        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, target, raw_issues)
+        target_f = body.get("target_f") or None
+        raw_issues = _validate_unit_text(p, r, target, cleaned_pf, target_f=target_f)
+        issues, dismissed_issues = _partition_unit_issues(
+            p.conn, uid, target, raw_issues,
+            plural_forms=cleaned_pf, target_f=target_f,
+        )
         return {"issues": issues, "dismissed_issues": dismissed_issues}
 
 
@@ -2003,14 +2027,17 @@ def dismiss_unit_warning(slug: str, uid: int, body: dict = Body(...)):
         raw_issues = _unit_raw_issues(p, r)
         if any(i["code"] == code and i["level"] == markup.ERROR for i in raw_issues):
             raise HTTPException(400, f"cannot dismiss error-level issue '{code}'")
-        th = db.target_hash(target)
+        th = db.target_hash(target, r["plural_forms"], r["target_f"])
         stamp = db.now()
         with db.Tx(p.conn):
             p.conn.execute(
                 "INSERT OR IGNORE INTO dismissed_flags(unit_id, code, target_hash, created_at) VALUES (?,?,?,?)",
                 (uid, code, th, stamp),
             )
-            active_issues, dismissed_issues = _partition_unit_issues(p.conn, uid, target, raw_issues)
+            active_issues, dismissed_issues = _partition_unit_issues(
+                p.conn, uid, target, raw_issues,
+                plural_forms=r["plural_forms"], target_f=r["target_f"],
+            )
             p.conn.execute(
                 "UPDATE units SET flags=? WHERE id=?",
                 (qa._dump_flags(active_issues), uid),
@@ -2044,7 +2071,10 @@ def restore_unit_warning(slug: str, uid: int, code: str = "", body: dict | None 
                 (uid, target_code),
             )
             raw_issues = _unit_raw_issues(p, r) if r["target"] else []
-            active_issues, dismissed_issues = _partition_unit_issues(p.conn, uid, r["target"], raw_issues)
+            active_issues, dismissed_issues = _partition_unit_issues(
+                p.conn, uid, r["target"], raw_issues,
+                plural_forms=r["plural_forms"], target_f=r["target_f"],
+            )
             p.conn.execute(
                 "UPDATE units SET flags=? WHERE id=?",
                 (qa._dump_flags(active_issues), uid),
@@ -2324,16 +2354,19 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
         if body.get("target_f"):
             body["target_f"] = _trim_breaks(body["target_f"], r["source"])
         target_f = body.get("target_f") or None
-        issues = _validate_unit_text(p, r, target, cleaned_plurals)
+        issues = _validate_unit_text(p, r, target, cleaned_plurals, target_f=target_f)
         if markup.has_errors(issues) and not body.get("force"):
             return {"ok": False, "issues": issues}
         approved = bool(body.get("approve"))
         status = "reviewed" if approved else ("translated" if r["status"] not in TRANSLATED else r["status"])
         if body.get("approve") is False and r["status"] == "reviewed":
             status = "translated"
-        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, target, issues)
+        issues, dismissed_issues = _partition_unit_issues(
+            p.conn, uid, target, issues,
+            plural_forms=plural_forms_json, target_f=target_f,
+        )
         warns = [i for i in issues if i["level"] != "error"] or None
-        th = db.target_hash(target)
+        th = db.target_hash(target, plural_forms_json, target_f)
         with db.Tx(p.conn):
             if r["task_id"]:
                 raise ValueError(f"this string is part of open task {r['task_id']}; edit it there or release the task")
@@ -2469,9 +2502,17 @@ def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body
         restored_f = hist["target_f"] or None
         restored_plurals = hist["plural_forms"] or None
         restored_origin = hist["origin"] if (restored_target is None and restored_status == "new") else "human"
-        raw_issues = _validate(p, r["source"], restored_str, r["kind"], uid=r["uid"]) if restored_str else []
-        issues, dismissed_issues = _partition_unit_issues(p.conn, uid, restored_str, raw_issues)
-        th = db.target_hash(restored_str)
+        restored_forms = plurals.parse(restored_plurals) if r["source_plural"] else None
+        raw_issues = (
+            _validate_unit_text(p, r, restored_str, restored_forms, target_f=restored_f)
+            if restored_str
+            else []
+        )
+        issues, dismissed_issues = _partition_unit_issues(
+            p.conn, uid, restored_str, raw_issues,
+            plural_forms=restored_plurals, target_f=restored_f,
+        )
+        th = db.target_hash(restored_str, restored_plurals, restored_f)
         revert_batch = bool((body or {}).get("revert_batch", False))
         stamp = db.now()
         undo_history_id = None
@@ -2635,9 +2676,9 @@ _BULK_COLUMNS = {
     "reset": ("id", "task_id", "target"),
     "skip": ("id", "task_id"),
     "unskip": ("id", "task_id"),
-    "replace": ("id", "uid", "kind", "source", "source_plural", "target", "plural_forms", "task_id"),
-    "dismiss_warnings": ("id", "task_id", "target", "flags"),
-    "restore_warnings": ("id", "task_id", "uid", "kind", "source", "target", "flags"),
+    "replace": ("id", "uid", "kind", "source", "source_plural", "target", "target_f", "plural_forms", "task_id"),
+    "dismiss_warnings": ("id", "task_id", "target", "target_f", "plural_forms", "flags"),
+    "restore_warnings": ("id", "task_id", "uid", "kind", "source", "source_plural", "target", "target_f", "plural_forms", "flags"),
     "pretranslate": ("id", "task_id", "uid", "kind", "status", "source", "source_hash", "target"),
 }
 
@@ -2826,20 +2867,23 @@ def _commit_replace_chunk(
     with db.Tx(conn):
         chunk_ids = [uid for uid, _t, _issues in chunk]
         placeholders = ",".join("?" * len(chunk_ids))
-        unlocked_ids = {
-            row[0] for row in conn.execute(
-                f"SELECT id FROM units WHERE task_id IS NULL AND id IN ({placeholders})",
-                chunk_ids,
-            )
-        }
+        unlocked_rows = conn.execute(
+            f"SELECT id, target_f, plural_forms FROM units WHERE task_id IS NULL AND id IN ({placeholders})",
+            chunk_ids,
+        ).fetchall()
+        unlocked_ids = {row[0] for row in unlocked_rows}
+        existing_tf = {row[0]: row[1] for row in unlocked_rows}
+        existing_pf = {row[0]: row[2] for row in unlocked_rows}
         active_chunk = [(uid, new_t, issues) for uid, new_t, issues in chunk if uid in unlocked_ids]
         skipped_locked = len(chunk) - len(active_chunk)
         if not active_chunk:
             return 0, skipped_locked
 
+        forms = {uid: (new_plurals or {}).get(uid) for uid, _t, _issues in active_chunk}
+        effective_pf = {uid: (forms[uid] if forms[uid] is not None else existing_pf.get(uid)) for uid, _t, _issues in active_chunk}
         conn.executemany(
             "DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?",
-            [(uid, db.target_hash(new_t)) for uid, new_t, _issues in active_chunk],
+            [(uid, db.target_hash(new_t, effective_pf[uid], existing_tf.get(uid))) for uid, new_t, _issues in active_chunk],
         )
         active_ids = [uid for uid, _t, _issues in active_chunk]
         active_ph = ",".join("?" * len(active_ids))
@@ -2853,7 +2897,10 @@ def _commit_replace_chunk(
         update_params: list[tuple[str, str | None, str, int]] = []
         for uid, new_t, issues in active_chunk:
             if uid in units_with_dismissals:
-                active_issues, _ = _partition_unit_issues(conn, uid, new_t, issues)
+                active_issues, _ = _partition_unit_issues(
+                    conn, uid, new_t, issues,
+                    plural_forms=effective_pf[uid], target_f=existing_tf.get(uid),
+                )
             else:
                 active_issues = issues
             flags_json = json.dumps(active_issues, ensure_ascii=False) if active_issues else None
@@ -2864,7 +2911,6 @@ def _commit_replace_chunk(
             "WHERE id=? AND task_id IS NULL",
             update_params,
         )
-        forms = {uid: (new_plurals or {}).get(uid) for uid, _t, _issues in active_chunk}
         conn.executemany("UPDATE units SET plural_forms=? WHERE id=?", [(f, uid) for uid, f in forms.items() if f])
         conn.executemany(
             "INSERT INTO history(unit_id, target, plural_forms, origin, at) VALUES (?,?,?,?,?)",
@@ -2974,15 +3020,18 @@ def units_bulk(slug: str, body: schemas.UnitsBulkRequest):
                     if new_target == old_target and new_forms == old_forms:
                         continue
 
-                    def _check(source: str, text: str, r=r) -> list[dict]:
-                        return _validate(p, source, text, r["kind"], uid=r["uid"], matcher=matcher, val_ctx=val_ctx,
-                                         check_stored=False)
-
                     if new_forms:
-                        issues = plurals.check_forms(r, new_forms, _check)
                         new_plurals[r["id"]] = plurals.dump(new_forms)
-                    else:
-                        issues = _check(r["source"], new_target)
+                    issues = _validate_unit_text(
+                        p,
+                        r,
+                        new_target,
+                        new_forms or None,
+                        target_f=r["target_f"],
+                        val_ctx=val_ctx,
+                        matcher=matcher,
+                        check_stored=False,
+                    )
                     page_candidates.append((r, old_target, new_target, issues))
                     if stored_as is not None and r["uid"] and new_target.strip() and new_target.strip() != r["source"].strip():
                         stored_texts[r["uid"]] = plurals.complete(new_forms, p.lang) if new_forms else new_target
@@ -3156,7 +3205,7 @@ def units_bulk(slug: str, body: schemas.UnitsBulkRequest):
                     )
                     if not to_dismiss:
                         continue
-                    th = db.target_hash(tgt)
+                    th = db.target_hash(tgt, r["plural_forms"], r["target_f"])
                     remaining = [
                         i for i in stored_flags
                         if not (isinstance(i, dict) and i.get("level") == markup.WARNING and i.get("code") in to_dismiss)
@@ -3263,9 +3312,10 @@ def units_bulk(slug: str, body: schemas.UnitsBulkRequest):
                         else []
                     )
                     page_candidates.append((r, raw_issues))
-                    tgt = r["target"] or ""
-                    if stored_as is not None and r["uid"] and tgt.strip() and tgt.strip() != (r["source"] or "").strip():
-                        stored_texts[r["uid"]] = tgt
+                    if stored_as is not None and r["uid"]:
+                        payload = qa.stored_payload(r, p.lang)
+                        if payload is not None:
+                            stored_texts[r["uid"]] = payload
 
                 if stored_texts and stored_as is not None:
                     differ = stored_as(stored_texts)
@@ -3305,7 +3355,10 @@ def units_bulk(slug: str, body: schemas.UnitsBulkRequest):
                             if cur.rowcount <= 0:
                                 continue
                             restored_total += cur.rowcount
-                            active_issues, _ = _partition_unit_issues(p.conn, r["id"], r["target"], raw_issues)
+                            active_issues, _ = _partition_unit_issues(
+                                p.conn, r["id"], r["target"], raw_issues,
+                                plural_forms=r["plural_forms"], target_f=r["target_f"],
+                            )
                             p.conn.execute(
                                 "UPDATE units SET flags=? WHERE id=? AND task_id IS NULL",
                                 (qa._dump_flags(active_issues), r["id"]),
