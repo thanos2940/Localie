@@ -203,6 +203,26 @@ export async function strings(params = {}) {
       cancelLabel: 'Stay on string',
     });
   }
+
+  async function refreshOpenEditor(id = selected, {
+    actionDesc = 'Reloading the updated string will discard them.',
+    keptDraftMessage = 'Kept your unsaved edits. Reload or re-open this string to view the latest server changes.',
+  } = {}) {
+    if (!id || id !== selected) return false;
+    if (editorDirtyCheck()) {
+      const ok = await confirmDiscardEditor(actionDesc);
+      if (!ok) {
+        toast(keptDraftMessage, 'warn');
+        return false;
+      }
+    }
+    try {
+      return await open(id, { force: true });
+    } catch (e) {
+      fail(e);
+      return false;
+    }
+  }
   let nextCursor = null, prevCursor = null;
   let savedViews = [];
   let activeViewId = null;
@@ -728,7 +748,7 @@ export async function strings(params = {}) {
         closeFn();
         clearSelection();
         await Promise.all([loadFacets(true), load(true)]);
-        if (selected) open(selected).catch(() => {});
+        await refreshOpenEditor();
       } catch (e) {
         fail(e);
         submitBtn.disabled = false;
@@ -822,7 +842,7 @@ export async function strings(params = {}) {
           closeFn();
           clearSelection();
           await load();
-          if (selected) open(selected).catch(() => {});
+          await refreshOpenEditor();
           state.onSidebarRefresh?.();
         } catch (e) {
           fail(e);
@@ -858,7 +878,7 @@ export async function strings(params = {}) {
       toast(parts.join(' '), res.updated > 0 ? 'ok' : 'warn');
       clearSelection();
       await load();
-      if (selected) open(selected).catch(() => {});
+      await refreshOpenEditor();
       state.onSidebarRefresh?.();
     } catch (e) {
       fail(e);
@@ -894,7 +914,7 @@ export async function strings(params = {}) {
       toast(parts.join(' '), res.updated > 0 ? 'ok' : 'warn');
       clearSelection();
       await load();
-      if (selected) open(selected).catch(() => {});
+      await refreshOpenEditor();
       state.onSidebarRefresh?.();
     } catch (e) {
       fail(e);
@@ -978,7 +998,7 @@ export async function strings(params = {}) {
               closeFn();
               clearSelection();
               await load();
-              if (selected) open(selected).catch(() => {});
+              await refreshOpenEditor();
               state.onSidebarRefresh?.();
             } catch (e) {
               fail(e);
@@ -1152,7 +1172,7 @@ export async function strings(params = {}) {
           closeFn();
           clearSelection();
           await load();
-          if (selected) open(selected).catch(() => {});
+          await refreshOpenEditor();
           state.onSidebarRefresh?.();
         } catch (e) {
           fail(e);
@@ -2106,6 +2126,7 @@ export async function strings(params = {}) {
     const isTargetDirty = () => (isPlural
       ? ta.value !== (JSON.parse(origPlurals)[pluralCats.findIndex((c) => c.category === activeCat)] || '')
       : ta.value !== origTarget);
+    const isAnyTargetDirty = () => (isPlural ? pluralState() !== origPlurals : ta.value !== origTarget) || taF.value !== origTargetF;
 
     function afterTextChange() {
       if (isPlural) {
@@ -2128,21 +2149,26 @@ export async function strings(params = {}) {
       afterTextChange();
     }
 
+    async function confirmReplaceTarget({ title, message, confirmLabel = 'Replace' }) {
+      return confirmDialog({
+        title,
+        message,
+        confirmLabel,
+        danger: true,
+      });
+    }
+
     async function replaceTarget(newText, { title, message, confirmLabel = 'Replace' }) {
-      if (isLocked) return;
+      if (isLocked) return false;
       const next = String(newText ?? '');
       if (ta.value !== next && isTargetDirty()) {
-        const ok = await confirmDialog({
-          title,
-          message,
-          confirmLabel,
-          danger: true,
-        });
-        if (!ok) return;
+        const ok = await confirmReplaceTarget({ title, message, confirmLabel });
+        if (!ok) return false;
       }
       ta.value = next;
       ta.focus();
       afterTextChange();
+      return true;
     }
 
     const sourceBlock = h('div', { class: isPlural ? 'plural-source-card' : 'text-block' });
@@ -2173,7 +2199,9 @@ export async function strings(params = {}) {
       const phrase = (explicitTerm || getSelectedSourcePhrase() || '').trim();
       openAddTermModal({
         term: phrase,
-        onAdded: () => open(u.id).catch(fail),
+        onAdded: () => refreshOpenEditor(u.id, {
+          actionDesc: 'Reloading the string with updated glossary matches will discard them.',
+        }),
       });
     }
 
@@ -2234,7 +2262,16 @@ export async function strings(params = {}) {
           h('button', {
             type: 'button',
             class: 'primary small',
-            onclick: () => {
+            onclick: async () => {
+              if (isLocked) return;
+              if (isAnyTargetDirty()) {
+                const ok = await confirmReplaceTarget({
+                  title: 'Replace unsaved translation?',
+                  message: 'Applying this AI suggestion will overwrite your unsaved translation edits.',
+                  confirmLabel: 'Apply suggestion',
+                });
+                if (!ok) return;
+              }
               if (isPlural) {
                 Object.assign(draftForms, res.plural_forms || { [activeCat]: res.suggestion });
                 ta.value = draftForms[activeCat] || '';

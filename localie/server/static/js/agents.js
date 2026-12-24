@@ -554,15 +554,45 @@ export async function agentsPage() {
   }
 
   async function openTask(id) {
-    const d = await api(`/p/${slug}/tasks/${id}`);
+    let d;
+    try {
+      d = await api(`/p/${slug}/tasks/${id}`);
+    } catch (e) {
+      fail(e);
+      return;
+    }
     const names = Object.keys(d.files);
     const body = h('div');
     const tabs = h('div', { class: 'tabs' });
     const editable = ['translation.txt', 'glossary.txt', 'new_terms.json'];
-    function show(name) {
+    let currentName = null;
+    let activeTa = null;
+
+    const isCurrentFileDirty = () => Boolean(
+      currentName && activeTa && activeTa.value !== (d.files[currentName] ?? ''),
+    );
+
+    async function confirmDiscardFile(actionDesc) {
+      if (!isCurrentFileDirty()) return true;
+      return confirmDialog({
+        title: 'Discard unsaved file changes?',
+        message: `You have unsaved edits in ${currentName}. ${actionDesc}`,
+        confirmLabel: 'Discard changes',
+        cancelLabel: 'Keep editing',
+        danger: true,
+      });
+    }
+
+    async function show(name) {
+      if (name === currentName) return;
+      if (currentName !== null && !(await confirmDiscardFile('Switching tabs will discard them.'))) {
+        return;
+      }
+      currentName = name;
       [...tabs.children].forEach((b) => b.classList.toggle('active', b.textContent === name));
       if (d.status === 'open' && editable.includes(name)) {
         const ta = h('textarea', { class: 'file', value: d.files[name] });
+        activeTa = ta;
         body.replaceChildren(ta, h('div', { class: 'row', style: { marginTop: '8px' } },
           h('button', {
             class: 'primary',
@@ -576,12 +606,16 @@ export async function agentsPage() {
           }, 'Save file'),
           h('button', { onclick: () => taskAction(id, 'check') }, 'Check')));
       } else {
+        activeTa = null;
         body.replaceChildren(h('pre', { class: 'file' }, d.files[name]));
       }
     }
     names.forEach((n) => tabs.append(h('button', { onclick: () => show(n) }, n)));
-    modal(`Task ${id}`, h('div', {}, h('p', { class: 'small muted' }, d.path), tabs, body));
-    show(['translation.txt', 'glossary.txt'].find((n) => names.includes(n)) || names[0]);
+    modal(`Task ${id}`, h('div', {}, h('p', { class: 'small muted' }, d.path), tabs, body), [], {
+      onBeforeClose: () => confirmDiscardFile('Closing this task will discard them.'),
+    });
+    const initial = ['translation.txt', 'glossary.txt'].find((n) => names.includes(n)) || names[0];
+    if (initial) show(initial);
   }
 
   async function manualTask() {

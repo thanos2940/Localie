@@ -271,9 +271,7 @@ export async function overview() {
               sourceLang: i.source_lang,
               targetLang: i.target_lang,
               statusEl: reimportStatus,
-              onApplied: () => {
-                window.dispatchEvent(new HashChangeEvent('hashchange'));
-              },
+              onApplied: () => state.onRouteRefresh?.(),
             });
           } catch (err) {
             fail(err);
