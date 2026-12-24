@@ -34,7 +34,7 @@ from ..core.project import STUCK_AFTER as MAX_ATTEMPTS  # failed batches before 
 from ..core.project import Project, read_project_config
 from ..engines import api as api_engine
 from ..paths import PROJECTS_DIR, antigravity_cli, claude_cli, gemini_cli
-from . import subprocess_supervisor
+from . import jobs, subprocess_supervisor
 
 log = logging.getLogger(__name__)
 
@@ -1385,6 +1385,10 @@ class Runner:
             self._finish("error", self._no_models_message(), "error")
             return self.info()
         self._save()
+        try:
+            jobs.resume_pending_glossary_propagation(self.folder, self.slug)
+        except Exception:
+            log.debug("Could not resume pending glossary propagation for %s", self.slug, exc_info=True)
         return self.info()
 
     def stop(self, now: bool = False, reason: str = "") -> dict:
@@ -3019,7 +3023,11 @@ class Runner:
             project, task_id, partial=True, agent=f"{engine}/{model or 'default'}",
             count_untranslated=not stopped, blocked=blocked or None,
             reviewed=reviewed_items if phase == "review" else None,
+            defer_propagation=True,
         )
+        affected_terms = res.get("affected_terms") or []
+        if affected_terms:
+            jobs.schedule_glossary_propagation(self.folder, self.slug, affected_terms, persist=False)
         saved_lines = res.get("saved_lines")
         if saved_lines is None:
             saved_lines = [n for n in items_all if n in res["lines"] and n not in blocked and (phase == "glossary" or n not in res["errors"])]

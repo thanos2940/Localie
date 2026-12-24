@@ -5,9 +5,10 @@ import threading
 import time
 import traceback
 import uuid
+from pathlib import Path
 from typing import Callable, Iterable
 
-from ..core import db
+from ..core import db, glossary
 
 _JOBS: dict[str, dict] = {}
 _COALESCED: dict[str, dict] = {}
@@ -242,3 +243,81 @@ def coalesce(
         slot["job_id"] = job_id
         thread.start()
     return job_id
+
+
+def schedule_glossary_propagation(
+    folder: Path,
+    slug: str,
+    terms: Iterable[str],
+    *,
+    persist: bool = True,
+    is_deleting: Callable[[], bool] | None = None,
+) -> str | None:
+    """Persist pending glossary terms (when ``persist`` is True) and coalesce propagation onto one worker per project.
+
+    Completed terms are removed from ``meta`` only after ``glossary.propagate`` commits and only when
+    not already re-queued in the coalesced slot's pending set."""
+    clean = glossary._dedupe_terms(terms)
+    if not clean:
+        return None
+    if (is_deleting and is_deleting()) or not (folder / "project.json").is_file():
+        return None
+
+    from ..core.project import Project
+
+    if persist:
+        p = Project(folder)
+        try:
+            with db.Tx(p.conn):
+                glossary.add_pending_propagation(p.conn, clean)
+        finally:
+            p.close()
+
+    key = f"glossary_propagate:{slug}"
+
+    def work(batch: list[str], progress):
+        if (is_deleting and is_deleting()) or not (folder / "project.json").is_file():
+            return {"terms": 0, "checked": 0, "updated": 0, "flagged": 0, "cleared": 0, "stale": {}}
+        p = Project(folder)
+        try:
+            res = glossary.propagate(p.conn, p.lang, ordinary=p.vocab(), terms=batch, progress=progress, project=p)
+            with _LOCK:
+                slot = _COALESCED.get(key)
+                still_queued = {str(t).strip().lower() for t in slot["pending"]} if slot else set()
+            completed = [t for t in batch if str(t).strip().lower() not in still_queued]
+            if completed:
+                with db.Tx(p.conn):
+                    glossary.remove_pending_propagation(p.conn, completed)
+            return res
+        finally:
+            p.close()
+
+    return coalesce(key, "glossary-propagate", clean, work, project=slug)
+
+
+def resume_pending_glossary_propagation(
+    folder: Path,
+    slug: str,
+    *,
+    conn=None,
+    is_deleting: Callable[[], bool] | None = None,
+) -> str | None:
+    """Re-schedule any leftover deferred glossary propagation terms persisted in ``meta``."""
+    if (is_deleting and is_deleting()) or not (folder / "project.json").is_file():
+        return None
+    existing_job = active_job(f"glossary_propagate:{slug}")
+    if existing_job:
+        return existing_job
+    if conn is not None:
+        pending = glossary.get_pending_propagation(conn)
+    else:
+        from ..core.project import Project
+
+        p = Project(folder)
+        try:
+            pending = glossary.get_pending_propagation(p.conn)
+        finally:
+            p.close()
+    if not pending:
+        return None
+    return schedule_glossary_propagation(folder, slug, pending, persist=False, is_deleting=is_deleting)
