@@ -28,6 +28,14 @@ function makeInfoIcon() {
 function sharedTmCard(slug, onApplied) {
   const card = h('div', { class: 'card' });
   let tmData = null;
+  let tmxUploading = false;
+  let importTmxBtn = null;
+
+  function syncTmxUploadBtn() {
+    if (!importTmxBtn) return;
+    importTmxBtn.disabled = tmxUploading;
+    importTmxBtn.textContent = tmxUploading ? 'Parsing TMX…' : 'Import TMX…';
+  }
 
   const tmxInput = h('input', {
     type: 'file',
@@ -62,7 +70,12 @@ function sharedTmCard(slug, onApplied) {
           h('tbody', {}, rows))
       : h('div', { class: 'empty' }, 'No TMX segments found for this language pair.');
 
-    let close;
+    let close = () => {};
+    const cancelBtn = h('button', {
+      type: 'button',
+      onclick: () => close(),
+    }, 'Cancel');
+
     const applyBtn = h('button', {
       type: 'button',
       class: 'primary',
@@ -88,7 +101,12 @@ function sharedTmCard(slug, onApplied) {
       stats,
       res.invalid ? h('div', { class: 'issue warning' }, `${fmt(res.invalid)} segment(s) are missing source or target text for this language pair and will be skipped.`) : null,
       h('div', { style: { overflowX: 'auto', maxHeight: '50vh' } }, table)),
-    [applyBtn]);
+    [], {
+      footer: [
+        h('span', { class: 'small muted' }, 'Dry-run preview. No changes have been saved yet.'),
+        h('div', { class: 'row' }, cancelBtn, applyBtn),
+      ],
+    });
   }
 
   function openProjectPretranslateModal() {
@@ -158,15 +176,48 @@ function sharedTmCard(slug, onApplied) {
           applyBtn);
       }
 
+      const allRows = res.rows || [];
+      const eligibleRows = allRows.filter((r) => !r.has_error);
+      const rowCheckboxes = [];
+
+      const selectAllCb = h('input', {
+        type: 'checkbox',
+        'aria-label': 'Select all eligible matches',
+        checked: eligibleRows.length > 0,
+        disabled: eligibleRows.length === 0,
+        onchange: () => {
+          const checkAll = selectAllCb.checked;
+          for (const { id, cb } of rowCheckboxes) {
+            cb.checked = checkAll;
+            if (checkAll) excludedIds.delete(id);
+            else excludedIds.add(id);
+          }
+          syncSelectAll();
+          updateApply();
+        },
+      });
+
+      function syncSelectAll() {
+        if (!eligibleRows.length) {
+          selectAllCb.checked = false;
+          selectAllCb.indeterminate = false;
+          selectAllCb.disabled = true;
+          return;
+        }
+        const selectedCount = rowCheckboxes.filter(({ cb }) => cb.checked).length;
+        selectAllCb.checked = selectedCount === eligibleRows.length;
+        selectAllCb.indeterminate = selectedCount > 0 && selectedCount < eligibleRows.length;
+      }
+
       const table = h('div', { style: { maxHeight: '45vh', overflow: 'auto', border: '1px solid var(--border)', borderRadius: '8px' } },
         h('table', { class: 'fixed' },
           h('thead', {}, h('tr', {},
-            h('th', { class: 'col-check' }, ''),
+            h('th', { class: 'col-check' }, selectAllCb),
             h('th', { style: { width: '28%' } }, 'Source'),
             h('th', {}, 'Translation'),
             h('th', { style: { width: '16%' } }, 'From'),
             h('th', { style: { width: '20%' } }, 'Validation'))),
-          h('tbody', {}, (res.rows || []).map((r) => {
+          h('tbody', {}, allRows.map((r) => {
             const cb = h('input', {
               type: 'checkbox',
               checked: !r.has_error,
@@ -174,9 +225,11 @@ function sharedTmCard(slug, onApplied) {
               onchange: (e) => {
                 if (e.target.checked) excludedIds.delete(r.id);
                 else excludedIds.add(r.id);
+                syncSelectAll();
                 updateApply();
               },
             });
+            if (!r.has_error) rowCheckboxes.push({ id: r.id, cb });
             return h('tr', {},
               h('td', { class: 'col-check' }, cb),
               h('td', { class: 'small' }, h('div', { class: 'cell-text' }, r.source)),
@@ -189,6 +242,7 @@ function sharedTmCard(slug, onApplied) {
                 : h('span', { class: 'pill approved' }, 'ok')));
           }))));
 
+      syncSelectAll();
       updateApply();
       fill(previewWrap,
         stats,
@@ -207,14 +261,21 @@ function sharedTmCard(slug, onApplied) {
   tmxInput.addEventListener('change', async () => {
     const file = tmxInput.files?.[0];
     tmxInput.value = '';
-    if (!file) return;
+    if (!file || tmxUploading) return;
+    tmxUploading = true;
+    syncTmxUploadBtn();
     try {
       const fd = new FormData();
       fd.append('file', file);
       fd.append('dry_run', 'true');
       const res = await apiUpload(`/p/${slug}/tm/import`, fd);
       openTmxImportModal(file, res);
-    } catch (e) { fail(e); }
+    } catch (e) {
+      fail(e);
+    } finally {
+      tmxUploading = false;
+      syncTmxUploadBtn();
+    }
   });
 
   function renderCard() {
@@ -272,10 +333,11 @@ function sharedTmCard(slug, onApplied) {
       onclick: () => openProjectPretranslateModal(),
     }, 'Pre-translate project (100% TM)');
 
-    const importTmxBtn = h('button', {
+    importTmxBtn = h('button', {
       type: 'button',
-      onclick: () => tmxInput.click(),
-    }, 'Import TMX…');
+      disabled: tmxUploading,
+      onclick: () => { if (!tmxUploading) tmxInput.click(); },
+    }, tmxUploading ? 'Parsing TMX…' : 'Import TMX…');
 
     const exportTmxBtn = h('button', {
       type: 'button',
@@ -326,15 +388,25 @@ function sharedTmCard(slug, onApplied) {
   }
 
   async function loadTm() {
+    tmData = null;
+    renderCard();
     try {
       tmData = await api(`/p/${slug}/tm`);
       renderCard();
     } catch (e) {
-      fill(card, h('h2', {}, 'Shared Translation Memory'), h('div', { class: 'small muted' }, `Could not load workspace TM: ${e.message}`));
+      const retryBtn = h('button', {
+        type: 'button',
+        class: 'small',
+        onclick: () => loadTm(),
+      }, 'Retry');
+      fill(card,
+        h('h2', {}, 'Shared Translation Memory'),
+        h('div', { class: 'row between', style: { gap: '12px', alignItems: 'center' } },
+          h('div', { class: 'small muted' }, `Could not load workspace TM: ${e.message || String(e)}`),
+          retryBtn));
     }
   }
 
-  renderCard();
   loadTm();
   return card;
 }
@@ -342,7 +414,7 @@ function sharedTmCard(slug, onApplied) {
 function projectInterchangeCard(slug, projectName, onApplied) {
   let activeFmt = 'xliff';
   const fmtDefs = [['csv', 'CSV'], ['xliff', 'XLIFF 1.2'], ['po', 'PO'], ['tmx', 'TMX']];
-  const fmtSeg = h('div', { class: 'format-seg', role: 'group', 'aria-label': 'Interchange format' });
+  const fmtSeg = h('div', { class: 'format-seg', role: 'group', 'aria-label': 'Export format' });
   const renderSeg = () => {
     fill(fmtSeg, fmtDefs.map(([id, label]) => h('button', {
       type: 'button',
@@ -490,14 +562,21 @@ function projectInterchangeCard(slug, projectName, onApplied) {
       h('span', { class: 'pill' }, 'This project only')),
     h('p', { class: 'interchange-scope-note' },
       `Project scope: CSV, XLIFF 1.2, PO, and TMX exports and imports apply only to ${projectName} strings and show a dry-run preview before saving.`),
-    h('div', { class: 'stack', style: { gap: '12px' } },
-      h('div', {},
-        h('div', { class: 'small muted', style: { marginBottom: '5px' } }, 'File format'),
-        fmtSeg),
-      h('div', { class: 'grid g2' },
-        field('Export scope', scopeSel),
-        field('Import conflict rule', conflictSel)),
-      h('div', { class: 'interchange-actions' }, exportBtn, importBtn, fileInput)));
+    h('div', { class: 'interchange-grid', style: { paddingTop: '14px', borderTop: '1px solid var(--border)' } },
+      h('div', { class: 'interchange-col' },
+        h('div', { class: 'stack', style: { gap: '12px' } },
+          h('h3', { style: { margin: 0 } }, 'Export'),
+          h('div', {},
+            h('div', { class: 'small muted', style: { marginBottom: '5px' } }, 'Export format'),
+            fmtSeg),
+          field('Export scope', scopeSel)),
+        h('div', { style: { marginTop: '14px' } }, exportBtn)),
+      h('div', { class: 'interchange-col' },
+        h('div', { class: 'stack', style: { gap: '12px' } },
+          h('h3', { style: { margin: 0 } }, 'Import'),
+          h('p', { class: 'small muted', style: { margin: 0 } }, 'Format is detected automatically (CSV, XLIFF 1.2, PO, TMX).'),
+          field('Import conflict rule', conflictSel)),
+        h('div', { style: { marginTop: '14px' } }, importBtn, fileInput))));
 }
 
 export async function tmPage() {
