@@ -617,7 +617,11 @@ export function modal(title, body, actions = [], opts = {}) {
     },
   },
   h('header', {},
-    h('h2', { id: titleId, style: { margin: 0 } }, title),
+    opts.subtitle
+      ? h('div', { class: 'modal-title-group' },
+          h('h2', { id: titleId, style: { margin: 0 } }, title),
+          h('p', { class: 'modal-subtitle' }, opts.subtitle))
+      : h('h2', { id: titleId, style: { margin: 0 } }, title),
     h('div', { class: 'spacer' }),
     actions,
     h('button', { type: 'button', class: 'ghost small', 'aria-label': 'Close modal', onclick: close }, opts.closeLabel || 'Close')),
@@ -1072,6 +1076,7 @@ export function openDeleteProjectModal(project, onDeleted) {
 export async function openRescanModal(info) {
   const slug = info.slug;
   const name = info.name || slug;
+  const totalStrings = info.total ?? info.stats?.total ?? info.active ?? 0;
   let gameDir = info.game_dir || info.settings?.game_dir || '';
   if (!gameDir) {
     try {
@@ -1081,8 +1086,31 @@ export async function openRescanModal(info) {
   }
   const delOld = h('input', { type: 'checkbox', checked: false });
   const restoreBox = h('input', { type: 'checkbox', checked: Boolean(gameDir), disabled: true });
+  const confirmId = `confirm-rescan-delete-${++modalSeq}`;
+  const confirmInput = h('input', {
+    id: confirmId,
+    type: 'text',
+    placeholder: slug,
+    autocomplete: 'off',
+    spellcheck: 'false',
+  });
+  const deleteConfirmWrap = h('div', { class: 'stack', style: { gap: '10px', display: 'none' } },
+    h('div', { class: 'danger-box' },
+      h('b', {}, 'This permanently deletes the project folder '),
+      h('code', {}, slug),
+      totalStrings > 0
+        ? ` including its database (${fmt(totalStrings)} strings), translations, glossary, batch logs, and builds.`
+        : ' and all of its local data.'),
+    h('div', { class: 'stack', style: { gap: '5px' } },
+      h('label', { for: confirmId, class: 'small' }, 'Type ', h('code', {}, slug), ' to confirm'),
+      confirmInput));
   const statusEl = h('span', { class: 'progress-msgs' });
   let closeFn = () => {};
+
+  const matches = () => {
+    const val = confirmInput.value.trim();
+    return val === slug || val === name;
+  };
 
   const cancelBtn = h('button', {
     type: 'button',
@@ -1092,6 +1120,7 @@ export async function openRescanModal(info) {
   const goBtn = h('button', {
     type: 'button',
     onclick: async () => {
+      if (delOld.checked && !matches()) return;
       goBtn.disabled = true;
       try {
         if (delOld.checked) {
@@ -1100,9 +1129,10 @@ export async function openRescanModal(info) {
           const res = await deleteProjectWithRestoreGuard(slug, name, restore);
           if (!res) {
             statusEl.textContent = '';
-            goBtn.disabled = false;
+            goBtn.disabled = delOld.checked ? !matches() : false;
             return;
           }
+          clearDirtyGuard();
           toast(`Removed "${name}" — ready to re-scan.`, 'ok');
         }
         closeFn();
@@ -1113,7 +1143,7 @@ export async function openRescanModal(info) {
       } catch (e) {
         fail(e);
         statusEl.textContent = '';
-        goBtn.disabled = false;
+        goBtn.disabled = delOld.checked ? !matches() : false;
       }
     },
   }, 'Continue to folder scanner');
@@ -1121,10 +1151,18 @@ export async function openRescanModal(info) {
   const syncDeleteState = () => {
     const deleting = delOld.checked;
     restoreBox.disabled = !deleting;
+    if (!deleting) {
+      confirmInput.value = '';
+    }
+    deleteConfirmWrap.style.display = deleting ? 'flex' : 'none';
     goBtn.className = deleting ? 'danger' : '';
     goBtn.textContent = deleting ? 'Delete project & re-scan' : 'Continue to folder scanner';
+    goBtn.disabled = deleting ? !matches() : false;
   };
   delOld.addEventListener('change', syncDeleteState);
+  confirmInput.addEventListener('input', () => {
+    if (delOld.checked) goBtn.disabled = !matches();
+  });
   syncDeleteState();
 
   const body = h('div', { class: 'stack' },
@@ -1132,6 +1170,7 @@ export async function openRescanModal(info) {
     gameDir ? h('div', { class: 'small mono text-block' }, gameDir) : h('div', { class: 'small muted' }, 'No game folder saved; you can pick one on the scanner page.'),
     h('label', { class: 'check' }, delOld, 'Delete this current project first (so you can reuse the same project name)'),
     h('label', { class: 'check' }, restoreBox, 'Put original game files back into the game before scanning'),
+    deleteConfirmWrap,
     h('p', { class: 'modal-hint' }, 'Press Esc to cancel'),
     statusEl);
 

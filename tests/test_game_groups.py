@@ -384,3 +384,224 @@ def test_group_rescan_reads_game_dir_once_and_propagates_to_all_siblings(tmp_pat
             assert by_key["added_me"]["source"] == "A new boon awaits."
             assert by_key["added_me"]["status"] == "new"
             assert by_key["remove_me"]["status"] == "obsolete"
+
+
+def test_group_rescan_dry_run_is_non_mutating_paginated_and_reports_qa_and_errors(tmp_path, monkeypatch):
+    projects_dir = _setup_workspace(tmp_path, monkeypatch)
+    game_dir = tmp_path / "game"
+    game_dir.mkdir(parents=True, exist_ok=True)
+    loc_file = game_dir / "strings.json"
+    loc_file.write_text(
+        json.dumps({
+            "keep_unchanged": "Welcome to Baldur's Gate.",
+            "change_1": "The ancient shrine hums with energy.",
+            "change_2": "Rest at camp to restore spell slots.",
+            "change_3": "You gained {0} experience points.",
+            "remove_me": "Deprecated tutorial tip.",
+        }, indent=2),
+        encoding="utf-8",
+    )
+    res = gamefolder.create_project(
+        name="BG3 — French",
+        target_lang="French",
+        target_code="fr",
+        game_dir=str(game_dir),
+        resources=[{
+            "path": "strings.json",
+            "format": "json",
+            "language": "en",
+            "install": "replace",
+            "strings": 5,
+        }],
+        title="Baldur's Gate 3",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    fr_slug = res["slug"]
+
+    # Clone German and Spanish siblings
+    sibling_slugs = {"fr": fr_slug}
+    for code, lang in (("de", "German"), ("es", "Spanish")):
+        st, b = _call(
+            "POST",
+            f"/api/p/{fr_slug}/add-language",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({"target_code": code, "target_lang": lang}).encode(),
+        )
+        assert st == 200, b.decode()
+        sibling_slugs[code] = json.loads(b)["slug"]
+
+    status, body = _call("GET", "/api/projects", headers=AUTH)
+    assert status == 200
+    all_projs = json.loads(body)
+    group_id = all_projs[0]["game_group"]
+
+    # Seed translations in French and German
+    with server.opened(sibling_slugs["fr"]) as p:
+        by_key = {r["uid"].split(":", 1)[1]: r["uid"] for r in p.conn.execute("SELECT uid FROM units")}
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human' WHERE uid=?",
+                ("L'ancien sanctuaire bourdonne d'énergie.", by_key["change_1"]),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='human' WHERE uid=?",
+                ("Reposez-vous au camp pour restaurer vos sorts.", by_key["change_2"]),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human' WHERE uid=?",
+                ("Vous avez gagné {0} points d'expérience.", by_key["change_3"]),
+            )
+    with server.opened(sibling_slugs["de"]) as p:
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human' WHERE uid=?",
+                ("Der alte Schrein summt vor Energie.", by_key["change_1"]),
+            )
+
+    # Make Spanish fail by pointing its manifest to a missing source file
+    es_manifest_path = projects_dir / sibling_slugs["es"] / "source" / "manifest.json"
+    es_man = json.loads(es_manifest_path.read_text(encoding="utf-8"))
+    es_man["resources"][0]["path"] = "missing_spanish_source.json"
+    es_manifest_path.write_text(json.dumps(es_man, indent=2), encoding="utf-8")
+
+    # Create a backup file in game_dir to verify dry_run never modifies backups
+    backup_path = game_dir / ("strings.json" + gamefolder.BACKUP)
+    backup_path.write_text('{"backup": "untouched"}', encoding="utf-8")
+    backup_before = backup_path.read_bytes()
+
+    # Snapshot manifests, cached originals, and DB state before dry-run
+    snapshots = {}
+    for code in ("fr", "de"):
+        with server.opened(sibling_slugs[code]) as p:
+            orig_file = p.adapter.manifest_path.parent / p.adapter.manifest["resources"][0]["original"]
+            snapshots[code] = (
+                p.adapter.manifest_path.read_text(encoding="utf-8"),
+                orig_file.read_bytes(),
+                orig_file,
+            )
+
+    # Patch strings.json on disk: 1 added, 3 changed (change_3 changes placeholder {0} -> {1}), 1 removed
+    loc_file.write_text(
+        json.dumps({
+            "keep_unchanged": "Welcome to Baldur's Gate.",
+            "change_1": "The forgotten shrine hums with energy.",
+            "change_2": "Rest at camp to replenish spell slots.",
+            "change_3": "You gained {1} experience points.",
+            "new_line": "Press [G] to toggle party formation.",
+        }, indent=2),
+        encoding="utf-8",
+    )
+
+    # Count reads of the live game file during dry-run
+    read_calls = 0
+    orig_read_bytes = Path.read_bytes
+
+    def counting_read_bytes(self):
+        nonlocal read_calls
+        if self.resolve() == loc_file.resolve():
+            read_calls += 1
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+
+    # 1. Dry-run page 1 (limit=2)
+    st, b = _call(
+        "POST",
+        f"/api/game-groups/{group_id}/rescan",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=json.dumps({
+            "dry_run": True,
+            "diff_offset": 0,
+            "diff_limit": 2,
+            "active_slug": sibling_slugs["fr"],
+        }).encode(),
+    )
+    assert st == 200, b.decode()
+    done = _poll_job(json.loads(b)["job"])
+    assert done["status"] == "done", done
+    preview = done["result"]
+
+    assert read_calls == 1
+    assert preview["dry_run"] is True
+    assert preview["changed_files"] == ["strings.json"]
+    assert preview["diff_total"] == 3
+    assert len(preview["diffs"]) == 2
+    assert preview["has_more_diffs"] is True
+    assert preview["qa_error_count"] == 1
+    assert preview["qa_error_uids"] == [by_key["change_3"]]
+    assert preview["preview_lang"] == "French"
+
+    # Per-project counts & QA info
+    by_slug = {row["slug"]: row for row in preview["projects"]}
+    assert set(by_slug.keys()) == {sibling_slugs["fr"], sibling_slugs["de"]}
+    assert by_slug[sibling_slugs["fr"]]["added"] == 1
+    assert by_slug[sibling_slugs["fr"]]["changed"] == 3
+    assert by_slug[sibling_slugs["fr"]]["obsolete"] == 1
+    assert by_slug[sibling_slugs["fr"]]["qa_error_count"] == 1
+    assert by_slug[sibling_slugs["fr"]]["qa_error_uids"] == [by_key["change_3"]]
+    assert by_slug[sibling_slugs["de"]]["qa_error_count"] == 0
+
+    # Structured error for failing Spanish sibling
+    assert len(preview["errors"]) == 1
+    err = preview["errors"][0]
+    assert err["slug"] == sibling_slugs["es"]
+    assert err["target_lang"] == "Spanish"
+    assert err["error"]
+
+    # 2. Dry-run page 2 (offset=2, limit=2)
+    st2, b2 = _call(
+        "POST",
+        f"/api/game-groups/{group_id}/rescan",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=json.dumps({
+            "dry_run": True,
+            "diff_offset": 2,
+            "diff_limit": 2,
+            "active_slug": sibling_slugs["fr"],
+        }).encode(),
+    )
+    assert st2 == 200
+    preview2 = _poll_job(json.loads(b2)["job"])["result"]
+    assert len(preview2["diffs"]) == 1
+    assert preview2["has_more_diffs"] is False
+    assert preview2["diffs"][0]["uid"] == by_key["change_3"]
+    assert preview2["diffs"][0]["has_qa_error"] is True
+
+    # 3. Verify ZERO writes to backup, manifests, cached originals, or DBs
+    assert backup_path.read_bytes() == backup_before
+    for code in ("fr", "de"):
+        man_before, orig_before, orig_file = snapshots[code]
+        with server.opened(sibling_slugs[code]) as p:
+            assert p.adapter.manifest_path.read_text(encoding="utf-8") == man_before
+            assert orig_file.read_bytes() == orig_before
+            row = p.conn.execute("SELECT source, status FROM units WHERE uid=?", (by_key["change_1"],)).fetchone()
+            assert row["source"] == "The ancient shrine hums with energy."
+            assert row["status"] == "reviewed"
+
+    # 4. Apply with keep_all=True, exclude_uids=[change_2, change_3], keep_approvals=True
+    st_apply, b_apply = _call(
+        "POST",
+        f"/api/game-groups/{group_id}/rescan",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=json.dumps({
+            "dry_run": False,
+            "keep_all": True,
+            "exclude_uids": [by_key["change_2"], by_key["change_3"]],
+            "keep_approvals": True,
+        }).encode(),
+    )
+    assert st_apply == 200, b_apply.decode()
+    applied = _poll_job(json.loads(b_apply)["job"])["result"]
+    assert applied["dry_run"] is False
+    assert len(applied["errors"]) == 1
+    assert applied["errors"][0]["slug"] == sibling_slugs["es"]
+
+    # Both French and German kept change_1 as reviewed; change_2 & change_3 reset to new
+    for code in ("fr", "de"):
+        with server.opened(sibling_slugs[code]) as p:
+            rows = {r["uid"]: r for r in p.conn.execute("SELECT uid, source, status FROM units")}
+            assert rows[by_key["change_1"]]["source"] == "The forgotten shrine hums with energy."
+            assert rows[by_key["change_1"]]["status"] == "reviewed"
+            assert rows[by_key["change_2"]]["status"] == "new"
+            assert rows[by_key["change_3"]]["status"] == "new"
+

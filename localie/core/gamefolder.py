@@ -1247,10 +1247,99 @@ def _refresh_locked(
     return result
 
 
+def _merge_group_dry_run_diffs(
+    per_project_diffs: list[tuple[Project, dict]],
+    *,
+    diff_offset: int,
+    diff_limit: int,
+    active_slug: str | None = None,
+) -> dict:
+    """Merge per-sibling dry-run import results into a single paginated diff preview."""
+    offset = max(0, int(diff_offset or 0))
+    limit = max(1, min(int(diff_limit or 200), 500))
+
+    qa_error_uids: list[str] = []
+    qa_error_uid_set: set[str] = set()
+    qa_issues_by_uid: dict[str, list[dict]] = {}
+    qa_langs_by_uid: dict[str, list[str]] = {}
+    fallback_targets: dict[str, tuple[str, str]] = {}
+
+    for p, imp in per_project_diffs:
+        lang_label = p.config.get("target_lang") or p.config.get("target_code") or p.slug
+        for uid in imp.get("qa_error_uids") or []:
+            if uid not in qa_error_uid_set:
+                qa_error_uid_set.add(uid)
+                qa_error_uids.append(uid)
+            langs_list = qa_langs_by_uid.setdefault(uid, [])
+            if lang_label not in langs_list:
+                langs_list.append(lang_label)
+        for d in imp.get("diffs") or []:
+            uid = d["uid"]
+            if d.get("has_qa_error") and uid not in qa_issues_by_uid:
+                qa_issues_by_uid[uid] = list(d.get("qa_issues") or [])
+            if d.get("target") and uid not in fallback_targets:
+                fallback_targets[uid] = (d["target"], d.get("status") or "new")
+
+    # Pick the best sibling for the primary diff rows (prefer active_slug if it has diffs, else max diff_total).
+    primary: tuple[Project, dict] | None = None
+    if active_slug:
+        for pair in per_project_diffs:
+            if pair[0].slug == active_slug and (pair[1].get("diff_total") or 0) > 0:
+                primary = pair
+                break
+    if primary is None:
+        for pair in per_project_diffs:
+            if primary is None or (pair[1].get("diff_total") or 0) > (primary[1].get("diff_total") or 0):
+                primary = pair
+
+    if primary is None:
+        return {
+            "diffs": [],
+            "diff_offset": offset,
+            "diff_limit": limit,
+            "diff_total": 0,
+            "has_more_diffs": False,
+            "qa_error_count": len(qa_error_uids),
+            "qa_error_uids": qa_error_uids,
+            "preview_lang": "",
+        }
+
+    primary_proj, primary_imp = primary
+    merged_diffs: list[dict] = []
+    for d in primary_imp.get("diffs") or []:
+        row = dict(d)
+        uid = row["uid"]
+        if uid in qa_error_uid_set:
+            row["has_qa_error"] = True
+            if not row.get("qa_issues") and uid in qa_issues_by_uid:
+                row["qa_issues"] = qa_issues_by_uid[uid]
+            if uid in qa_langs_by_uid:
+                row["qa_languages"] = list(qa_langs_by_uid[uid])
+        if not row.get("target") and uid in fallback_targets:
+            row["target"], row["status"] = fallback_targets[uid]
+        merged_diffs.append(row)
+
+    diff_total = int(primary_imp.get("diff_total") or 0)
+    return {
+        "diffs": merged_diffs,
+        "diff_offset": int(primary_imp.get("diff_offset", offset)),
+        "diff_limit": int(primary_imp.get("diff_limit", limit)),
+        "diff_total": diff_total,
+        "has_more_diffs": bool(primary_imp.get("has_more_diffs", (offset + limit) < diff_total)),
+        "qa_error_count": len(qa_error_uids),
+        "qa_error_uids": qa_error_uids,
+        "preview_lang": primary_proj.config.get("target_lang") or primary_proj.config.get("target_code") or "",
+    }
+
+
 def refresh_group(
     projects: list[Project],
     progress: Callable[[str], None] = lambda m: None,
     *,
+    dry_run: bool = False,
+    diff_offset: int = 0,
+    diff_limit: int = 200,
+    active_slug: str | None = None,
     keep_uids: list[str] | set[str] | tuple[str, ...] | None = None,
     keep_all: bool = False,
     exclude_uids: list[str] | set[str] | tuple[str, ...] | None = None,
@@ -1261,6 +1350,8 @@ def refresh_group(
     Reads every resource's current bytes from ``game_dir`` in a single pass, updates changed
     ``source/originals/`` atomically (hardlinking from the leader when possible so hardlinked
     inodes are never mutated in place), and runs ``import_source()`` on each sibling.
+    When ``dry_run`` is true, performs the single-pass read without mutating backups,
+    cached originals, manifests, or databases and returns paginated source diffs.
     """
     if not projects:
         raise ValueError("no projects in game group")
@@ -1277,8 +1368,19 @@ def refresh_group(
         for p in projects:
             locks.enter_context(_acquire_lock(p, blocking=False, action="rescan"))
         return _refresh_group_locked(
-            projects, game_dir, group_id, progress, keep_uids=keep_uids, keep_all=keep_all,
-            exclude_uids=exclude_uids, keep_approvals=keep_approvals)
+            projects,
+            game_dir,
+            group_id,
+            progress,
+            dry_run=dry_run,
+            diff_offset=diff_offset,
+            diff_limit=diff_limit,
+            active_slug=active_slug,
+            keep_uids=keep_uids,
+            keep_all=keep_all,
+            exclude_uids=exclude_uids,
+            keep_approvals=keep_approvals,
+        )
 
 
 def _forget_exports(p: Project, paths: set[str]) -> None:
@@ -1299,6 +1401,10 @@ def _refresh_group_locked(
     group_id: str,
     progress: Callable[[str], None],
     *,
+    dry_run: bool,
+    diff_offset: int,
+    diff_limit: int,
+    active_slug: str | None,
     keep_uids: list[str] | set[str] | tuple[str, ...] | None,
     keep_all: bool,
     exclude_uids: list[str] | set[str] | tuple[str, ...] | None,
@@ -1326,53 +1432,154 @@ def _refresh_group_locked(
 
     # Single pass over game_dir: read each unique resource once.
     fetched: dict[tuple[str, str], tuple[bytes, str, dict | None, str]] = {}
+    fetch_errors: dict[tuple[str, str], Exception] = {}
     sources: dict[str, Path] = {}           # which file holds a path's original: the live one or its backup
     archive_facts: dict[str, dict] = {}
     new_originals: set[str] = set()         # paths whose backup was replaced by the game's new file
     for rk, r in unique_resources.items():
-        rel = r["path"]
-        live = resolve_in_game_dir(game_dir, rel)
-        source = sources.get(rel)
-        if source is None:
-            source = live
-            backup = _sibling_in_game_dir(game_dir, live, BACKUP)
-            if r.get("install") in ("replace", "archive") and backup.is_file() and live.is_file():
-                live_sha1 = _sha1_file(live)
-                orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
-                if live_sha1 in known_ours_by_path.get(rel, set()):
-                    source = backup                          # the game still has our export
-                elif any_in_progress and live_sha1 != orig_sha1:
-                    source = backup                          # incomplete export: keep the backup
-                else:
-                    atomic_copy(live, backup)
-                    if not any_in_progress:
-                        new_originals.add(rel)
-            sources[rel] = source
-        progress(f"Reading {r.get('member') or rel}…")
-        container = r.get("container") or None
-        facts: dict | None = None
-        chunk_id = ""
-        if r.get("member"):
-            open_kw = {"game_dir": game_dir} if container in ("ue_pak", "ue_iostore") else {}
-            with archives.open_archive(source, container, **open_kw) as ar:
-                data = ar.read(r["member"])
-                if container == "ue_iostore" and source == live:
-                    chunk_id = ar.chunk_id_hex(r["member"]) or ""
-            if source == live:
-                if rel not in archive_facts:
-                    archive_facts[rel] = generic._archive_facts(game_dir, {**r, "path": rel})
-                facts = archive_facts[rel]
-        else:
-            data = source.read_bytes()
-        fetched[rk] = (data, hashlib.sha1(data).hexdigest(), facts, chunk_id)
+        try:
+            rel = r["path"]
+            live = resolve_in_game_dir(game_dir, rel)
+            source = sources.get(rel)
+            if source is None:
+                source = live
+                backup = _sibling_in_game_dir(game_dir, live, BACKUP)
+                if r.get("install") in ("replace", "archive") and backup.is_file() and live.is_file():
+                    live_sha1 = _sha1_file(live)
+                    orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
+                    if live_sha1 in known_ours_by_path.get(rel, set()):
+                        source = backup                          # the game still has our export
+                    elif any_in_progress and live_sha1 != orig_sha1:
+                        source = backup                          # incomplete export: keep the backup
+                    elif not dry_run:
+                        atomic_copy(live, backup)
+                        if not any_in_progress:
+                            new_originals.add(rel)
+                sources[rel] = source
+            progress(f"Reading {r.get('member') or rel}…")
+            container = r.get("container") or None
+            facts: dict | None = None
+            chunk_id = ""
+            if r.get("member"):
+                open_kw = {"game_dir": game_dir} if container in ("ue_pak", "ue_iostore") else {}
+                with archives.open_archive(source, container, **open_kw) as ar:
+                    data = ar.read(r["member"])
+                    if not dry_run and container == "ue_iostore" and source == live:
+                        chunk_id = ar.chunk_id_hex(r["member"]) or ""
+                if not dry_run and source == live:
+                    if rel not in archive_facts:
+                        archive_facts[rel] = generic._archive_facts(game_dir, {**r, "path": rel})
+                    facts = archive_facts[rel]
+            else:
+                data = source.read_bytes()
+            fetched[rk] = (data, hashlib.sha1(data).hexdigest(), facts, chunk_id)
+        except Exception as exc:
+            fetch_errors[rk] = exc
 
-    # Propagate updated originals and re-import into every healthy sibling.
+    # Propagate updated originals and re-import into every healthy sibling (or preview when dry_run=True).
     written_canonical: dict[tuple[str, str], Path] = {}
     cached_entries: dict[tuple, list] = {}
     all_changed_files: list[str] = []
     seen_changed_files: set[str] = set()
     per_project: list[dict] = []
+    per_project_diffs: list[tuple[Project, dict]] = []
     errors: list[dict] = []
+
+    if dry_run:
+        offset = max(0, int(diff_offset or 0))
+        limit = max(1, min(int(diff_limit or 200), 500))
+        for p in projects:
+            try:
+                man = p.adapter.manifest
+                changed_files: list[str] = []
+                overrides: dict[str, bytes] = {}
+                sig_parts: list[tuple] = []
+                for r in man.get("resources") or []:
+                    rk = (r["path"], r.get("member") or "")
+                    if rk in fetch_errors:
+                        raise fetch_errors[rk]
+                    if rk not in fetched:
+                        sig_parts.append((r["id"], r.get("sha1"), r["format"], json.dumps(r.get("options") or {}, sort_keys=True)))
+                        continue
+                    data, digest, _arch_facts, _chunk_id = fetched[rk]
+                    sig_parts.append((r["id"], digest, r["format"], json.dumps(r.get("options") or {}, sort_keys=True)))
+                    if digest != r.get("sha1"):
+                        overrides[r["id"]] = data
+                        label = r.get("member") or r["path"]
+                        changed_files.append(label)
+                        if label not in seen_changed_files:
+                            seen_changed_files.add(label)
+                            all_changed_files.append(label)
+
+                if changed_files:
+                    sig = tuple(sig_parts)
+                    entries = cached_entries.get(sig)
+                    if entries is None:
+                        progress(f"Extracting updated strings for {p.name}…")
+                        entries = p.adapter.extract(p.adapter.manifest_path, overrides=overrides)
+                        cached_entries[sig] = entries
+                    progress(f"Previewing {p.config['target_lang']} ({p.slug})…")
+                    imp = p.import_source(
+                        progress=progress,
+                        dry_run=True,
+                        entries_override=entries,
+                        diff_offset=offset,
+                        diff_limit=limit,
+                    )
+                else:
+                    imp = {
+                        "dry_run": True,
+                        "total": 0,
+                        "added": 0,
+                        "changed": 0,
+                        "obsolete": 0,
+                        "diffs": [],
+                        "diff_offset": offset,
+                        "diff_limit": limit,
+                        "diff_total": 0,
+                        "has_more_diffs": False,
+                        "qa_error_count": 0,
+                        "qa_error_uids": [],
+                    }
+
+                per_project_diffs.append((p, imp))
+                per_project.append({
+                    "slug": p.slug,
+                    "name": p.name,
+                    "target_code": p.config["target_code"],
+                    "target_lang": p.config["target_lang"],
+                    "changed_files": changed_files,
+                    "added": imp.get("added", 0),
+                    "changed": imp.get("changed", 0),
+                    "obsolete": imp.get("obsolete", 0),
+                    "total": imp.get("total", 0),
+                    "qa_error_count": imp.get("qa_error_count", 0),
+                    "qa_error_uids": imp.get("qa_error_uids", []),
+                })
+            except Exception as exc:
+                errors.append({
+                    "slug": p.slug,
+                    "name": p.name,
+                    "target_code": p.config.get("target_code", ""),
+                    "target_lang": p.config.get("target_lang", ""),
+                    "error": str(exc),
+                })
+
+        merged = _merge_group_dry_run_diffs(
+            per_project_diffs,
+            diff_offset=offset,
+            diff_limit=limit,
+            active_slug=active_slug,
+        )
+        return {
+            "dry_run": True,
+            "group_id": group_id,
+            "changed": all_changed_files,
+            "changed_files": all_changed_files,
+            "projects": per_project,
+            "errors": errors,
+            **merged,
+        }
 
     for p in projects:
         old_man = p.adapter.manifest
@@ -1384,6 +1591,8 @@ def _refresh_group_locked(
             changed_files: list[str] = []
             for r in man.get("resources") or []:
                 rk = (r["path"], r.get("member") or "")
+                if rk in fetch_errors:
+                    raise fetch_errors[rk]
                 if rk not in fetched:
                     continue
                 data, digest, arch_facts, chunk_id = fetched[rk]
@@ -1463,6 +1672,7 @@ def _refresh_group_locked(
             })
 
     return {
+        "dry_run": False,
         "group_id": group_id,
         "changed": all_changed_files,
         "changed_files": all_changed_files,

@@ -49,25 +49,383 @@ export function formatGroupSyncSummary(res) {
   return parts.length ? `${headText}${errNote} — ${parts.join(' · ')}` : `${headText}${errNote}.`;
 }
 
-export async function runGroupSyncPatch({ groupId, title = 'Game', statusEl = null, onDone = null }) {
-  const jobResp = await api(`/game-groups/${encodeURIComponent(groupId)}/rescan`, {
-    method: 'POST',
-    body: {},
+function renderGroupErrorsList(errors) {
+  if (!errors || !errors.length) return null;
+  return h('div', { class: 'danger-box patch-group-errors', 'data-purpose': 'group-sync-errors' },
+    h('div', { class: 'patch-group-errors-title' },
+      `${plural(errors.length, 'language')} failed to sync`),
+    h('ul', { class: 'patch-group-error-list' },
+      ...errors.map((err) => {
+        const lang = err.target_lang || err.target_code || err.name || 'Unknown language';
+        return h('li', { class: 'patch-group-error-item' },
+          h('b', {}, lang),
+          err.slug ? [' (', h('code', {}, err.slug), ')'] : null,
+          ': ',
+          h('span', {}, err.error || 'Unknown error'));
+      })));
+}
+
+function renderLanguageImpactStrip(projects, errors) {
+  const items = [];
+  for (const p of (projects || [])) {
+    const lang = p.target_lang || p.target_code || p.name || p.slug;
+    items.push(
+      h('div', { class: 'patch-lang-item', 'data-slug': p.slug },
+        h('span', { class: 'patch-lang-dot ok', 'aria-hidden': 'true' }),
+        h('span', {},
+          lang,
+          ' ',
+          h('span', { class: 'patch-lang-counts' }, `(+${fmt(p.added || 0)} / ${fmt(p.changed || 0)} / ${fmt(p.obsolete || 0)})`))),
+    );
+  }
+  for (const err of (errors || [])) {
+    const lang = err.target_lang || err.target_code || err.name || err.slug || 'Unknown';
+    items.push(
+      h('div', { class: 'patch-lang-item is-error', 'data-slug': err.slug || '' },
+        h('span', { class: 'patch-lang-dot err', 'aria-hidden': 'true' }),
+        h('span', {},
+          lang,
+          ' ',
+          h('span', { class: 'patch-lang-err' }, `(error: ${err.error || 'unknown error'})`))),
+    );
+  }
+  if (!items.length) return null;
+  return h('div', { class: 'patch-lang-strip', 'data-purpose': 'patch-lang-strip' }, ...items);
+}
+
+function openGroupSyncErrorModal({ title, res }) {
+  const projs = res?.projects || [];
+  const errs = res?.errors || [];
+  let closeFn = () => {};
+  const closeBtn = h('button', { type: 'button', class: 'primary', onclick: () => closeFn() }, 'Close');
+  const langCount = projs.length + errs.length;
+  const changedFiles = res?.changed_files || res?.changed || [];
+  const subtitle = `${title} · ${plural(langCount, 'language')} · ${plural(changedFiles.length, 'file')} changed`;
+
+  const body = h('div', { class: 'stack', style: { gap: '12px' } },
+    renderLanguageImpactStrip(projs, errs),
+    renderGroupErrorsList(errs),
+    projs.length
+      ? h('p', { class: 'small muted', style: { margin: 0 } }, formatGroupSyncSummary(res))
+      : null);
+
+  closeFn = modal('Group patch sync completed with errors', body, [], {
+    subtitle,
+    footer: [h('div', { class: 'spacer' }), closeBtn],
+    closeLabel: '×',
+    initialFocus: closeBtn,
   });
-  const res = await runJob(jobResp.job, statusEl);
+}
+
+export async function runGroupSyncPatch({
+  groupId,
+  title = 'Game',
+  sourceLang = 'English',
+  activeSlug = null,
+  statusEl = null,
+  onDone = null,
+}) {
+  const endpoint = `/game-groups/${encodeURIComponent(groupId)}/rescan`;
+
+  const fetchPreviewPage = async (offset) => {
+    const body = { dry_run: true, diff_offset: offset, diff_limit: PAGE_LIMIT };
+    if (activeSlug) body.active_slug = activeSlug;
+    const jobResp = await api(endpoint, { method: 'POST', body });
+    return runJob(jobResp.job, statusEl);
+  };
+
+  const preview = await fetchPreviewPage(0);
   if (statusEl) statusEl.textContent = '';
 
-  const changedFiles = res?.changed_files || res?.changed || [];
-  const errs = res?.errors || [];
-  if (!changedFiles.length && !errs.length) {
+  const projs = preview?.projects || [];
+  const errs = preview?.errors || [];
+  const changedFiles = preview?.changed_files || preview?.changed || [];
+  const addedCount = projs.reduce((m, p) => Math.max(m, p.added || 0), 0);
+  const changedCount = preview?.diff_total ?? projs.reduce((m, p) => Math.max(m, p.changed || 0), 0);
+  const obsoleteCount = projs.reduce((m, p) => Math.max(m, p.obsolete || 0), 0);
+
+  if (!changedFiles.length && !addedCount && !changedCount && !obsoleteCount && !errs.length) {
     toast('The game\'s text has not changed.', 'ok');
-    if (onDone) await onDone(res);
-    return res;
+    if (onDone) await onDone(preview);
+    return preview;
   }
 
-  toast(formatGroupSyncSummary(res), errs.length ? 'warn' : 'ok', { duration: 7500 });
-  if (onDone) await onDone(res);
-  return res;
+  // Zero modified strings and zero errors: apply immediately (only additions/removals).
+  if (changedCount === 0 && errs.length === 0) {
+    const applyJob = await api(endpoint, { method: 'POST', body: { dry_run: false } });
+    const applied = await runJob(applyJob.job, statusEl);
+    if (statusEl) statusEl.textContent = '';
+    if (applied?.errors?.length) {
+      openGroupSyncErrorModal({ title, res: applied });
+    } else {
+      toast(formatGroupSyncSummary(applied), 'ok', { duration: 7500 });
+    }
+    if (onDone) await onDone(applied);
+    return applied;
+  }
+
+  // Open Group Patch Diff Preview modal.
+  const totalDiffs = preview?.diff_total ?? changedCount;
+  let currentOffset = preview?.diff_offset || 0;
+  let currentDiffs = preview?.diffs || [];
+  let loadingPage = false;
+  const qaErrorUids = new Set(preview?.qa_error_uids || []);
+  for (const d of currentDiffs) {
+    if (d.has_qa_error) qaErrorUids.add(d.uid);
+  }
+  const qaErrorCount = preview?.qa_error_count ?? qaErrorUids.size;
+  const canApply = projs.length > 0 && (changedFiles.length > 0 || addedCount > 0 || changedCount > 0 || obsoleteCount > 0);
+
+  let bulkKeepAll = false;
+  const keepSet = new Set();
+  const excludeSet = new Set();
+
+  const isSelected = (uid) => (bulkKeepAll ? !excludeSet.has(uid) : keepSet.has(uid));
+  const selectedCount = () => (bulkKeepAll ? Math.max(0, totalDiffs - excludeSet.size) : keepSet.size);
+
+  const keepApprovalsCb = h('input', { type: 'checkbox', checked: false });
+  const tbody = h('tbody');
+  const pagerEl = h('div', { class: 'patch-pager' });
+  let closeModal = () => {};
+
+  const applyBtn = h('button', {
+    type: 'button',
+    class: 'primary',
+    id: 'btn-apply-patch',
+  });
+
+  const cancelBtn = h('button', {
+    type: 'button',
+    onclick: () => closeModal(),
+  }, canApply ? 'Cancel' : 'Close');
+
+  function updateApplyLabel() {
+    applyBtn.textContent = totalDiffs > 0
+      ? `Apply patch update (keep ${fmt(selectedCount())})`
+      : 'Apply patch update';
+  }
+
+  function renderRows() {
+    fill(tbody, currentDiffs.map((d) => {
+      const hasError = Boolean(d.has_qa_error || qaErrorUids.has(d.uid));
+      const cb = h('input', {
+        type: 'checkbox',
+        class: 'row-keep-checkbox',
+        checked: isSelected(d.uid),
+        'aria-label': `Keep ${d.uid}`,
+        title: hasError ? 'Placeholder or tag error detected — keeping this row will still reset it to new on apply.' : undefined,
+        onchange: (e) => {
+          if (bulkKeepAll) {
+            if (e.target.checked) excludeSet.delete(d.uid);
+            else excludeSet.add(d.uid);
+          } else if (e.target.checked) {
+            keepSet.add(d.uid);
+          } else {
+            keepSet.delete(d.uid);
+          }
+          updateApplyLabel();
+        },
+      });
+      const statusChildren = [pill(d.status)];
+      if (hasError) {
+        const langSuffix = d.qa_languages?.length ? ` (${d.qa_languages.join(', ')})` : '';
+        statusChildren.push(
+          h('div', { class: 'patch-mismatch-wrap' },
+            h('span', { class: 'patch-mismatch-badge', 'data-qa-error': 'true' },
+              `${formatQaErrorBadge(d.qa_issues)}${langSuffix}`)),
+        );
+      }
+      return h('tr', hasError ? { class: 'patch-row-error', 'data-qa-error': 'true' } : {},
+        h('td', { class: 'patch-col-keep' }, cb),
+        h('td', { class: 'mono small patch-col-handle' }, d.uid),
+        h('td', { class: 'patch-col-diff' }, renderDiff(d.old_source, d.new_source)),
+        h('td', { class: 'patch-col-target' }, d.target || h('span', { class: 'muted' }, '—')),
+        h('td', { class: 'patch-col-status' }, ...statusChildren));
+    }));
+    updateApplyLabel();
+
+    if (totalDiffs > PAGE_LIMIT) {
+      const from = currentOffset + 1;
+      const to = Math.min(currentOffset + currentDiffs.length, totalDiffs);
+      const prevBtn = h('button', {
+        type: 'button',
+        class: 'small',
+        disabled: loadingPage || currentOffset <= 0,
+        onclick: () => loadPage(Math.max(0, currentOffset - PAGE_LIMIT)),
+      }, 'Previous');
+      const nextBtn = h('button', {
+        type: 'button',
+        class: 'small',
+        disabled: loadingPage || currentOffset + PAGE_LIMIT >= totalDiffs,
+        onclick: () => loadPage(currentOffset + PAGE_LIMIT),
+      }, 'Next');
+      fill(pagerEl,
+        h('span', { class: 'small muted' }, `Showing ${fmt(from)}–${fmt(to)} of ${fmt(totalDiffs)} changed strings`),
+        h('div', { class: 'row' }, prevBtn, nextBtn));
+      pagerEl.style.display = 'flex';
+    } else {
+      pagerEl.style.display = 'none';
+    }
+  }
+
+  async function loadPage(offset) {
+    loadingPage = true;
+    renderRows();
+    try {
+      const next = await fetchPreviewPage(offset);
+      currentOffset = next.diff_offset || offset;
+      currentDiffs = next.diffs || [];
+      for (const d of currentDiffs) {
+        if (d.has_qa_error) qaErrorUids.add(d.uid);
+      }
+    } catch (e) {
+      fail(e);
+    } finally {
+      loadingPage = false;
+      if (statusEl) statusEl.textContent = '';
+      renderRows();
+    }
+  }
+
+  const keepSafeBtn = h('button', {
+    type: 'button',
+    class: 'small patch-btn-safe',
+    id: 'btn-keep-safe',
+    onclick: () => {
+      bulkKeepAll = true;
+      keepSet.clear();
+      excludeSet.clear();
+      for (const uid of qaErrorUids) excludeSet.add(uid);
+      renderRows();
+    },
+  }, 'Keep safe only');
+
+  const keepAllBtn = h('button', {
+    type: 'button',
+    class: 'small',
+    id: 'btn-keep-all',
+    onclick: () => {
+      bulkKeepAll = true;
+      keepSet.clear();
+      excludeSet.clear();
+      renderRows();
+    },
+  }, 'Keep all');
+
+  const resetAllBtn = h('button', {
+    type: 'button',
+    class: 'small',
+    id: 'btn-reset-all',
+    onclick: () => {
+      bulkKeepAll = false;
+      keepSet.clear();
+      excludeSet.clear();
+      renderRows();
+    },
+  }, 'Reset all');
+
+  applyBtn.addEventListener('click', async () => {
+    applyBtn.disabled = true;
+    cancelBtn.disabled = true;
+    keepSafeBtn.disabled = true;
+    keepAllBtn.disabled = true;
+    resetAllBtn.disabled = true;
+    try {
+      const payload = {
+        dry_run: false,
+        keep_approvals: keepApprovalsCb.checked,
+      };
+      if (bulkKeepAll) {
+        payload.keep_all = true;
+        payload.exclude_uids = [...excludeSet];
+      } else {
+        payload.keep_uids = [...keepSet];
+      }
+      const applyJob = await api(endpoint, { method: 'POST', body: payload });
+      const applied = await runJob(applyJob.job, statusEl);
+      if (statusEl) statusEl.textContent = '';
+      closeModal();
+      if (applied?.errors?.length) {
+        openGroupSyncErrorModal({ title, res: applied });
+      } else {
+        toast(formatGroupSyncSummary(applied), 'ok', { duration: 7500 });
+      }
+      if (onDone) await onDone(applied);
+    } catch (e) {
+      fail(e);
+      applyBtn.disabled = false;
+      cancelBtn.disabled = false;
+      keepSafeBtn.disabled = false;
+      keepAllBtn.disabled = false;
+      resetAllBtn.disabled = false;
+    }
+  });
+
+  renderRows();
+
+  const langCount = projs.length + errs.length;
+  const subtitle = `${title} · ${plural(langCount, 'language')} · ${plural(changedFiles.length, 'file')} changed`;
+
+  const summaryPillItems = [
+    h('span', { class: 'pill approved' }, plural(addedCount, 'new string')),
+    h('span', { class: 'pill translated' }, plural(changedCount, 'changed string')),
+    h('span', { class: 'pill error' }, plural(obsoleteCount, 'removed string')),
+  ];
+  if (qaErrorCount > 0) {
+    summaryPillItems.push(
+      h('span', { class: 'pill error patch-mismatch-pill', 'data-purpose': 'patch-mismatch-pill' },
+        `⚠ ${plural(qaErrorCount, 'placeholder mismatch', 'placeholder mismatches')}`),
+    );
+  }
+  const summaryPills = h('div', { class: 'patch-summary-pills', 'data-purpose': 'patch-summary-pills' }, ...summaryPillItems);
+  const impactStrip = renderLanguageImpactStrip(projs, errs);
+  const errorBox = renderGroupErrorsList(errs);
+
+  const toolbar = totalDiffs > 0
+    ? h('div', { class: 'patch-toolbar' },
+        h('label', { class: 'check small patch-keep-approvals' },
+          keepApprovalsCb,
+          h('span', {}, 'Keep approvals for kept strings')),
+        h('div', { class: 'row' }, keepSafeBtn, keepAllBtn, resetAllBtn))
+    : null;
+
+  const targetColTitle = preview?.preview_lang
+    ? `Current translation (${preview.preview_lang})`
+    : 'Current translation';
+
+  const tableWrap = totalDiffs > 0
+    ? h('div', { class: 'patch-table-wrap' },
+        h('table', { class: 'fixed patch-diff-table' },
+          h('colgroup', {},
+            h('col', { style: { width: '58px' } }),
+            h('col', { style: { width: '140px' } }),
+            h('col', { style: { width: '34%' } }),
+            h('col', { style: { width: '28%' } }),
+            h('col', { style: { width: '160px' } })),
+          h('thead', {}, h('tr', {},
+            h('th', { class: 'patch-col-keep' }, 'Keep'),
+            h('th', {}, 'Handle'),
+            h('th', {}, `Source diff (${sourceLang})`),
+            h('th', {}, targetColTitle),
+            h('th', {}, 'Status'))),
+          tbody))
+    : null;
+
+  const footer = [
+    h('p', { class: 'modal-hint patch-footer-hint' },
+      totalDiffs > 0
+        ? 'Unchecked rows reset to new; rows with placeholder errors cannot stay approved.'
+        : 'Fix the failing language project(s) before re-running sync.'),
+    h('div', { class: 'row' }, cancelBtn, canApply ? applyBtn : null),
+  ];
+
+  closeModal = modal(
+    'Group patch diff preview',
+    h('div', { class: 'stack' }, summaryPills, impactStrip, errorBox, toolbar, tableWrap, pagerEl),
+    [],
+    { subtitle, footer, closeLabel: '×' },
+  );
+  return preview;
 }
 
 export async function runPatchFlow({
