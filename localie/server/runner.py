@@ -1222,6 +1222,11 @@ class Runner:
         self._budget_logged: str | None = None
         self._api_reservations: dict[int, dict] = {}
         self._api_reservation_seq: int = 0
+        self._api_saturation_gate: dict[str, int | float | None] = {
+            "tokens_day": None,
+            "tokens_project": None,
+            "cost_usd": None,
+        }
         self._api_recent_out: deque[int] = deque(maxlen=16)
         self._glossary_shared_prefix: str | None = None
         self.consecutive_errors = 0
@@ -1363,6 +1368,7 @@ class Runner:
                     self._budget_logged = None
                     self._api_reservations.clear()
                     self._api_reservation_seq = 0
+                    self._clear_api_saturation_gate()
                     self._api_recent_out.clear()
                     self._glossary_shared_prefix = None
                     self.started = 0
@@ -1430,6 +1436,7 @@ class Runner:
             self.pauses.clear()
             self.recovering.clear()
             self._budget_paused.clear()
+            self._clear_api_saturation_gate()
         self._wake()
         self._save()
         self.log("Pauses cleared by you; trying again now.", "warn")
@@ -1683,22 +1690,41 @@ class Runner:
             "cost_unknown": cost_unknown,
         }
 
+    def _clear_api_saturation_gate(self) -> None:
+        """Reset recorded minimum rejected reservation estimates (call under ``self.lock``)."""
+        self._api_saturation_gate["tokens_day"] = None
+        self._api_saturation_gate["tokens_project"] = None
+        self._api_saturation_gate["cost_usd"] = None
+
     def _is_reservation_saturated(self, budget: dict, model: str | None = None) -> bool:
         """Return True when active in-flight reservations currently saturate a configured API cap."""
         lim = budget["limits"]
         committed = budget["spend"]
         with self.lock:
             reserved = self._reserved_spend()
+            gate = dict(self._api_saturation_gate)
         if reserved["in_flight"] <= 0:
             return False
         if lim["cost_project"] > 0 and (reserved["cost_unknown"] or self._model_cost_unknown(model)):
             return True
-        if lim["cost_project"] > 0 and committed["project_cost"] + reserved["project_cost"] >= lim["cost_project"]:
-            return True
-        if lim["tokens_project"] > 0 and committed["project_tokens"] + reserved["project_tokens"] >= lim["tokens_project"]:
-            return True
-        if lim["tokens_day"] > 0 and committed["today_tokens"] + reserved["today_tokens"] >= lim["tokens_day"]:
-            return True
+        if lim["cost_project"] > 0:
+            if committed["project_cost"] + reserved["project_cost"] >= lim["cost_project"]:
+                return True
+            min_cost = gate["cost_usd"]
+            if min_cost is not None and committed["project_cost"] + reserved["project_cost"] + min_cost > lim["cost_project"] + 1e-12:
+                return True
+        if lim["tokens_project"] > 0:
+            if committed["project_tokens"] + reserved["project_tokens"] >= lim["tokens_project"]:
+                return True
+            min_proj_tok = gate["tokens_project"]
+            if min_proj_tok is not None and committed["project_tokens"] + reserved["project_tokens"] + min_proj_tok > lim["tokens_project"]:
+                return True
+        if lim["tokens_day"] > 0:
+            if committed["today_tokens"] + reserved["today_tokens"] >= lim["tokens_day"]:
+                return True
+            min_day_tok = gate["tokens_day"]
+            if min_day_tok is not None and committed["today_tokens"] + reserved["today_tokens"] + min_day_tok > lim["tokens_day"]:
+                return True
         return False
 
     def _apply_budget_status(self, status: dict, settings: dict, live_models: list[str] | None = None) -> None:
@@ -1816,6 +1842,21 @@ class Runner:
                         return call_id, "", False
                     admitted_id: int | None = call_id
                 else:
+                    if not cost_ok:
+                        prev_cost = self._api_saturation_gate["cost_usd"]
+                        self._api_saturation_gate["cost_usd"] = (
+                            est["cost_usd"] if prev_cost is None else min(prev_cost, est["cost_usd"])
+                        )
+                    if not proj_tok_ok:
+                        prev_proj = self._api_saturation_gate["tokens_project"]
+                        self._api_saturation_gate["tokens_project"] = (
+                            est["tokens_project"] if prev_proj is None else min(prev_proj, est["tokens_project"])
+                        )
+                    if not day_tok_ok:
+                        prev_day = self._api_saturation_gate["tokens_day"]
+                        self._api_saturation_gate["tokens_day"] = (
+                            est["tokens_day"] if prev_day is None else min(prev_day, est["tokens_day"])
+                        )
                     admitted_id = None
         if blocked_status is not None:
             self._apply_budget_status(blocked_status, s)
@@ -1829,12 +1870,16 @@ class Runner:
     def _release_api_reservation(self, call_id: int) -> None:
         with self.lock:
             removed = self._api_reservations.pop(call_id, None) is not None
+            if removed:
+                self._clear_api_saturation_gate()
         if removed:
             self._wake()
 
     def refresh_budget(self) -> dict:
         """Reload settings from disk and re-evaluate budget caps immediately."""
         self._settings_cache = None
+        with self.lock:
+            self._clear_api_saturation_gate()
         status = self._check_budget()
         self._wake()
         return status
@@ -2489,11 +2534,11 @@ class Runner:
                 self._budget_paused.add(model)
             self.log(f"{log_prefix}: {msg}." if log_prefix else f"{msg}.", "warn")
             return None, Reply(failure="budget", message=msg)
-        reservation_id, reason, _saturated = self._reserve_api_budget(
+        reservation_id, reason, saturated = self._reserve_api_budget(
             model, prompt, settings=settings, max_tokens=max_tokens
         )
         if reservation_id is None:
-            return None, Reply(failure="budget", message=reason)
+            return None, Reply(failure="budget", message=reason, wait=API_RESERVATION_WAIT if saturated else None)
         return reservation_id, None
 
     def _record_call_usage(self, engine: str, model: str, reply: Reply, *, record_recent_out: bool = True) -> None:
@@ -3272,7 +3317,13 @@ class Runner:
 
     def _failure(self, reply: Reply, model: str, lane: int, task_id: str) -> None:
         kind = reply.failure
-        if kind in ("stopped", "budget"):
+        if kind == "stopped":
+            return
+        if kind == "budget":
+            if reply.wait is not None and reply.wait > 0:
+                if lane in self.lanes:
+                    self.lanes[lane].update(state="waiting", task=None)
+                self._sleep(min(reply.wait, 2.0))
             return
         key = model or "default"
         if kind == "auth" and api_engine.is_api(model):

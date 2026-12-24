@@ -2440,3 +2440,303 @@ def test_resume_now_clears_and_persists_empty_budget_paused(project, api):
     assert saved["budget_paused"] == []
 
 
+def test_partial_headroom_saturation_gate_sleeps_lane_and_wakes_on_release(tmp_path, monkeypatch):
+    from localie.core import db
+
+    model = "api:gemini:gemini-2.5-flash"
+    strings = [(f"h{i:04d}", f"Partial headroom line {i} for multi-lane test.") for i in range(1, 5)]
+    p = _make_batch_project(tmp_path, monkeypatch, strings, "PartialHeadroomSpin")
+    try:
+        p.update_settings({
+            "antigravity_fallbacks": "",
+            "api_fallbacks": model,
+            "budget_tokens_day": 10_000,
+        })
+        # 8,000 committed tokens today -> 2,000 remaining headroom
+        db.add_usage(p.conn, "api", model, calls=1, tokens_in=5_000, cached_in=0, tokens_out=3_000, cost_usd=0.01)
+
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        calls: list[int] = []
+        call_lock = threading.Lock()
+        estimate_calls = 0
+
+        def fake_estimate(m, prompt, max_tokens=None):
+            nonlocal estimate_calls
+            estimate_calls += 1
+            # First call reserves 1,000 tokens (leaving 1,000 partial headroom);
+            # subsequent calls estimate 1,500 tokens (> 1,000 remaining headroom).
+            toks = 1_000 if estimate_calls == 1 else 1_500
+            return {
+                "model": m,
+                "tokens_in": toks // 2,
+                "tokens_out": toks - (toks // 2),
+                "tokens_day": toks,
+                "tokens_project": toks,
+                "cost_usd": 0.001,
+                "cost_unknown": False,
+            }
+
+        def fake_api_call(m, prompt, stop=None, timeout=600.0):
+            with call_lock:
+                idx = len(calls) + 1
+                calls.append(idx)
+            if idx == 1:
+                first_entered.set()
+                release_first.wait(timeout=5.0)
+                # Commit only 200 tokens so 1,800 headroom remains after release
+                return _translate_api_reply(prompt, tokens_in=100, tokens_out=100, cost_usd=0.0001)
+            return _translate_api_reply(prompt, tokens_in=100, tokens_out=100, cost_usd=0.0001)
+
+        monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+        monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+        r = Runner(p.folder, exe_override={"antigravity": FAKE})
+        monkeypatch.setattr(r, "_estimate_api_call", fake_estimate)
+
+        sleep_calls: list[float] = []
+        orig_sleep = r._sleep
+
+        def track_sleep(seconds: float) -> None:
+            sleep_calls.append(seconds)
+            orig_sleep(seconds)
+
+        monkeypatch.setattr(r, "_sleep", track_sleep)
+
+        woken = threading.Event()
+        orig_wake = r._wake
+
+        def track_wake() -> None:
+            woken.set()
+            orig_wake()
+
+        monkeypatch.setattr(r, "_wake", track_wake)
+
+        r.start({
+            "engine": "antigravity",
+            "model": model,
+            "phases": ["translate"],
+            "lanes": 2,
+            "batch_units": 2,
+            "auto_guides": False,
+            "auto_fonts": False,
+        })
+
+        assert first_entered.wait(timeout=5.0)
+        # Wait until the second lane hits reservation rejection and arms the saturation gate
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if r._api_saturation_gate["tokens_day"] is not None and sleep_calls:
+                break
+            time.sleep(0.02)
+
+        assert r._api_saturation_gate["tokens_day"] == 1_500
+        assert r._reserved_spend()["in_flight"] == 1
+        assert r._pick("translate") == (None, runner_mod.API_RESERVATION_WAIT)
+        assert model not in r.pauses
+        assert model not in r._budget_paused
+
+        # Hold the first call in flight and confirm the waiting lane emits no further batch-claim logs
+        claims_before = [e["text"] for e in list(r.log_lines) if "translate items with" in e["text"]]
+        time.sleep(0.35)
+        claims_after = [e["text"] for e in list(r.log_lines) if "translate items with" in e["text"]]
+        assert claims_after == claims_before
+        assert any(l.get("state") == "waiting" for l in r.lanes.values())
+
+        # Release the first call: reservation release clears the gate and wakes the sleeping lane immediately
+        woken.clear()
+        release_first.set()
+        wait_done(r, timeout=10.0)
+
+        assert woken.is_set()
+        assert r.status == "done"
+        assert len(calls) == 2
+        assert r._reserved_spend()["in_flight"] == 0
+        assert r._api_saturation_gate["tokens_day"] is None
+        translated = p.conn.execute("SELECT count(*) FROM units WHERE status='translated'").fetchone()[0]
+        assert translated == 4
+    finally:
+        p.close()
+
+
+def test_partial_headroom_refresh_budget_and_release_clear_gate(project, monkeypatch, api):
+    from localie.core import db
+
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": API,
+        "budget_tokens_day": 10_000,
+    })
+    db.add_usage(project.conn, "api", API, calls=1, tokens_in=5_000, cached_in=0, tokens_out=3_000, cost_usd=0.01)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=API, fallback_models=[])
+
+    estimates = iter([1_000, 1_500, 1_500])
+
+    def fake_estimate(m, prompt, max_tokens=None):
+        toks = next(estimates)
+        return {
+            "model": m,
+            "tokens_in": toks // 2,
+            "tokens_out": toks - (toks // 2),
+            "tokens_day": toks,
+            "tokens_project": toks,
+            "cost_usd": 0.001,
+            "cost_unknown": False,
+        }
+
+    monkeypatch.setattr(r, "_estimate_api_call", fake_estimate)
+
+    # First call reserves 1,000 of 2,000 remaining tokens
+    call_id, reason, saturated = r._reserve_api_budget(API, "first")
+    assert call_id is not None and reason == "" and saturated is False
+
+    # Second call needs 1,500 > 1,000 remaining -> rejected with wait=API_RESERVATION_WAIT and gate armed
+    res_id, reply = r._prepare_api_call(API, "second", project.settings)
+    assert res_id is None
+    assert reply is not None
+    assert reply.failure == "budget"
+    assert reply.wait == runner_mod.API_RESERVATION_WAIT
+    assert r._pick("translate") == (None, runner_mod.API_RESERVATION_WAIT)
+
+    # Raising cap + refresh_budget clears the saturation gate, wakes lanes, and allows _pick immediately
+    woken = threading.Event()
+    orig_wake = r._wake
+
+    def track_wake() -> None:
+        woken.set()
+        orig_wake()
+
+    monkeypatch.setattr(r, "_wake", track_wake)
+    project.update_settings({"budget_tokens_day": 20_000})
+    r.refresh_budget()
+    assert woken.is_set()
+    assert r._api_saturation_gate["tokens_day"] is None
+    assert r._pick("translate") == (API, 0.0)
+
+    # Lower cap again, re-arm the gate, and confirm _release_api_reservation clears it and wakes lanes
+    project.update_settings({"budget_tokens_day": 10_000})
+    r._settings_cache = None
+    res_id2, reply2 = r._prepare_api_call(API, "third", project.settings)
+    assert res_id2 is None and reply2 is not None and reply2.wait == runner_mod.API_RESERVATION_WAIT
+    assert r._pick("translate") == (None, runner_mod.API_RESERVATION_WAIT)
+
+    woken.clear()
+    r._release_api_reservation(call_id)
+    assert woken.is_set()
+    assert r._api_saturation_gate["tokens_day"] is None
+    assert r._pick("translate") == (API, 0.0)
+
+
+def test_partial_headroom_mixed_cli_and_api_fallback_allows_cli(project, monkeypatch, api):
+    from localie.core import db
+
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": API,
+        "budget_tokens_day": 10_000,
+    })
+    db.add_usage(project.conn, "api", API, calls=1, tokens_in=5_000, cached_in=0, tokens_out=3_000, cost_usd=0.01)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+
+    estimates = iter([1_000, 1_500])
+    monkeypatch.setattr(
+        r,
+        "_estimate_api_call",
+        lambda m, prompt, max_tokens=None: (lambda t: {
+            "model": m,
+            "tokens_in": t // 2,
+            "tokens_out": t - (t // 2),
+            "tokens_day": t,
+            "tokens_project": t,
+            "cost_usd": 0.001,
+            "cost_unknown": False,
+        })(next(estimates)),
+    )
+
+    call_id, _, _ = r._reserve_api_budget(API, "first")
+    assert call_id is not None
+    res_id, _, saturated = r._reserve_api_budget(API, "second")
+    assert res_id is None and saturated is True
+
+    # While API fallback is gated by saturation, eligible CLI primary is still picked with 0.0 wait
+    assert r._pick("translate") == ("fake-1", 0.0)
+
+    # If CLI primary is paused, _pick returns API_RESERVATION_WAIT (not 0.0)
+    r._pause("fake-1", 300, "cli quota test")
+    assert r._pick("translate") == (None, runner_mod.API_RESERVATION_WAIT)
+    r._release_api_reservation(call_id)
+
+
+def test_failure_sleeps_only_on_saturated_budget_and_call_single_stays_nonblocking(project, monkeypatch, api):
+    from localie.core import db
+
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": API,
+        "budget_tokens_day": 10_000,
+    })
+    db.add_usage(project.conn, "api", API, calls=1, tokens_in=5_000, cached_in=0, tokens_out=3_000, cost_usd=0.01)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=API, fallback_models=[])
+    r.lanes[0] = {"state": "working", "task": "t-1", "model": API, "since": db.now()}
+
+    slept: list[float] = []
+    monkeypatch.setattr(r, "_sleep", lambda s: slept.append(s))
+
+    # Reservation-saturated reply -> lane transitions to waiting and sleeps API_RESERVATION_WAIT
+    sat_reply = runner_mod.Reply(failure="budget", message="reserved", wait=runner_mod.API_RESERVATION_WAIT)
+    r._failure(sat_reply, API, 0, "t-1")
+    assert slept == [runner_mod.API_RESERVATION_WAIT]
+    assert r.lanes[0]["state"] == "waiting"
+    assert r.lanes[0]["task"] is None
+
+    # Hard committed-cap reply (wait=None) -> returns immediately without sleeping
+    slept.clear()
+    r.lanes[0].update(state="working", task="t-2")
+    hard_reply = runner_mod.Reply(failure="budget", message="Daily API token budget reached")
+    r._failure(hard_reply, API, 0, "t-2")
+    assert slept == []
+    assert r.lanes[0]["state"] == "working"
+
+    # Interactive call_single stays non-blocking when headroom is reserved
+    estimates = iter([1_000, 1_500])
+    monkeypatch.setattr(
+        r,
+        "_estimate_api_call",
+        lambda m, prompt, max_tokens=None: (lambda t: {
+            "model": m,
+            "tokens_in": t // 2,
+            "tokens_out": t - (t // 2),
+            "tokens_day": t,
+            "tokens_project": t,
+            "cost_usd": 0.001,
+            "cost_unknown": False,
+        })(next(estimates)),
+    )
+    call_id, _, _ = r._reserve_api_budget(API, "first")
+    assert call_id is not None
+
+    t0 = time.monotonic()
+    single_reply, _ = r.call_single("translate hello", settings=project.settings)
+    elapsed = time.monotonic() - t0
+    assert single_reply.failure == "budget"
+    assert "reserved" in single_reply.message.lower()
+    assert elapsed < 0.25
+    assert slept == []
+
+    # Second call_single hits the armed saturation gate in _select_candidates and also returns immediately
+    t1 = time.monotonic()
+    single_reply2, _ = r.call_single("translate hello again", settings=project.settings)
+    elapsed2 = time.monotonic() - t1
+    assert single_reply2.failure == "budget"
+    assert "reserved" in single_reply2.message.lower()
+    assert elapsed2 < 0.25
+    r._release_api_reservation(call_id)
+
+
+
