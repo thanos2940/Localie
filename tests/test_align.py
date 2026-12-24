@@ -226,7 +226,7 @@ def test_unicode_digits_normalized_for_alignment():
 
 
 def test_default_model_adapts_center_and_caps_for_language_pairs(tmp_path):
-    en, de, ja, zh = langs.get("en"), langs.get("de"), langs.get("ja"), langs.get("zh-hans")
+    en, fr, ja, zh = langs.get("en"), langs.get("fr"), langs.get("ja"), langs.get("zh-hans")
 
     # Bare default_model() preserves original align_default.json values
     base = align.default_model()
@@ -244,10 +244,10 @@ def test_default_model_adapts_center_and_caps_for_language_pairs(tmp_path):
     assert ja_en.center == pytest.approx(math.log(en.expansion / ja.expansion), abs=1e-6)
     assert all(v == 0.0 for v in ja_en.table["caps"].values())
 
-    # EN -> DE: both cased -> keeps non-zero caps weights and uses expansion ratio
-    en_de = align.default_model(en, de)
-    assert en_de.center == pytest.approx(math.log(de.expansion / en.expansion), abs=1e-6)
-    assert en_de.table["caps"][10] == base.table["caps"][10]
+    # EN -> FR: both cased with standard noun casing -> keeps non-zero caps weights and uses expansion ratio
+    en_fr = align.default_model(en, fr)
+    assert en_fr.center == pytest.approx(math.log(fr.expansion / en.expansion), abs=1e-6)
+    assert en_fr.table["caps"][10] == base.table["caps"][10]
 
     # Short EN -> ZH batch (< 5 lines) uses pair-adapted center and scores above WEAK
     proj = _dummy_project(tmp_path, "en_zh", "English", "zh-hans")
@@ -336,4 +336,286 @@ def test_source_lang_resolution_and_multiscript_check_and_repair(tmp_path):
         assert loaded.table["caps"][10] == pytest.approx(-0.5)
     finally:
         db.close_pool(saved_proj.folder / "localie.db")
+
+
+def test_typology_flags_and_default_model_adaptation():
+    en, el, fr, de, th = langs.get("en"), langs.get("el"), langs.get("fr"), langs.get("de"), langs.get("th")
+    base = align.default_model()
+
+    # Profile flag values and backward-compatible defaults
+    assert th.uses_sentence_periods is False and th.capitalizes_nouns is False
+    assert de.capitalizes_nouns is True and de.uses_sentence_periods is True
+    assert en.uses_sentence_periods is True and en.capitalizes_nouns is False
+    assert fr.uses_sentence_periods is True and fr.capitalizes_nouns is False
+    manual = langs.Language("zz", "Zed", None)
+    assert manual.uses_sentence_periods is True and manual.capitalizes_nouns is False
+
+    # EN -> EL keeps the exact base model unchanged
+    assert align.default_model(en, el) is base
+
+    # EN -> DE and DE -> EN neutralize caps while preserving other signals
+    for src_l, tgt_l in ((en, de), (de, en)):
+        m = align.default_model(src_l, tgt_l)
+        assert all(v == 0.0 for v in m.table["caps"].values())
+        assert m.table["sent"] == base.table["sent"]
+        assert m.table["end"] == base.table["end"]
+        for feat in ("len", "dig", "tag", "q", "ex", "star", "ref"):
+            assert m.table[feat] == base.table[feat]
+
+    # Same noun-capitalizing cased typology (DE -> DE) preserves caps weights
+    de_de = align.default_model(de, de)
+    assert de_de.table["caps"] == base.table["caps"]
+
+    # EN -> TH and TH -> EN neutralize caps, sent, and period-containing end keys only
+    for src_l, tgt_l in ((en, th), (th, en)):
+        m = align.default_model(src_l, tgt_l)
+        assert all(v == 0.0 for v in m.table["caps"].values())
+        assert all(v == 0.0 for v in m.table["sent"].values())
+        for k, v in m.table["end"].items():
+            if "." in str(k):
+                assert v == 0.0, (src_l.code, tgt_l.code, k, v)
+            else:
+                assert v == base.table["end"][k], (src_l.code, tgt_l.code, k, v)
+        for active_key in ("??", "!!", "……", "::", "?w", "!w", "ww"):
+            assert m.table["end"][active_key] == base.table["end"][active_key]
+        for feat in ("len", "dig", "tag", "q", "ex", "star", "ref"):
+            assert m.table[feat] == base.table[feat]
+
+    # Cache key distinguishes synthetic profiles that differ only by typology flags
+    custom_std = langs.Language("xx-typ", "TestStd", None, cased=True, uses_sentence_periods=True, capitalizes_nouns=False)
+    custom_noper = langs.Language("xx-typ", "TestNoPer", None, cased=True, uses_sentence_periods=False, capitalizes_nouns=False)
+    custom_nouns = langs.Language("xx-typ", "TestNouns", None, cased=True, uses_sentence_periods=True, capitalizes_nouns=True)
+    m_std = align.default_model(en, custom_std)
+    m_noper = align.default_model(en, custom_noper)
+    m_nouns = align.default_model(en, custom_nouns)
+    assert m_std.table["sent"] == base.table["sent"]
+    assert all(v == 0.0 for v in m_noper.table["sent"].values())
+    assert m_noper.table["end"][".w"] == 0.0
+    assert m_std.table["caps"] == base.table["caps"]
+    assert all(v == 0.0 for v in m_nouns.table["caps"].values())
+
+
+def test_thai_aligned_and_shifted_batches_and_truncated_replies(tmp_path):
+    en, th = langs.get("en"), langs.get("th")
+    model_en_th = align.default_model(en, th)
+    model_th_en = align.default_model(th, en)
+
+    # 1. Aligned Thai multi-sentence batch (period-free Thai vs multi-sentence English)
+    multi_pairs = [
+        ("Open the gate. Step inside quietly.", "เปิดประตูออก ก้าวเข้าไปข้างในอย่างเงียบๆ"),
+        ("Check the chest. Take the silver ring.", "ตรวจสอบหีบสมบัติ หยิบแหวนเงินออกมา"),
+        ("The guards are awake. Stay near the wall. Move slowly.", "ทหารยามตื่นอยู่ ชิดกำแพงไว้ เคลื่อนที่อย่างช้าๆ"),
+        ("We found the map. It leads north.", "เราเจอแผนที่แล้ว มันชี้ไปทางเหนือ"),
+        ("Close the shutters. Blow out the candle. Wait for my signal.", "ปิดบานหน้าต่าง เป่าเทียนให้ดับ รอสัญญาณจากข้า"),
+        ("The bridge is broken. Find another path.", "สะพานพังแล้ว หาเส้นทางอื่นเถอะ"),
+        ("Take this potion. Drink it before battle.", "รับยานี้ไป ดื่มมันก่อนการต่อสู้"),
+        ("Listen closely. The footsteps are getting closer. Hide now.", "ตั้งใจฟังให้ดี เสียงฝีเท้ากำลังใกล้เข้ามา ซ่อนตัวเดี๋ยวนี้"),
+        ("The key is rusty. Turn it gently.", "กุญแจขึ้นสนิมแล้ว ค่อยๆ บิดมันเบาๆ"),
+        ("Leave the camp at dawn. Do not look back.", "ออกจากค่ายตอนรุ่งสาง อย่าหันหลังกลับไปมอง"),
+    ]
+    m_src = [align.signature(s, P, lang=en) for s, _ in multi_pairs]
+    m_tgt = [align.signature(t, P, stems=True, lang=th) for _, t in multi_pairs]
+    assert all(s.sents >= 1 and t.sents == 0 and s.end == "." and t.end == "w" for s, t in zip(m_src, m_tgt))
+    assert align.find_shifts(m_src, m_tgt, [None] * len(m_src), model_en_th) == {}
+    order = list(range(1, len(multi_pairs) + 1))
+    assert align.realign(
+        order,
+        {n: m_tgt[n - 1] for n in order[:5]},
+        {n: m_src[n - 1] for n in order},
+        {},
+        5,
+        model_en_th,
+    )["slipped"] == {}
+
+    # 2. Aligned Thai single-sentence batch (period-free Thai vs period-terminated English)
+    single_pairs = [
+        ("The old blacksmith forged a heavy blade for the guard.", "ช่างตีเหล็กชราตีดาบหนักให้ทหารยาม"),
+        ("A cold wind swept across the empty courtyard.", "ลมหนาวพัดผ่านลานกว้างที่ว่างเปล่า"),
+        ("The merchant counted every coin on the wooden table.", "พ่อค้านับเหรียญทุกเหรียญบนโต๊ะไม้"),
+        ("Shadows stretched along the narrow stone corridor.", "เงาทอดยาวไปตามทางเดินหินแคบๆ"),
+        ("She placed the lantern beside the cellar door.", "เธอวางตะเกียงไว้ข้างประตูห้องใต้ดิน"),
+        ("The messenger arrived from the northern citadel.", "ผู้ส่งสารเดินทางมาถึงจากป้อมปราการทางเหนือ"),
+        ("Fresh bread smelled warm inside the village tavern.", "ขนมปังอบใหม่ส่งกลิ่นหอมอุ่นในโรงเตี๊ยมหมู่บ้าน"),
+        ("The captain ordered the archers to hold their fire.", "หัวหน้ากองสั่งให้นักธนูรอคำสั่งยิง"),
+        ("Dust settled over the forgotten library shelves.", "ฝุ่นเกาะหนาบนชั้นหนังสือในห้องสมุดที่ถูกลืม"),
+        ("The river froze completely during the long winter.", "แม่น้ำกลายเป็นน้ำแข็งทั้งหมดตลอดฤดูหนาวอันยาวนาน"),
+    ]
+    s_src = [align.signature(s, P, lang=en) for s, _ in single_pairs]
+    s_tgt = [align.signature(t, P, stems=True, lang=th) for _, t in single_pairs]
+    assert align.find_shifts(s_src, s_tgt, [None] * len(s_src), model_en_th) == {}
+    assert align.realign(
+        order,
+        {n: s_tgt[n - 1] for n in order[:5]},
+        {n: s_src[n - 1] for n in order},
+        {},
+        5,
+        model_en_th,
+    )["slipped"] == {}
+
+    # Project-level check_lines and repair_reply on truncated aligned Thai reply
+    proj = _dummy_project(tmp_path, "en_th_aligned", "English", "th")
+    try:
+        assert align.check_lines(proj, [(s, t, None) for s, t in multi_pairs]) == {}
+        sources_map = {n: multi_pairs[n - 1][0] for n in order}
+        trunc_updates = {n: {"text": multi_pairs[n - 1][1]} for n in order[:5]}
+        fixed, slip = align.repair_reply(proj, order, trunc_updates, 0, sources_map, {})
+        assert slip is None and fixed == trunc_updates
+    finally:
+        db.close_pool(proj.folder / "localie.db")
+
+    # 3. Reverse direction (TH -> EN) stays aligned without false shifts or moves
+    rev_src = [align.signature(t, P, lang=th) for _, t in multi_pairs]
+    rev_tgt = [align.signature(s, P, stems=True, lang=en) for s, _ in multi_pairs]
+    assert align.find_shifts(rev_src, rev_tgt, [None] * len(rev_src), model_th_en) == {}
+    assert align.realign(
+        order,
+        {n: rev_tgt[n - 1] for n in order[:5]},
+        {n: rev_src[n - 1] for n in order},
+        {},
+        5,
+        model_th_en,
+    )["slipped"] == {}
+
+    # 4. Genuinely shifted Thai run (offset by 3) is still detected and repaired via length, digits, tags, and ?/!
+    rich_pairs = [
+        ("Who goes there?", "ใครอยู่ตรงนั้น?"),
+        ("Deal [1] fire damage to <LSTag Tooltip=\"X\">foes</LSTag>.", "สร้างความเสียหายไฟ [1] หน่วยแก่ <LSTag Tooltip=\"X\">ศัตรู</LSTag>"),
+        ("Stop right now!", "หยุดเดี๋ยวนี้!"),
+        ("Bring 250 gold coins to the quartermaster.", "นำเหรียญทอง 250 เหรียญไปให้พลาธิการ"),
+        ("Wait...", "เดี๋ยวก่อน..."),
+        ("Where did you hide the 3 silver keys?", "เจ้าซ่อนกุญแจเงิน 3 ดอกไว้ที่ไหน?"),
+        ("Run!", "หนีไป!"),
+        ("Collect [1] herbs and 12 glass vials for the alchemist in the lower district.", "เก็บสมุนไพร [1] ต้นและขวดแก้ว 12 ใบให้นักเล่นแร่แปรธาตุในย่านล่าง"),
+        ("Are you ready?", "เจ้าพร้อมหรือยัง?"),
+        ("Pay 40 gold!", "จ่ายมา 40 เหรียญทอง!"),
+        ("Restore [1] health to <LSTag Tooltip=\"Y\">allies</LSTag> within 9 meters.", "ฟื้นฟูพลังชีวิต [1] หน่วยให้ <LSTag Tooltip=\"Y\">พันธมิตร</LSTag> ภายใน 9 เมตร"),
+        ("Never!", "ไม่มีทาง!"),
+        ("Why did the 7 torches go out?", "ทำไมคบเพลิงทั้ง 7 อันถึงดับลง?"),
+        ("Move!", "ขยับไป!"),
+        ("Craft [1] iron arrows using 18 feathers at the workbench near the gate.", "สร้างลูกธนูเหล็ก [1] ดอกโดยใช้ขนนก 18 เส้นที่โต๊ะช่างใกล้ประตู"),
+        ("Did you hear that?", "เจ้าได้ยินเสียงนั้นไหม?"),
+        ("Defend the wall!", "ปกป้องกำแพงไว้!"),
+        ("Deliver 500 rations to [1] soldiers at the outpost.", "ส่งเสบียง 500 ชุดให้ทหาร [1] นายที่ด่านหน้า"),
+    ]
+    r_src = [align.signature(s, P, lang=en) for s, _ in rich_pairs]
+    r_tgt = [align.signature(t, P, stems=True, lang=th) for _, t in rich_pairs]
+    assert align.find_shifts(r_src, r_tgt, [None] * len(r_src), model_en_th) == {}
+    shifted_tgt = r_tgt[:5] + r_tgt[8:] + [None] * 3
+    found = align.find_shifts(r_src, shifted_tgt, [None] * len(r_src), model_en_th)
+    assert len(found) >= 8
+    assert not (set(found) & set(range(0, 4)))
+    assert all(d == 3 for d, _ in found.values())
+
+    r_order = list(range(1, len(rich_pairs) + 1))
+    realign_res = align.realign(
+        r_order,
+        {n: t for n, t in zip(r_order, r_tgt[:5] + r_tgt[8:])},
+        {n: s for n, s in zip(r_order, r_src)},
+        {},
+        3,
+        model_en_th,
+    )
+    assert realign_res["evidence"] >= align.REALIGN_EVIDENCE
+    assert all(realign_res["slipped"].get(n) == n + 3 for n in range(7, len(rich_pairs) - 2))
+    assert not any(n in realign_res["slipped"] for n in range(1, 5))
+
+
+def test_german_aligned_and_shifted_batches_and_truncated_replies(tmp_path):
+    en, de = langs.get("en"), langs.get("de")
+    model_en_de = align.default_model(en, de)
+    model_de_en = align.default_model(de, en)
+
+    # 1. Aligned German batch with heavy common-noun capitalization (s.caps == 0, t.caps >= 3)
+    noun_pairs = [
+        ("The hunter carried his sword and shield through the dark forest.", "Der Jäger trug sein Schwert und seinen Schild durch den dunklen Wald."),
+        ("A merchant placed bread, cheese, and wine on the wooden table.", "Ein Händler stellte Brot, Käse und Wein auf den hölzernen Tisch."),
+        ("The guards watched the bridge and the gate from the high tower.", "Die Wachen beobachteten die Brücke und das Tor vom hohen Turm."),
+        ("Our blacksmith mended the armor, helmet, and boots before dawn.", "Unser Schmied flickte die Rüstung, den Helm und die Stiefel vor dem Morgengrauen."),
+        ("The traveler hid the map, compass, and lantern inside the cellar.", "Der Reisende versteckte die Karte, den Kompass und die Laterne im Keller."),
+        ("Cold rain drummed against the roof, windows, and stone walls.", "Kalter Regen prasselte gegen das Dach, die Fenster und die Mauern."),
+        ("The scholar copied names, dates, and spells into a leather book.", "Der Gelehrte schrieb Namen, Daten und Zauber in ein Buch aus Leder."),
+        ("A thief stole the ring, necklace, and purse from the sleeping noble.", "Ein Dieb stahl den Ring, die Kette und den Beutel vom schlafenden Adeligen."),
+        ("The captain gathered arrows, torches, and rope near the harbor.", "Der Hauptmann sammelte Pfeile, Fackeln und Seile nahe dem Hafen."),
+        ("We found dust, bones, and rusted chains behind the iron door.", "Wir fanden Staub, Knochen und verrostete Ketten hinter der eisernen Tür."),
+    ]
+    n_src = [align.signature(s, P, lang=en) for s, _ in noun_pairs]
+    n_tgt = [align.signature(t, P, stems=True, lang=de) for _, t in noun_pairs]
+    assert all(s.caps == 0 and t.caps == 3 for s, t in zip(n_src, n_tgt))
+    assert align.find_shifts(n_src, n_tgt, [None] * len(n_src), model_en_de) == {}
+    order = list(range(1, len(noun_pairs) + 1))
+    assert align.realign(
+        order,
+        {n: n_tgt[n - 1] for n in order[:5]},
+        {n: n_src[n - 1] for n in order},
+        {},
+        5,
+        model_en_de,
+    )["slipped"] == {}
+
+    # Project-level check_lines and repair_reply on truncated aligned German reply
+    proj = _dummy_project(tmp_path, "en_de_aligned", "English", "de")
+    try:
+        assert align.check_lines(proj, [(s, t, None) for s, t in noun_pairs]) == {}
+        sources_map = {n: noun_pairs[n - 1][0] for n in order}
+        trunc_updates = {n: {"text": noun_pairs[n - 1][1]} for n in order[:5]}
+        fixed, slip = align.repair_reply(proj, order, trunc_updates, 0, sources_map, {})
+        assert slip is None and fixed == trunc_updates
+    finally:
+        db.close_pool(proj.folder / "localie.db")
+
+    # 2. Reverse direction (DE -> EN) stays aligned without false shifts or moves
+    rev_src = [align.signature(t, P, lang=de) for _, t in noun_pairs]
+    rev_tgt = [align.signature(s, P, stems=True, lang=en) for s, _ in noun_pairs]
+    assert align.find_shifts(rev_src, rev_tgt, [None] * len(rev_src), model_de_en) == {}
+    assert align.realign(
+        order,
+        {n: rev_tgt[n - 1] for n in order[:5]},
+        {n: rev_src[n - 1] for n in order},
+        {},
+        5,
+        model_de_en,
+    )["slipped"] == {}
+
+    # 3. Genuinely shifted German run (offset by 3) is still detected and repaired
+    rich_pairs = [
+        ("Who opened the heavy iron door?", "Wer hat die schwere Eisentür geöffnet?"),
+        ("Deal [1] fire damage to <LSTag Tooltip=\"X\">foes</LSTag>.", "Verursache [1] Feuerschaden an <LSTag Tooltip=\"X\">Feinden</LSTag>."),
+        ("Stop right now!", "Halt sofort an!"),
+        ("Bring 250 gold coins to the quartermaster.", "Bringe 250 Goldmünzen zum Quartiermeister."),
+        ("Wait...", "Warte..."),
+        ("Where did you hide the 3 silver keys?", "Wo hast du die 3 silbernen Schlüssel versteckt?"),
+        ("Run!", "Lauf!"),
+        ("Collect [1] herbs and 12 glass vials for the alchemist in the lower district.", "Sammle [1] Kräuter und 12 Glasfläschchen für den Alchemisten im unteren Bezirk."),
+        ("Are you ready?", "Bist du bereit?"),
+        ("Pay 40 gold!", "Zahle 40 Gold!"),
+        ("Restore [1] health to <LSTag Tooltip=\"Y\">allies</LSTag> within 9 meters.", "Stelle [1] Trefferpunkte bei <LSTag Tooltip=\"Y\">Verbündeten</LSTag> innerhalb von 9 Metern wieder her."),
+        ("Never!", "Niemals!"),
+        ("Why did the 7 torches go out?", "Warum sind die 7 Fackeln erloschen?"),
+        ("Move!", "Beweg dich!"),
+        ("Craft [1] iron arrows using 18 feathers at the workbench near the gate.", "Fertige [1] Eisenpfeile mit 18 Federn an der Werkbank nahe dem Tor."),
+        ("Did you hear that?", "Hast du das gehört?"),
+        ("Defend the wall!", "Verteidige die Mauer!"),
+        ("Deliver 500 rations to [1] soldiers at the outpost.", "Liefere 500 Rationen an [1] Soldaten im Außenposten."),
+    ]
+    r_src = [align.signature(s, P, lang=en) for s, _ in rich_pairs]
+    r_tgt = [align.signature(t, P, stems=True, lang=de) for _, t in rich_pairs]
+    assert align.find_shifts(r_src, r_tgt, [None] * len(r_src), model_en_de) == {}
+    shifted_tgt = r_tgt[:5] + r_tgt[8:] + [None] * 3
+    found = align.find_shifts(r_src, shifted_tgt, [None] * len(r_src), model_en_de)
+    assert len(found) >= 8
+    assert not (set(found) & set(range(0, 4)))
+    assert all(d == 3 for d, _ in found.values())
+
+    r_order = list(range(1, len(rich_pairs) + 1))
+    realign_res = align.realign(
+        r_order,
+        {n: t for n, t in zip(r_order, r_tgt[:5] + r_tgt[8:])},
+        {n: s for n, s in zip(r_order, r_src)},
+        {},
+        3,
+        model_en_de,
+    )
+    assert realign_res["evidence"] >= align.REALIGN_EVIDENCE
+    assert all(realign_res["slipped"].get(n) == n + 3 for n in range(7, len(rich_pairs) - 2))
+    assert not any(n in realign_res["slipped"] for n in range(1, 5))
 
