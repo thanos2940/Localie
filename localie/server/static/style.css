@@ -509,7 +509,9 @@ tr.row-obsolete td { opacity: .68; }
 .pill.error { background: var(--err-bg); color: var(--err); }
 
 .issues { display: flex; flex-direction: column; gap: 6px; }
-.issues-head { font-size: 12px; font-weight: 600; color: var(--muted); }
+.issues-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  font-size: 12px; font-weight: 600; color: var(--muted); }
+.issues-dismiss-hint { font-size: 11.5px; font-weight: 400; color: var(--muted); }
 .issue { padding: 7px 10px; border-radius: 8px; font-size: 13px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .issue-main { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .issue-icon { flex: none; font-size: 14px; line-height: 1; }
@@ -1015,7 +1017,7 @@ mark.concordance-hit { background: var(--warn-bg); color: var(--text); border-ra
 .plural-tab {
   border: none;
   border-bottom: 2px solid transparent;
-  border-radius: 0;
+  border-radius: 6px 6px 0 0;
   background: transparent;
   color: var(--muted);
   padding: 6px 10px 7px;
@@ -1025,12 +1027,21 @@ mark.concordance-hit { background: var(--warn-bg); color: var(--text); border-ra
   gap: 6px;
 }
 .plural-tab:hover { color: var(--text); border-color: transparent; border-bottom-color: var(--dim); }
+.plural-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .plural-tab.active,
 .plural-tab[aria-selected="true"] {
   color: var(--accent);
   border-bottom-color: var(--accent);
   font-weight: 600;
 }
+.plural-tab-dirty {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+  flex: none;
+}
+.plural-tab-dirty.hidden { display: none; }
 .plural-tab-status {
   width: 14px;
   height: 14px;

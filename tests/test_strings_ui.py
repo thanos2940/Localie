@@ -1,6 +1,7 @@
 """Browser E2E tests for Strings queue navigation, lock banner, offset pagination, empty state, and search."""
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import time
@@ -12,7 +13,7 @@ import uvicorn
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from localie import paths
-from localie.core import db
+from localie.core import db, qa
 from localie.core import project as project_mod
 from localie.core.project import Project
 from localie.server import app as server
@@ -266,3 +267,227 @@ def test_search_debounce_button_and_empty_state_clear_filters(live_strings_proje
         timeout=5000,
     )
     assert search_input.input_value() == ""
+
+
+@pytest.fixture()
+def live_plural_strings_project(tmp_path: Path, monkeypatch):
+    cfg_file = tmp_path / "localie.json"
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir()
+    monkeypatch.setattr(paths, "CONFIG_FILE", cfg_file)
+    monkeypatch.setattr(paths, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(project_mod, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(server, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(runner, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(runner, "engine_command", lambda eng: None)
+
+    entries = [
+        ("u001", "New Game"),
+        ("u002", "%d gold coin!"),
+        ("u003", "Continue Journey"),
+    ]
+    pak = make_english_pak(tmp_path / "English.pak", entries)
+    p = Project.create("Plural Queue", "bg3", "Polish", "pl", source_path=str(pak))
+    p.import_source()
+    forms = {
+        "one": "%d złota moneta znaleziona w pradawnej skrzyni skarbów ukrytej głęboko pod zamkiem!",
+        "few": "%d złote monety!",
+        "many": "%d złotych monet!",
+        "other": "%d złotej monety!",
+    }
+    with db.Tx(p.conn):
+        p.conn.execute(
+            "UPDATE units SET source_plural=?, target=?, plural_forms=?, status='translated' WHERE uid='u002'",
+            ("%d gold coins!", forms["one"], json.dumps(forms, ensure_ascii=False)),
+        )
+        p.conn.execute(
+            "UPDATE units SET target=?, status='reviewed' WHERE uid='u001'",
+            ("Nowa gra",),
+        )
+    qa.run(p)
+    slug = p.slug
+    db_path = projects_dir / slug / "localie.db"
+    p.close()
+
+    port = _free_port()
+    config = uvicorn.Config(server.app, host="127.0.0.1", port=port, log_level="error")
+    uv_server = uvicorn.Server(config)
+    uv_server.install_signal_handlers = lambda: None
+    thread = threading.Thread(target=uv_server.run, daemon=True)
+    thread.start()
+
+    deadline = time.monotonic() + 5.0
+    while not uv_server.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert uv_server.started, "uvicorn test server failed to start"
+
+    try:
+        yield f"http://127.0.0.1:{port}", slug
+    finally:
+        uv_server.should_exit = True
+        thread.join(timeout=5)
+        db.close_pool(db_path)
+
+
+def test_plural_qa_dismissal_is_form_aware_and_tracks_dirty_tabs(live_plural_strings_project, browser_page):
+    base_url, slug = live_plural_strings_project
+    page = browser_page
+    page.goto(f"{base_url}/#/p/{slug}/strings", wait_until="domcontentloaded")
+    page.wait_for_selector("tbody tr.clickable")
+
+    # Open the plural string (row 2)
+    page.locator("tbody tr.clickable").nth(1).click()
+    page.wait_for_selector(".plural-tabs button[role='tab']")
+
+    # Warning is present and Ignore button is visible on 'one'
+    ignore_btn = page.locator(".editor .issue-ignore-btn")
+    assert ignore_btn.count() >= 1
+    assert ignore_btn.first.is_visible()
+    assert page.locator("[data-purpose='issues-unsaved-hint']").count() == 0
+
+    # Switching to 'few', 'many', and 'other' keeps Ignore visible on saved string
+    for cat in ("few", "many", "other"):
+        page.locator(f".plural-tabs button[data-plural='{cat}']").click()
+        assert ignore_btn.first.is_visible(), f"Ignore button should remain visible on '{cat}' tab"
+
+    # Editing 'other' hides Ignore, marks 'other' tab dirty, and shows save hint
+    ta = page.locator(".editor textarea.target")
+    orig_other = ta.input_value()
+    ta.fill(orig_other + " (edited)")
+    assert ignore_btn.count() == 0
+    assert page.locator("[data-purpose='issues-unsaved-hint']").is_visible()
+    other_tab = page.locator(".plural-tabs button[data-plural='other']")
+    one_tab = page.locator(".plural-tabs button[data-plural='one']")
+    assert other_tab.get_attribute("data-dirty") == "true"
+    assert one_tab.get_attribute("data-dirty") == "false"
+
+    # Returning to 'one' STILL hides Ignore and keeps 'other' marked dirty
+    one_tab.click()
+    assert ignore_btn.count() == 0
+    assert page.locator("[data-purpose='issues-unsaved-hint']").is_visible()
+    assert other_tab.get_attribute("data-dirty") == "true"
+
+    # Reverting 'other' back to saved text immediately restores Ignore and clears dirty marker
+    other_tab.click()
+    ta.fill(orig_other)
+    assert other_tab.get_attribute("data-dirty") == "false"
+    assert ignore_btn.first.is_visible()
+    assert page.locator("[data-purpose='issues-unsaved-hint']").count() == 0
+
+    # Clicking Ignore from 'other' tab dismisses the warning
+    ignore_btn.first.click()
+    page.wait_for_selector("[data-purpose='ignored-warnings']", timeout=5000)
+    assert page.locator(".editor .issue-ignore-btn").count() == 0
+
+
+def test_plural_tabs_roving_tabindex_and_arrow_navigation(live_plural_strings_project, browser_page):
+    base_url, slug = live_plural_strings_project
+    page = browser_page
+    page.goto(f"{base_url}/#/p/{slug}/strings", wait_until="domcontentloaded")
+    page.wait_for_selector("tbody tr.clickable")
+
+    page.locator("tbody tr.clickable").nth(1).click()
+    page.wait_for_selector(".plural-tabs button[role='tab']")
+
+    tabs = page.locator(".plural-tabs button[role='tab']")
+    assert tabs.count() == 4
+    panel = page.locator(".editor [role='tabpanel']")
+    panel_id = panel.get_attribute("id")
+    assert panel_id
+
+    # Verify roving tabindex and ARIA wiring on initial active tab ('one')
+    assert tabs.nth(0).get_attribute("tabindex") == "0"
+    assert tabs.nth(0).get_attribute("aria-selected") == "true"
+    assert tabs.nth(0).get_attribute("aria-controls") == panel_id
+    assert panel.get_attribute("aria-labelledby") == tabs.nth(0).get_attribute("id")
+    for idx in (1, 2, 3):
+        assert tabs.nth(idx).get_attribute("tabindex") == "-1"
+        assert tabs.nth(idx).get_attribute("aria-selected") == "false"
+        assert tabs.nth(idx).get_attribute("aria-controls") == panel_id
+
+    # Focus active tab and navigate with ArrowRight, End, Home, ArrowLeft
+    tabs.nth(0).focus()
+    page.keyboard.press("ArrowRight")
+    assert page.evaluate("() => document.activeElement?.dataset?.plural") == "few"
+    assert tabs.nth(1).get_attribute("tabindex") == "0"
+    assert tabs.nth(0).get_attribute("tabindex") == "-1"
+    assert panel.get_attribute("aria-labelledby") == tabs.nth(1).get_attribute("id")
+
+    page.keyboard.press("End")
+    assert page.evaluate("() => document.activeElement?.dataset?.plural") == "other"
+    assert tabs.nth(3).get_attribute("tabindex") == "0"
+    assert panel.get_attribute("aria-labelledby") == tabs.nth(3).get_attribute("id")
+
+    page.keyboard.press("ArrowRight")
+    assert page.evaluate("() => document.activeElement?.dataset?.plural") == "one"
+
+    page.keyboard.press("ArrowLeft")
+    assert page.evaluate("() => document.activeElement?.dataset?.plural") == "other"
+
+    page.keyboard.press("Home")
+    assert page.evaluate("() => document.activeElement?.dataset?.plural") == "one"
+
+    # Pressing Tab from the active tab moves directly to the textarea (one Tab stop for tablist)
+    page.keyboard.press("Tab")
+    assert page.evaluate("() => document.activeElement?.matches('.editor textarea.target')") is True
+
+    # Pointer click on a tab moves focus to the textarea
+    tabs.nth(2).click()
+    assert tabs.nth(2).get_attribute("aria-selected") == "true"
+    assert page.evaluate("() => document.activeElement?.matches('.editor textarea.target')") is True
+
+
+def test_keyboard_table_rows_and_narrow_drawer_focus_return(live_plural_strings_project, browser_page):
+    base_url, slug = live_plural_strings_project
+    page = browser_page
+    page.goto(f"{base_url}/#/p/{slug}/strings", wait_until="domcontentloaded")
+    page.wait_for_selector("tbody tr.clickable")
+
+    rows = page.locator("tbody tr.clickable")
+    assert rows.count() == 3
+    for idx in range(3):
+        assert rows.nth(idx).get_attribute("tabindex") == "0"
+        assert rows.nth(idx).get_attribute("data-unit-id")
+        assert rows.nth(idx).get_attribute("aria-selected") == "false"
+
+    # Activate row 1 with Enter
+    rows.nth(0).focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector(".editor textarea.target")
+    assert rows.nth(0).get_attribute("aria-selected") == "true"
+    assert "New Game" in page.locator(".editor .text-block").inner_text()
+
+    # Activate row 3 with Space
+    rows.nth(2).focus()
+    page.keyboard.press(" ")
+    page.wait_for_function(
+        "() => document.querySelector('.editor .text-block')?.textContent?.includes('Continue Journey')",
+        timeout=5000,
+    )
+    assert rows.nth(2).get_attribute("aria-selected") == "true"
+    assert rows.nth(0).get_attribute("aria-selected") == "false"
+
+    # Pressing Space on the row checkbox toggles selection without opening that row
+    cb = rows.nth(0).locator("td.col-check input[type='checkbox']")
+    cb.focus()
+    page.keyboard.press(" ")
+    assert cb.is_checked() is True
+    assert rows.nth(2).get_attribute("aria-selected") == "true"
+    assert "Continue Journey" in page.locator(".editor .text-block").inner_text()
+
+    # Narrow viewport (<= 1200px): Enter opens drawer, Escape restores focus to originating row
+    page.set_viewport_size({"width": 1024, "height": 800})
+    target_row = rows.nth(1)
+    target_uid = target_row.get_attribute("data-unit-id")
+    target_row.focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector(".editor.drawer-open", timeout=5000)
+
+    page.keyboard.press("Escape")
+    page.wait_for_function(
+        "() => !document.querySelector('.editor')?.classList.contains('drawer-open')",
+        timeout=5000,
+    )
+    focused_uid = page.evaluate("() => document.activeElement?.getAttribute?.('data-unit-id')")
+    assert focused_uid == target_uid
+
