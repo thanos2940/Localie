@@ -581,25 +581,23 @@ def get_providers():
 
 
 @app.put("/api/providers/{provider}")
-def save_provider(provider: str, body: dict = Body(...)):
+def save_provider(provider: str, body: schemas.ProviderSaveRequest):
     p = (provider or "").strip().lower()
     if p not in api_engine.PROVIDERS:
         raise HTTPException(400, f"unknown provider '{provider}' (expected one of {', '.join(api_engine.PROVIDERS)})")
-    if not isinstance(body, dict):
-        raise HTTPException(400, "invalid request body")
 
     cfg = paths.load_config()
     keys = dict(cfg.get("keys") or {}) if isinstance(cfg.get("keys"), dict) else {}
     changed = False
 
-    if "api_key" in body and body["api_key"] is not None:
-        raw_key = str(body["api_key"]).strip()
+    if body.api_key is not None:
+        raw_key = body.api_key.strip()
         if raw_key:
             keys[f"{p}_api_key"] = raw_key
             changed = True
 
-    if "base_url" in body and body["base_url"] is not None:
-        raw_url = str(body["base_url"]).strip()
+    if body.base_url is not None:
+        raw_url = body.base_url.strip()
         if raw_url:
             try:
                 keys[f"{p}_base_url"] = api_engine.validate_base_url(raw_url)
@@ -738,19 +736,19 @@ def list_projects():
 
 
 @app.post("/api/projects")
-def create_project(body: dict = Body(...)):
-    name = (body.get("name") or "").strip()
+def create_project(body: schemas.ProjectCreateRequest):
+    name = body.name.strip()
     if not name:
         raise ValueError("give the project a name")
-    code = (body.get("target_code") or "").strip().lower()
-    lang = body.get("target_lang") or dict(TARGET_LANGUAGES).get(code) or code
-    source = (body.get("source_path") or "").strip().strip('"')
-    reference = (body.get("reference_path") or "").strip().strip('"')
+    code = (body.target_code or "").strip().lower()
+    lang = body.target_lang or dict(TARGET_LANGUAGES).get(code) or code
+    source = (body.source_path or "").strip().strip('"')
+    reference = (body.reference_path or "").strip().strip('"')
     if not source or not Path(source).is_file():
         raise FileNotFoundError(f"source file not found: {source or '(empty)'}")
     if reference and not Path(reference).is_file():
         raise FileNotFoundError(f"reference file not found: {reference}")
-    adapter = adapters.get(body.get("game") or "bg3")
+    adapter = adapters.get(body.game or "bg3")
     # Check the source before creating anything, so a wrong file leaves no half-made project behind.
     entries = adapter.extract(source)
     target = langs.get(code, lang)
@@ -765,9 +763,9 @@ def create_project(body: dict = Body(...)):
     slug = p.slug
     p.close()
 
-    as_editable = bool(body.get("import_reference_as_editable"))
-    start = bool(body.get("start"))
-    game_dir = (body.get("game_dir") or "").strip().strip('"')
+    as_editable = body.import_reference_as_editable
+    start = body.start
+    game_dir = (body.game_dir or "").strip().strip('"')
 
     def work(progress):
         with opened(slug) as pp:
@@ -783,16 +781,16 @@ def create_project(body: dict = Body(...)):
 
 
 @app.post("/api/scan")
-def scan_game(body: dict = Body(...)):
+def scan_game(body: schemas.ScanRequest):
     """Find a game's localization files (a job: big folders take a minute)."""
-    folder = (body.get("folder") or "").strip().strip('"')
-    file = (body.get("file") or "").strip().strip('"')
-    source = (body.get("source_lang") or "en").strip().lower()
-    target = (body.get("target_code") or "").strip().lower()
+    folder = (body.folder or "").strip().strip('"')
+    file = (body.file or "").strip().strip('"')
+    source = (body.source_lang or "en").strip().lower()
+    target = (body.target_code or "").strip().lower()
     if not target:
         raise HTTPException(400, "choose a target language")
     if not folder and not file:
-        if "file" in body and "folder" not in body:
+        if "file" in body.model_fields_set and "folder" not in body.model_fields_set:
             raise ValueError("choose a localization file")
         raise ValueError("choose the game's folder")
     if folder and not Path(folder).is_dir():
@@ -808,63 +806,71 @@ def scan_game(body: dict = Body(...)):
 
 
 @app.post("/api/projects/from-scan")
-def create_from_scan(body: dict = Body(...)):
+def create_from_scan(body: schemas.ProjectFromScanRequest):
     """A project from a scan: the chosen resources are copied out of the game and imported."""
     from ..core import gamefolder, pathguard
-    name = (body.get("name") or "").strip()
+    name = body.name.strip()
     if not name:
         raise ValueError("give the project a name")
-    code = pathguard.validate_target_code((body.get("target_code") or "").strip().lower())
-    lang = body.get("target_lang") or dict(TARGET_LANGUAGES).get(code) or code
-    game_dir = (body.get("game_dir") or "").strip()
+    code = pathguard.validate_target_code((body.target_code or "").strip().lower())
+    lang = body.target_lang or dict(TARGET_LANGUAGES).get(code) or code
+    game_dir = (body.game_dir or "").strip()
     if not Path(game_dir).is_dir():
         raise FileNotFoundError(f"folder not found: {game_dir}")
     # the engine's own tables are never part of a project, whatever the page sent
-    resources = [r for r in body.get("resources") or [] if r.get("format") and not r.get("engine_text")]
+    resources = [
+        r.model_dump(exclude_none=True)
+        for r in body.resources
+        if r.format and not r.engine_text
+    ]
     if not resources:
         raise ValueError("choose at least one file to translate")
     for i, r in enumerate(resources, 1):
         pathguard.resolve_contained_relative(game_dir, r.get("path"), label="game resource path")
         if r.get("id") is not None and r.get("id") != "":
             pathguard.validate_resource_id(r["id"])
-    references = body.get("reference") or []
+    references = [ref.model_dump(exclude_none=True) for ref in (body.reference or [])]
     for ref in references:
         pathguard.resolve_contained_relative(game_dir, ref.get("path"), label="reference resource path")
     slug = slugify(name)
     if (PROJECTS_DIR / slug).exists():
         raise FileExistsError(f"a project named '{name}' already exists")
 
-    reference_path = (body.get("reference_path") or "").strip().strip('"') or None
+    reference_path = (body.reference_path or "").strip().strip('"') or None
     if reference_path and not Path(reference_path).is_file():
         raise FileNotFoundError(f"reference file not found: {reference_path}")
-    as_editable = bool(body.get("import_reference_as_editable"))
+    as_editable = body.import_reference_as_editable
+    title = body.title or name
+    engine = body.engine or {}
+    source_lang = body.source_lang or "en"
+    start = body.start
 
     def work(progress):
-        res = gamefolder.create_project(name, lang, code, game_dir, resources, body.get("title") or name,
-                                        body.get("engine") or {}, body.get("source_lang") or "en",
-                                        reference=body.get("reference") or None,
+        res = gamefolder.create_project(name, lang, code, game_dir, resources, title,
+                                        engine, source_lang,
+                                        reference=references or None,
                                         reference_path=reference_path,
                                         import_reference_as_editable=as_editable,
                                         progress=progress)
         with opened(res["slug"]) as p:      # labels no player sees are switched off before any quota is spent
             res["switched_off"] = sections.skip_suggested(p)
-        if body.get("start"):
+        if start:
             res["started"] = start_translating(res["slug"], progress)
         return res
     return {"job": jobs.start("import", work, project=slug)}
 
 
 @app.post("/api/p/{slug}/add-language")
-def add_target_language(slug: str, body: dict = Body(...)):
+def add_target_language(slug: str, body: schemas.AddTargetLanguageRequest):
     """Create a sibling project for another target language by cloning source data from ``slug``."""
     _require_project_dir(slug)
-    code = (body.get("target_code") or "").strip().lower()
+    code = (body.target_code or "").strip().lower()
     if not code:
         raise HTTPException(400, "choose a target language")
-    lang = (body.get("target_lang") or "").strip() or dict(TARGET_LANGUAGES).get(code) or code
-    name = (body.get("name") or "").strip() or None
-    copy_context_guide = bool(body.get("copy_context_guide", True))
-    copy_glossary = bool(body.get("copy_glossary", True))
+    lang = (body.target_lang or "").strip() or dict(TARGET_LANGUAGES).get(code) or code
+    name = (body.name or "").strip() or None
+    copy_context_guide = body.copy_context_guide
+    copy_glossary = body.copy_glossary
     with opened(slug) as p:
         try:
             return clone_project_language(
@@ -882,7 +888,10 @@ def add_target_language(slug: str, body: dict = Body(...)):
 
 
 @app.post("/api/game-groups/{group_id}/rescan")
-def rescan_game_group(group_id: str, body: dict = Body(default={})):
+def rescan_game_group(
+    group_id: str,
+    body: schemas.GameGroupRescanRequest = Body(default_factory=schemas.GameGroupRescanRequest),
+):
     """Sync a game patch across all healthy sibling projects in ``group_id`` by reading source files once."""
     from ..core import gamefolder
 
@@ -899,11 +908,10 @@ def rescan_game_group(group_id: str, body: dict = Body(default={})):
     if not slugs:
         raise HTTPException(404, f"no game group '{group_id}'")
 
-    payload = body if isinstance(body, dict) else {}
-    keep_uids = payload.get("keep_uids")
-    keep_all = bool(payload.get("keep_all", False))
-    exclude_uids = payload.get("exclude_uids")
-    keep_approvals = bool(payload.get("keep_approvals", False))
+    keep_uids = body.keep_uids
+    keep_all = body.keep_all
+    exclude_uids = body.exclude_uids
+    keep_approvals = body.keep_approvals
 
     def work(progress):
         opened_projects: list[Project] = []
@@ -1011,10 +1019,10 @@ def section_list(slug: str):
 
 
 @app.post("/api/p/{slug}/sections")
-def section_switch(slug: str, body: dict = Body(...)):
+def section_switch(slug: str, body: schemas.SectionSwitchRequest):
     """Switch sections off (``skip: true``) or on again."""
     with opened(slug) as p:
-        return {"changed": sections.set_skipped(p, list(body.get("ids") or []), bool(body.get("skip")))}
+        return {"changed": sections.set_skipped(p, list(body.ids), body.skip)}
 
 
 def start_translating(slug: str, progress=lambda m: None) -> dict:
@@ -1050,10 +1058,10 @@ PICK_FILE_TIMEOUT = 120
 
 
 @app.post("/api/pick-file")
-def pick_file(body: dict = Body(default={})):
+def pick_file(body: schemas.PickFileRequest = Body(default_factory=schemas.PickFileRequest)):
     """Native file dialog on this computer (Localie runs locally)."""
     try:
-        params = file_picker.validate_request(body if body is not None else {})
+        params = file_picker.validate_request(body.model_dump(exclude_none=True))
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -1137,10 +1145,15 @@ def project_info(slug: str):
 
 
 @app.put("/api/p/{slug}/settings")
-def save_settings(slug: str, body: dict = Body(...)):
+def save_settings(slug: str, body: schemas.ProjectSettingsRequest):
+    changes = {
+        k: v
+        for k, v in body.model_dump(exclude_unset=True).items()
+        if v is not None
+    }
     with opened(slug) as p:
         try:
-            updated = p.update_settings(body)
+            updated = p.update_settings(changes)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
     r = runner._RUNNERS.get(slug)
@@ -1156,8 +1169,11 @@ def project_estimate(slug: str, api_fallbacks: str | None = None):
 
 
 @app.post("/api/p/{slug}/migrate-model")
-def migrate_model(slug: str, body: dict = Body(default={})):
-    model = (body or {}).get("model") or _default_antigravity_model()
+def migrate_model(
+    slug: str,
+    body: schemas.MigrateModelRequest = Body(default_factory=schemas.MigrateModelRequest),
+):
+    model = body.model or _default_antigravity_model()
     with opened(slug) as p:
         updated = p.update_settings({"antigravity_model": model})
     r = runner._RUNNERS.get(slug)
@@ -1178,14 +1194,16 @@ def delete_one_project(
     slug: str,
     restore: bool = False,
     force_delete_without_restore: bool = False,
-    body: dict | None = Body(default=None),
+    body: schemas.ProjectDeleteRequest | None = Body(default=None),
 ):
     folder = resolve_project_dir(slug)
     if not folder.is_dir():
         raise HTTPException(404, f"no project '{slug}'")
-    payload = body if isinstance(body, dict) else {}
-    do_restore = bool(restore or payload.get("restore"))
-    force_delete = bool(force_delete_without_restore or payload.get("force_delete_without_restore"))
+    do_restore = bool(restore or (body.restore if isinstance(body, schemas.ProjectDeleteRequest) else False))
+    force_delete = bool(
+        force_delete_without_restore
+        or (body.force_delete_without_restore if isinstance(body, schemas.ProjectDeleteRequest) else False)
+    )
     runner.drop(slug)
     restored = None
     if do_restore and (folder / "project.json").is_file():
@@ -1312,18 +1330,21 @@ async def events(request: Request, slug: str = "", since: int = 0, limit: int = 
 
 
 @app.post("/api/p/{slug}/import")
-def reimport(slug: str, body: dict = Body(default={})):
+def reimport(
+    slug: str,
+    body: schemas.ProjectReimportRequest = Body(default_factory=schemas.ProjectReimportRequest),
+):
     _require_project_dir(slug)
-    source = (body.get("source_path") or "").strip().strip('"') or None
-    reference = (body.get("reference_path") or "").strip().strip('"') or None
-    as_editable = bool(body.get("import_reference_as_editable"))
-    dry_run = bool(body.get("dry_run", False))
-    keep_uids = body.get("keep_uids")
-    keep_all = bool(body.get("keep_all", False))
-    exclude_uids = body.get("exclude_uids")
-    keep_approvals = bool(body.get("keep_approvals", False))
-    diff_offset = int(body.get("diff_offset", 0) or 0)
-    diff_limit = int(body.get("diff_limit", 200) or 200)
+    source = (body.source_path or "").strip().strip('"') or None
+    reference = (body.reference_path or "").strip().strip('"') or None
+    as_editable = body.import_reference_as_editable
+    dry_run = body.dry_run
+    keep_uids = body.keep_uids
+    keep_all = body.keep_all
+    exclude_uids = body.exclude_uids
+    keep_approvals = body.keep_approvals
+    diff_offset = body.diff_offset
+    diff_limit = body.diff_limit
 
     def work(progress):
         with opened(slug) as p:
@@ -1706,15 +1727,13 @@ def list_saved_filters(slug: str):
 
 
 @app.post("/api/p/{slug}/saved-filters")
-def create_saved_filter(slug: str, body: dict = Body(...)):
-    name = (body.get("name") or "").strip() if isinstance(body.get("name"), str) else ""
+def create_saved_filter(slug: str, body: schemas.SavedFilterCreateRequest):
+    name = body.name.strip()
     if not name:
         raise HTTPException(400, "view name is required")
     if len(name) > 120:
         raise HTTPException(400, "view name is too long")
-    raw_filters = body.get("filters")
-    if not isinstance(raw_filters, dict):
-        raise HTTPException(400, "filters object is required")
+    raw_filters = body.filters.model_dump(exclude_none=True)
     sort = raw_filters.get("sort") or ""
     if not isinstance(sort, str) or sort not in _VALID_UNIT_SORTS:
         raise HTTPException(400, "invalid sort")
@@ -1964,29 +1983,29 @@ def _validate_unit_text(p: Project, unit, target: str, forms: dict[str, str] | N
 
 
 @app.post("/api/p/{slug}/units/{uid}/validate")
-def validate_unit(slug: str, uid: int, body: dict = Body(...)):
+def validate_unit(slug: str, uid: int, body: schemas.UnitValidateRequest):
     with opened(slug) as p:
         r = p.conn.execute("SELECT uid, source, source_plural, kind FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
             raise HTTPException(404, f"unit {uid} not found")
-        target = body.get("target", "")
-        raw_pf = body.get("plural_forms")
+        target = body.target
+        raw_pf = body.plural_forms
         cleaned_pf: dict[str, str] | None = None
         if r["source_plural"] and isinstance(raw_pf, dict):
             cleaned_pf = {str(k): str(v) for k, v in raw_pf.items() if isinstance(v, str) and v.strip()}
             if not target and cleaned_pf:
                 target = langs.primary_plural_text(cleaned_pf, p.lang.plural_categories)
         raw_issues = _validate_unit_text(p, r, target, cleaned_pf)
-        if body.get("target_f"):
+        if body.target_f:
             raw_issues += [dict(i, msg="feminine: " + i["msg"]) for i in
-                           markup.validate(r["source"], body["target_f"], p.adapter, p.lang, r["kind"]) if i["level"] == "error"]
+                           markup.validate(r["source"], body.target_f, p.adapter, p.lang, r["kind"]) if i["level"] == "error"]
         issues, dismissed_issues = _partition_unit_issues(p.conn, uid, target, raw_issues)
         return {"issues": issues, "dismissed_issues": dismissed_issues}
 
 
 @app.post("/api/p/{slug}/units/{uid}/dismissals")
-def dismiss_unit_warning(slug: str, uid: int, body: dict = Body(...)):
-    code = str(body.get("code") or "").strip()
+def dismiss_unit_warning(slug: str, uid: int, body: schemas.UnitDismissalCreateRequest):
+    code = body.code.strip()
     if not code or code not in qa.CODES:
         raise HTTPException(400, f"unknown warning code '{code}'")
     if code in qa.ERROR_CODES:
@@ -2028,8 +2047,13 @@ def dismiss_unit_warning(slug: str, uid: int, body: dict = Body(...)):
 
 
 @app.delete("/api/p/{slug}/units/{uid}/dismissals")
-def restore_unit_warning(slug: str, uid: int, code: str = "", body: dict | None = Body(default=None)):
-    target_code = (code or (body.get("code") if isinstance(body, dict) else "") or "").strip()
+def restore_unit_warning(
+    slug: str,
+    uid: int,
+    code: str = "",
+    body: schemas.UnitDismissalDeleteRequest | None = Body(default=None),
+):
+    target_code = (code or (body.code if isinstance(body, schemas.UnitDismissalDeleteRequest) else "") or "").strip()
     if not target_code:
         raise HTTPException(400, "warning code is required")
     with opened(slug) as p:
@@ -2232,8 +2256,8 @@ def _parse_labels_payload(body: dict | None, *, allow_empty: bool = False) -> li
 
 
 @app.post("/api/p/{slug}/units/{uid}/labels")
-def add_unit_label_endpoint(slug: str, uid: int, body: dict = Body(...)):
-    labels = _parse_labels_payload(body)
+def add_unit_label_endpoint(slug: str, uid: int, body: schemas.UnitLabelsRequest):
+    labels = _parse_labels_payload(body.model_dump(exclude_unset=True))
     with opened(slug) as p:
         r = p.conn.execute("SELECT id FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
@@ -2245,14 +2269,21 @@ def add_unit_label_endpoint(slug: str, uid: int, body: dict = Body(...)):
 
 
 @app.delete("/api/p/{slug}/units/{uid}/labels")
-def remove_unit_label_endpoint(slug: str, uid: int, label: str = "", body: dict | None = Body(default=None)):
+def remove_unit_label_endpoint(
+    slug: str,
+    uid: int,
+    label: str = "",
+    body: schemas.UnitLabelsRequest | None = Body(default=None),
+):
     if label:
         try:
             labels = [db.normalize_label(label)]
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
     else:
-        labels = _parse_labels_payload(body)
+        labels = _parse_labels_payload(
+            body.model_dump(exclude_unset=True) if isinstance(body, schemas.UnitLabelsRequest) else None
+        )
     with opened(slug) as p:
         r = p.conn.execute("SELECT id FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
@@ -2264,15 +2295,15 @@ def remove_unit_label_endpoint(slug: str, uid: int, label: str = "", body: dict 
 
 
 @app.put("/api/p/{slug}/units/{uid}")
-def save_unit(slug: str, uid: int, body: dict = Body(...)):
+def save_unit(slug: str, uid: int, body: schemas.UnitSaveRequest):
     with opened(slug) as p:
         r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
             raise HTTPException(404)
-        action = body.get("action", "save")
+        action = body.action
         stamp = db.now()
         if action in ("set_labels", "labels"):
-            labels = _parse_labels_payload(body, allow_empty=True)
+            labels = _parse_labels_payload(body.model_dump(exclude_unset=True), allow_empty=True)
             with db.Tx(p.conn):
                 updated_labels = db.set_unit_labels(p.conn, uid, labels, stamp=stamp)
             return {"ok": True, "status": r["status"], "labels": updated_labels}
@@ -2295,7 +2326,7 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                                (status, action, action, action, stamp, uid))
                 p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=?", (uid,))
             return {"ok": True, "status": status}
-        raw_labels = body.get("labels") if "labels" in body else None
+        raw_labels = body.labels if "labels" in body.model_fields_set else None
         norm_labels: list[str] | None = None
         if raw_labels is not None:
             try:
@@ -2304,9 +2335,9 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                 raise HTTPException(400, str(exc)) from None
         cleaned_plurals: dict[str, str] | None = None
         plural_forms_json: str | None = None
-        if r["source_plural"] and isinstance(body.get("plural_forms"), dict):
+        if r["source_plural"] and isinstance(body.plural_forms, dict):
             trimmed: dict[str, str] = {}
-            for cat, raw_val in body["plural_forms"].items():
+            for cat, raw_val in body.plural_forms.items():
                 if not isinstance(raw_val, str):
                     continue
                 ref_src = r["source"] if cat == "one" else (r["source_plural"] or r["source"])
@@ -2318,18 +2349,16 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                 plural_forms_json = json.dumps(cleaned_plurals, ensure_ascii=False)
                 target = langs.primary_plural_text(cleaned_plurals, p.lang.plural_categories)
             else:
-                target = _trim_breaks(body.get("target", ""), r["source"])
+                target = _trim_breaks(body.target, r["source"])
         else:
-            target = _trim_breaks(body.get("target", ""), r["source"])
-        if body.get("target_f"):
-            body["target_f"] = _trim_breaks(body["target_f"], r["source"])
-        target_f = body.get("target_f") or None
+            target = _trim_breaks(body.target, r["source"])
+        target_f = _trim_breaks(body.target_f, r["source"]) if body.target_f else None
         issues = _validate_unit_text(p, r, target, cleaned_plurals)
-        if markup.has_errors(issues) and not body.get("force"):
+        if markup.has_errors(issues) and not body.force:
             return {"ok": False, "issues": issues}
-        approved = bool(body.get("approve"))
+        approved = bool(body.approve)
         status = "reviewed" if approved else ("translated" if r["status"] not in TRANSLATED else r["status"])
-        if body.get("approve") is False and r["status"] == "reviewed":
+        if body.approve is False and r["status"] == "reviewed":
             status = "translated"
         issues, dismissed_issues = _partition_unit_issues(p.conn, uid, target, issues)
         warns = [i for i in issues if i["level"] != "error"] or None
@@ -2338,7 +2367,7 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
             if r["task_id"]:
                 raise ValueError(f"this string is part of open task {r['task_id']}; edit it there or release the task")
             twin_rows = []
-            if body.get("propagate", True):
+            if body.propagate:
                 twin_rows = p.conn.execute(
                     "SELECT id, target, target_f, plural_forms, status, origin, updated_at FROM units "
                     "WHERE source_hash=? AND coalesce(source_plural, '') = coalesce(?, '') AND id != ? AND task_id IS NULL "
@@ -2390,19 +2419,20 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                     )
                     prev_history_id = cur.lastrowid
             p.conn.execute("DELETE FROM dismissed_flags WHERE unit_id=? AND target_hash != ?", (uid, th))
+            note_val = body.note if "note" in body.model_fields_set else r["note"]
             if approved:
                 p.conn.execute(
                     "UPDATE units SET target=?, target_f=?, plural_forms=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
                     "attempts=0, risk=0, previous_source=NULL, source_changed_at=NULL WHERE id=?",
                     (target, target_f, plural_forms_json, status, json.dumps(warns, ensure_ascii=False) if warns else None,
-                     body.get("note", r["note"]), stamp, uid),
+                     note_val, stamp, uid),
                 )
             else:
                 p.conn.execute(
                     "UPDATE units SET target=?, target_f=?, plural_forms=?, status=?, origin='human', flags=?, note=?, updated_at=?, "
                     "attempts=0, risk=0 WHERE id=?",
                     (target, target_f, plural_forms_json, status, json.dumps(warns, ensure_ascii=False) if warns else None,
-                     body.get("note", r["note"]), stamp, uid),
+                     note_val, stamp, uid),
                 )
             p.conn.execute(
                 "INSERT INTO history(unit_id, target, target_f, plural_forms, status, origin, at) VALUES (?,?,?,?,?,?,?)",
@@ -2444,7 +2474,12 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
 
 
 @app.post("/api/p/{slug}/units/{uid}/history/{hid}/restore")
-def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body(default=None)):
+def restore_unit_history(
+    slug: str,
+    uid: int,
+    hid: int,
+    body: schemas.UnitHistoryRestoreRequest | None = Body(default=None),
+):
     with opened(slug) as p:
         r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
@@ -2472,7 +2507,7 @@ def restore_unit_history(slug: str, uid: int, hid: int, body: dict | None = Body
         raw_issues = _validate(p, r["source"], restored_str, r["kind"], uid=r["uid"]) if restored_str else []
         issues, dismissed_issues = _partition_unit_issues(p.conn, uid, restored_str, raw_issues)
         th = db.target_hash(restored_str)
-        revert_batch = bool((body or {}).get("revert_batch", False))
+        revert_batch = body.revert_batch if isinstance(body, schemas.UnitHistoryRestoreRequest) else False
         stamp = db.now()
         undo_history_id = None
         reverted_twins = 0
@@ -3647,11 +3682,12 @@ def glossary_workspace_list(
 
 
 @app.put("/api/p/{slug}/glossary/workspace/settings")
-def glossary_workspace_settings(slug: str, body: dict = Body(...)):
-    changes = {}
-    for key in ("share_glossary", "use_workspace_glossary"):
-        if key in body:
-            changes[key] = bool(body[key])
+def glossary_workspace_settings(slug: str, body: schemas.GlossaryWorkspaceSettingsRequest):
+    changes = {
+        k: v
+        for k, v in body.model_dump(exclude_unset=True).items()
+        if v is not None
+    }
     with opened(slug) as p:
         prev_share = bool(p.settings.get("share_glossary", True))
         if changes:
@@ -3665,35 +3701,36 @@ def glossary_workspace_settings(slug: str, body: dict = Body(...)):
 
 
 @app.post("/api/p/{slug}/glossary/workspace/sync")
-def glossary_workspace_sync(slug: str, body: dict = Body(default={})):
-    all_projects = bool(body.get("all_projects", True))
+def glossary_workspace_sync(
+    slug: str,
+    body: schemas.GlossaryWorkspaceSyncRequest = Body(default_factory=schemas.GlossaryWorkspaceSyncRequest),
+):
+    all_projects = body.all_projects
     with opened(slug) as p:
         if all_projects:
             rebuilt = workspace_glossary.rebuild_workspace_glossary(p.folder.parent)
             synced = rebuilt["entries"]
             projects_synced = rebuilt["projects"]
         else:
-            synced = workspace_glossary.sync_project(p, force=bool(body.get("force", False)))
+            synced = workspace_glossary.sync_project(p, force=body.force)
             projects_synced = 1 if synced > 0 else 0
         stats = workspace_glossary.workspace_stats(p)
         return {"ok": True, "synced": synced, "projects_synced": projects_synced, **stats}
 
 
 @app.post("/api/p/{slug}/glossary/workspace/override")
-def glossary_workspace_override(slug: str, body: dict = Body(...)):
-    term = (body.get("term") or "").strip()
-    if not term:
-        raise HTTPException(400, "term is empty")
-    status = (body.get("status") or "approved").strip().lower()
-    if status not in ("approved", "proposed", "rejected"):
-        raise HTTPException(400, f"invalid override status: {status}")
-    translation = (body.get("translation") or "").strip()
-    ctype = (body.get("type") or "").strip()
-    gender = (body.get("gender") or "").strip()
-    note = (body.get("note") or "").strip()
-    sense = (body.get("sense") or "").strip()
-    keep_original = int(bool(body.get("keep_original")))
-    case_sensitive = int(bool(body.get("case_sensitive", ctype in glossary.CASE_SENSITIVE_TYPES)))
+def glossary_workspace_override(slug: str, body: schemas.GlossaryWorkspaceOverrideRequest):
+    term = body.term
+    status = body.status
+    translation = (body.translation or "").strip()
+    ctype = (body.type or "").strip()
+    gender = (body.gender or "").strip()
+    note = (body.note or "").strip()
+    sense = (body.sense or "").strip()
+    keep_original = int(body.keep_original)
+    case_sensitive = int(
+        body.case_sensitive if body.case_sensitive is not None else (ctype in glossary.CASE_SENSITIVE_TYPES)
+    )
     stamp = db.now()
 
     with opened(slug) as p:
@@ -3858,10 +3895,13 @@ def glossary_bulk(slug: str, body: schemas.GlossaryBulkRequest):
 
 
 @app.post("/api/p/{slug}/glossary/bootstrap")
-def glossary_bootstrap(slug: str, body: dict = Body(default={})):
+def glossary_bootstrap(
+    slug: str,
+    body: schemas.GlossaryBootstrapRequest = Body(default_factory=schemas.GlossaryBootstrapRequest),
+):
     _require_project_dir(slug)
-    min_freq = int(body.get("min_freq", 3))
-    limit = int(body.get("limit", 4000))
+    min_freq = body.min_freq
+    limit = body.limit
 
     def work(progress):
         with opened(slug) as p:
@@ -4013,9 +4053,9 @@ def workspace_glossary_list(
 
 
 @app.post("/api/workspace/glossary")
-def workspace_glossary_add(body: dict = Body(...)):
+def workspace_glossary_add(body: schemas.WorkspaceGlossaryAddRequest):
     try:
-        row = workspace_glossary.add_entry(body, projects_dir=PROJECTS_DIR)
+        row = workspace_glossary.add_entry(body.model_dump(), projects_dir=PROJECTS_DIR)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     return {"ok": True, "row": row, "total_all": workspace_glossary.total_workspace_count(PROJECTS_DIR)}
@@ -4048,9 +4088,13 @@ def workspace_glossary_export(source_lang: str = "", target_code: str = "", form
 
 
 @app.put("/api/workspace/glossary/{entry_id}")
-def workspace_glossary_edit(entry_id: int, body: dict = Body(...)):
+def workspace_glossary_edit(entry_id: int, body: schemas.WorkspaceGlossaryEditRequest):
     try:
-        updated = workspace_glossary.update_entry(entry_id, body, projects_dir=PROJECTS_DIR)
+        updated = workspace_glossary.update_entry(
+            entry_id,
+            body.model_dump(exclude_unset=True),
+            projects_dir=PROJECTS_DIR,
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     except sqlite3.IntegrityError:
@@ -4076,10 +4120,10 @@ def task_list(slug: str, status: str = ""):
 
 
 @app.post("/api/p/{slug}/tasks")
-def task_create(slug: str, body: dict = Body(...)):
+def task_create(slug: str, body: schemas.TaskCreateRequest):
     with opened(slug) as p:
-        info = tasks.claim(p, kind=body.get("kind", "translate"), unit_kind=body.get("unit_kind") or None,
-                           agent=body.get("agent") or "manual", max_units=body.get("max_units") or None,
+        info = tasks.claim(p, kind=body.kind, unit_kind=body.unit_kind or None,
+                           agent=body.agent or "manual", max_units=body.max_units or None,
                            commands=True)
         if info is None:
             raise ValueError("nothing to claim for this task type")
@@ -4110,12 +4154,17 @@ def task_save_file(slug: str, task_id: str, body: schemas.TaskSaveFileRequest):
 
 
 @app.post("/api/p/{slug}/tasks/{task_id}/{action}")
-def task_action(slug: str, task_id: str, action: str, body: dict = Body(default={})):
+def task_action(
+    slug: str,
+    task_id: str,
+    action: str,
+    body: schemas.TaskActionRequest = Body(default_factory=schemas.TaskActionRequest),
+):
     with opened(slug) as p:
         if action == "check":
             return tasks.check(p, task_id)
         if action == "submit":
-            return tasks.submit(p, task_id, partial=bool(body.get("partial")), agent=body.get("agent") or None)
+            return tasks.submit(p, task_id, partial=body.partial, agent=body.agent or None)
         if action == "release":
             return tasks.release(p, task_id)
         raise HTTPException(404)
@@ -4144,10 +4193,14 @@ def runner_info(slug: str, since: int = 0, quota: bool = False):
 
 
 @app.post("/api/p/{slug}/runner/{action}")
-def runner_action(slug: str, action: str, body: dict = Body(default={})):
+def runner_action(
+    slug: str,
+    action: str,
+    body: schemas.RunnerActionRequest = Body(default_factory=schemas.RunnerActionRequest),
+):
     r = runner.get(proj(slug).folder)
     if action == "start":
-        cfg = dict(body or {})
+        cfg = body.model_dump(exclude_unset=True, exclude_none=True)
         if isinstance(cfg.get("fallback_models"), str):
             cfg["fallback_models"] = [m.strip() for m in cfg["fallback_models"].split(",") if m.strip()]
         return r.start(cfg)
@@ -4172,8 +4225,13 @@ def game_status(slug: str):
 
 
 @app.put("/api/p/{slug}/game")
-def game_settings(slug: str, body: dict = Body(...)):
-    changes = {k: (v.strip().strip('"') if isinstance(v, str) else v) for k, v in body.items() if k in GAME_SETTINGS}
+def game_settings(slug: str, body: schemas.GameSettingsRequest):
+    raw = body.model_dump(exclude_unset=True)
+    changes = {
+        k: (v.strip().strip('"') if isinstance(v, str) else v)
+        for k, v in raw.items()
+        if k in GAME_SETTINGS and v is not None
+    }
     if changes.get("game_dir") and not Path(changes["game_dir"]).is_dir():
         raise FileNotFoundError(f"folder not found: {changes['game_dir']}")
     if changes.get("export_mode") not in (None, "manual", "batch", "interval"):
@@ -4189,20 +4247,20 @@ def game_settings(slug: str, body: dict = Body(...)):
 
 
 @app.post("/api/p/{slug}/game/{action}")
-def game_action(slug: str, action: str, body: dict = Body(default_factory=dict)):
+def game_action(
+    slug: str,
+    action: str,
+    body: schemas.GameActionRequest = Body(default_factory=schemas.GameActionRequest),
+):
     _require_project_dir(slug)
     if action == "original":
         with opened(slug) as p:
-            res = gamefiles.ensure_original(p, (body.get("candidate") or "").strip().strip('"') or None)
+            res = gamefiles.ensure_original(p, (body.candidate or "").strip().strip('"') or None)
             return {**res, "status": gamefiles.status(p)}
     if action == "export":
-        fallback = body.get("fallback") or None
-        min_status = body.get("min_status") or None
-        qa_gate = body.get("qa_gate") or None
-        if min_status is not None and min_status not in EXPORT_MIN_STATUSES:
-            raise ValueError(f"min_status must be one of {', '.join(EXPORT_MIN_STATUSES)}")
-        if qa_gate is not None and qa_gate not in EXPORT_QA_GATES:
-            raise ValueError(f"qa_gate must be one of {', '.join(EXPORT_QA_GATES)}")
+        fallback = body.fallback
+        min_status = body.min_status
+        qa_gate = body.qa_gate
 
         def work(progress):
             with opened(slug) as p:
@@ -4226,7 +4284,7 @@ def game_action(slug: str, action: str, body: dict = Body(default_factory=dict))
         return {"job": jobs.start("context", work, project=slug)}
     if action == "rescan":   # generic projects, after a game patch
         from ..core import gamefolder
-        req = schemas.GameRescanRequest.model_validate(body)
+        req = schemas.GameRescanRequest.model_validate(body.model_dump(exclude_unset=True))
 
         def work(progress):
             with opened(slug) as p:
@@ -4271,11 +4329,12 @@ def project_fonts(slug: str):
 
 
 @app.put("/api/p/{slug}/fonts")
-def save_project_fonts(slug: str, body: dict = Body(...)):
+def save_project_fonts(slug: str, body: schemas.ProjectFontsSaveRequest):
     from ..core import fontfix
+    replacements = {k: v.model_dump(exclude_none=True) for k, v in body.replacements.items()}
     with opened(slug) as p:
         try:
-            saved = fontfix.save_replacements(p, body.get("replacements") or {})
+            saved = fontfix.save_replacements(p, replacements)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         return {"ok": True, "replacements": saved}
@@ -4310,22 +4369,18 @@ def storage(slug: str):
 
 
 @app.post("/api/p/{slug}/storage/clean")
-def storage_clean(slug: str, body: dict = Body(default={})):
+def storage_clean(
+    slug: str,
+    body: schemas.StorageCleanRequest = Body(default_factory=schemas.StorageCleanRequest),
+):
     """Trim and pack finished batch folders, drop old history rows and builds (per the project's settings)."""
     _require_project_dir(slug)
     overrides: dict[str, int] = {}
     for key in ("keep_work_days", "keep_history", "keep_builds"):
-        if key in body and body[key] is not None and body[key] != "":
-            val = body[key]
-            if isinstance(val, bool):
-                raise HTTPException(400, f"{key} must be a non-negative integer")
-            try:
-                ival = int(val)
-            except (TypeError, ValueError) as exc:
-                raise HTTPException(400, f"{key} must be a non-negative integer") from exc
-            if ival < 0:
-                raise HTTPException(400, f"{key} must be non-negative")
-            overrides[key] = ival
+        val = getattr(body, key)
+        if val is not None:
+            overrides[key] = val
+    want_vacuum = body.vacuum
 
     def work(progress):
         with opened(slug) as p:
@@ -4334,7 +4389,7 @@ def storage_clean(slug: str, body: dict = Body(default={})):
                 progress("Translation is running: the database is compacted next time.")
             return retention.clean(
                 p,
-                vacuum=bool(body.get("vacuum", True)) and not busy,
+                vacuum=want_vacuum and not busy,
                 progress=progress,
                 **overrides,
             )
@@ -4354,9 +4409,9 @@ def qa_info(slug: str):
 
 
 @app.post("/api/p/{slug}/qa/send-back")
-def qa_send_back(slug: str, body: dict = Body(...)):
+def qa_send_back(slug: str, body: schemas.QaSendBackRequest):
     with opened(slug) as p:
-        return qa.send_back(p, body.get("codes") or [])
+        return qa.send_back(p, body.codes)
 
 
 @app.get("/api/p/{slug}/interchange/export")
@@ -4419,11 +4474,12 @@ def tm_info(slug: str):
 
 
 @app.put("/api/p/{slug}/tm/settings")
-def tm_settings(slug: str, body: dict = Body(...)):
-    changes = {}
-    for key in ("share_tm", "auto_pretranslate_tm"):
-        if key in body:
-            changes[key] = bool(body[key])
+def tm_settings(slug: str, body: schemas.TMSettingsRequest):
+    changes = {
+        k: v
+        for k, v in body.model_dump(exclude_unset=True).items()
+        if v is not None
+    }
     with opened(slug) as p:
         prev_share = bool(p.settings.get("share_tm", True))
         if changes:
@@ -4437,14 +4493,17 @@ def tm_settings(slug: str, body: dict = Body(...)):
 
 
 @app.post("/api/p/{slug}/tm/sync")
-def tm_sync(slug: str, body: dict = Body(default={})):
-    all_projects = bool(body.get("all_projects", False))
+def tm_sync(
+    slug: str,
+    body: schemas.TMSyncRequest = Body(default_factory=schemas.TMSyncRequest),
+):
+    all_projects = body.all_projects
     with opened(slug) as p:
         if all_projects:
             rebuilt = tm.rebuild_workspace_tm(p.folder.parent)
             synced = rebuilt["entries"]
         else:
-            synced = tm.sync_project(p, force=bool(body.get("force", False)))
+            synced = tm.sync_project(p, force=body.force)
         stats = tm.workspace_stats(p)
         return {"ok": True, "synced": synced, **stats}
 
@@ -4467,25 +4526,30 @@ async def tm_import(
     dry_run: bool = Form(True),
 ):
     data = await _read_upload_bounded(file)
-    with opened(slug) as p:
-        try:
+    filename = file.filename or ""
+
+    def _work():
+        with opened(slug) as p:
             result = interchange.import_workspace_tm_tmx(
                 p,
                 data,
-                filename=file.filename or "",
+                filename=filename,
                 dry_run=dry_run,
             )
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
-        pretranslated = 0
-        tm_invalid = 0
-        if not dry_run and result.get("imported", 0) > 0 and p.settings.get("auto_pretranslate_tm", True):
-            pre = tm.pretranslate_project(p, conflict_mode="fill_empty", dry_run=False)
-            pretranslated = pre["updated"]
-            tm_invalid = pre["invalid"]
-        result["pretranslated"] = pretranslated
-        result["tm_invalid"] = tm_invalid
-        return result
+            pretranslated = 0
+            tm_invalid = 0
+            if not dry_run and result.get("imported", 0) > 0 and p.settings.get("auto_pretranslate_tm", True):
+                pre = tm.pretranslate_project(p, conflict_mode="fill_empty", dry_run=False)
+                pretranslated = pre["updated"]
+                tm_invalid = pre["invalid"]
+            result["pretranslated"] = pretranslated
+            result["tm_invalid"] = tm_invalid
+            return result
+
+    try:
+        return await asyncio.to_thread(_work)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 @app.post("/api/p/{slug}/tm/pretranslate")
@@ -4533,15 +4597,14 @@ def build_download(slug: str, build_name: str):
 
 
 @app.post("/api/p/{slug}/build")
-def build_run(slug: str, body: dict = Body(default={})):
+def build_run(
+    slug: str,
+    body: schemas.BuildRunRequest = Body(default_factory=schemas.BuildRunRequest),
+):
     _require_project_dir(slug)
-    fallback = body.get("fallback") or None
-    min_status = body.get("min_status") or None
-    qa_gate = body.get("qa_gate") or None
-    if min_status is not None and min_status not in EXPORT_MIN_STATUSES:
-        raise ValueError(f"min_status must be one of {', '.join(EXPORT_MIN_STATUSES)}")
-    if qa_gate is not None and qa_gate not in EXPORT_QA_GATES:
-        raise ValueError(f"qa_gate must be one of {', '.join(EXPORT_QA_GATES)}")
+    fallback = body.fallback
+    min_status = body.min_status
+    qa_gate = body.qa_gate
 
     def work(progress):
         with opened(slug) as p:
@@ -4550,26 +4613,25 @@ def build_run(slug: str, body: dict = Body(default={})):
 
 
 @app.post("/api/p/{slug}/install")
-def install(slug: str, body: dict = Body(...)):
+def install(slug: str, body: schemas.InstallRequest):
     with opened(slug) as p:
-        game_dir = body.get("game_dir") or p.settings.get("game_dir")
+        game_dir = body.game_dir or p.settings.get("game_dir")
         if not game_dir:
             raise HTTPException(400, "set the game folder first")
-        if body.get("game_dir"):
+        if body.game_dir:
             p.update_settings({"game_dir": game_dir})
-        if body.get("restore"):
+        if body.restore:
             try:
                 return builder.restore(p, game_dir, Path(p.config["source_path"]).name)
             except (ValueError, FileNotFoundError) as exc:
                 raise HTTPException(400, str(exc)) from exc
-        build_name = (body.get("build_name") or "").strip()
+        build_name = (body.build_name or "").strip()
         try:
             if build_name:
                 artifact, _, _ = builder.resolve_build_artifact(p, build_name)
                 built = str(artifact)
             else:
-                raw_path = body.get("path")
-                built = raw_path.strip() if isinstance(raw_path, str) else ""
+                built = body.path.strip() if body.path is not None else ""
                 if not built and not callable(getattr(p.adapter, "install", None)):
                     raise HTTPException(400, "missing required field: path")
             return builder.install(p, built, game_dir)
