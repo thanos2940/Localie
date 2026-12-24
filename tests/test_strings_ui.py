@@ -266,3 +266,349 @@ def test_search_debounce_button_and_empty_state_clear_filters(live_strings_proje
         timeout=5000,
     )
     assert search_input.input_value() == ""
+
+
+@pytest.fixture()
+def live_refresh_project(tmp_path: Path, monkeypatch):
+    cfg_file = tmp_path / "localie.json"
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir()
+    monkeypatch.setattr(paths, "CONFIG_FILE", cfg_file)
+    monkeypatch.setattr(paths, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(project_mod, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(server, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(runner, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(runner, "engine_command", lambda eng: None)
+
+    from localie.core import qa as qa_mod
+    from localie.core import tm as tm_mod
+
+    entries = [
+        ("u001", "SilverLantern guards the DragonGate."),
+        ("u002", "Open the eastern gate."),
+        ("u003", "Short source text here."),
+        ("u004", "Travel to the mountain pass."),
+    ]
+    pak = make_english_pak(tmp_path / "English.pak", entries)
+    p = Project.create("Refresh Lab", "bg3", "French", "fr", source_path=str(pak))
+    p.import_source()
+    with db.Tx(p.conn):
+        # u001: translated (for labels, approve, find & replace, dirty stale banner, glossary)
+        p.conn.execute(
+            "UPDATE units SET status='translated', target=?, target_f=?, note=? WHERE uid='u001'",
+            ("Vieille traduction pour la porte.", "Ancienne forme féminine.", "Note initiale"),
+        )
+        # u002: untranslated with exact workspace TM match (for pre-translate)
+        # u003: translated with a dismissible length warning populated by qa.run(p)
+        long_target = " ".join(["très long texte"] * 25)
+        p.conn.execute(
+            "UPDATE units SET status='translated', target=? WHERE uid='u003'",
+            (long_target,),
+        )
+        # u004: translated (secondary row for non-active bulk updates)
+        p.conn.execute(
+            "UPDATE units SET status='translated', target=? WHERE uid='u004'",
+            ("Voyagez vers le col de montagne.",),
+        )
+    qa_mod.run(p)
+    # Seed workspace TM for u002 so Pre-translate (TM) has a 100% exact match
+    tm_mod.import_entries(
+        p,
+        [{"source": "Open the eastern gate.", "target": "Ouvrez la porte est."}],
+        source_slug="seed-project",
+        dry_run=False,
+    )
+    slug = p.slug
+    db_path = projects_dir / slug / "localie.db"
+    tm_path = tm_mod.tm_db_path(projects_dir=projects_dir)
+    p.close()
+
+    port = _free_port()
+    config = uvicorn.Config(server.app, host="127.0.0.1", port=port, log_level="error")
+    uv_server = uvicorn.Server(config)
+    uv_server.install_signal_handlers = lambda: None
+    thread = threading.Thread(target=uv_server.run, daemon=True)
+    thread.start()
+
+    deadline = time.monotonic() + 5.0
+    while not uv_server.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert uv_server.started, "uvicorn test server failed to start"
+
+    try:
+        yield f"http://127.0.0.1:{port}", slug
+    finally:
+        uv_server.should_exit = True
+        thread.join(timeout=5)
+        db.close_pool(db_path)
+        db.close_pool(tm_path)
+
+
+def test_bulk_actions_refresh_clean_open_editor(live_refresh_project, browser_page):
+    base_url, slug = live_refresh_project
+    page = browser_page
+    page.goto(f"{base_url}/#/p/{slug}/strings", wait_until="domcontentloaded")
+    page.wait_for_selector("tbody tr.clickable")
+
+    # 1. Bulk Labels on clean open editor (u001)
+    row1 = page.locator("tbody tr.clickable").nth(0)
+    row1.click()
+    page.wait_for_selector(".editor textarea.target")
+    row1.locator("input[type='checkbox']").check()
+    page.locator(".bulk-actions button:has-text('Labels')").click()
+    page.locator("dialog.modal input[placeholder*='qa-sweep']").fill("qa-sweep")
+    page.locator("dialog.modal button.primary:has-text('Add labels')").click()
+    page.wait_for_function(
+        "() => document.querySelector(\"[data-purpose='editor-labels']\")?.textContent?.includes('qa-sweep')",
+        timeout=5000,
+    )
+
+    # 2. Bulk Find & Replace on clean open editor (u001)
+    row1.locator("input[type='checkbox']").check()
+    page.locator(".bulk-actions button:has-text('Find & Replace')").click()
+    page.locator("dialog.modal input[placeholder*='find']").fill("Vieille")
+    page.locator("dialog.modal input[placeholder*='Replacement']").fill("Nouvelle")
+    page.locator("dialog.modal button:has-text('Preview')").click()
+    page.locator("dialog.modal button.primary:has-text('Apply')").click()
+    page.wait_for_function(
+        "() => document.querySelector('.editor textarea.target')?.value?.includes('Nouvelle traduction')",
+        timeout=5000,
+    )
+
+    # 3. Bulk Approve (runBulkAction) on clean open editor (u001)
+    row1.locator("input[type='checkbox']").check()
+    page.locator(".bulk-actions button:has-text('Approve')").click()
+    page.wait_for_function(
+        "() => document.querySelector('.editor .pill')?.textContent?.trim() === 'reviewed'",
+        timeout=5000,
+    )
+
+    # 4. Bulk Pre-translate (TM) on clean open editor (u002)
+    row2 = page.locator("tbody tr.clickable").nth(1)
+    row2.click()
+    page.wait_for_function(
+        "() => document.querySelector('.editor .text-block')?.textContent?.includes('Open the eastern gate.')",
+        timeout=5000,
+    )
+    row2.locator("input[type='checkbox']").check()
+    page.locator(".bulk-actions button:has-text('Pre-translate (TM)')").click()
+    page.locator("dialog.modal button.primary:has-text('Apply')").click()
+    page.wait_for_function(
+        "() => document.querySelector('.editor textarea.target')?.value === 'Ouvrez la porte est.'",
+        timeout=5000,
+    )
+
+    # 5 & 6. Bulk Dismiss Warnings and Bulk Restore Warnings on clean open editor (u003)
+    row3 = page.locator("tbody tr.clickable").nth(2)
+    row3.click()
+    page.wait_for_function(
+        "() => document.querySelector('.editor .issues .issue.warning') !== null",
+        timeout=5000,
+    )
+    row3.locator("input[type='checkbox']").check()
+    page.locator(".bulk-actions button:has-text('Ignore warnings')").click()
+    page.locator("dialog.modal button.primary:has-text('Ignore warnings')").click()
+    page.wait_for_function(
+        "() => document.querySelector(\".editor [data-purpose='ignored-warnings']\") !== null"
+        " && document.querySelector('.editor .issues .issue.warning') === null",
+        timeout=5000,
+    )
+
+    # Filter to ignored=1 to trigger Restore warnings bulk action
+    page.goto(f"{base_url}/#/p/{slug}/strings?ignored=1", wait_until="domcontentloaded")
+    page.wait_for_selector("tbody tr.clickable")
+    ign_row = page.locator("tbody tr.clickable").first
+    ign_row.click()
+    page.wait_for_selector(".editor [data-purpose='ignored-warnings']", timeout=5000)
+    ign_row.locator("input[type='checkbox']").check()
+    page.locator(".bulk-actions button:has-text('Restore warnings')").click()
+    page.wait_for_function(
+        "() => document.querySelector('.editor .issues .issue.warning') !== null"
+        " && document.querySelector(\".editor [data-purpose='ignored-warnings']\") === null",
+        timeout=5000,
+    )
+
+
+def test_dirty_editor_shows_stale_banner_preserves_draft_and_reloads(live_refresh_project, browser_page):
+    base_url, slug = live_refresh_project
+    page = browser_page
+    page.goto(f"{base_url}/#/p/{slug}/strings", wait_until="domcontentloaded")
+    page.wait_for_selector("tbody tr.clickable")
+
+    row1 = page.locator("tbody tr.clickable").nth(0)
+    row4 = page.locator("tbody tr.clickable").nth(3)
+    row1.click()
+    page.wait_for_selector(".editor textarea.target")
+
+    # Make target, feminine variant, and note dirty
+    page.locator(".editor textarea.target").fill("Mon brouillon non enregistré!")
+    page.locator(".editor details textarea").fill("Ma variante féminine brouillon")
+    page.locator(".editor input[placeholder*='Note']").fill("Note brouillon")
+    page.wait_for_function(
+        "() => !document.querySelector(\"[data-purpose='unsaved-badge']\")?.classList.contains('hidden')",
+        timeout=5000,
+    )
+
+    # Bulk update on a DIFFERENT row (row4) must NOT show the stale banner
+    row4.locator("input[type='checkbox']").check()
+    page.locator(".bulk-actions button:has-text('Approve')").click()
+    page.wait_for_function(
+        "() => document.querySelectorAll('tbody tr.clickable')[3]?.textContent?.includes('reviewed')",
+        timeout=5000,
+    )
+    assert page.locator("[data-purpose='stale-editor-banner']").count() == 0
+    assert page.locator(".editor textarea.target").input_value() == "Mon brouillon non enregistré!"
+
+    # Bulk Labels on the ACTIVE dirty row (row1) must preserve draft and show stale banner
+    row1.locator("input[type='checkbox']").check()
+    page.locator(".bulk-actions button:has-text('Labels')").click()
+    page.locator("dialog.modal input[placeholder*='qa-sweep']").fill("bulk-tag")
+    page.locator("dialog.modal button.primary:has-text('Add labels')").click()
+    banner = page.locator("[data-purpose='stale-editor-banner']")
+    banner.wait_for(state="visible", timeout=5000)
+    assert "Updated by a bulk action" in banner.inner_text()
+    assert page.locator(".editor textarea.target").input_value() == "Mon brouillon non enregistré!"
+    assert page.locator(".editor details textarea").input_value() == "Ma variante féminine brouillon"
+    assert page.locator(".editor input[placeholder*='Note']").input_value() == "Note brouillon"
+    assert page.locator("[data-purpose='unsaved-badge']").is_visible()
+
+    # Clicking Dismiss hides the banner without altering the unsaved draft
+    banner.locator("button:has-text('Dismiss')").click()
+    page.wait_for_function(
+        "() => document.querySelector(\"[data-purpose='stale-editor-banner']\") === null",
+        timeout=5000,
+    )
+    assert page.locator(".editor textarea.target").input_value() == "Mon brouillon non enregistré!"
+    assert page.locator("[data-purpose='unsaved-badge']").is_visible()
+
+    # Another bulk mutation on the active row (Approve) re-shows the stale banner
+    row1.locator("input[type='checkbox']").check()
+    page.locator(".bulk-actions button:has-text('Approve')").click()
+    banner.wait_for(state="visible", timeout=5000)
+
+    # Clicking Reload latest loads server state and clears banner + Unsaved changes pill
+    banner.locator("button:has-text('Reload latest')").click()
+    page.wait_for_function(
+        "() => document.querySelector(\"[data-purpose='stale-editor-banner']\") === null"
+        " && document.querySelector(\"[data-purpose='unsaved-badge']\")?.classList.contains('hidden')"
+        " && document.querySelector('.editor textarea.target')?.value === 'Vieille traduction pour la porte.'"
+        " && document.querySelector(\"[data-purpose='editor-labels']\")?.textContent?.includes('bulk-tag')"
+        " && document.querySelector('.editor .pill')?.textContent?.trim() === 'reviewed'",
+        timeout=5000,
+    )
+
+
+def test_glossary_add_term_updates_chips_in_clean_and_dirty_editor(live_refresh_project, browser_page):
+    base_url, slug = live_refresh_project
+    page = browser_page
+    page.goto(f"{base_url}/#/p/{slug}/strings", wait_until="domcontentloaded")
+    page.wait_for_selector("tbody tr.clickable")
+
+    page.locator("tbody tr.clickable").nth(0).click()
+    page.wait_for_selector(".editor textarea.target")
+
+    # 1. Clean editor: add term via + Add term button
+    page.locator(".editor button.glossary-add-btn").click()
+    page.locator("dialog.modal input[placeholder='Source term…']").fill("SilverLantern")
+    page.locator("dialog.modal input[placeholder*='Translation in']").fill("Lanterne d'Argent")
+    page.locator("dialog.modal button.primary:has-text('Add (approved)')").click()
+    page.wait_for_function(
+        "() => document.querySelector(\"[data-purpose='editor-glossary-body']\")?.textContent?.includes('SilverLantern')"
+        " && document.querySelector(\"[data-purpose='editor-glossary-body']\")?.textContent?.includes(\"Lanterne d'Argent\")",
+        timeout=5000,
+    )
+
+    # 2. Dirty editor: type unsaved draft, add second term via Ctrl+Shift+G, verify draft stays intact
+    page.locator(".editor textarea.target").fill("Brouillon en cours pour DragonGate")
+    page.wait_for_function(
+        "() => !document.querySelector(\"[data-purpose='unsaved-badge']\")?.classList.contains('hidden')",
+        timeout=5000,
+    )
+    page.keyboard.press("Control+Shift+KeyG")
+    page.locator("dialog.modal input[placeholder='Source term…']").fill("DragonGate")
+    page.locator("dialog.modal input[placeholder*='Translation in']").fill("Porte du Dragon")
+    page.locator("dialog.modal button.primary:has-text('Add (approved)')").click()
+    page.wait_for_function(
+        "() => document.querySelector(\"[data-purpose='editor-glossary-body']\")?.textContent?.includes('DragonGate')"
+        " && document.querySelector(\"[data-purpose='editor-glossary-body']\")?.textContent?.includes('Porte du Dragon')",
+        timeout=5000,
+    )
+    assert page.locator(".editor textarea.target").input_value() == "Brouillon en cours pour DragonGate"
+    assert page.locator("[data-purpose='unsaved-badge']").is_visible()
+    assert page.locator("[data-purpose='stale-editor-banner']").count() == 0
+
+
+def test_mobile_closed_drawer_stays_closed_after_bulk_refresh(live_refresh_project, browser_page):
+    base_url, slug = live_refresh_project
+    page = browser_page
+    page.set_viewport_size({"width": 1024, "height": 768})
+    page.goto(f"{base_url}/#/p/{slug}/strings", wait_until="domcontentloaded")
+    page.wait_for_selector("tbody tr.clickable")
+
+    row1 = page.locator("tbody tr.clickable").nth(0)
+    row1.click()
+    page.wait_for_selector(".editor.drawer-open textarea.target", timeout=5000)
+
+    # Close drawer so selected stays set while drawer is closed
+    page.locator(".editor button.editor-close").click()
+    page.wait_for_function(
+        "() => !document.querySelector('.editor')?.classList.contains('drawer-open')",
+        timeout=5000,
+    )
+
+    # Run a bulk action on row1 while drawer is closed
+    row1.locator("input[type='checkbox']").check()
+    page.locator(".bulk-actions button:has-text('Labels')").click()
+    page.locator("dialog.modal input[placeholder*='qa-sweep']").fill("mobile-tag")
+    page.locator("dialog.modal button.primary:has-text('Add labels')").click()
+    page.wait_for_function(
+        "() => document.querySelector('tbody tr.clickable')?.textContent?.includes('mobile-tag')",
+        timeout=5000,
+    )
+
+    # Drawer must remain closed after background refresh
+    assert not page.locator(".editor").evaluate("el => el.classList.contains('drawer-open')")
+
+    # Re-opening row1 should already show the refreshed label
+    row1.click()
+    page.wait_for_selector(".editor.drawer-open", timeout=5000)
+    assert "mobile-tag" in page.locator("[data-purpose='editor-labels']").inner_text()
+
+
+def test_out_of_order_refresh_does_not_overwrite_newer_editor(live_refresh_project, browser_page):
+    base_url, slug = live_refresh_project
+    page = browser_page
+    page.goto(f"{base_url}/#/p/{slug}/strings", wait_until="domcontentloaded")
+    page.wait_for_selector("tbody tr.clickable")
+
+    row1 = page.locator("tbody tr.clickable").nth(0)
+    row2 = page.locator("tbody tr.clickable").nth(1)
+    row1.click()
+    page.wait_for_selector(".editor textarea.target")
+
+    # Intercept the next GET /units/{id} for row1 to delay it while we switch to row2
+    unit1_id = page.evaluate("() => new URLSearchParams(location.hash.split('?')[1]).get('id')")
+    assert unit1_id
+    delayed = {"count": 0}
+
+    def handle_unit1(route):
+        if route.request.method == "GET" and delayed["count"] == 0:
+            delayed["count"] += 1
+            time.sleep(0.4)
+        route.continue_()
+
+    page.route(f"**/api/p/{slug}/units/{unit1_id}", handle_unit1)
+
+    row1.locator("input[type='checkbox']").check()
+    page.locator(".bulk-actions button:has-text('Approve')").click()
+    # Immediately switch to row2 before the delayed refresh of row1 resolves
+    row2.click()
+    page.wait_for_function(
+        "() => document.querySelector('.editor .text-block')?.textContent?.includes('Open the eastern gate.')",
+        timeout=5000,
+    )
+    # Wait past the delayed response and confirm row2 is still displayed
+    time.sleep(0.6)
+    assert "Open the eastern gate." in page.locator(".editor .text-block").inner_text()
+    page.unroute(f"**/api/p/{slug}/units/{unit1_id}", handle_unit1)
+
