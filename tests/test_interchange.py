@@ -1428,3 +1428,348 @@ def test_editable_reference_imports_persist_flags_and_risk(tmp_path, isolated_pr
         assert risk.review_floor(p_gen.conn, 50) < 101
     finally:
         p_gen.close()
+
+
+# ---- Symmetric CSV Formula Round-trip, Kept-Original QA, PO Plural stored_as, Full Metadata ----
+
+def test_csv_formula_and_apostrophe_roundtrip_strings_and_glossary(tmp_path, isolated_projects):
+    src = _make_bg3_xml(
+        tmp_path / "en.xml",
+        [
+            ("d1", "- Wait!"),
+            ("d2", "'- Keep literal apostrophe-dash"),
+            ("d3", "''- Keep double apostrophe-dash"),
+            ("d4", "'Tis a fine day."),
+            ("d5", "+10 Gold"),
+        ],
+    )
+    p = Project.create("CSV Formula Roundtrip", "bg3", "Greek", "el", source_path=str(src))
+    p.import_source()
+    try:
+        stamp = db.now()
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET status='new' WHERE status='skip'")
+            p.conn.execute(
+                "UPDATE units SET target=?, note=?, status='translated', updated_at=? WHERE uid='d1'",
+                ("- Περίμενε!", "-note", stamp),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', updated_at=? WHERE uid='d2'",
+                ("'- Περίμενε!", stamp),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', updated_at=? WHERE uid='d3'",
+                ("''- Περίμενε!", stamp),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', updated_at=? WHERE uid='d4'",
+                ("'Ναι, καλή μέρα.", stamp),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', updated_at=? WHERE uid='d5'",
+                ("+10 Χρυσός", stamp),
+            )
+
+        # Exported CSV stays formula-safe for spreadsheet tools
+        csv_bytes, _, _, count = interchange.export_strings(p, "csv", "active")
+        assert count == 5
+        rows = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
+        by_uid = {r["uid"]: r for r in rows}
+        assert by_uid["d1"]["source"] == "'- Wait!"
+        assert by_uid["d1"]["target"] == "'- Περίμενε!"
+        assert by_uid["d1"]["note"] == "'-note"
+        assert by_uid["d2"]["source"] == "''- Keep literal apostrophe-dash"
+        assert by_uid["d2"]["target"] == "''- Περίμενε!"
+        assert by_uid["d3"]["target"] == "'''- Περίμενε!"
+        assert by_uid["d4"]["source"] == "'Tis a fine day."
+        assert by_uid["d4"]["target"] == "'Ναι, καλή μέρα."
+        assert by_uid["d5"]["target"] == "'+10 Χρυσός"
+
+        # Re-importing the untouched CSV produces zero updates and preserves exact text
+        fmt, parsed = interchange.parse_string_import(p, csv_bytes, "export.csv")
+        assert fmt == "csv"
+        parsed_by_uid = {r["uid"]: r for r in parsed}
+        assert parsed_by_uid["d1"]["target"] == "- Περίμενε!"
+        assert parsed_by_uid["d1"]["note"] == "-note"
+        assert parsed_by_uid["d2"]["target"] == "'- Περίμενε!"
+        assert parsed_by_uid["d3"]["target"] == "''- Περίμενε!"
+        assert parsed_by_uid["d4"]["target"] == "'Ναι, καλή μέρα."
+        assert parsed_by_uid["d5"]["target"] == "+10 Χρυσός"
+
+        dry = interchange.import_strings(p, csv_bytes, "export.csv", dry_run=True)
+        assert dry["updated"] == 0
+        assert dry["unchanged"] == 5
+
+        # Single-row round-trip check specifically for '- Περίμενε!'
+        one_row = (
+            "uid,source,target\n"
+            f"d1,{by_uid['d1']['source']},{by_uid['d1']['target']}\n"
+        ).encode("utf-8")
+        dry_one = interchange.import_strings(p, one_row, "one.csv", dry_run=True)
+        assert dry_one["updated"] == 0
+        assert dry_one["unchanged"] == 1
+
+        # Glossary CSV & TSV round-trip with formula prefixes and literal apostrophe prefixes
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, gender, status, sense, note, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                ("+1 Sword", "+1 Σπαθί", "item", "", "approved", "-bonus", "=formula-note", stamp),
+            )
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, gender, status, sense, note, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                ("'-1 Curse", "'-1 Κατάρα", "item", "", "approved", "", "'Tis fine", stamp),
+            )
+
+        for gfmt, delim in (("csv", ","), ("tsv", "\t")):
+            g_bytes, _, _, g_count = interchange.export_glossary(p, gfmt)
+            assert g_count == 2
+            g_raw_rows = list(csv.DictReader(io.StringIO(g_bytes.decode("utf-8")), delimiter=delim))
+            g_raw = {r["term"]: r for r in g_raw_rows}
+            assert "'+1 Sword" in g_raw
+            assert "''-1 Curse" in g_raw
+
+            parsed_g = interchange._parse_glossary_delimited(g_bytes, delim, "el", "Greek")
+            by_term = {item["term"]: item for item in parsed_g}
+            assert "+1 Sword" in by_term
+            assert by_term["+1 Sword"]["translation"] == "+1 Σπαθί"
+            assert by_term["+1 Sword"]["sense"] == "-bonus"
+            assert by_term["+1 Sword"]["note"] == "=formula-note"
+            assert "'-1 Curse" in by_term
+            assert by_term["'-1 Curse"]["translation"] == "'-1 Κατάρα"
+            assert by_term["'-1 Curse"]["note"] == "'Tis fine"
+    finally:
+        p.close()
+
+
+def test_kept_original_downgraded_to_warning_in_import_strings_and_editable_reference(tmp_path, isolated_projects):
+    src = _make_bg3_xml(
+        tmp_path / "en_kept.xml",
+        [
+            ("k1", "Ignis!"),
+            ("k2", "Baldur's Gate is waiting for you."),
+        ],
+    )
+    p = Project.create("Kept Original QA", "bg3", "Greek", "el", source_path=str(src))
+    p.import_source()
+    try:
+        # 1) import_strings accepts kept-original with invalid=0 and a 'kept' warning
+        csv_data = (
+            "uid,source,target\n"
+            "k2,Baldur's Gate is waiting for you.,Baldur's Gate is waiting for you.\n"
+        ).encode("utf-8")
+        dry = interchange.import_strings(p, csv_data, "kept.csv", dry_run=True)
+        assert dry["invalid"] == 0
+        assert dry["updated"] == 1
+        assert dry["preview"][0]["action"] == "update"
+        assert any("left unchanged" in w for w in dry["preview"][0].get("warnings", []))
+
+        applied = interchange.import_strings(p, csv_data, "kept.csv", dry_run=False)
+        assert applied["invalid"] == 0
+        assert applied["updated"] == 1
+        row = p.conn.execute("SELECT id, target, flags FROM units WHERE uid='k2'").fetchone()
+        assert row["target"] == "Baldur's Gate is waiting for you."
+        flags = json.loads(row["flags"])
+        assert any(f["code"] == "kept" and f["level"] == "warning" for f in flags)
+        assert not any(f["code"] == "untranslated" for f in flags)
+
+        # 2) apply_editable_reference(as_editable=True) also applies kept-original row with 'kept' warning
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET target=NULL, status='new', flags=NULL WHERE uid='k2'")
+        rows_map = {
+            r["uid"]: r
+            for r in p.conn.execute("SELECT id, uid, source, status, kind FROM units").fetchall()
+        }
+        matched, editable = interchange.apply_editable_reference(
+            p,
+            {"k2": "Baldur's Gate is waiting for you."},
+            rows_map,
+            as_editable=True,
+        )
+        assert matched == 1
+        assert editable == 1
+        row2 = p.conn.execute("SELECT target, status, flags FROM units WHERE uid='k2'").fetchone()
+        assert row2["target"] == "Baldur's Gate is waiting for you."
+        assert row2["status"] == "translated"
+        flags2 = json.loads(row2["flags"])
+        assert any(f["code"] == "kept" and f["level"] == "warning" for f in flags2)
+    finally:
+        p.close()
+
+
+def test_po_plural_import_runs_adapter_stored_as_check(tmp_path, isolated_projects, monkeypatch):
+    game_dir = tmp_path / "po_plural_game"
+    game_dir.mkdir()
+    po_src = (
+        'msgid ""\n'
+        'msgstr ""\n'
+        '"Content-Type: text/plain; charset=UTF-8\\n"\n'
+        '"Plural-Forms: nplurals=2; plural=(n != 1);\\n"\n\n'
+        'msgctxt "apple"\n'
+        'msgid "%d apple"\n'
+        'msgid_plural "%d apples"\n'
+        'msgstr[0] ""\n'
+        'msgstr[1] ""\n'
+    )
+    (game_dir / "messages.po").write_text(po_src, encoding="utf-8")
+    res_gen = gamefolder.create_project(
+        name="PO Plural StoredAs",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=[{
+            "id": "r01",
+            "path": "messages.po",
+            "format": "po",
+            "options": {},
+            "language": "en",
+            "install": "replace",
+            "strings": 1,
+        }],
+        title="PO Plural StoredAs",
+        engine={"name": "Custom"},
+        source_lang="en",
+    )
+    p = Project(isolated_projects / res_gen["slug"])
+    try:
+        unit_uid = p.conn.execute("SELECT uid FROM units").fetchone()["uid"]
+        plural_po = (
+            'msgid ""\n'
+            'msgstr ""\n'
+            '"Content-Type: text/plain; charset=UTF-8\\n"\n'
+            '"Plural-Forms: nplurals=2; plural=(n != 1);\\n"\n\n'
+            f'msgctxt "{unit_uid}"\n'
+            'msgid "%d apple"\n'
+            'msgid_plural "%d apples"\n'
+            'msgstr[0] "%d μήλο"\n'
+            'msgstr[1] "%d μήλα"\n'
+        ).encode("utf-8")
+
+        calls: list[dict] = []
+        real_stored_as = p.adapter.stored_as
+
+        def spy_stored_as(texts):
+            calls.append(dict(texts))
+            return {uid: None for uid in texts}
+
+        monkeypatch.setattr(p.adapter, "stored_as", spy_stored_as)
+        bad_res = interchange.import_strings(p, plural_po, "plurals.po", dry_run=True)
+        assert len(calls) == 1
+        assert isinstance(calls[0][unit_uid], dict)
+        assert calls[0][unit_uid] == {"one": "%d μήλο", "other": "%d μήλα"}
+        assert bad_res["invalid"] == 1
+        assert bad_res["updated"] == 0
+
+        # With real stored_as, valid Greek plural forms pass cleanly
+        monkeypatch.setattr(p.adapter, "stored_as", real_stored_as)
+        ok_res = interchange.import_strings(p, plural_po, "plurals.po", dry_run=False)
+        assert ok_res["invalid"] == 0
+        assert ok_res["updated"] == 1
+    finally:
+        p.close()
+
+
+def test_export_metadata_speaker_context_flags_across_all_formats_and_readonly_reimport(tmp_path, isolated_projects):
+    p = _seed_bg3_project(tmp_path, isolated_projects)
+    try:
+        flag_payload = [
+            {"level": "warning", "code": "glossary", "msg": "expected Σκιόκαρδη"},
+            {"level": "error", "code": "placeholder", "msg": "missing [1]"},
+        ]
+        stamp = db.now()
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET speaker=?, context=?, flags=?, note=?, updated_at=? WHERE uid='h003'",
+                ("Astarion", "Camp dialogue; Act 1", json.dumps(flag_payload, ensure_ascii=False), None, stamp),
+            )
+            p.conn.execute(
+                "UPDATE units SET speaker=?, context=? WHERE uid='h001'",
+                ("Narrator", "Opening narration"),
+            )
+
+        # 1) CSV scope='flagged' includes speaker, context, flags after tags
+        csv_bytes, _, _, csv_count = interchange.export_strings(p, "csv", "flagged")
+        assert csv_count == 1
+        csv_rows = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
+        assert list(csv_rows[0].keys()) == ["uid", "source", "target", "status", "note", "tags", "speaker", "context", "flags"]
+        assert csv_rows[0]["uid"] == "h003"
+        assert csv_rows[0]["speaker"] == "Astarion"
+        assert csv_rows[0]["context"] == "Camp dialogue; Act 1"
+        assert "[warning:glossary] expected Σκιόκαρδη" in csv_rows[0]["flags"]
+        assert "[error:placeholder] missing [1]" in csv_rows[0]["flags"]
+
+        # 2) XLIFF 1.2 scope='flagged' includes speaker, context, qa notes, and re-import does not copy them to units.note
+        xlf_bytes, _, _, xlf_count = interchange.export_strings(p, "xliff", "flagged")
+        assert xlf_count == 1
+        root = ET.fromstring(xlf_bytes.decode("utf-8"))
+        ns = {"x": "urn:oasis:names:tc:xliff:document:1.2"}
+        tu = root.find(".//x:trans-unit", ns)
+        assert tu.find("x:note[@from='speaker']", ns).text == "Astarion"
+        assert tu.find("x:note[@from='context']", ns).text == "Camp dialogue; Act 1"
+        qa_note = tu.find("x:note[@from='qa']", ns).text
+        assert "[warning:glossary] expected Σκιόκαρδη" in qa_note
+        assert "[error:placeholder] missing [1]" in qa_note
+
+        xlf_edited = xlf_bytes.decode("utf-8").replace(
+            "Πάτα &lt;i&gt;Enter&lt;/i&gt; για συνέχεια.",
+            "Πατήστε &lt;i&gt;Enter&lt;/i&gt; για συνέχεια.",
+        ).encode("utf-8")
+        xlf_res = interchange.import_strings(p, xlf_edited, "flagged.xliff", dry_run=False)
+        assert xlf_res["updated"] == 1
+        h003_after_xlf = p.conn.execute("SELECT target, note, speaker, context FROM units WHERE uid='h003'").fetchone()
+        assert h003_after_xlf["target"] == "Πατήστε <i>Enter</i> για συνέχεια."
+        assert h003_after_xlf["note"] is None
+        assert h003_after_xlf["speaker"] == "Astarion"
+        assert h003_after_xlf["context"] == "Camp dialogue; Act 1"
+
+        # Restore flags on h003 so scope='flagged' exports it again for PO and TMX
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET flags=? WHERE uid='h003'",
+                (json.dumps(flag_payload, ensure_ascii=False),),
+            )
+
+        # 3) PO scope='flagged' includes speaker, context, qa comments, and re-import does not copy them to units.note
+        po_bytes, _, _, po_count = interchange.export_strings(p, "po", "flagged")
+        assert po_count == 1
+        po_text = po_bytes.decode("utf-8")
+        assert "#. speaker: Astarion" in po_text
+        assert "#. context: Camp dialogue; Act 1" in po_text
+        assert "#. qa: [warning:glossary] expected Σκιόκαρδη" in po_text
+        assert "#. qa: [error:placeholder] missing [1]" in po_text
+
+        po_edited = po_text.replace(
+            'msgstr "Πατήστε <i>Enter</i> για συνέχεια."',
+            'msgstr "Πάτησε <i>Enter</i> για συνέχεια."',
+        ).encode("utf-8")
+        po_res = interchange.import_strings(p, po_edited, "flagged.po", dry_run=False)
+        assert po_res["updated"] == 1
+        h003_after_po = p.conn.execute("SELECT target, note, speaker, context FROM units WHERE uid='h003'").fetchone()
+        assert h003_after_po["target"] == "Πάτησε <i>Enter</i> για συνέχεια."
+        assert h003_after_po["note"] is None
+        assert h003_after_po["speaker"] == "Astarion"
+        assert h003_after_po["context"] == "Camp dialogue; Act 1"
+
+        # Restore flags on h003 for TMX check
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET flags=? WHERE uid='h003'",
+                (json.dumps(flag_payload, ensure_ascii=False),),
+            )
+
+        # 4) TMX scope='flagged' includes x-speaker, x-context, x-qa props, and parse_tmx leaves note empty
+        tmx_bytes, _, _, tmx_count = interchange.export_strings(p, "tmx", "flagged")
+        assert tmx_count == 1
+        tmx_root = ET.fromstring(tmx_bytes.decode("utf-8"))
+        tu_tmx = tmx_root.find(".//tu")
+        props = {el.attrib.get("type"): el.text for el in tu_tmx.findall("prop")}
+        assert props["x-speaker"] == "Astarion"
+        assert props["x-context"] == "Camp dialogue; Act 1"
+        assert "[warning:glossary] expected Σκιόκαρδη" in props["x-qa"]
+        assert "[error:placeholder] missing [1]" in props["x-qa"]
+        tmx_recs = interchange.parse_tmx(tmx_bytes, "en", "el")
+        assert len(tmx_recs) == 1
+        assert tmx_recs[0]["note"] == ""
+    finally:
+        p.close()
