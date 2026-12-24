@@ -15,7 +15,7 @@ _LOCK = threading.Lock()
 KEEP_SECONDS = 600        # a finished job's result stays this long
 MAX_MESSAGES = 200        # progress lines kept per job (the newest)
 # jobs that leave nothing half-written when they stop between two progress messages
-CANCELLABLE = {"scan", "qa", "build", "clean", "context", "fonts", "rescan", "glossary", "glossary-propagate"}
+CANCELLABLE = {"scan", "qa", "build", "clean", "context", "fonts", "rescan", "group-rescan", "glossary", "glossary-propagate"}
 
 
 class Cancelled(Exception):

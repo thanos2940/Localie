@@ -69,7 +69,7 @@ export async function home(params = {}) {
                 const btn = e.currentTarget;
                 const origLabel = btn.textContent;
                 btn.disabled = true;
-                btn.textContent = 'Syncing…';
+                btn.textContent = 'Checking…';
                 try {
                   await runGroupSyncPatch({
                     groupId: group.groupId,

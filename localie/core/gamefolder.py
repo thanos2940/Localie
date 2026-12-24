@@ -1251,6 +1251,7 @@ def refresh_group(
     projects: list[Project],
     progress: Callable[[str], None] = lambda m: None,
     *,
+    dry_run: bool = False,
     keep_uids: list[str] | set[str] | tuple[str, ...] | None = None,
     keep_all: bool = False,
     exclude_uids: list[str] | set[str] | tuple[str, ...] | None = None,
@@ -1258,9 +1259,11 @@ def refresh_group(
 ) -> dict:
     """Sync a game patch across all healthy sibling generic projects by reading ``game_dir`` once.
 
-    Reads every resource's current bytes from ``game_dir`` in a single pass, updates changed
-    ``source/originals/`` atomically (hardlinking from the leader when possible so hardlinked
-    inodes are never mutated in place), and runs ``import_source()`` on each sibling.
+    Reads every resource's current bytes from ``game_dir`` in a single pass. When ``dry_run`` is
+    True, computes changed files, per-language string counts, and QA error counts without modifying
+    backups, ``source/originals/``, manifests, export metadata, or SQLite tables. Otherwise updates
+    changed ``source/originals/`` atomically (hardlinking from the leader when possible so
+    hardlinked inodes are never mutated in place) and runs ``import_source()`` on each sibling.
     """
     if not projects:
         raise ValueError("no projects in game group")
@@ -1277,7 +1280,7 @@ def refresh_group(
         for p in projects:
             locks.enter_context(_acquire_lock(p, blocking=False, action="rescan"))
         return _refresh_group_locked(
-            projects, game_dir, group_id, progress, keep_uids=keep_uids, keep_all=keep_all,
+            projects, game_dir, group_id, progress, dry_run=dry_run, keep_uids=keep_uids, keep_all=keep_all,
             exclude_uids=exclude_uids, keep_approvals=keep_approvals)
 
 
@@ -1293,12 +1296,17 @@ def _forget_exports(p: Project, paths: set[str]) -> None:
     db.set_meta(p.conn, "game_export", meta)
 
 
+def _is_job_cancelled(exc: BaseException) -> bool:
+    return type(exc).__name__ == "Cancelled" and type(exc).__module__.endswith("jobs")
+
+
 def _refresh_group_locked(
     projects: list[Project],
     game_dir: Path,
     group_id: str,
     progress: Callable[[str], None],
     *,
+    dry_run: bool = False,
     keep_uids: list[str] | set[str] | tuple[str, ...] | None,
     keep_all: bool,
     exclude_uids: list[str] | set[str] | tuple[str, ...] | None,
@@ -1343,7 +1351,7 @@ def _refresh_group_locked(
                     source = backup                          # the game still has our export
                 elif any_in_progress and live_sha1 != orig_sha1:
                     source = backup                          # incomplete export: keep the backup
-                else:
+                elif not dry_run:
                     atomic_copy(live, backup)
                     if not any_in_progress:
                         new_originals.add(rel)
@@ -1356,9 +1364,9 @@ def _refresh_group_locked(
             open_kw = {"game_dir": game_dir} if container in ("ue_pak", "ue_iostore") else {}
             with archives.open_archive(source, container, **open_kw) as ar:
                 data = ar.read(r["member"])
-                if container == "ue_iostore" and source == live:
+                if not dry_run and container == "ue_iostore" and source == live:
                     chunk_id = ar.chunk_id_hex(r["member"]) or ""
-            if source == live:
+            if not dry_run and source == live:
                 if rel not in archive_facts:
                     archive_facts[rel] = generic._archive_facts(game_dir, {**r, "path": rel})
                 facts = archive_facts[rel]
@@ -1366,7 +1374,7 @@ def _refresh_group_locked(
             data = source.read_bytes()
         fetched[rk] = (data, hashlib.sha1(data).hexdigest(), facts, chunk_id)
 
-    # Propagate updated originals and re-import into every healthy sibling.
+    # Propagate updated originals and re-import (or preview) into every healthy sibling.
     written_canonical: dict[tuple[str, str], Path] = {}
     cached_entries: dict[tuple, list] = {}
     all_changed_files: list[str] = []
@@ -1382,24 +1390,29 @@ def _refresh_group_locked(
             man = copy.deepcopy(old_man)
             base = p.adapter.manifest_path.parent
             changed_files: list[str] = []
+            overrides: dict[str, bytes] = {}
             for r in man.get("resources") or []:
                 rk = (r["path"], r.get("member") or "")
                 if rk not in fetched:
                     continue
                 data, digest, arch_facts, chunk_id = fetched[rk]
-                if arch_facts is not None:
-                    r["archive"] = dict(arch_facts)
-                if chunk_id:
-                    r.setdefault("options", {})["chunk_id"] = chunk_id
+                if not dry_run:
+                    if arch_facts is not None:
+                        r["archive"] = dict(arch_facts)
+                    if chunk_id:
+                        r.setdefault("options", {})["chunk_id"] = chunk_id
                 if digest != r.get("sha1"):
-                    dst_orig = pathguard.resolve_contained_relative(base, r.get("original"), label="manifest original")
-                    undo.remember(dst_orig)
-                    canon = written_canonical.get(rk)
-                    if canon is None:
-                        _write_original_atomic(dst_orig, data)
-                        written_canonical[rk] = dst_orig
+                    if dry_run:
+                        overrides[r["id"]] = data
                     else:
-                        _link_or_write_original_atomic(canon, dst_orig, data)
+                        dst_orig = pathguard.resolve_contained_relative(base, r.get("original"), label="manifest original")
+                        undo.remember(dst_orig)
+                        canon = written_canonical.get(rk)
+                        if canon is None:
+                            _write_original_atomic(dst_orig, data)
+                            written_canonical[rk] = dst_orig
+                        else:
+                            _link_or_write_original_atomic(canon, dst_orig, data)
                     r["sha1"] = digest
                     label = r.get("member") or r["path"]
                     changed_files.append(label)
@@ -1407,10 +1420,11 @@ def _refresh_group_locked(
                         seen_changed_files.add(label)
                         all_changed_files.append(label)
 
-            _forget_exports(p, new_originals)
-            undo.remember(p.adapter.manifest_path)
-            _write_manifest(p.adapter.manifest_path, man)
-            p.adapter.manifest = man
+            if not dry_run:
+                _forget_exports(p, new_originals)
+                undo.remember(p.adapter.manifest_path)
+                _write_manifest(p.adapter.manifest_path, man)
+                p.adapter.manifest = man
             if changed_files:
                 # Reuse extracted entries across siblings sharing the same resource IDs & hashes.
                 sig = tuple((r["id"], r["sha1"], r["format"], json.dumps(r.get("options") or {}, sort_keys=True))
@@ -1418,19 +1432,32 @@ def _refresh_group_locked(
                 entries = cached_entries.get(sig)
                 if entries is None:
                     progress(f"Extracting updated strings for {p.name}…")
-                    entries = p.adapter.extract(p.adapter.manifest_path)
+                    entries = (
+                        p.adapter.extract(p.adapter.manifest_path, overrides=overrides)
+                        if dry_run
+                        else p.adapter.extract(p.adapter.manifest_path)
+                    )
                     cached_entries[sig] = entries
-                progress(f"Updating {p.config['target_lang']} ({p.slug})…")
-                imp = p.import_source(
-                    progress=progress,
-                    keep_uids=keep_uids,
-                    keep_all=keep_all,
-                    exclude_uids=exclude_uids,
-                    keep_approvals=keep_approvals,
-                    entries_override=entries,
-                )
+                progress(f"{'Previewing' if dry_run else 'Updating'} {p.config['target_lang']} ({p.slug})…")
+                if dry_run:
+                    imp = p.import_source(
+                        progress=progress,
+                        dry_run=True,
+                        entries_override=entries,
+                        diff_offset=0,
+                        diff_limit=1,
+                    )
+                else:
+                    imp = p.import_source(
+                        progress=progress,
+                        keep_uids=keep_uids,
+                        keep_all=keep_all,
+                        exclude_uids=exclude_uids,
+                        keep_approvals=keep_approvals,
+                        entries_override=entries,
+                    )
             else:
-                imp = {"total": 0, "added": 0, "changed": 0, "kept": 0, "obsolete": 0}
+                imp = {"total": 0, "added": 0, "changed": 0, "kept": 0, "demoted": 0, "obsolete": 0, "qa_error_count": 0}
 
             per_project.append({
                 "slug": p.slug,
@@ -1444,6 +1471,7 @@ def _refresh_group_locked(
                 "demoted": imp.get("demoted", 0),
                 "obsolete": imp.get("obsolete", 0),
                 "total": imp.get("total", 0),
+                "qa_error_count": imp.get("qa_error_count", 0),
             })
             undo.__exit__(None, None, None)
         except Exception as exc:
@@ -1452,8 +1480,10 @@ def _refresh_group_locked(
             restored = {path for path, _snap in undo.files}
             written_canonical = {k: v for k, v in written_canonical.items() if v not in restored}
             p.adapter.manifest = old_man
-            if old_export and db.get_meta(p.conn, "game_export") != old_export:
+            if not dry_run and old_export and db.get_meta(p.conn, "game_export") != old_export:
                 db.set_meta(p.conn, "game_export", old_export)
+            if _is_job_cancelled(exc):
+                raise
             errors.append({
                 "slug": p.slug,
                 "name": p.name,
@@ -1463,10 +1493,12 @@ def _refresh_group_locked(
             })
 
     return {
+        "dry_run": dry_run,
         "group_id": group_id,
         "changed": all_changed_files,
         "changed_files": all_changed_files,
         "projects": per_project,
+        "qa_error_count": sum(row.get("qa_error_count", 0) for row in per_project),
         "errors": errors,
     }
 

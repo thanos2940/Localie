@@ -370,6 +370,7 @@ export async function runJob(jobId, statusEl) {
       if (statusEl) statusEl.textContent = j.messages.at(-1) || 'Working…';
       if (statusEl && j.can_cancel && !stop && j.status === 'running') {
         stop = h('button', {
+          type: 'button',
           class: 'small',
           style: { marginLeft: '8px' },
           onclick: () => {
@@ -553,6 +554,7 @@ export function modal(title, body, actions = [], opts = {}) {
   const titleId = `localie-modal-title-${++modalSeq}`;
   let backdropDown = false;
   let closed = false;
+  let busy = Boolean(opts.busy);
 
   const getFocusable = () => [...dlg.querySelectorAll(FOCUSABLE_SELECTOR)]
     .filter((el) => el instanceof HTMLElement && !el.hasAttribute('disabled') && (el.offsetParent !== null || el === document.activeElement));
@@ -576,23 +578,48 @@ export function modal(title, body, actions = [], opts = {}) {
     }
   };
 
+  const requestClose = () => {
+    if (!busy) close();
+  };
+
+  const headerCloseBtn = h('button', {
+    type: 'button',
+    class: 'ghost small',
+    'aria-label': 'Close modal',
+    disabled: busy,
+    onclick: requestClose,
+  }, opts.closeLabel || 'Close');
+
+  let jobStatusWrap = null;
+  let jobStatusEl = null;
+  if (opts.jobStatus) {
+    jobStatusEl = h('span', { class: 'progress-msgs modal-job-msg', 'aria-live': 'polite' });
+    jobStatusWrap = h('div', {
+      class: 'modal-job-status',
+      'data-purpose': 'modal-job-status',
+      hidden: true,
+    },
+    h('span', { class: 'modal-job-spinner', 'aria-hidden': 'true' }),
+    jobStatusEl);
+  }
+
   const dlg = h('dialog', {
-    class: `modal${opts.narrow ? ' narrow' : ''}`,
+    class: `modal${opts.narrow ? ' narrow' : opts.medium ? ' medium' : ''}`,
     role: 'dialog',
     'aria-modal': 'true',
     'aria-labelledby': titleId,
     tabindex: '-1',
     onpointerdown: (e) => { backdropDown = e.target === dlg; },
     onclick: (e) => {
-      if (e.target !== dlg) return;
+      if (e.target !== dlg || busy) return;
       const r = dlg.getBoundingClientRect();
       const outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      if (backdropDown || outside) close();
+      if (backdropDown || outside) requestClose();
     },
     onkeydown: (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        close();
+        requestClose();
         return;
       }
       if (e.key === 'Tab') {
@@ -620,13 +647,13 @@ export function modal(title, body, actions = [], opts = {}) {
     h('h2', { id: titleId, style: { margin: 0 } }, title),
     h('div', { class: 'spacer' }),
     actions,
-    h('button', { type: 'button', class: 'ghost small', 'aria-label': 'Close modal', onclick: close }, opts.closeLabel || 'Close')),
+    headerCloseBtn),
   h('div', { class: 'body' }, body),
-  opts.footer ? h('footer', {}, opts.footer) : null);
+  (opts.footer || jobStatusWrap) ? h('footer', {}, jobStatusWrap, opts.footer) : null);
 
   dlg.addEventListener('cancel', (e) => {
     e.preventDefault();
-    close();
+    requestClose();
   });
 
   dlg.addEventListener('close', () => {
@@ -636,6 +663,28 @@ export function modal(title, body, actions = [], opts = {}) {
     if (prevFocus && prevFocus.isConnected) prevFocus.focus();
     opts.onClose?.();
   });
+
+  const setBusy = (flag) => {
+    busy = Boolean(flag);
+    headerCloseBtn.disabled = busy;
+    if (busy) {
+      dlg.dataset.busy = 'true';
+      dlg.setAttribute('aria-busy', 'true');
+    } else {
+      delete dlg.dataset.busy;
+      dlg.removeAttribute('aria-busy');
+    }
+  };
+
+  const setJobActive = (active, initialMsg = '') => {
+    if (!jobStatusWrap || !jobStatusEl) return;
+    const on = Boolean(active);
+    jobStatusWrap.hidden = !on;
+    dlg.classList.toggle('is-job-active', on);
+    jobStatusEl.textContent = on ? initialMsg : '';
+  };
+
+  if (busy) setBusy(true);
 
   document.body.append(dlg);
   dlg.showModal();
@@ -648,6 +697,11 @@ export function modal(title, body, actions = [], opts = {}) {
     else dlg.focus();
   }
   close.close = close;
+  close.setBusy = setBusy;
+  close.setJobActive = setJobActive;
+  close.statusEl = jobStatusEl;
+  close.statusWrap = jobStatusWrap;
+  close.dialog = dlg;
   return close;
 }
 
