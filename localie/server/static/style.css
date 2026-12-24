@@ -852,6 +852,13 @@ button.link-btn:hover { border-color: transparent; text-decoration: underline; }
 .export-qa-banner .issue-icon { margin-top: 2px; }
 .export-qa-link { color: var(--accent); font-weight: 600; white-space: nowrap; text-decoration: none; }
 .export-qa-link:hover { text-decoration: underline; }
+.card-head-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.card-head-row h2 { margin: 0; }
+.unsaved-indicator { font-size: 12px; font-weight: 600; color: var(--warn); white-space: nowrap; }
+.unsaved-indicator.hidden { display: none; }
+.standalone-qa-blocked { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 4px 10px; border-radius: 6px;
+  background: var(--warn-bg); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); font-size: 12px; line-height: 1.4; }
+.standalone-qa-blocked:empty { display: none; }
 .patch-col-handle { font-weight: 600; color: var(--text); }
 .patch-col-diff, .patch-col-target { white-space: pre-wrap; word-break: break-word; }
 .patch-pager { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 4px; }
