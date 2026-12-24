@@ -377,6 +377,8 @@ def _add_column(conn: sqlite3.Connection, table: str, column: str, definition: s
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+STUCK_AFTER = 3  # failed batches after which the runner leaves a string to a person
+
 RISK_BAND_EXPR = (
     "CASE WHEN risk >= 70 THEN 0 WHEN risk >= 40 THEN 1 WHEN risk >= 1 THEN 2 ELSE 3 END"
 )
@@ -750,6 +752,193 @@ def _review_index_with_attempts(conn: sqlite3.Connection) -> None:
     )
 
 
+def _unit_words_expr(prefix: str = "") -> str:
+    status = f"{prefix}status"
+    source = f"{prefix}source"
+    return (
+        f"CASE WHEN {status} NOT IN ('skip','obsolete') "
+        f"THEN length({source}) - length(replace({source}, ' ', '')) + 1 ELSE 0 END"
+    )
+
+
+def _unit_flagged_expr(prefix: str = "") -> str:
+    flags = f"{prefix}flags"
+    return (
+        f"CASE WHEN {flags} IS NOT NULL AND {flags} != '[]' "
+        f"AND json_valid({flags}) AND json_type({flags}) = 'array' "
+        f"AND EXISTS ("
+        f"SELECT 1 FROM json_each({flags}) "
+        f"WHERE type = 'object' AND json_type(value, '$.code') = 'text' "
+        f"AND json_extract(value, '$.code') != ''"
+        f") THEN 1 ELSE 0 END"
+    )
+
+
+def _unit_stuck_expr(prefix: str = "") -> str:
+    return f"CASE WHEN {prefix}status = 'new' AND {prefix}attempts >= {STUCK_AFTER} THEN 1 ELSE 0 END"
+
+
+def create_unit_stats_triggers(conn: sqlite3.Connection) -> None:
+    new_words = _unit_words_expr("new.")
+    old_words = _unit_words_expr("old.")
+    new_flagged = _unit_flagged_expr("new.")
+    old_flagged = _unit_flagged_expr("old.")
+    new_stuck = _unit_stuck_expr("new.")
+    old_stuck = _unit_stuck_expr("old.")
+
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_stats_ai AFTER INSERT ON units BEGIN "
+        "INSERT INTO unit_stats(kind, status, n, chars, words, flagged, stuck) "
+        f"VALUES (new.kind, new.status, 1, length(new.source), {new_words}, {new_flagged}, {new_stuck}) "
+        "ON CONFLICT(kind, status) DO UPDATE SET "
+        "n = n + 1, "
+        "chars = chars + excluded.chars, "
+        "words = words + excluded.words, "
+        "flagged = flagged + excluded.flagged, "
+        "stuck = stuck + excluded.stuck; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_stats_ad AFTER DELETE ON units BEGIN "
+        "UPDATE unit_stats SET "
+        "n = n - 1, "
+        "chars = chars - length(old.source), "
+        f"words = words - ({old_words}), "
+        f"flagged = flagged - ({old_flagged}), "
+        f"stuck = stuck - ({old_stuck}) "
+        "WHERE kind = old.kind AND status = old.status; "
+        "DELETE FROM unit_stats WHERE kind = old.kind AND status = old.status AND n <= 0; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_stats_au "
+        "AFTER UPDATE OF kind, status, source, flags, attempts ON units "
+        "WHEN old.kind IS NOT new.kind OR old.status IS NOT new.status "
+        "OR old.source IS NOT new.source OR old.flags IS NOT new.flags "
+        "OR old.attempts IS NOT new.attempts BEGIN "
+        "UPDATE unit_stats SET "
+        "n = n - 1, "
+        "chars = chars - length(old.source), "
+        f"words = words - ({old_words}), "
+        f"flagged = flagged - ({old_flagged}), "
+        f"stuck = stuck - ({old_stuck}) "
+        "WHERE kind = old.kind AND status = old.status; "
+        "DELETE FROM unit_stats WHERE kind = old.kind AND status = old.status AND n <= 0; "
+        "INSERT INTO unit_stats(kind, status, n, chars, words, flagged, stuck) "
+        f"VALUES (new.kind, new.status, 1, length(new.source), {new_words}, {new_flagged}, {new_stuck}) "
+        "ON CONFLICT(kind, status) DO UPDATE SET "
+        "n = n + 1, "
+        "chars = chars + excluded.chars, "
+        "words = words + excluded.words, "
+        "flagged = flagged + excluded.flagged, "
+        "stuck = stuck + excluded.stuck; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_pending_ai AFTER INSERT ON units "
+        "WHEN new.status IN ('new', 'claimed') BEGIN "
+        "UPDATE unit_stats_meta SET unique_left = unique_left + ("
+        "CASE WHEN EXISTS (SELECT 1 FROM unit_pending_hashes WHERE source_hash = new.source_hash) "
+        "THEN 0 ELSE 1 END"
+        ") WHERE id = 1; "
+        "INSERT INTO unit_pending_hashes(source_hash, n) VALUES (new.source_hash, 1) "
+        "ON CONFLICT(source_hash) DO UPDATE SET n = n + 1; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_pending_ad AFTER DELETE ON units "
+        "WHEN old.status IN ('new', 'claimed') BEGIN "
+        "UPDATE unit_pending_hashes SET n = n - 1 WHERE source_hash = old.source_hash; "
+        "UPDATE unit_stats_meta SET unique_left = unique_left - ("
+        "CASE WHEN EXISTS (SELECT 1 FROM unit_pending_hashes WHERE source_hash = old.source_hash AND n <= 0) "
+        "THEN 1 ELSE 0 END"
+        ") WHERE id = 1; "
+        "DELETE FROM unit_pending_hashes WHERE source_hash = old.source_hash AND n <= 0; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_pending_au_rem "
+        "AFTER UPDATE OF status, source_hash ON units "
+        "WHEN old.status IN ('new', 'claimed') "
+        "AND (new.status NOT IN ('new', 'claimed') OR old.source_hash IS NOT new.source_hash) BEGIN "
+        "UPDATE unit_pending_hashes SET n = n - 1 WHERE source_hash = old.source_hash; "
+        "UPDATE unit_stats_meta SET unique_left = unique_left - ("
+        "CASE WHEN EXISTS (SELECT 1 FROM unit_pending_hashes WHERE source_hash = old.source_hash AND n <= 0) "
+        "THEN 1 ELSE 0 END"
+        ") WHERE id = 1; "
+        "DELETE FROM unit_pending_hashes WHERE source_hash = old.source_hash AND n <= 0; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS units_pending_au_add "
+        "AFTER UPDATE OF status, source_hash ON units "
+        "WHEN new.status IN ('new', 'claimed') "
+        "AND (old.status NOT IN ('new', 'claimed') OR old.source_hash IS NOT new.source_hash) BEGIN "
+        "UPDATE unit_stats_meta SET unique_left = unique_left + ("
+        "CASE WHEN EXISTS (SELECT 1 FROM unit_pending_hashes WHERE source_hash = new.source_hash) "
+        "THEN 0 ELSE 1 END"
+        ") WHERE id = 1; "
+        "INSERT INTO unit_pending_hashes(source_hash, n) VALUES (new.source_hash, 1) "
+        "ON CONFLICT(source_hash) DO UPDATE SET n = n + 1; "
+        "END"
+    )
+
+
+def rebuild_unit_stats(conn: sqlite3.Connection) -> None:
+    def _apply() -> None:
+        conn.execute("DELETE FROM unit_stats")
+        conn.execute(
+            "INSERT INTO unit_stats(kind, status, n, chars, words, flagged, stuck) "
+            "SELECT kind, status, count(*), sum(length(source)), "
+            f"sum({_unit_words_expr()}), "
+            f"sum({_unit_flagged_expr()}), "
+            f"sum({_unit_stuck_expr()}) "
+            "FROM units GROUP BY kind, status"
+        )
+        conn.execute("DELETE FROM unit_pending_hashes")
+        conn.execute(
+            "INSERT INTO unit_pending_hashes(source_hash, n) "
+            "SELECT source_hash, count(*) FROM units "
+            "WHERE status IN ('new', 'claimed') GROUP BY source_hash"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO unit_stats_meta(id, unique_left) "
+            "VALUES (1, (SELECT count(*) FROM unit_pending_hashes))"
+        )
+
+    if conn.in_transaction:
+        _apply()
+    else:
+        with Tx(conn):
+            _apply()
+
+
+def _unit_stats(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS unit_stats ("
+        "kind    TEXT NOT NULL, "
+        "status  TEXT NOT NULL, "
+        "n       INTEGER NOT NULL DEFAULT 0, "
+        "chars   INTEGER NOT NULL DEFAULT 0, "
+        "words   INTEGER NOT NULL DEFAULT 0, "
+        "flagged INTEGER NOT NULL DEFAULT 0, "
+        "stuck   INTEGER NOT NULL DEFAULT 0, "
+        "PRIMARY KEY (kind, status))"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS unit_pending_hashes ("
+        "source_hash TEXT PRIMARY KEY, "
+        "n           INTEGER NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS unit_stats_meta ("
+        "id          INTEGER PRIMARY KEY CHECK (id = 1), "
+        "unique_left INTEGER NOT NULL DEFAULT 0)"
+    )
+    create_unit_stats_triggers(conn)
+    rebuild_unit_stats(conn)
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -776,6 +965,7 @@ MIGRATIONS = [
     _unit_labels,
     _review_index_with_attempts,
     _plural_target_sync,
+    _unit_stats,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

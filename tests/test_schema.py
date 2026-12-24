@@ -299,3 +299,113 @@ def test_dismissed_flags_target_clear_migration_and_trigger(tmp_path):
     finally:
         conn.close()
 
+
+def test_unit_stats_migration_idempotency_and_triggers(tmp_path):
+    # Empty database seeds unit_stats_meta(id=1, unique_left=0)
+    empty = db.connect(tmp_path / "empty_stats.db")
+    try:
+        db.init(empty)
+        assert empty.execute("SELECT unique_left FROM unit_stats_meta WHERE id = 1").fetchone()[0] == 0
+        assert empty.execute("SELECT count(*) FROM unit_stats").fetchone()[0] == 0
+        assert empty.execute("SELECT count(*) FROM unit_pending_hashes").fetchone()[0] == 0
+    finally:
+        empty.close()
+
+    # Pre-v23 database migration and idempotency
+    conn = db.connect(tmp_path / "pre_stats.db")
+    try:
+        conn.executescript(db.SCHEMA)
+        pre_version = len(db.MIGRATIONS) - 1
+        for step in db.MIGRATIONS[:pre_version]:
+            step(conn)
+        db.set_meta(conn, "schema_version", pre_version)
+
+        with db.Tx(conn):
+            conn.executemany(
+                "INSERT INTO units(uid, source, source_hash, kind, status, flags, attempts) VALUES (?,?,?,?,?,?,?)",
+                [
+                    ("u1", "Hello brave world", "h1", "dialogue", "new", None, 0),
+                    ("u2", "Hello brave world", "h1", "dialogue", "claimed", "[]", db.STUCK_AFTER - 1),
+                    ("u3", "Stuck line", "h2", "dialogue", "new", '[{"code":"length"}]', db.STUCK_AFTER),
+                    ("u4", "Legacy string flags", "h3", "name", "new", '["legacy_flag"]', 0),
+                    ("u5", "Translated text", "h4", "name", "translated", '[{"code":"tag"},{"code":"latin"}]', db.STUCK_AFTER),
+                    ("u6", "Skip dev", "h5", "dev", "skip", None, 0),
+                    ("u7", "Obsolete row", "h6", "dialogue", "obsolete", '[{"code":"old"}]', db.STUCK_AFTER + 2),
+                ],
+            )
+
+        def _check_parity():
+            expected_stats = {
+                (r[0], r[1]): (r[2], r[3], r[4], r[5], r[6])
+                for r in conn.execute(
+                    "SELECT kind, status, count(*), sum(length(source)), "
+                    "sum(CASE WHEN status NOT IN ('skip','obsolete') "
+                    "THEN length(source) - length(replace(source, ' ', '')) + 1 ELSE 0 END), "
+                    "sum(CASE WHEN id IN (SELECT unit_id FROM unit_flags) THEN 1 ELSE 0 END), "
+                    f"sum(CASE WHEN status = 'new' AND attempts >= {db.STUCK_AFTER} THEN 1 ELSE 0 END) "
+                    "FROM units GROUP BY kind, status"
+                )
+            }
+            actual_stats = {
+                (r[0], r[1]): (r[2], r[3], r[4], r[5], r[6])
+                for r in conn.execute("SELECT kind, status, n, chars, words, flagged, stuck FROM unit_stats")
+            }
+            assert actual_stats == expected_stats
+            assert all(v[0] > 0 for v in actual_stats.values())
+
+            expected_pending = {
+                r[0]: r[1]
+                for r in conn.execute(
+                    "SELECT source_hash, count(*) FROM units WHERE status IN ('new','claimed') GROUP BY source_hash"
+                )
+            }
+            actual_pending = {
+                r[0]: r[1] for r in conn.execute("SELECT source_hash, n FROM unit_pending_hashes")
+            }
+            assert actual_pending == expected_pending
+            assert all(v > 0 for v in actual_pending.values())
+            unique_left = conn.execute("SELECT unique_left FROM unit_stats_meta WHERE id = 1").fetchone()[0]
+            assert unique_left == len(expected_pending)
+
+        db.init(conn)
+        assert db.schema_version(conn) == db.SCHEMA_VERSION
+        _check_parity()
+
+        # Idempotent re-run
+        db.init(conn)
+        db._unit_stats(conn)
+        _check_parity()
+
+        # Target-only update must not fire stats triggers (only 1 change + FTS)
+        conn.execute("UPDATE units SET target='Γεια' WHERE uid='u1'")
+        before = conn.total_changes
+        conn.execute("UPDATE units SET target='Γεια' WHERE uid='u1'")
+        assert conn.total_changes - before == 1
+        _check_parity()
+
+        # Mutations: status, kind, source, source_hash, flags, attempts, and delete
+        conn.execute("UPDATE units SET status='claimed' WHERE uid='u1'")
+        _check_parity()
+        conn.execute("UPDATE units SET status='translated' WHERE uid='u1'")
+        _check_parity()
+        conn.execute("UPDATE units SET status='translated' WHERE uid='u2'")
+        _check_parity()
+        conn.execute("UPDATE units SET status='new', source='Updated text here', source_hash='h_new' WHERE uid='u2'")
+        _check_parity()
+        conn.execute("UPDATE units SET source='Changed again', source_hash='h_new2' WHERE uid='u2'")
+        _check_parity()
+        conn.execute("UPDATE units SET kind='description', flags='[{\"code\":\"markup\"}]', attempts=? WHERE uid='u4'", (db.STUCK_AFTER,))
+        _check_parity()
+        conn.execute("UPDATE units SET attempts=? WHERE uid='u3'", (db.STUCK_AFTER - 1,))
+        _check_parity()
+        conn.execute("UPDATE units SET flags='[\"legacy_only\"]' WHERE uid='u4'")
+        _check_parity()
+        conn.execute("DELETE FROM units WHERE uid IN ('u6', 'u7', 'u4')")
+        _check_parity()
+        conn.execute("DELETE FROM units")
+        _check_parity()
+        assert conn.execute("SELECT unique_left FROM unit_stats_meta WHERE id = 1").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+

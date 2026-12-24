@@ -1188,6 +1188,150 @@ def test_stats_single_pass_parity_and_write_invalidated_cache(tmp_path: Path, mo
         runner.drop(slug)
 
 
+def test_unit_stats_parity_mutations_bulk_import_and_cache_max_age(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    slug, folder, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Stats Triggers")
+
+    def reference_count(conn) -> dict:
+        by_status = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM units GROUP BY status")}
+        by_kind: dict[str, dict] = {}
+        for kind, status, n, chars in conn.execute(
+                "SELECT kind, status, count(*), sum(length(source)) FROM units GROUP BY kind, status"):
+            k = by_kind.setdefault(kind, {"total": 0, "chars": 0})
+            k[status] = n
+            k["total"] += n
+            k["chars"] += chars or 0
+        total = sum(v for k, v in by_status.items() if k != "obsolete")
+        active = total - by_status.get("skip", 0)
+        done = sum(by_status.get(s, 0) for s in proj_mod.TRANSLATED)
+        words = conn.execute(
+            "SELECT sum(length(source) - length(replace(source, ' ', '')) + 1) FROM units "
+            "WHERE status NOT IN ('skip','obsolete')").fetchone()[0] or 0
+        unique_left = conn.execute(
+            "SELECT count(DISTINCT source_hash) FROM units WHERE status IN ('new','claimed')").fetchone()[0]
+        gloss = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
+        tasks = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
+        flagged = conn.execute("SELECT count(DISTINCT unit_id) FROM unit_flags").fetchone()[0]
+        stuck = conn.execute(
+            f"SELECT count(*) FROM units WHERE status='new' AND attempts >= {proj_mod.STUCK_AFTER}"
+        ).fetchone()[0]
+        return {"total": total, "active": active, "done": done, "by_status": by_status, "by_kind": by_kind,
+                "words": words, "unique_left": unique_left, "glossary": gloss, "tasks": tasks, "flagged": flagged,
+                "stuck": stuck, "percent": round(100 * done / active, 2) if active else 0.0}
+
+    with server.opened(slug) as p:
+        p.conn.execute("DELETE FROM units")
+        assert p._count() == reference_count(p.conn)
+        assert p._count()["unique_left"] == 0
+        assert p._count()["by_status"] == {}
+        assert p._count()["by_kind"] == {}
+
+        # Inserts including duplicate hashes, legacy string-array flags, and STUCK_AFTER boundary
+        p.conn.executemany(
+            "INSERT INTO units(uid, source, source_hash, kind, status, flags, attempts) VALUES (?,?,?,?,?,?,?)",
+            [
+                ("u1", "Alpha beta", "h1", "dialogue", "new", None, 0),
+                ("u2", "Alpha beta", "h1", "dialogue", "claimed", '["legacy_str"]', proj_mod.STUCK_AFTER - 1),
+                ("u3", "Gamma delta epsilon", "h2", "name", "new", '[{"code":"length"}]', proj_mod.STUCK_AFTER),
+                ("u4", "Dev label", "h3", "dev", "skip", None, 0),
+            ],
+        )
+        assert p._count() == reference_count(p.conn)
+
+        # Updates: status transitions, STUCK_AFTER crossing, flags, source_hash, kind, and deletes
+        p.conn.execute("UPDATE units SET status='translated', flags='[{\"code\":\"qa\"}]' WHERE uid='u1'")
+        assert p._count() == reference_count(p.conn)
+        p.conn.execute("UPDATE units SET attempts=?, kind='description' WHERE uid='u3'", (proj_mod.STUCK_AFTER - 1,))
+        assert p._count() == reference_count(p.conn)
+        p.conn.execute("UPDATE units SET status='new', attempts=? WHERE uid='u2'", (proj_mod.STUCK_AFTER,))
+        assert p._count() == reference_count(p.conn)
+        p.conn.execute("UPDATE units SET source='Changed source', source_hash='h_changed' WHERE uid='u2'")
+        assert p._count() == reference_count(p.conn)
+        p.conn.execute("DELETE FROM units WHERE uid='u4'")
+        assert "skip" not in p._count()["by_status"]
+        assert "dev" not in p._count()["by_kind"]
+        assert p._count() == reference_count(p.conn)
+
+        # Bulk import (>5000 rows) rebuilds stats and restores insert triggers
+        entries = [
+            SimpleNamespace(uid=f"bulk_{i}", version=1, text=f"Line number {i % 500}")
+            for i in range(5005)
+        ]
+        res = p.import_source(entries_override=entries)
+        assert res["added"] == 5005
+        assert p._count() == reference_count(p.conn)
+
+        # Insert triggers must be restored after bulk import
+        trigs = {
+            r[0]
+            for r in p.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' "
+                "AND name IN ('units_stats_ai', 'units_pending_ai')"
+            )
+        }
+        assert trigs == {"units_stats_ai", "units_pending_ai"}
+        p.conn.execute(
+            "INSERT INTO units(uid, source, source_hash, kind, status, attempts) "
+            "VALUES ('post_bulk', 'Brand new unique line', 'h_post_bulk', 'dialogue', 'new', ?)",
+            (proj_mod.STUCK_AFTER,),
+        )
+        assert p._count() == reference_count(p.conn)
+
+    # Project.close() after a dirty write preserves _STATS entry with version=None for max_age throttling
+    proj_mod.clear_caches(folder)
+    orig_count = proj_mod.Project._count
+    count_calls = 0
+
+    def tracked_count(self):
+        nonlocal count_calls
+        count_calls += 1
+        return orig_count(self)
+
+    monkeypatch.setattr(proj_mod.Project, "_count", tracked_count)
+
+    with server.opened(slug) as p:
+        initial = p.stats()
+    assert count_calls == 1
+    assert str(folder) in proj_mod._STATS
+
+    # Perform a dirty write and close()
+    with server.opened(slug) as p:
+        p.conn.execute("UPDATE units SET status='translated' WHERE uid='post_bulk'")
+        expected_after_write = reference_count(p.conn)
+
+    # Entry stays in _STATS with version cleared to None
+    hit = proj_mod._STATS.get(str(folder))
+    assert hit is not None
+    assert hit[1] is None
+
+    # max_age > 0 caller is throttled and reuses cached stats without recomputing
+    with server.opened(slug) as p:
+        throttled = p.stats(max_age=30)
+    assert throttled == initial
+    assert count_calls == 1
+
+    # max_age=0 caller recomputes immediately and returns fresh stats
+    with server.opened(slug) as p:
+        fresh = p.stats(max_age=0)
+    assert fresh == expected_after_write
+    assert count_calls == 2
+
+    # Once max_age expires after another dirty write, max_age > 0 recomputes
+    with server.opened(slug) as p:
+        p.conn.execute("DELETE FROM units WHERE uid='post_bulk'")
+        expected_after_delete = reference_count(p.conn)
+    with proj_mod._STATS_LOCK:
+        ts, ver, cached = proj_mod._STATS[str(folder)]
+        assert ver is None
+        proj_mod._STATS[str(folder)] = (ts - 10.0, ver, cached)
+    with server.opened(slug) as p:
+        refreshed = p.stats(max_age=2)
+    assert refreshed == expected_after_delete
+    assert count_calls == 3
+
+
+
 def test_static_css_and_html_layout_a11y_regressions():
     status_css, _ = _call("GET", "/static/style.css", headers={"Host": "127.0.0.1:8765"})
     assert status_css == 200
