@@ -311,14 +311,30 @@ async function route() {
         updateLiveBadgeFromRunners(payload.active_runners);
       }
       if (payload.slug && payload.slug === state.slug && state.info) {
-        if (payload.stats) state.info.stats = payload.stats;
+        let sidebarDirty = false;
+        if (payload.stats) {
+          if (JSON.stringify(state.info.stats) !== JSON.stringify(payload.stats)) {
+            sidebarDirty = true;
+          }
+          state.info.stats = payload.stats;
+        }
         if (payload.runner) {
-          state.info.runner = {
+          const nextRunner = {
             running: Boolean(payload.runner.running),
             status: payload.runner.status,
             message: payload.runner.message,
           };
+          const prevRunner = state.info.runner || {};
+          if (
+            Boolean(prevRunner.running) !== nextRunner.running ||
+            prevRunner.status !== nextRunner.status ||
+            prevRunner.message !== nextRunner.message
+          ) {
+            sidebarDirty = true;
+          }
+          state.info.runner = nextRunner;
         }
+        if (sidebarDirty) state.onSidebarRefresh?.();
       }
       if (state.onStateChange) state.onStateChange(payload);
     }, () => {
