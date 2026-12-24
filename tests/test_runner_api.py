@@ -2440,3 +2440,47 @@ def test_resume_now_clears_and_persists_empty_budget_paused(project, api):
     assert saved["budget_paused"] == []
 
 
+@pytest.mark.parametrize("finish_reason", ["length", "MAX_TOKENS"])
+def test_call_single_and_call_propagate_truncated_and_finish_reason(project, monkeypatch, finish_reason):
+    model_id = "api:gemini:gemini-2.5-flash" if finish_reason == "MAX_TOKENS" else "api:openai:gpt-4o-mini"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": model_id,
+        "budget_cost_project": 0.0,
+    })
+    monkeypatch.setattr(runner_mod, "engine_command", lambda eng: None)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    def fake_api_call(model, prompt, stop=None, timeout=600.0, **kwargs):
+        return ApiReply(
+            text="1| Κομμένη μετάφρα",
+            tokens_in=80,
+            tokens_out=256,
+            cached_in=20,
+            cost_usd=0.0005,
+            cost_unknown=False,
+            seconds=0.03,
+            truncated=True,
+            finish_reason=finish_reason,
+        )
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+
+    r = Runner(project.folder)
+    r.config.update(engine="antigravity", model="", fallback_models=[])
+
+    single_reply, chosen_model = r.call_single("1| Hello", settings=project.settings)
+    batch_reply = r._call(0, "antigravity", FAKE, model_id, "1| Hello", project.folder)
+
+    assert chosen_model == model_id
+    for rep in (single_reply, batch_reply):
+        assert rep.failure == ""
+        assert rep.truncated is True
+        assert rep.finish_reason == finish_reason
+        assert rep.tokens_in == 80
+        assert rep.tokens_out == 256
+        assert rep.cached_in == 20
+        assert rep.cached_tokens == 20
+
+
+

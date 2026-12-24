@@ -1183,3 +1183,172 @@ def test_parse_openai_message_refusal():
     assert ok.failure == ""
     assert ok.text == "1| Γειά"
 
+
+def test_parse_gemini_excludes_thought_parts():
+    reply = api._parse_gemini({
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"thought": True, "text": "Let me think..."},
+                        {"text": "OK"},
+                    ]
+                },
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 2, "thoughtsTokenCount": 12},
+    })
+    assert reply.failure == ""
+    assert reply.text == "OK"
+    assert reply.tokens_out == 14
+
+    # Thought-only parts must not leak reasoning text
+    thought_only = api._parse_gemini({
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"thought": True, "text": "Internal reasoning only"},
+                    ]
+                },
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 0, "thoughtsTokenCount": 15},
+    })
+    assert thought_only.failure == ""
+    assert thought_only.text == ""
+
+    # Explicit thought=False is kept
+    explicit_false = api._parse_gemini({
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"thought": True, "text": "skip me"},
+                        {"thought": False, "text": "1| Γειά"},
+                    ]
+                },
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 5},
+    })
+    assert explicit_false.text == "1| Γειά"
+
+
+def test_gemini_build_request_respects_output_limit_and_clamps_thinking_budget(monkeypatch):
+    monkeypatch.setattr(api, "MAX_OUTPUT_TOKENS", 16000)
+
+    # thinking_budget above MAX_OUTPUT_TOKENS is clamped strictly below maxOutputTokens
+    for model in ("gemini-2.5-flash", "gemini-2.5-pro"):
+        payload = json.loads(
+            api._build_request("gemini", model, "Translate", "k", thinking_budget=20000).data
+        )
+        gen_cfg = payload["generationConfig"]
+        assert gen_cfg["maxOutputTokens"] == 16000
+        assert gen_cfg["thinkingConfig"]["thinkingBudget"] < gen_cfg["maxOutputTokens"]
+        if model == "gemini-2.5-pro":
+            assert gen_cfg["thinkingConfig"]["thinkingBudget"] >= api._GEMINI_PRO_MIN_THINKING_BUDGET
+
+    # Model-specific max_output_tokens from price table is respected for Gemini
+    custom_prices = {
+        "updated": "2026-12-24",
+        "providers": {
+            "gemini": {
+                "gemini-2.5-pro": {"in": 1.25, "out": 10.0, "cached_in": 0.31, "max_output_tokens": 4096},
+                "gemini-2.5-flash": {"in": 0.15, "out": 0.60, "cached_in": 0.0375, "max_output_tokens": 100},
+            }
+        },
+    }
+    monkeypatch.setattr(api, "_PRICES_CACHE", custom_prices)
+
+    pro_payload = json.loads(
+        api._build_request("gemini", "gemini-2.5-pro", "Translate", "k", thinking_budget=8192).data
+    )
+    pro_cfg = pro_payload["generationConfig"]
+    assert pro_cfg["maxOutputTokens"] == 4096
+    assert api._GEMINI_PRO_MIN_THINKING_BUDGET <= pro_cfg["thinkingConfig"]["thinkingBudget"] < 4096
+
+    # Even when model cap is below _GEMINI_PRO_MIN_THINKING_BUDGET, thinkingBudget stays strictly below maxOutputTokens
+    tiny_prices = {
+        "updated": "2026-12-24",
+        "providers": {
+            "gemini": {
+                "gemini-2.5-pro": {"in": 1.25, "out": 10.0, "cached_in": 0.31, "max_output_tokens": 100},
+            }
+        },
+    }
+    monkeypatch.setattr(api, "_PRICES_CACHE", tiny_prices)
+    tiny_payload = json.loads(api._build_request("gemini", "gemini-2.5-pro", "Translate", "k").data)
+    tiny_cfg = tiny_payload["generationConfig"]
+    assert tiny_cfg["maxOutputTokens"] == 100
+    assert tiny_cfg["thinkingConfig"]["thinkingBudget"] == 99
+
+
+def test_openai_o1_gets_reasoning_headroom_without_reasoning_effort():
+    for model in ("o1", "o1-2024-12-17", "o1-mini", "o1-preview"):
+        payload = json.loads(
+            api._build_request("openai", model, "Translate", "k", max_tokens=256, reasoning_effort="high").data
+        )
+        assert payload["max_completion_tokens"] == min(api.MAX_OUTPUT_TOKENS, 256 + api._REASONING_HEADROOM_TOKENS)
+        assert "max_tokens" not in payload
+        assert "reasoning_effort" not in payload
+
+    # Non-o1 reasoning models still include reasoning_effort and headroom
+    o3_payload = json.loads(
+        api._build_request("openai", "o3-mini", "Translate", "k", max_tokens=256, reasoning_effort="medium").data
+    )
+    assert o3_payload["max_completion_tokens"] == min(api.MAX_OUTPUT_TOKENS, 256 + api._REASONING_HEADROOM_TOKENS)
+    assert o3_payload["reasoning_effort"] == "medium"
+
+
+def test_parse_openai_empty_or_missing_choices_preserves_usage_and_cost(fake_server):
+    _, _, queue = fake_server
+
+    # Direct _parse_openai check with empty choices
+    parsed = api._parse_openai({
+        "choices": [],
+        "usage": {
+            "prompt_tokens": 50,
+            "completion_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        },
+    })
+    assert parsed.failure == "error"
+    assert parsed.text == ""
+    assert parsed.tokens_in == 50
+    assert parsed.tokens_out == 10
+    assert parsed.cached_in == 0
+
+    # Missing choices with cached tokens
+    missing = api._parse_openai({
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "prompt_tokens_details": {"cached_tokens": 40},
+        },
+    })
+    assert missing.failure == "error"
+    assert missing.tokens_in == 60
+    assert missing.cached_in == 40
+    assert missing.tokens_out == 20
+
+    # End-to-end api.call computes cost for empty choices response
+    queue.append((
+        200,
+        {},
+        {
+            "choices": [],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+        },
+    ))
+    reply = call("api:openai:gpt-4o-mini", "Translate")
+    assert reply.failure == "error"
+    assert reply.tokens_in == 50
+    assert reply.tokens_out == 10
+    assert reply.cost_unknown is False
+    assert reply.cost_usd == pytest.approx((50 * 0.15 + 10 * 0.60) / 1_000_000)
+
+
