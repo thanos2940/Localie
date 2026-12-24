@@ -2234,13 +2234,37 @@ export async function strings(params = {}) {
           h('button', {
             type: 'button',
             class: 'primary small',
-            onclick: () => {
+            onclick: async () => {
+              if (isLocked) return;
+              const incomingForms = isPlural ? (res.plural_forms || { [activeCat]: String(res.suggestion ?? '') }) : null;
+              const nextText = isPlural ? '' : String(res.suggestion ?? '');
+              let differs;
+              let dirty;
               if (isPlural) {
-                Object.assign(draftForms, res.plural_forms || { [activeCat]: res.suggestion });
+                const currentState = pluralState();
+                const nextForms = { ...draftForms, [activeCat]: ta.value, ...incomingForms };
+                const nextState = JSON.stringify(pluralCats.map((c) => nextForms[c.category] || ''));
+                differs = nextState !== currentState;
+                dirty = currentState !== origPlurals;
+              } else {
+                differs = ta.value !== nextText;
+                dirty = isTargetDirty();
+              }
+              if (differs && dirty) {
+                const ok = await confirmDialog({
+                  title: 'Replace unsaved edits?',
+                  message: 'You have unsaved changes in the translation box. Applying this AI suggestion will replace your current draft.',
+                  confirmLabel: 'Apply suggestion',
+                  danger: true,
+                });
+                if (!ok || !ta.isConnected) return;
+              }
+              if (isPlural) {
+                Object.assign(draftForms, incomingForms);
                 ta.value = draftForms[activeCat] || '';
                 syncPluralTabs();
               } else {
-                ta.value = res.suggestion;
+                ta.value = nextText;
               }
               if (res.suggestion_f && !taF.value) taF.value = res.suggestion_f;
               syncDirtyUI();
@@ -2350,29 +2374,34 @@ export async function strings(params = {}) {
             }
           : null;
         toast(msg, 'ok', toastOpts);
-        const prevIdx = rows.findIndex((row) => row.id === u.id);
-        const nextNeighborId = prevIdx >= 0 && prevIdx + 1 < rows.length ? rows[prevIdx + 1].id : null;
-        const prevNextCursor = nextCursor;
-        await load();
-        if (nextNeighborId && rows.some((row) => row.id === nextNeighborId)) {
-          await open(nextNeighborId, { force: true });
-        } else if (rows.some((row) => row.id === u.id)) {
-          await move(1, { force: true });
-        } else if (rows.length > 0) {
-          if (prevIdx >= 0 && prevIdx < rows.length) {
-            await open(rows[prevIdx].id, { force: true });
-          } else if (nextCursor) {
-            await goToPage('next', nextCursor, 'first', { force: true });
+        if (approve) {
+          const prevIdx = rows.findIndex((row) => row.id === u.id);
+          const nextNeighborId = prevIdx >= 0 && prevIdx + 1 < rows.length ? rows[prevIdx + 1].id : null;
+          const prevNextCursor = nextCursor;
+          await load();
+          if (nextNeighborId && rows.some((row) => row.id === nextNeighborId)) {
+            await open(nextNeighborId, { force: true });
+          } else if (rows.some((row) => row.id === u.id)) {
+            await move(1, { force: true });
+          } else if (rows.length > 0) {
+            if (prevIdx >= 0 && prevIdx < rows.length) {
+              await open(rows[prevIdx].id, { force: true });
+            } else if (nextCursor) {
+              await goToPage('next', nextCursor, 'first', { force: true });
+            } else {
+              await open(rows[rows.length - 1].id, { force: true });
+            }
+          } else if (prevNextCursor) {
+            await goToPage('next', prevNextCursor, 'first', { force: true });
           } else {
-            await open(rows[rows.length - 1].id, { force: true });
+            selected = null;
+            activeEditorActions = null;
+            syncHash();
+            fill(editor, h('div', { class: 'empty' }, 'Select a string to edit it.'));
           }
-        } else if (prevNextCursor) {
-          await goToPage('next', prevNextCursor, 'first', { force: true });
         } else {
-          selected = null;
-          activeEditorActions = null;
-          syncHash();
-          fill(editor, h('div', { class: 'empty' }, 'Select a string to edit it.'));
+          await load();
+          await open(savedId, { force: true });
         }
       } catch (e) { fail(e); }
     }
