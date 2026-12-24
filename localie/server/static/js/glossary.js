@@ -76,11 +76,11 @@ export async function glossaryPage(params = {}) {
   const tabPanelId = 'glossary-tabpanel';
   let tabPanelEl = null;
   let pendingTabFocus = false;
-  const q = h('input', { placeholder: 'Search terms or translations…', style: { flex: '1 1 240px', minWidth: '0' } });
-  const typeSel = h('select');
-  const originSel = h('select', { style: { display: 'none' } });
-  const sortSel = select([['freq', 'Most used first'], ['term', 'A → Z'], ['updated', 'Recently changed']], 'freq');
-  const wsSortSel = select([['term', 'Alphabetical (A–Z)'], ['updated', 'Recently updated'], ['origin', 'Origin project']], 'term');
+  const q = h('input', { placeholder: 'Search terms or translations…', 'aria-label': 'Search terms or translations' });
+  const typeSel = h('select', { 'aria-label': 'Filter by type' });
+  const originSel = h('select', { 'aria-label': 'Filter by origin project', style: { display: 'none' } });
+  const sortSel = select([['freq', 'Most used first'], ['term', 'A → Z'], ['updated', 'Recently changed']], 'freq', { 'aria-label': 'Sort order' });
+  const wsSortSel = select([['term', 'Alphabetical (A–Z)'], ['updated', 'Recently updated'], ['origin', 'Origin project']], 'term', { 'aria-label': 'Workspace sort order' });
   wsSortSel.style.display = 'none';
   const thead = h('thead');
   const tbody = h('tbody');
@@ -92,12 +92,32 @@ export async function glossaryPage(params = {}) {
   let meta = { types: [], genders: [] }, wsStats = null, selected = new Set(), rowsCache = [];
   let activePropJob = null;
   const pendingPatches = new Set();
+  const dirtyInputs = new Set();
+  const recentlySaved = new Map(); // row id -> expiry timestamp (ms)
+  const overrideDrafts = new Map(); // term_key -> unsaved local override translation
+  let loadSeq = 0;
+  let searchTimer = null;
+
+  function pruneDirtyInputs() {
+    for (const el of dirtyInputs) {
+      if (!el.isConnected) dirtyInputs.delete(el);
+    }
+  }
 
   registerDirtyGuard({
-    isDirty: () => false,
+    isDirty: () => {
+      pruneDirtyInputs();
+      return overrideDrafts.size > 0 || dirtyInputs.size > 0;
+    },
     isSaving: () => pendingPatches.size > 0,
-    title: 'Wait for glossary save?',
-    message: 'A glossary edit is still being saved. Leaving this page now could interrupt it.',
+    title: 'Discard unsaved glossary changes?',
+    message: () => {
+      pruneDirtyInputs();
+      if (overrideDrafts.size > 0 || dirtyInputs.size > 0) {
+        return 'You have unsaved glossary edits or override drafts. Leaving this page will discard them.';
+      }
+      return 'A glossary edit is still being saved. Leaving this page now could interrupt it.';
+    },
     confirmLabel: 'Leave anyway',
     cancelLabel: 'Stay on page',
   });
@@ -114,7 +134,6 @@ export async function glossaryPage(params = {}) {
       await load().catch(fail);
     }
   }
-  const editingOverrides = new Set(); // term_key strings currently open for inline override editing
 
   async function watchPropagation(jobId) {
     if (!jobId || activePropJob === jobId) return;
@@ -180,12 +199,43 @@ export async function glossaryPage(params = {}) {
     },
   }, 'Delete');
 
-  const bulkBar = h('div', { class: 'row' },
+  const bulkBar = h('div', { class: 'glossary-bulk' },
     selectedLabel,
     bulkApproveBtn,
     bulkRejectBtn,
     bulkCandidateBtn,
     bulkDeleteBtn);
+
+  function hasActiveFilters() {
+    if (q.value !== '' || typeSel.value !== '') return true;
+    if (g.status === 'workspace') {
+      return originSel.value !== '' || wsSortSel.value !== 'term';
+    }
+    return sortSel.value !== 'freq';
+  }
+
+  const clearFiltersBtn = h('button', {
+    type: 'button',
+    class: 'small ghost glossary-clear-btn',
+    hidden: true,
+    onclick: () => {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+      q.value = '';
+      typeSel.value = '';
+      originSel.value = '';
+      g.origin = '';
+      sortSel.value = 'freq';
+      wsSortSel.value = 'term';
+      updateClearButton();
+      resetNav();
+      load(true).catch(fail);
+    },
+  }, 'Clear');
+
+  function updateClearButton() {
+    clearFiltersBtn.hidden = !hasActiveFilters();
+  }
 
   function updateBulkButtons() {
     const n = selected.size;
@@ -379,7 +429,7 @@ export async function glossaryPage(params = {}) {
         status: statusVal,
       },
     });
-    editingOverrides.delete(w.term_key);
+    overrideDrafts.delete(w.term_key);
     if (res?.propagation_job) watchPropagation(res.propagation_job);
     toast(
       statusVal === 'rejected'
@@ -392,12 +442,12 @@ export async function glossaryPage(params = {}) {
 
   async function resetLocalOverride(w) {
     if (!w.local_row?.id) {
-      editingOverrides.delete(w.term_key);
+      overrideDrafts.delete(w.term_key);
       await load(false);
       return;
     }
     const res = await api(`/p/${state.slug}/glossary/workspace/override/${w.local_row.id}`, { method: 'DELETE' });
-    editingOverrides.delete(w.term_key);
+    overrideDrafts.delete(w.term_key);
     if (res?.propagation_job) watchPropagation(res.propagation_job);
     toast(`Restored workspace term for “${w.term}”.`, 'ok');
     await load(true);
@@ -407,21 +457,34 @@ export async function glossaryPage(params = {}) {
     const local = w.local_row;
     const isOverridden = w.override_state === 'overridden';
     const isRejected = w.override_state === 'rejected';
-    const isEditing = editingOverrides.has(w.term_key) || isOverridden;
+    const isDraft = !isOverridden && !isRejected && overrideDrafts.has(w.term_key);
+    const isEditing = isOverridden || isDraft;
 
     const currentTranslation = local
       ? (local.keep_original ? local.term : (local.translation || ''))
       : (w.keep_original ? w.term : (w.translation || ''));
 
+    const draftValue = overrideDrafts.has(w.term_key) ? overrideDrafts.get(w.term_key) : currentTranslation;
+
+    let trEl = null;
     let trCell;
     let actionCell;
 
     if (isEditing && !isRejected) {
       const trInput = h('input', {
         class: 'ws-inline-input',
-        value: currentTranslation,
+        value: draftValue,
         'aria-label': `${w.term} translation`,
         placeholder: 'Local translation…',
+        oninput: () => {
+          if (isDraft) {
+            overrideDrafts.set(w.term_key, trInput.value);
+          } else if (trInput.value !== currentTranslation) {
+            overrideDrafts.set(w.term_key, trInput.value);
+          } else {
+            overrideDrafts.delete(w.term_key);
+          }
+        },
       });
       const saveBtn = h('button', {
         type: 'button',
@@ -436,27 +499,39 @@ export async function glossaryPage(params = {}) {
           }
         },
       }, 'Save');
-      const resetBtn = h('button', {
-        type: 'button',
-        class: 'small ghost',
-        onclick: async () => {
-          resetBtn.disabled = true;
-          try {
-            await resetLocalOverride(w);
-          } catch (err) {
-            fail(err);
-            resetBtn.disabled = false;
-          }
-        },
-      }, 'Reset');
+      const secondaryBtn = isDraft
+        ? h('button', {
+            type: 'button',
+            class: 'small ghost',
+            onclick: () => {
+              overrideDrafts.delete(w.term_key);
+              if (trEl) trEl.replaceWith(workspaceRow(w));
+            },
+          }, 'Cancel')
+        : h('button', {
+            type: 'button',
+            class: 'small ghost',
+            onclick: async () => {
+              secondaryBtn.disabled = true;
+              try {
+                await resetLocalOverride(w);
+              } catch (err) {
+                fail(err);
+                secondaryBtn.disabled = false;
+              }
+            },
+          }, 'Reset');
       trInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
           e.preventDefault();
           saveBtn.click();
+        } else if (e.key === 'Escape' && isDraft) {
+          e.preventDefault();
+          secondaryBtn.click();
         }
       });
       trCell = h('td', {}, trInput);
-      actionCell = h('td', { class: 'ws-actions-cell' }, h('div', { class: 'row' }, resetBtn, saveBtn));
+      actionCell = h('td', { class: 'ws-actions-cell' }, h('div', { class: 'row' }, secondaryBtn, saveBtn));
     } else if (isRejected) {
       trCell = h('td', { class: 'muted' }, w.keep_original ? w.term : (w.translation || '—'));
       actionCell = h('td', { class: 'ws-actions-cell' },
@@ -477,8 +552,10 @@ export async function glossaryPage(params = {}) {
             type: 'button',
             class: 'small ghost',
             onclick: () => {
-              editingOverrides.add(w.term_key);
-              load(false).catch(fail);
+              overrideDrafts.set(w.term_key, currentTranslation);
+              const nextRow = workspaceRow(w);
+              if (trEl) trEl.replaceWith(nextRow);
+              nextRow.querySelector('input')?.focus();
             },
           }, 'Override locally'),
           h('button', {
@@ -491,11 +568,13 @@ export async function glossaryPage(params = {}) {
 
     const statusBadge = isRejected
       ? h('span', { class: 'pill rejected' }, 'Rejected locally')
-      : isEditing
+      : isOverridden
         ? h('span', { class: 'pill overridden' }, 'Overridden locally')
-        : h('span', { class: 'pill inherited' }, w.override_state === 'own' ? 'This project' : 'Inherited');
+        : isDraft
+          ? h('span', { class: 'pill editing-override' }, 'Editing override')
+          : h('span', { class: 'pill inherited' }, w.override_state === 'own' ? 'This project' : 'Inherited');
 
-    return h('tr', { class: isEditing && !isRejected ? 'row-overridden' : '' },
+    trEl = h('tr', { class: isOverridden ? 'row-overridden' : '' },
       h('td', {},
         h('b', {}, w.term),
         w.note ? h('div', { class: 'small muted cell-text' }, w.note) : null),
@@ -505,13 +584,15 @@ export async function glossaryPage(params = {}) {
       h('td', { class: 'small muted' }, w.origin_project_name || w.origin_project || 'Workspace'),
       h('td', {}, statusBadge),
       actionCell);
+    return trEl;
   }
 
-  async function loadWorkspace() {
+  async function loadWorkspace(seq) {
     originSel.style.display = '';
     sortSel.style.display = 'none';
     wsSortSel.style.display = '';
     bulkBar.style.display = 'none';
+    updateClearButton();
 
     const qs = new URLSearchParams({
       q: q.value,
@@ -522,6 +603,7 @@ export async function glossaryPage(params = {}) {
       limit: String(g.limit),
     });
     const r = await api(`/p/${state.slug}/glossary/workspace?${qs}`);
+    if (seq !== loadSeq) return;
     meta = r;
     wsStats = r.workspace;
     rowsCache = r.rows;
@@ -534,6 +616,7 @@ export async function glossaryPage(params = {}) {
     fill(originSel, ...[['', 'All origin projects'], ...(r.origins || []).map((o) => [o.slug, `${o.name} (${fmt(o.count)})`])].map(([v, l]) => h('option', { value: v }, l)));
     originSel.value = (r.origins || []).some((o) => o.slug === prevOrigin) ? prevOrigin : '';
     g.origin = originSel.value;
+    updateClearButton();
 
     renderTabs(r.counts);
     renderWorkspaceHead();
@@ -555,6 +638,7 @@ export async function glossaryPage(params = {}) {
           ? 'No shared workspace terms for this language pair yet. Approve terms in an opted-in project or click “Sync workspace”.'
           : 'No workspace terms match the current filters.')));
     }
+    pruneDirtyInputs();
 
     const page = Math.floor(wsOffset / g.limit) + 1;
     const pages = Math.max(1, Math.ceil((r.total || 0) / g.limit));
@@ -579,14 +663,16 @@ export async function glossaryPage(params = {}) {
   }
 
   async function load(fetchTotal = true) {
+    const seq = ++loadSeq;
     if (g.status === 'workspace') {
-      return loadWorkspace();
+      return loadWorkspace(seq);
     }
     originSel.style.display = 'none';
     sortSel.style.display = '';
     wsSortSel.style.display = 'none';
     bulkBar.style.display = '';
     wsPausedNotice.style.display = 'none';
+    updateClearButton();
 
     const needTotal = fetchTotal || total === null;
     const qs = new URLSearchParams({
@@ -598,6 +684,7 @@ export async function glossaryPage(params = {}) {
       qs.set('direction', nav.direction);
     }
     const r = await api(`/p/${state.slug}/glossary?${qs}`);
+    if (seq !== loadSeq) return;
     if (!r.rows.length && nav.cursor) {
       resetNav();
       return load(true);
@@ -620,6 +707,7 @@ export async function glossaryPage(params = {}) {
     renderLocalHead();
     info.textContent = `${fmt(total ?? r.rows.length)} terms`;
     tbody.replaceChildren(...r.rows.map(row));
+    pruneDirtyInputs();
     updateBulkButtons();
     const pages = Math.max(1, Math.ceil((total ?? r.rows.length) / g.limit));
     pager.replaceChildren(
@@ -642,18 +730,25 @@ export async function glossaryPage(params = {}) {
 
   function patch(id, body) {
     const req = (async () => {
-      try {
-        const res = await api(`/p/${state.slug}/glossary/${id}`, { method: 'PUT', body });
-        if (res?.propagation_job) watchPropagation(res.propagation_job);
-        return res;
-      } catch (e) { fail(e); }
+      const res = await api(`/p/${state.slug}/glossary/${id}`, { method: 'PUT', body });
+      if (res?.propagation_job) watchPropagation(res.propagation_job);
+      return res;
     })();
     pendingPatches.add(req);
-    req.finally(() => pendingPatches.delete(req));
+    req.catch(() => {}).finally(() => pendingPatches.delete(req));
     return req;
   }
 
   function row(t) {
+    const committed = {
+      translation: t.translation || '',
+      keep_original: Boolean(t.keep_original),
+      type: t.type || '',
+      gender: t.gender || '',
+      sense: t.sense || '',
+      note: t.note || '',
+    };
+
     const cb = h('input', {
       type: 'checkbox',
       checked: selected.has(t.id),
@@ -672,6 +767,34 @@ export async function glossaryPage(params = {}) {
             title: blockedFlag.msg || 'Refused by model safety filter',
           }, 'blocked'))
       : null;
+
+    const saveCue = h('span', {
+      class: 'glossary-save-cue',
+      role: 'status',
+      'aria-live': 'polite',
+      hidden: true,
+    });
+    let saveCueTimer = null;
+    const showSavedFor = (ms) => {
+      clearTimeout(saveCueTimer);
+      saveCue.textContent = 'Saved ✓';
+      saveCue.hidden = false;
+      saveCueTimer = setTimeout(() => {
+        saveCue.hidden = true;
+        saveCue.textContent = '';
+        saveCueTimer = null;
+        if ((recentlySaved.get(t.id) || 0) <= Date.now()) recentlySaved.delete(t.id);
+      }, ms);
+    };
+    const flashSaved = () => {
+      recentlySaved.set(t.id, Date.now() + 2200);
+      showSavedFor(2200);
+    };
+    const remainingSavedMs = (recentlySaved.get(t.id) || 0) - Date.now();
+    if (remainingSavedMs > 50) {
+      showSavedFor(remainingSavedMs);
+    }
+
     const patchRow = async (body) => {
       const res = await patch(t.id, body);
       if (res && blockedBadge && !(Array.isArray(res.flags) && res.flags.some((f) => f && f.code === 'blocked'))) {
@@ -679,24 +802,140 @@ export async function glossaryPage(params = {}) {
       }
       return res;
     };
-    const tr = h('input', { value: t.keep_original ? t.term : (t.translation || ''), placeholder: '—', onchange: (e) => patchRow({ translation: e.target.value, keep_original: false }) });
-    const ty = select([['', '—'], ...meta.types.map((x) => [x, x])], t.type || '', { onchange: (e) => patchRow({ type: e.target.value }) });
-    const ge = select([['', '—'], ...meta.genders.map((x) => [x, x])], t.gender || '', { onchange: (e) => patchRow({ gender: e.target.value }) });
-    const note = h('input', { value: t.note || '', onchange: (e) => patchRow({ note: e.target.value }) });
-    const sense = h('input', {
-      value: t.sense || '',
+
+    const syncDirty = (el, key) => {
+      if (el.value !== committed[key]) dirtyInputs.add(el);
+      else dirtyInputs.delete(el);
+    };
+
+    const tr = h('input', {
+      value: committed.keep_original ? t.term : committed.translation,
       placeholder: '—',
-      title: 'For words that also mean something else: the sense in which this is the game term (e.g. “the menu command”). Translators use the rendering only there.',
-      onchange: (e) => patchRow({ sense: e.target.value }),
+      'aria-label': `Translation for ${t.term}`,
+      class: committed.keep_original ? 'is-keep-original' : '',
+      oninput: () => {
+        if (!keepCb.checked) syncDirty(tr, 'translation');
+      },
+      onchange: async () => {
+        if (keepCb.checked) return;
+        const nextVal = tr.value;
+        if (nextVal === committed.translation && !committed.keep_original) {
+          dirtyInputs.delete(tr);
+          return;
+        }
+        try {
+          const res = await patchRow({ translation: nextVal, keep_original: false });
+          committed.translation = res?.translation ?? nextVal;
+          committed.keep_original = Boolean(res?.keep_original ?? false);
+          t.translation = committed.translation;
+          t.keep_original = committed.keep_original;
+          dirtyInputs.delete(tr);
+          applyKeepOriginal(committed.keep_original, committed.translation);
+          flashSaved();
+        } catch (err) {
+          applyKeepOriginal(committed.keep_original, committed.translation);
+          dirtyInputs.delete(tr);
+          fail(err);
+        }
+      },
     });
-    const setStatus = async (s) => { await patchRow({ status: s }); load().catch(fail); };
+    tr.readOnly = committed.keep_original;
+
+    const keepCb = h('input', {
+      type: 'checkbox',
+      checked: committed.keep_original,
+      onchange: async () => {
+        const nextKeep = keepCb.checked;
+        keepCb.disabled = true;
+        applyKeepOriginal(nextKeep, committed.translation);
+        dirtyInputs.delete(tr);
+        try {
+          const payload = nextKeep
+            ? { keep_original: true }
+            : { translation: committed.translation, keep_original: false };
+          const res = await patchRow(payload);
+          committed.keep_original = Boolean(res?.keep_original ?? nextKeep);
+          committed.translation = res?.translation ?? committed.translation;
+          t.keep_original = committed.keep_original;
+          t.translation = committed.translation;
+          applyKeepOriginal(committed.keep_original, committed.translation);
+          flashSaved();
+          if (!committed.keep_original) tr.focus();
+        } catch (err) {
+          applyKeepOriginal(committed.keep_original, committed.translation);
+          fail(err);
+        } finally {
+          keepCb.disabled = false;
+        }
+      },
+    });
+
+    function applyKeepOriginal(isKeep, translationVal) {
+      keepCb.checked = isKeep;
+      tr.readOnly = isKeep;
+      tr.classList.toggle('is-keep-original', isKeep);
+      tr.value = isKeep ? t.term : translationVal;
+    }
+
+    const commitField = async (el, key) => {
+      const nextVal = el.value;
+      if (nextVal === committed[key]) {
+        dirtyInputs.delete(el);
+        return;
+      }
+      try {
+        const res = await patchRow({ [key]: nextVal });
+        committed[key] = res?.[key] ?? nextVal;
+        t[key] = committed[key];
+        el.value = committed[key];
+        dirtyInputs.delete(el);
+        flashSaved();
+      } catch (err) {
+        el.value = committed[key];
+        dirtyInputs.delete(el);
+        fail(err);
+      }
+    };
+
+    const ty = select([['', '—'], ...meta.types.map((x) => [x, x])], committed.type, {
+      'aria-label': `Type for ${t.term}`,
+      onchange: () => commitField(ty, 'type'),
+    });
+    const ge = select([['', '—'], ...meta.genders.map((x) => [x, x])], committed.gender, {
+      'aria-label': `Gender for ${t.term}`,
+      onchange: () => commitField(ge, 'gender'),
+    });
+    const note = h('input', {
+      value: committed.note,
+      'aria-label': `Note for ${t.term}`,
+      oninput: () => syncDirty(note, 'note'),
+      onchange: () => commitField(note, 'note'),
+    });
+    const sense = h('input', {
+      value: committed.sense,
+      placeholder: '—',
+      'aria-label': `Used as for ${t.term}`,
+      title: 'For words that also mean something else: the sense in which this is the game term (e.g. “the menu command”). Translators use the rendering only there.',
+      oninput: () => syncDirty(sense, 'sense'),
+      onchange: () => commitField(sense, 'sense'),
+    });
+    const setStatus = async (s) => {
+      try {
+        await patchRow({ status: s });
+        load().catch(fail);
+      } catch (err) {
+        fail(err);
+      }
+    };
     const stale = t.stale_count || 0;
     return h('tr', {},
       h('td', {}, cb),
       h('td', { title: (t.examples || []).join('\n\n') }, h('b', {}, t.term), t.examples?.length ? h('div', { class: 'small muted cell-text' }, t.examples[0]) : null),
-      h('td', { style: { minWidth: '180px' } }, tr),
-      h('td', {}, ty),
-      h('td', {}, ge),
+      h('td', { class: 'glossary-tr-cell' },
+        h('div', { class: 'glossary-tr-row' }, tr, h('span', { class: 'glossary-save-slot' }, saveCue)),
+        h('label', { class: 'glossary-keep-toggle' }, keepCb, 'Keep original')),
+      h('td', { class: 'glossary-type-cell' }, ty),
+      h('td', { class: 'glossary-gender-cell' }, ge),
       h('td', { class: 'num' }, fmt(t.freq)),
       h('td', {},
         pill(t.status),
@@ -708,19 +947,20 @@ export async function glossaryPage(params = {}) {
                 title: `${fmt(stale)} translated line(s) still do not use this rendering`,
               }, `${fmt(stale)} stale`))
           : null),
-      h('td', { style: { minWidth: '140px' } }, sense),
-      h('td', { style: { minWidth: '140px' } }, note),
+      h('td', { style: { minWidth: '80px' } }, sense),
+      h('td', { style: { minWidth: '100px' } }, note),
       h('td', {}, h('div', { class: 'row', style: { flexWrap: 'nowrap' } },
-        t.status !== 'approved' ? h('button', { class: 'small', title: 'Approve', onclick: () => setStatus('approved') }, '✓') : null,
-        t.status !== 'rejected' ? h('button', { class: 'small', title: 'Reject (not a term)', onclick: () => setStatus('rejected') }, '✕') : null,
+        t.status !== 'approved' ? h('button', { type: 'button', class: 'small', title: 'Approve', onclick: () => setStatus('approved') }, '✓') : null,
+        t.status !== 'rejected' ? h('button', { type: 'button', class: 'small', title: 'Reject (not a term)', onclick: () => setStatus('rejected') }, '✕') : null,
         stale > 0
           ? h('button', {
+              type: 'button',
               class: 'small',
               title: `Send ${fmt(stale)} translated line(s) missing this rendering back to the translation queue (human edits and reviewed lines are kept)`,
               onclick: (e) => requeueTerm(t, e.target),
             }, `Requeue ${fmt(stale)}`)
           : null,
-        h('button', { class: 'small', title: 'Where is it used?', onclick: () => usage(t) }, 'Usage'))));
+        h('button', { type: 'button', class: 'small', title: 'Where is it used?', onclick: () => usage(t) }, 'Usage'))));
   }
 
   async function usage(t) {
@@ -786,8 +1026,8 @@ export async function glossaryPage(params = {}) {
     load().catch(fail);
   }
 
-  async function bootstrap(e) {
-    e.target.disabled = true;
+  async function bootstrap(btn) {
+    if (btn) btn.disabled = true;
     try {
       const r = await api(`/p/${state.slug}/glossary/bootstrap`, { method: 'POST', body: {} });
       const res = await runJob(r.job, status);
@@ -796,7 +1036,7 @@ export async function glossaryPage(params = {}) {
       resetNav();
       load(true);
     } catch (err) { fail(err); } finally {
-      e.target.disabled = false;
+      if (btn) btn.disabled = false;
       status.textContent = '';
     }
   }
@@ -820,17 +1060,34 @@ export async function glossaryPage(params = {}) {
       ['proposed', 'Proposed only'],
       ['candidate', 'Candidates only'],
       ['rejected', 'Rejected only'],
+      ['workspace', 'Workspace terms (current language pair)'],
     ], g.status || '');
     const close = modal('Export glossary', h('div', { class: 'stack' },
       h('div', { class: 'grid g2' }, field('Format', fmtSel), field('Terms to include', stSel)),
       h('div', { class: 'row' }, h('button', {
+        type: 'button',
         class: 'primary',
         onclick: async (e) => {
-          const btn = e.target;
+          const btn = e.currentTarget;
           btn.disabled = true;
           try {
-            const qs = new URLSearchParams({ format: fmtSel.value, status: stSel.value });
-            const name = await apiDownload(`/p/${state.slug}/glossary/export?${qs}`, `${state.slug}-glossary.${fmtSel.value}`);
+            let name;
+            if (stSel.value === 'workspace') {
+              const sourceLang = wsStats?.source_code || state.info?.source_code || 'en';
+              const targetCode = wsStats?.target_code || state.info?.target_code || '';
+              const qs = new URLSearchParams({
+                source_lang: sourceLang,
+                target_code: targetCode,
+                format: fmtSel.value,
+              });
+              name = await apiDownload(
+                `/workspace/glossary/export?${qs}`,
+                `workspace-glossary-${sourceLang || 'all'}-${targetCode || 'all'}.${fmtSel.value}`,
+              );
+            } else {
+              const qs = new URLSearchParams({ format: fmtSel.value, status: stSel.value });
+              name = await apiDownload(`/p/${state.slug}/glossary/export?${qs}`, `${state.slug}-glossary.${fmtSel.value}`);
+            }
             close();
             toast(`Downloaded ${name}.`, 'ok');
           } catch (err) {
@@ -1032,12 +1289,31 @@ export async function glossaryPage(params = {}) {
     });
   }
 
-  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { resetNav(); load(true).catch(fail); } });
-  [typeSel, originSel, sortSel, wsSortSel].forEach((el) => el.addEventListener('change', () => { resetNav(); load(true).catch(fail); }));
+  q.addEventListener('input', () => {
+    updateClearButton();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      resetNav();
+      load(true).catch(fail);
+    }, 250);
+  });
+  q.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+      resetNav();
+      load(true).catch(fail);
+    }
+  });
+  [typeSel, originSel, sortSel, wsSortSel].forEach((el) => el.addEventListener('change', () => {
+    updateClearButton();
+    resetNav();
+    load(true).catch(fail);
+  }));
 
   const syncWorkspaceBtn = h('button', {
     type: 'button',
-    class: 'primary',
     onclick: async () => {
       syncWorkspaceBtn.disabled = true;
       try {
@@ -1061,34 +1337,156 @@ export async function glossaryPage(params = {}) {
     },
   }, 'Sync workspace');
 
+  const moreMenuId = 'glossary-more-menu';
+  let menuOpen = false;
+  let moreMenuWrap = null;
+
+  const closeMoreMenu = (restoreFocus = false) => {
+    if (!menuOpen) return;
+    menuOpen = false;
+    moreMenu.hidden = true;
+    moreTriggerBtn.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('pointerdown', onDocumentPointerDown);
+    if (restoreFocus && moreTriggerBtn.isConnected) moreTriggerBtn.focus();
+  };
+
+  const onDocumentPointerDown = (e) => {
+    if (!moreMenuWrap || !moreMenuWrap.isConnected) {
+      document.removeEventListener('pointerdown', onDocumentPointerDown);
+      menuOpen = false;
+      return;
+    }
+    if (!moreMenuWrap.contains(e.target)) closeMoreMenu(false);
+  };
+
+  const getEnabledMenuItems = () => [...moreMenu.querySelectorAll('[role="menuitem"]:not([disabled])')];
+
+  const openMoreMenu = (focusTarget = null) => {
+    menuOpen = true;
+    moreMenu.hidden = false;
+    moreTriggerBtn.setAttribute('aria-expanded', 'true');
+    document.addEventListener('pointerdown', onDocumentPointerDown);
+    const items = getEnabledMenuItems();
+    if (focusTarget === 'first' && items[0]) items[0].focus();
+    else if (focusTarget === 'last' && items.length) items[items.length - 1].focus();
+  };
+
+  const makeChevronSvg = () => {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('class', 'glossary-menu-chevron');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('stroke-linecap', 'round');
+    path.setAttribute('stroke-linejoin', 'round');
+    path.setAttribute('d', 'M19 9l-7 7-7-7');
+    svg.append(path);
+    return svg;
+  };
+
+  const moreTriggerBtn = h('button', {
+    type: 'button',
+    class: 'glossary-menu-trigger',
+    'aria-haspopup': 'menu',
+    'aria-expanded': 'false',
+    'aria-controls': moreMenuId,
+    onclick: () => {
+      if (menuOpen) closeMoreMenu(false);
+      else openMoreMenu('first');
+    },
+    onkeydown: (e) => {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        openMoreMenu('first');
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        openMoreMenu('last');
+      } else if (e.key === 'Escape' && menuOpen) {
+        e.preventDefault();
+        closeMoreMenu(true);
+      }
+    },
+  }, 'More actions', makeChevronSvg());
+
+  const makeMenuItem = (label, handler) => {
+    const item = h('button', {
+      type: 'button',
+      role: 'menuitem',
+      class: 'glossary-menu-item',
+      onclick: () => {
+        closeMoreMenu(false);
+        handler(item);
+      },
+    }, label);
+    return item;
+  };
+
+  const moreMenu = h('div', {
+    id: moreMenuId,
+    role: 'menu',
+    class: 'glossary-menu',
+    hidden: true,
+    onkeydown: (e) => {
+      const items = getEnabledMenuItems();
+      const idx = items.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (items.length) items[(idx + 1) % items.length].focus();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (items.length) items[(idx - 1 + items.length) % items.length].focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        items[0]?.focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        items[items.length - 1]?.focus();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeMoreMenu(true);
+      } else if (e.key === 'Tab') {
+        closeMoreMenu(false);
+      }
+    },
+  },
+  makeMenuItem('Find candidates', (item) => { bootstrap(item); }),
+  makeMenuItem('Import…', () => { importGlossaryModal(); }),
+  makeMenuItem('Export', () => { exportGlossaryModal(); }),
+  makeMenuItem('Approve all proposed', async () => {
+    if (!(await confirmDialog({
+      title: 'Approve all proposed terms?',
+      message: 'Approve every proposed glossary term so it is used in future agent batches?',
+      confirmLabel: 'Approve all',
+    }))) return;
+    try {
+      const r = await api(`/p/${state.slug}/glossary/bulk`, { method: 'POST', body: { action: 'approve_all_proposed' } });
+      if (r?.propagation_job) watchPropagation(r.propagation_job);
+      toast(`${r.count} approved.`, 'ok');
+      load();
+    } catch (err) {
+      fail(err);
+    }
+  }));
+
+  moreMenuWrap = h('div', { class: 'glossary-menu-wrap' }, moreTriggerBtn, moreMenu);
+
   main.append(
     head('Glossary', 'Every agent batch is told how to render the terms it contains. Approve what is right; edit what is not.',
-      h('button', { onclick: bootstrap }, 'Find candidates'),
-      h('button', { onclick: addTerm }, 'Add term'),
-      h('button', { onclick: importGlossaryModal }, 'Import…'),
-      h('button', { onclick: exportGlossaryModal }, 'Export'),
-      h('button', {
-        onclick: async () => {
-          if (!(await confirmDialog({
-            title: 'Approve all proposed terms?',
-            message: 'Approve every proposed glossary term so it is used in future agent batches?',
-            confirmLabel: 'Approve all',
-          }))) return;
-          const r = await api(`/p/${state.slug}/glossary/bulk`, { method: 'POST', body: { action: 'approve_all_proposed' } });
-          if (r?.propagation_job) watchPropagation(r.propagation_job);
-          toast(`${r.count} approved.`, 'ok');
-          load();
-        },
-      }, 'Approve all proposed'),
-      syncWorkspaceBtn),
+      h('button', { type: 'button', class: 'primary', onclick: addTerm }, 'Add term'),
+      syncWorkspaceBtn,
+      moreMenuWrap),
     wsStrip,
     status,
     h('div', { class: 'card' },
       tabs,
       (tabPanelEl = h('div', { id: tabPanelId, role: 'tabpanel', 'aria-labelledby': `glossary-tab-${g.status || 'all'}` },
         wsPausedNotice,
-        h('div', { class: 'row between', style: { marginBottom: '10px', gap: '8px 12px' } },
-          h('div', { class: 'row', style: { flex: '1 1 420px', minWidth: '0' } }, q, typeSel, originSel, sortSel, wsSortSel),
+        h('div', { class: 'glossary-toolbar' },
+          h('div', { class: 'glossary-filters' }, q, clearFiltersBtn, typeSel, originSel, sortSel, wsSortSel),
           bulkBar),
         info,
         h('div', { style: { overflowX: 'auto' } },
