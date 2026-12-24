@@ -2440,3 +2440,53 @@ def test_resume_now_clears_and_persists_empty_budget_paused(project, api):
     assert saved["budget_paused"] == []
 
 
+def test_unlisted_variant_suffixes_fail_closed_under_usd_cap_while_snapshots_pass(project, monkeypatch):
+    from localie.server.runner import ModelEligibility
+
+    unlisted_variants = [
+        "api:openai:gpt-5-pro",
+        "api:openai:gpt-5-codex",
+        "api:openai:gpt-4o-realtime-preview",
+        "api:gemini:gemini-2.5-pro-preview-tts",
+    ]
+    allowed_snapshots = [
+        "api:gemini:google/models/gemini-2.5-flash-001",
+        "api:openai:OPENAI/GPT-4O-MINI-2024-07-18",
+        "api:anthropic:anthropic/claude-sonnet-4-5-20250929",
+        "api:anthropic:claude-3-5-haiku-20241022",
+        "api:anthropic:anthropic/claude-opus-4-6-20260101",
+        "api:gemini:gemini-2.5-flash-latest",
+    ]
+
+    for m in unlisted_variants:
+        assert runner_mod._is_priced_api_model(m) is False
+    for m in allowed_snapshots:
+        assert runner_mod._is_priced_api_model(m) is True
+
+    # budget_status reports unlisted variants and blocks when project USD cap > 0
+    project.update_settings({
+        "api_fallbacks": ", ".join(unlisted_variants + allowed_snapshots),
+        "budget_cost_project": 2.50,
+    })
+    status = runner_mod.budget_status(project.conn, project.settings)
+    assert status["unpriced_blocked"] is True
+    assert status["unpriced_models"] == unlisted_variants
+
+    # Allowed snapshot aliases alone do not trigger unpriced_blocked
+    status_snapshots = runner_mod.budget_status(
+        project.conn, project.settings, api_models=allowed_snapshots
+    )
+    assert status_snapshots["unpriced_blocked"] is False
+    assert status_snapshots["unpriced_models"] == []
+
+    # _is_model_eligible fails closed for unlisted variants and allows valid snapshots
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="fake-1", fallback_models=[])
+
+    for m in unlisted_variants:
+        assert r._is_model_eligible(m) == ModelEligibility(False, "unpriced", 0.0)
+    for m in allowed_snapshots:
+        assert r._is_model_eligible(m).eligible is True
+
+

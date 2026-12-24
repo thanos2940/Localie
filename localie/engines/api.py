@@ -510,8 +510,23 @@ CHARS_PER_TOKEN_IN = 4.0
 DEFAULT_ANTHROPIC_CACHE_MIN_TOKENS = 1024
 
 
+_SNAPSHOT_SUFFIX_RE = re.compile(
+    r"(?:"
+    r"\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"  # ISO date YYYY-MM-DD
+    r"|\d{4}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])"  # compact date YYYYMMDD
+    r"|(?!000)\d{3}"                                   # three-digit revision 001..999
+    r"|latest"                                         # rolling latest alias
+    r")"
+)
+
+
+def _is_snapshot_suffix(suffix: str) -> bool:
+    """Return True when ``suffix`` is a recognized dated snapshot, revision, or ``latest`` alias."""
+    return bool(_SNAPSHOT_SUFFIX_RE.fullmatch(suffix))
+
+
 def _price_entry(provider: str, model_name: str) -> dict | None:
-    """Look up a bundled model entry by case-insensitive exact match then longest hyphen-delimited prefix."""
+    """Look up a bundled model entry by case-insensitive exact match then snapshot-suffixed prefix."""
     providers = price_table().get("providers") or {}
     models = providers.get((provider or "").lower())
     if not isinstance(models, dict):
@@ -523,12 +538,16 @@ def _price_entry(provider: str, model_name: str) -> dict | None:
     for k, entry in models.items():
         if k.lower() == target and isinstance(entry, dict):
             return entry
-    # Longest hyphen-delimited prefix match (e.g. "claude-sonnet-4-5-20250929" -> "claude-sonnet-4-5")
+    # Longest hyphen-delimited prefix match with a recognized snapshot/revision suffix
+    # (e.g. "claude-sonnet-4-5-20250929" -> "claude-sonnet-4-5", "gemini-2.5-flash-001" -> "gemini-2.5-flash")
     best_key = ""
     best_entry = None
     for k, entry in models.items():
         kl = k.lower()
-        if target.startswith(kl + "-") and len(kl) > len(best_key) and isinstance(entry, dict):
+        if not isinstance(entry, dict) or not target.startswith(kl + "-"):
+            continue
+        suffix = target[len(kl) + 1 :]
+        if _is_snapshot_suffix(suffix) and len(kl) > len(best_key):
             best_key = kl
             best_entry = entry
     return best_entry

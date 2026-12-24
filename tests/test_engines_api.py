@@ -784,6 +784,41 @@ def test_price_for_canonicalizes_prefixes():
     assert api.price_for("openai", "openai/") is None
 
 
+def test_price_for_restricts_prefix_fallback_to_snapshot_suffixes():
+    # Higher-tier and distinct-modality variants must NOT inherit cheaper base rates
+    for provider, variant in (
+        ("openai", "gpt-5-pro"),
+        ("openai", "openai/gpt-5-pro"),
+        ("openai", "gpt-5-pro-2025-08-07"),
+        ("openai", "gpt-5-codex"),
+        ("openai", "gpt-4o-realtime-preview"),
+        ("gemini", "gemini-2.5-pro-preview-tts"),
+        ("gemini", "models/gemini-2.5-pro-preview-tts"),
+        ("gemini", "gemini-2.5-flash-000"),
+        ("gemini", "gemini-2.5-flash-"),
+        ("anthropic", "claude-sonnet-4-5-thinking"),
+    ):
+        assert api.price_for(provider, variant) is None, f"Expected None for {provider}:{variant}"
+        assert api.cache_min_tokens(provider, variant) is None
+
+    # Recognized snapshot/version suffixes continue resolving to base entries
+    gpt5 = api.price_for("openai", "gpt-5")
+    assert gpt5 is not None
+    assert api.price_for("openai", "gpt-5-2025-08-07") == gpt5
+    assert api.price_for("openai", "gpt-5-20250807") == gpt5
+    assert api.price_for("openai", "gpt-5-latest") == gpt5
+
+    flash = api.price_for("gemini", "gemini-2.5-flash")
+    assert flash is not None
+    assert api.price_for("gemini", "google/models/gemini-2.5-flash-001") == flash
+    assert api.price_for("gemini", "gemini-2.5-flash-999") == flash
+    assert api.price_for("gemini", "GEMINI-2.5-FLASH-LATEST") == flash
+
+    # OpenAI prompt cache key detection still recognizes known OpenAI prefixes without a price entry
+    for variant in ("gpt-5-pro", "gpt-5-codex", "gpt-4o-realtime-preview"):
+        assert api._is_openai_cache_key_model(variant) is True
+
+
 def test_gemini_model_name_is_url_encoded(fake_server):
     _, recorded, queue = fake_server
     queue.append((
