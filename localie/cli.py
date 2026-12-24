@@ -423,7 +423,7 @@ def cmd_move_data(args):
     """Move every project to another folder (e.g. a bigger disk) and remember it in localie.json."""
     import shutil
 
-    from .core import tm
+    from .core import tm, workspace_glossary
     from .paths import PROJECTS_DIR, save_config
 
     new = Path(args.folder).resolve()
@@ -440,9 +440,18 @@ def cmd_move_data(args):
         proj for proj in (sorted(old.iterdir()) if old.is_dir() else [])
         if (proj / "project.json").is_file()
     ]
-    src_tm_db = tm.tm_db_path(projects_dir=old)
-    dst_tm_db = tm.tm_db_path(projects_dir=new)
-    has_tm_db = src_tm_db.is_file()
+    workspace_dbs: list[tuple[Path, Path, str]] = [
+        (src_db, dst_db, label)
+        for src_db, dst_db, label in (
+            (tm.tm_db_path(projects_dir=old), tm.tm_db_path(projects_dir=new), "shared translation memory (tm.db)"),
+            (
+                workspace_glossary.glossary_db_path(projects_dir=old),
+                workspace_glossary.glossary_db_path(projects_dir=new),
+                "shared workspace glossary (glossary.db)",
+            ),
+        )
+        if src_db.is_file()
+    ]
 
     # Pre-flight validation: verify destinations and SQLite WAL checkpoints before copying or deleting anything.
     for proj in projects:
@@ -451,11 +460,11 @@ def cmd_move_data(args):
             raise FileExistsError(f"{dest} already exists — move or delete it first")
         _checkpoint_sqlite_db(proj / "localie.db", proj.name)
 
-    if has_tm_db:
-        for dest_tm_file in (dst_tm_db, *_sqlite_sidecars(dst_tm_db)):
-            if dest_tm_file.exists():
-                raise FileExistsError(f"{dest_tm_file} already exists — move or delete it first")
-        _checkpoint_sqlite_db(src_tm_db, src_tm_db.name)
+    for src_db, dst_db, _ in workspace_dbs:
+        for dest_db_file in (dst_db, *_sqlite_sidecars(dst_db)):
+            if dest_db_file.exists():
+                raise FileExistsError(f"{dest_db_file} already exists — move or delete it first")
+        _checkpoint_sqlite_db(src_db, src_db.name)
 
     new.mkdir(parents=True, exist_ok=True)
     moved: list[tuple[Path, Path]] = []
@@ -473,9 +482,9 @@ def cmd_move_data(args):
             _rewrite_moved_source_path(proj, dest)
             moved.append((proj, dest))
 
-        if has_tm_db:
-            print(f"Copying {src_tm_db.name} → {dst_tm_db} …")
-            for src_file in (src_tm_db, *_sqlite_sidecars(src_tm_db)):
+        for src_db, dst_db, _ in workspace_dbs:
+            print(f"Copying {src_db.name} → {dst_db} …")
+            for src_file in (src_db, *_sqlite_sidecars(src_db)):
                 if not src_file.is_file():
                     continue
                 dst_file = new / src_file.name
@@ -499,11 +508,17 @@ def cmd_move_data(args):
     save_config(projects_dir=str(new))
     for proj, _ in moved:
         shutil.rmtree(proj)
-    if has_tm_db:
-        for old_file in (src_tm_db, *_sqlite_sidecars(src_tm_db)):
+    for src_db, _, _ in workspace_dbs:
+        for old_file in (src_db, *_sqlite_sidecars(src_db)):
             old_file.unlink(missing_ok=True)
-    tm_note = " and shared translation memory (tm.db)" if has_tm_db else ""
-    print(f"Moved {len(moved)} project(s){tm_note} to {new}. Localie now uses that folder (saved in localie.json).")
+    db_labels = [label for _, _, label in workspace_dbs]
+    if not db_labels:
+        db_note = ""
+    elif len(db_labels) == 1:
+        db_note = f" and {db_labels[0]}"
+    else:
+        db_note = f", {', '.join(db_labels[:-1])}, and {db_labels[-1]}"
+    print(f"Moved {len(moved)} project(s){db_note} to {new}. Localie now uses that folder (saved in localie.json).")
 
 
 def cmd_gui(args):
