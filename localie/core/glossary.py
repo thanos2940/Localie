@@ -105,6 +105,10 @@ def is_ambiguous(row: dict, ordinary: set[str] | None = None) -> bool:
     return bool(ordinary) and len(words) == 1 and words[0].lower() in ordinary
 
 
+_EMPTY_SET: frozenset[str] = frozenset()
+_BOOTSTRAP_BATCH_SIZE = 2000
+
+
 class Matcher:
     """Finds glossary terms inside source-language text (n-gram lookup, plural/possessive aware).
 
@@ -167,10 +171,8 @@ class Matcher:
         if not self._compiled and not self._unsegmented:
             return []
         plain = _plain(text)
-        found: dict[int, dict] = {}
         if self._compiled:
-            ordinary = self.ordinary
-            if ordinary:
+            if self.ordinary:
                 toks: list[str] = []
                 starts: list[int] = []
                 for m in _TOKEN.finditer(plain):
@@ -178,12 +180,51 @@ class Matcher:
                     starts.append(m.start())
             else:
                 toks = _TOKEN.findall(plain)
+                starts = None
+        else:
+            toks = []
+            starts = None
+        return self.find_tokens(text, plain, toks, starts=starts)
+
+    def find_tokens(
+        self,
+        text: str,
+        plain: str,
+        toks: list[str],
+        norm_toks: list[str] | None = None,
+        *,
+        starts: list[int] | None = None,
+        tagged: set[str] | frozenset[str] | None = None,
+    ) -> list[dict]:
+        """Match terms using pre-stripped ``plain`` text and pre-extracted ``toks`` (and optional ``norm_toks``)."""
+        if not self._compiled and not self._unsegmented:
+            return []
+        found: dict[int, dict] = {}
+        if self._compiled:
+            ordinary = self.ordinary
+            if ordinary and starts is None:
+                toks = []
                 starts = []
+                for m in _TOKEN.finditer(plain):
+                    toks.append(m.group(0))
+                    starts.append(m.start())
+                norm_toks = None
             num_toks = len(toks)
             if num_toks:
-                norm_toks = [t.lower().replace("’", "'") for t in toks]
-                tagged = ({w.lower() for seg in _LSTAG.findall(text) for w in _TOKEN.findall(seg[1])}
-                          if "<LSTag" in text else set())
+                if norm_toks is None:
+                    norm_toks = (
+                        [t.lower().replace("’", "'") for t in toks]
+                        if "’" in plain
+                        else [t.lower() for t in toks]
+                    )
+                if tagged is None:
+                    tagged_words: set[str] | frozenset[str] = (
+                        {w.lower() for seg in _LSTAG.findall(text) for w in _TOKEN.findall(seg[1])}
+                        if "<LSTag" in text
+                        else _EMPTY_SET
+                    )
+                else:
+                    tagged_words = tagged
                 prefix_lens = self._prefix_lens
                 compiled = self._compiled
                 i = 0
@@ -257,13 +298,13 @@ class Matcher:
                                     continue
                                 if n == 1 and ordinary and not row.get("keep_original"):
                                     if as_term_ok is None:
-                                        as_term_ok = self._as_term(toks[i], starts[i], plain, tagged)
+                                        as_term_ok = self._as_term(toks[i], starts[i], plain, tagged_words)
                                     if not as_term_ok:
                                         continue
                                 rid = row["id"]
                                 prev = found.get(rid)
-                                if tagged:
-                                    in_tag = all(toks[j].lower() in tagged for j in range(i, i + n)) or bool(prev and prev["in_tag"])
+                                if tagged_words:
+                                    in_tag = all(toks[j].lower() in tagged_words for j in range(i, i + n)) or bool(prev and prev["in_tag"])
                                 else:
                                     in_tag = bool(prev and prev["in_tag"])
                                 found[rid] = dict(row, in_tag=in_tag, ambiguous=amb)
@@ -275,7 +316,7 @@ class Matcher:
             plain_lower: str | None = None
             tagged_raw: str | None = None
             tagged_lower: str | None = None
-            if "<LSTag" in text:
+            if tagged is None and "<LSTag" in text:
                 tagged_raw = "\n".join(_plain(seg[1]) for seg in _LSTAG.findall(text))
             for row, needle, cs, amb in self._unsegmented:
                 if cs:
@@ -427,8 +468,16 @@ def brief_lines(matches: list[dict], include_status: bool = False) -> list[str]:
 # A run of capitalised words, optionally joined by "of"/"the"/…: "Gauntlet of Shar", "Shadow-Cursed Lands".
 _NAME_SPAN = re.compile(r"[A-Z][\w'’]*(?:-[\w'’]+)*(?:[ ]+(?:(?:of|the|de|du|la|le|von|van)[ ]+)*[A-Z][\w'’]*(?:-[\w'’]+)*)*")
 _TERM_OK = re.compile(r"^[A-Za-z][A-Za-z'’\- ]*[A-Za-z]$")
-_SENTENCE_END = re.compile(r"(^|[.!?…:;\"*(\[—–-])\s*$")
+_SENTENCE_END_CHARS = frozenset('.!?…:;"*([—–-')
 _TAG_TYPES = {"Spell": "spell", "Status": "mechanic", "Passive": "mechanic"}
+
+
+def _at_sentence_start(text: str, pos: int) -> bool:
+    """O(1) backward scan equivalent to ``bool(_SENTENCE_END.search(text[:pos]))`` without slicing."""
+    j = pos - 1
+    while j >= 0 and text[j].isspace():
+        j -= 1
+    return j < 0 or text[j] in _SENTENCE_END_CHARS
 
 
 def _dictionary_form(term: str) -> str:
@@ -454,58 +503,127 @@ def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda
       capitalised at the start of a sentence (judged by how often they appear in lowercase);
     - short name strings (items, places, spells) that are also mentioned elsewhere.
     """
-    rows = conn.execute("SELECT source, kind FROM units WHERE status != 'obsolete' AND kind NOT IN ('dev','empty')").fetchall()
-    progress(f"Scanning {len(rows):,} strings for terms…")
-    plains = [_plain(r["source"]) for r in rows]
-    tok = Counter()
-    for p in plains:
-        tok.update(_TOKEN.findall(p))
+    total = conn.execute(
+        "SELECT COUNT(*) FROM units WHERE status != 'obsolete' AND kind NOT IN ('dev','empty')"
+    ).fetchone()[0]
+    progress(f"Scanning {total:,} strings for terms…")
+
+    tok: Counter[str] = Counter()
+    tags: dict[str, dict] = {}
+    spans: Counter[str] = Counter()
+    starts: Counter[str] = Counter()  # how often a phrase opens a sentence (interjections like "Heh" nearly always do)
+    deferred_start_spans: Counter[str] = Counter()
+
+    seed_list = list(seeds.items()) if seeds else []
+    sm = (
+        Matcher({"id": i, "term": t, "case_sensitive": False} for i, (t, _) in enumerate(seed_list))
+        if seed_list
+        else None
+    )
+    sm_has_compiled = bool(sm and sm._compiled)
+    sfreq: Counter[int] = Counter()
+    sex: dict[int, list[str]] = defaultdict(list)
+
+    # Pass 1: keyset-streamed scan computing _plain/_TOKEN once per row, updating token counts,
+    # extracting <LSTag> keywords, scoring adapter seeds, and collecting candidate spans.
+    last_id = 0
+    scanned = 0
+    while True:
+        batch = conn.execute(
+            "SELECT id, source, kind FROM units "
+            "WHERE id > ? AND status != 'obsolete' AND kind NOT IN ('dev','empty') "
+            "ORDER BY id LIMIT ?",
+            (last_id, _BOOTSTRAP_BATCH_SIZE),
+        ).fetchall()
+        if not batch:
+            break
+        for r in batch:
+            src = r["source"]
+            plain = _plain(src)
+            toks = _TOKEN.findall(plain)
+            tok.update(toks)
+
+            # 1) tooltip keywords, grouped by tooltip id
+            if "<LSTag" in src:
+                for attrs, inner in _LSTAG.findall(src):
+                    words = _clean_term(_plain(inner))
+                    if not _TERM_OK.match(words or "-"):
+                        continue
+                    a = dict(_ATTR.findall(attrs))
+                    tid = (a.get("Tooltip") or a.get("Tootip") or a.get("Type") or words).strip()
+                    t = tags.setdefault(tid.lower(), {"id": tid, "forms": Counter(), "type": _TAG_TYPES.get(a.get("Type", ""), "mechanic"),
+                                                      "examples": []})
+                    t["forms"][_dictionary_form(words)] += 1
+                    if len(t["examples"]) < 3 and words not in " ".join(t["examples"]):
+                        t["examples"].append(_snippet(src, words, plain=plain))
+
+            # adapter seeds scored against already-computed tokens
+            if sm is not None:
+                if sm_has_compiled and toks:
+                    norm_toks = (
+                        [w.lower().replace("’", "'") for w in toks]
+                        if "’" in plain
+                        else [w.lower() for w in toks]
+                    )
+                else:
+                    norm_toks = []
+                for hit in sm.find_tokens(src, plain, toks, norm_toks, tagged=_EMPTY_SET):
+                    hid = hit["id"]
+                    sfreq[hid] += 1
+                    if len(sex[hid]) < 3:
+                        sex[hid].append(_snippet(src, hit["term"], plain=plain))
+
+            # 2) proper names and 3) name strings
+            if r["kind"] == "name":
+                words = _clean_term(plain.strip()).split()
+                while words and (words[0] in _CONNECTORS or words[0] in _STOP_CAPS):
+                    words.pop(0)
+                while words and (words[-1] in _CONNECTORS or words[-1] in _STOP_CAPS):
+                    words.pop()
+                if 1 <= len(words) <= 5 and all(w[:1].isupper() or w in _CONNECTORS for w in words):
+                    spans[_clean_term(" ".join(words))] += 1
+                continue
+            for m in _NAME_SPAN.finditer(plain):
+                words = m.group(0).split()
+                at_start = _at_sentence_start(plain, m.start())
+                if at_start and words[0] not in _STOP_CAPS and words[0] not in _CONNECTORS:
+                    while words and (words[-1] in _STOP_CAPS or words[-1] in _CONNECTORS):
+                        words.pop()
+                    if words:
+                        deferred_start_spans[" ".join(words)] += 1
+                    continue
+                if at_start:
+                    words.pop(0)
+                while words and (words[0] in _STOP_CAPS or words[0] in _CONNECTORS):
+                    words.pop(0)
+                while words and (words[-1] in _STOP_CAPS or words[-1] in _CONNECTORS):
+                    words.pop()
+                if words:
+                    spans[_clean_term(" ".join(words))] += 1
+
+        last_id = batch[-1]["id"]
+        scanned += len(batch)
+        progress(f"Scanning strings ({scanned:,} / {total:,})…")
 
     def ordinary(word: str) -> bool:
         base = re.sub(r"['’]s$", "", word.split("-")[0])
         return base in _STOP_CAPS or base.isupper() or tok[base.lower()] >= 0.25 * max(1, tok[base])
 
-    # 1) tooltip keywords, grouped by tooltip id
-    tags: dict[str, dict] = {}
-    for r in rows:
-        for attrs, inner in _LSTAG.findall(r["source"]):
-            words = _clean_term(_plain(inner))
-            if not _TERM_OK.match(words or "-"):
-                continue
-            a = dict(_ATTR.findall(attrs))
-            tid = (a.get("Tooltip") or a.get("Tootip") or a.get("Type") or words).strip()
-            t = tags.setdefault(tid.lower(), {"id": tid, "forms": Counter(), "type": _TAG_TYPES.get(a.get("Type", ""), "mechanic"),
-                                              "examples": []})
-            t["forms"][_dictionary_form(words)] += 1
-            if len(t["examples"]) < 3 and words not in " ".join(t["examples"]):
-                t["examples"].append(_snippet(r["source"], words))
-
-    # 2) proper names and 3) name strings
-    spans = Counter()
-    starts = Counter()  # how often a phrase opens a sentence (interjections like "Heh" nearly always do)
-    for r, p in zip(rows, plains):
-        if r["kind"] == "name":
-            words = _clean_term(p.strip()).split()
-            while words and (words[0] in _CONNECTORS or words[0] in _STOP_CAPS):
-                words.pop(0)
-            while words and (words[-1] in _CONNECTORS or words[-1] in _STOP_CAPS):
-                words.pop()
-            if 1 <= len(words) <= 5 and all(w[:1].isupper() or w in _CONNECTORS for w in words):
-                spans[_clean_term(" ".join(words))] += 1
-            continue
-        for m in _NAME_SPAN.finditer(p):
-            words = m.group(0).split()
-            at_start = bool(_SENTENCE_END.search(p[:m.start()]))
-            while words and (words[0] in _STOP_CAPS or words[0] in _CONNECTORS or (at_start and ordinary(words[0]))):
-                words.pop(0)
-                at_start = False
-            while words and (words[-1] in _STOP_CAPS or words[-1] in _CONNECTORS):
-                words.pop()
-            if words:
-                phrase = _clean_term(" ".join(words))
-                spans[phrase] += 1
-                if at_start:
-                    starts[phrase] += 1
+    # Resolve deferred sentence-initial spans against the completed token counter
+    for raw_span, count in deferred_start_spans.items():
+        words = raw_span.split()
+        at_start = True
+        while words and (words[0] in _STOP_CAPS or words[0] in _CONNECTORS or (at_start and ordinary(words[0]))):
+            words.pop(0)
+            at_start = False
+        while words and (words[-1] in _STOP_CAPS or words[-1] in _CONNECTORS):
+            words.pop()
+        if words:
+            phrase = _clean_term(" ".join(words))
+            spans[phrase] += count
+            if at_start:
+                starts[phrase] += count
+    deferred_start_spans.clear()
 
     cand: dict[str, dict] = {}
     for phrase, n in spans.items():
@@ -520,18 +638,47 @@ def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda
                 continue
         cand.setdefault(_key(_TOKEN.findall(phrase)), {"term": phrase})
 
-    progress(f"Counting usage of {len(cand):,} names…")
     names = list(cand.values())
-    m = Matcher({"id": i, "term": c["term"], "case_sensitive": True} for i, c in enumerate(names))
-    freq = Counter()
+    freq: Counter[int] = Counter()
     examples: dict[int, list[str]] = defaultdict(list)
-    for r in rows:
-        if r["kind"] == "name":
-            continue
-        for hit in m.find(r["source"]):
-            freq[hit["id"]] += 1
-            if len(examples[hit["id"]]) < 3:
-                examples[hit["id"]].append(_snippet(r["source"], hit["term"]))
+
+    # Pass 2: keyset-streamed usage count over non-name rows (skipped when zero candidate names)
+    if names:
+        progress(f"Counting usage of {len(names):,} names…")
+        m = Matcher({"id": i, "term": c["term"], "case_sensitive": True} for i, c in enumerate(names))
+        m_has_compiled = bool(m._compiled)
+        last_id = 0
+        counted = 0
+        while True:
+            batch = conn.execute(
+                "SELECT id, source FROM units "
+                "WHERE id > ? AND status != 'obsolete' AND kind NOT IN ('dev','empty','name') "
+                "ORDER BY id LIMIT ?",
+                (last_id, _BOOTSTRAP_BATCH_SIZE),
+            ).fetchall()
+            if not batch:
+                break
+            for r in batch:
+                src = r["source"]
+                plain = _plain(src)
+                if m_has_compiled:
+                    toks = _TOKEN.findall(plain)
+                    norm_toks = (
+                        [w.lower().replace("’", "'") for w in toks]
+                        if "’" in plain
+                        else [w.lower() for w in toks]
+                    ) if toks else []
+                else:
+                    toks = []
+                    norm_toks = []
+                for hit in m.find_tokens(src, plain, toks, norm_toks, tagged=_EMPTY_SET):
+                    hid = hit["id"]
+                    freq[hid] += 1
+                    if len(examples[hid]) < 3:
+                        examples[hid].append(_snippet(src, hit["term"], plain=plain))
+            last_id = batch[-1]["id"]
+            counted += len(batch)
+            progress(f"Counting usage of {len(names):,} names ({counted:,} strings)…")
 
     scored = []  # (freq, term, type, note, case_sensitive, examples)
     for t in tags.values():
@@ -545,16 +692,7 @@ def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda
     for i, c in enumerate(names):
         if freq[i] >= min_freq:
             scored.append((freq[i], c["term"], "", "", 1, examples[i]))
-    if seeds:  # domain words written in lowercase (races, classes, creatures…), counted case-insensitively
-        seed_list = list(seeds.items())
-        sm = Matcher({"id": i, "term": t, "case_sensitive": False} for i, (t, _) in enumerate(seed_list))
-        sfreq = Counter()
-        sex: dict[int, list[str]] = defaultdict(list)
-        for r in rows:
-            for hit in sm.find(r["source"]):
-                sfreq[hit["id"]] += 1
-                if len(sex[hit["id"]]) < 3:
-                    sex[hit["id"]].append(_snippet(r["source"], hit["term"]))
+    if seed_list:  # domain words written in lowercase (races, classes, creatures…), counted case-insensitively
         for i, (term, ctype) in enumerate(seed_list):
             if sfreq[i] >= min_freq:
                 scored.append((sfreq[i], term, ctype, "", 0, sex[i]))
@@ -569,6 +707,7 @@ def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda
             best[norm] = item
     scored = sorted(best.values(), key=lambda x: (-x[0], x[1].lower()))[:limit]
 
+    progress(f"Saving {len(scored):,} glossary candidates…")
     added = updated = 0
     stamp = db.now()
     with db.Tx(conn):
@@ -606,8 +745,8 @@ def bootstrap(conn: sqlite3.Connection, progress: Callable[[str], None] = lambda
             "replaced_old": removed}
 
 
-def _snippet(text: str, term: str, width: int = 70) -> str:
-    plain = re.sub(r"\s+", " ", _plain(text)).strip()
+def _snippet(text: str, term: str, width: int = 70, *, plain: str | None = None) -> str:
+    plain = re.sub(r"\s+", " ", _plain(text) if plain is None else plain).strip()
     pos = plain.lower().find(term.lower()[:max(3, len(term) - 2)])
     if pos < 0:
         return plain[: width * 2]
