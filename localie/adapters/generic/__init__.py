@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 import struct
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from ... import archives, formats
@@ -571,6 +572,38 @@ class GenericAdapter:
             _, _, lost, _, _ = self._verify_resource(
                 r, base, own, keep_fallback=False, catch_read_errors=True
             )
+            out.update(lost)
+        return out
+
+    def stored_as_stream(
+        self,
+        fetch_prefix: Callable[[str, str], Iterable[tuple[str, str]]],
+    ) -> dict[str, str | None]:
+        """Verify translated texts one manifest resource at a time.
+
+        Calls ``fetch_prefix(lower_bound, upper_bound)`` for each resource prefix ``f"{rid}:"``
+        (with exclusive upper bound ``f"{rid};"``) to stream ``(uid, target)`` pairs for that
+        resource only, verifies that resource, records only failing uids, and discards the
+        resource's text dictionary before moving to the next resource.
+        """
+        base = self.manifest_path.parent
+        resources = self.manifest.get("resources", [])
+        out: dict[str, str | None] = {}
+        for r in resources:
+            rid = r["id"]
+            prefix = rid + ":"
+            upper = rid + ";"
+            own = {
+                uid[len(prefix):]: target
+                for uid, target in fetch_prefix(prefix, upper)
+                if uid.startswith(prefix)
+            }
+            if not own:
+                continue
+            _, _, lost, _, _ = self._verify_resource(
+                r, base, own, keep_fallback=False, catch_read_errors=True
+            )
+            del own
             out.update(lost)
         return out
 

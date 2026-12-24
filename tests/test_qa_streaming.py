@@ -281,3 +281,202 @@ def test_alignment_legacy_flags_dict_signature(project):
     # Verify direct callers passing a flags dict to qa.alignment() still work.
     found = qa.alignment(project, {})
     assert found == {}
+
+
+def test_qa_run_streams_stored_as_per_resource_and_uses_uid_and_history_indexes(tmp_path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game_multi"
+    fmt = formats.get("ini")
+    resources = []
+    files = [
+        ("r01", "Localization/INT/Core.int", '[Errors]\nBad=Something went wrong\nGood=All good here\n'),
+        ("r02", "Localization/INT/Menu.int", '[Menu]\nPlay=Start game\nQuit=Exit game\n'),
+        ("r03", "Localization/INT/Shop.int", '[Shop]\nBuy=Buy item\nSell=Sell item\n'),
+    ]
+    for rid, rel, content in files:
+        fpath = game_dir / rel
+        fpath.parent.mkdir(parents=True, exist_ok=True)
+        data = content.encode("utf-16")
+        fpath.write_bytes(data)
+        resources.append({
+            "id": rid,
+            "path": rel,
+            "format": "ini",
+            "options": fmt.detect(data, rel, "en"),
+            "language": "en",
+            "install": "replace",
+            "strings": 2,
+        })
+
+    res = gamefolder.create_project(
+        "Game Multi", "Greek", "el", str(game_dir), resources, "Test",
+        {"id": "unknown", "name": "Test"},
+    )
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        with db.Tx(p.conn):
+            # r01: trailing space fails INI round-trip; Good is clean
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='agent:test' WHERE uid=?",
+                ("Κάτι πήγε στραβά ", "r01:Errors/Bad"),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='agent:test' WHERE uid=?",
+                ("Όλα καλά εδώ", "r01:Errors/Good"),
+            )
+            # r02: both clean
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='agent:test' WHERE uid=?",
+                ("Έναρξη παιχνιδιού", "r02:Menu/Play"),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='agent:test' WHERE uid=?",
+                ("Έξοδος παιχνιδιού", "r02:Menu/Quit"),
+            )
+            # r03: Buy has trailing space (format error); Sell is clean
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='agent:test' WHERE uid=?",
+                ("Αγορά αντικειμένου ", "r03:Shop/Buy"),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='agent:test' WHERE uid=?",
+                ("Πώληση αντικειμένου", "r03:Shop/Sell"),
+            )
+
+        # Verify SQLite query plans use sqlite_autoindex_units_1 (units.uid) and ix_history_unit
+        uid_plan = " ".join(
+            str(r[3]) for r in p.conn.execute(
+                f"EXPLAIN QUERY PLAN SELECT uid, source, target FROM units "
+                f"WHERE uid >= ? AND uid < ? AND +status IN {qa._TRANSLATED_SQL} AND target IS NOT NULL",
+                ("r01:", "r01;"),
+            )
+        )
+        assert "sqlite_autoindex_units_1" in uid_plan, uid_plan
+
+        hist_plan = " ".join(
+            str(r[3]) for r in p.conn.execute(
+                "EXPLAIN QUERY PLAN SELECT unit_id FROM history WHERE unit_id IN (1, 2) "
+                "GROUP BY unit_id HAVING count(*) >= 2"
+            )
+        )
+        assert "ix_history_unit" in hist_plan, hist_plan
+
+        # Ensure stored_as (full-corpus dict) is NOT called; stored_as_stream IS called once per resource
+        def fail_stored_as(texts):
+            raise AssertionError("qa.run must use stored_as_stream, not full-corpus stored_as")
+
+        seen_prefixes: list[tuple[str, str]] = []
+        orig_stream = p.adapter.stored_as_stream
+
+        def spy_stream(fetch_prefix):
+            def wrapped_fetch(lower: str, upper: str):
+                seen_prefixes.append((lower, upper))
+                return fetch_prefix(lower, upper)
+            return orig_stream(wrapped_fetch)
+
+        monkeypatch.setattr(p.adapter, "stored_as", fail_stored_as)
+        monkeypatch.setattr(p.adapter, "stored_as_stream", spy_stream)
+
+        summary1 = qa.run(p)
+        assert seen_prefixes == [("r01:", "r01;"), ("r02:", "r02;"), ("r03:", "r03;")]
+        assert summary1["checked"] == 6
+        assert summary1["by_code"]["format"] == 2
+        assert summary1["errors"] == 2
+        assert summary1["risk"] == risk.summary(p.conn)["bands"]
+        assert risk.rescore(p.conn)["changed"] == 0
+
+        # Second run with no changes must do zero UPDATE units and one BEGIN IMMEDIATE
+        stmts = _trace_sql(p.conn)
+        try:
+            summary2 = qa.run(p)
+        finally:
+            p.conn.set_trace_callback(None)
+        assert {k: v for k, v in summary2.items() if k != "at"} == {k: v for k, v in summary1.items() if k != "at"}
+        assert [s for s in stmts if s.strip().upper().startswith("UPDATE UNITS")] == []
+        assert [s for s in stmts if s.strip().upper() == "BEGIN IMMEDIATE"] == ["BEGIN IMMEDIATE"]
+
+        # Fix r01:Errors/Bad and re-run -> its deferred 'format' flag must clear while r03 keeps its flag
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET target=? WHERE uid=?",
+                ("Κάτι πήγε στραβά", "r01:Errors/Bad"),
+            )
+        summary3 = qa.run(p)
+        assert summary3["by_code"].get("format") == 1
+        assert summary3["errors"] == 1
+        assert p.conn.execute("SELECT flags FROM units WHERE uid='r01:Errors/Bad'").fetchone()[0] is None
+        assert p.conn.execute("SELECT flags FROM units WHERE uid='r03:Shop/Buy'").fetchone()[0] is not None
+        assert summary3["risk"] == risk.summary(p.conn)["bands"]
+        assert risk.rescore(p.conn)["changed"] == 0
+    finally:
+        p.close()
+
+
+def test_qa_run_falls_back_to_stored_as_for_adapters_without_stream(project, monkeypatch):
+    conn = project.conn
+    with db.Tx(conn):
+        conn.execute(
+            "INSERT INTO units(uid, source, source_hash, kind, target, status, origin, risk) VALUES "
+            "('fb_1', 'Save game.', 'h_fb1', 'dialogue', 'Αποθήκευση.', 'translated', 'agent:test', 0),"
+            "('fb_2', 'Load game.', 'h_fb2', 'dialogue', 'Φόρτωση.', 'translated', 'agent:test', 0)"
+        )
+
+    called_with: list[dict[str, str]] = []
+
+    class LegacyStoredAsAdapter:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        def __getattr__(self, name):
+            if name == "stored_as_stream":
+                raise AttributeError(name)
+            return getattr(self._wrapped, name)
+
+        def stored_as(self, texts: dict[str, str]) -> dict[str, str | None]:
+            called_with.append(dict(texts))
+            return {"fb_1": "Αποθήκευση"} if "fb_1" in texts else {}
+
+    monkeypatch.setattr(project, "adapter", LegacyStoredAsAdapter(project.adapter))
+    summary = qa.run(project)
+    assert len(called_with) == 1
+    assert set(called_with[0]) == {"fb_1", "fb_2"}
+    assert summary["by_code"].get("format") == 1
+    assert summary["errors"] == 1
+    assert summary["risk"] == risk.summary(conn)["bands"]
+    assert risk.rescore(conn)["changed"] == 0
+
+
+def test_qa_run_per_page_history_and_mid_paging_flush_across_pages(project):
+    conn = project.conn
+    n_rows = qa.PAGE_SIZE + 250  # crosses PAGE_SIZE=2000 boundary
+    with db.Tx(conn):
+        conn.executemany(
+            "INSERT INTO units(uid, source, source_hash, kind, target, status, origin, flags, risk) "
+            "VALUES (?, ?, ?, 'dialogue', ?, 'translated', 'agent:test', NULL, 0)",
+            [(f"pg_{i}", f"Question {i}?", f"h_pg_{i}", f"Ερώτηση {i}?") for i in range(n_rows)],
+        )
+        # Add >=2 history entries to units on BOTH page 1 and page 2
+        first_id = conn.execute("SELECT id FROM units WHERE uid='pg_0'").fetchone()[0]
+        last_id = conn.execute("SELECT id FROM units WHERE uid=?", (f"pg_{n_rows - 1}",)).fetchone()[0]
+        conn.executemany(
+            "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+            [
+                (first_id, "Πρώτη", "agent:test", "2026-01-01T00:00:00Z"),
+                (first_id, "Δεύτερη", "agent:test", "2026-01-01T00:01:00Z"),
+                (last_id, "Πρώτη", "agent:test", "2026-01-01T00:00:00Z"),
+                (last_id, "Δεύτερη", "agent:test", "2026-01-01T00:01:00Z"),
+            ],
+        )
+
+    summary = qa.run(project)
+    assert summary["checked"] == n_rows
+    assert summary["by_code"]["punctuation"] == n_rows
+    assert summary["risk"] == risk.summary(conn)["bands"]
+    assert risk.rescore(conn)["changed"] == 0
+
+    # Both page-1 and page-2 retranslated rows must include the retranslated risk bump
+    r_first = conn.execute("SELECT risk FROM units WHERE id=?", (first_id,)).fetchone()[0]
+    r_last = conn.execute("SELECT risk FROM units WHERE id=?", (last_id,)).fetchone()[0]
+    r_plain = conn.execute("SELECT risk FROM units WHERE uid='pg_1'").fetchone()[0]
+    assert r_first == r_last > r_plain
+

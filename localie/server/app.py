@@ -3950,10 +3950,10 @@ def glossary_requeue(slug: str, gid: int):
     with opened(slug) as p:
         row = _glossary_row(p, gid)
         ids = [r["id"] for r, used in glossary.term_usage(p.conn, row, p.lang, p.vocab()) if used is False]
+        count = qa.requeue_chunked(p.conn, ids)
         with db.Tx(p.conn):
-            count = qa.requeue(p.conn, ids)
             glossary.set_stale_count(p.conn, gid, max(0, len(ids) - count))
-            return {"count": count}
+        return {"count": count}
 
 
 def _glossary_row(p: Project, gid: int) -> dict:
