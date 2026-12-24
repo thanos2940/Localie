@@ -731,16 +731,13 @@ def _iostore_datatables(report: Report, root: Path, utoc: Path, resources: list[
 
 def _asset_text(report: Report, ar, rel: str, resources: list[Resource], source_lang: str, budget, progress) -> None:
     """An Unreal game without string tables of its own: its text is collected from the assets of this pak."""
-    try:
-        found = ar.asset_text(source_lang, progress, budget.over)
-    except archives.ArchiveError as exc:
-        msg = str(exc)
-        if msg not in report.notes:
-            report.notes.append(msg)
-        ar_path = getattr(ar, "path", None)
-        utoc = ar_path.with_suffix(".utoc") if ar_path is not None else None
-        if utoc is not None and utoc.is_file():
-            utoc_rel = rel[:-4] + ".utoc" if rel.lower().endswith(".pak") else rel
+    ar_path = getattr(ar, "path", None)
+    utoc = ar_path.with_suffix(".utoc") if ar_path is not None else None
+    is_utoc = utoc is not None and utoc.is_file()
+    utoc_rel = rel[:-4] + ".utoc" if rel.lower().endswith(".pak") else rel
+
+    def _record_detected(msg: str) -> None:
+        if is_utoc:
             if not any(r.path == utoc_rel and r.why == msg for r in resources):
                 if not any(r.path == utoc_rel and r.member == "" for r in resources):
                     try:
@@ -755,13 +752,30 @@ def _asset_text(report: Report, ar, rel: str, resources: list[Resource], source_
                 except OSError:
                     sz = 0
                 resources.append(Resource(path=rel, container="ue_pak", support="detected", why=msg, size=sz))
+
+    try:
+        found = ar.asset_text(source_lang, progress, budget.over)
+    except archives.ArchiveError as exc:
+        msg = str(exc)
+        if msg not in report.notes:
+            report.notes.append(msg)
+        _record_detected(msg)
         return
     except Exception as exc:
         note = f"{rel}: could not extract asset text ({str(exc)[:200]})"
         if note not in report.notes:
             report.notes.append(note)
         return
+    problems = [p for p in getattr(ar, "problems", ()) if p]
+    if problems:
+        prefix = utoc_rel if is_utoc else rel
+        for p in problems:
+            note = p if p.startswith(f"{prefix}:") or p.startswith(f"{rel}:") else f"{prefix}: {p}"
+            if note not in report.notes:
+                report.notes.append(note)
     if not found:
+        if problems:
+            _record_detected(problems[0])
         return
     member, doc = found
     res = Resource(path=rel, member=member, container="ue_pak", size=len(doc), install="patch-pak")

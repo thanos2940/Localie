@@ -83,6 +83,7 @@ class UnrealPak(Archive):
         super().__init__(path)
         self.game_dir = Path(game_dir) if game_dir else None
         self.key = key or ueaes.known_key(self.game_dir, self.path)
+        self.problems: list[str] = []
         self._asset_text: tuple[str, bytes] | None = None
         with BoundedReader.open(self.path) as r:
             tail_off = max(0, r.size - 400)
@@ -314,9 +315,11 @@ class UnrealPak(Archive):
             doc = None
             utoc = self.path.with_suffix(".utoc")
             if member and utoc.is_file():           # UE5: the assets are in the container next to this pak
-                doc = ueassettext.collect(ueassettext.container_bodies(utoc, self.game_dir, progress, over), culture)
+                doc = ueassettext.collect(
+                    ueassettext.container_bodies(utoc, self.game_dir, progress, over, problems=self.problems), culture
+                )
             elif member:
-                doc = ueassettext.extract(self.read, names, culture, progress, over)
+                doc = ueassettext.extract(self.read, names, culture, progress, over, problems=self.problems)
             self._asset_text = (member, doc) if doc else ("", b"")
         return self._asset_text if self._asset_text[0] else None
 
