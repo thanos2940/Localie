@@ -111,9 +111,9 @@ def test_qa_info_includes_sorted_error_codes(tmp_path: Path, monkeypatch):
         status, data = _api("GET", f"/api/p/{slug}/qa")
         assert status == 200
         assert data["error_codes"] == sorted(qa.ERROR_CODES)
-        assert set(data["error_codes"]) == {"empty", "markup", "format", "script", "untranslated", "shifted"}
-        assert len(data["codes"]) == 16
-        assert len(data["error_codes"]) == 6
+        assert set(data["error_codes"]) == {"empty", "markup", "format", "script", "bidi", "untranslated", "shifted"}
+        assert len(data["codes"]) == 17
+        assert len(data["error_codes"]) == 7
     finally:
         runner.drop(slug)
         db.close_all_pools()

@@ -12,6 +12,38 @@ ERROR, WARNING = "error", "warning"
 _LSTAG_INNER = re.compile(r"<LSTag\b[^>]*[^/]>(.*?)</LSTag>")
 _LETTER = re.compile(r"[^\W\d_]")
 _ITALIC = re.compile(r"<i>(.*?)</i>", re.S | re.I)
+_BIDI_CONTROL = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
+_BIDI_EMBED_OPEN = frozenset("\u202a\u202b\u202d\u202e")
+_BIDI_EMBED_CLOSE = "\u202c"
+_BIDI_ISO_OPEN = frozenset("\u2066\u2067\u2068")
+_BIDI_ISO_CLOSE = "\u2069"
+
+
+def _unbalanced_bidi(text: str) -> str | None:
+    """Return a diagnostic message when Unicode BiDi embeddings/overrides/isolates are unbalanced."""
+    if not text or not _BIDI_CONTROL.search(text):
+        return None
+    for line in text.splitlines():
+        if not _BIDI_CONTROL.search(line):
+            continue
+        stack: list[str] = []
+        for ch in line:
+            if ch in _BIDI_EMBED_OPEN:
+                stack.append("pdf")
+            elif ch in _BIDI_ISO_OPEN:
+                stack.append("pdi")
+            elif ch == _BIDI_EMBED_CLOSE:
+                if not stack or stack[-1] != "pdf":
+                    return "unpaired BiDi Pop Directional Formatting (U+202C)"
+                stack.pop()
+            elif ch == _BIDI_ISO_CLOSE:
+                if not stack or stack[-1] != "pdi":
+                    return "unpaired BiDi Pop Directional Isolate (U+2069)"
+                stack.pop()
+        if stack:
+            kind = "isolate (missing U+2069)" if stack[-1] == "pdi" else "override/embedding (missing U+202C)"
+            return f"unclosed BiDi directional {kind}"
+    return None
 
 
 @lru_cache(maxsize=64)
@@ -317,6 +349,9 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
         mixed = langs.mixed_script_words(tgt_plain, lang, allow_latin=allow_latin)
     if mixed:
         out.append(issue(ERROR, "script", "letters of two alphabets mixed in a word: " + ", ".join(mixed[:4])))
+    bidi_err = _unbalanced_bidi(tgt_raw)
+    if bidi_err:
+        out.append(issue(ERROR, "bidi", f"unbalanced Unicode BiDi control: {bidi_err}"))
     if not kept_as_is:
         for pattern, msg in lang.punctuation_checks:
             if pattern.search(tgt_plain):

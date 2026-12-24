@@ -336,15 +336,24 @@ def _term_probes(
     tr: str,
     suffixes: tuple[str, ...],
     stopwords: frozenset[str],
+    definite_articles: tuple[str, ...] = (),
+    char_map_items: tuple[tuple[str, str], ...] = (),
+    construct_endings: tuple[tuple[str, str], ...] = (),
 ) -> tuple[tuple[tuple[str, str, str], ...], int]:
     """Precompute (stem, probe, folded_word) tuples and match threshold for a glossary translation."""
     stop = langs._folded_stopwords(stopwords)
-    sufs = langs._folded_suffixes(suffixes)
+    sufs = langs._normalized_suffixes(suffixes, char_map_items)
+    articles = langs._folded_prefixes(definite_articles, char_map_items)
     probes: list[tuple[str, str, str]] = []
     for w in langs.words(tr):
         fw = langs.fold(w)
         if len(fw) >= 3 and fw not in stop:
-            s = langs._stem_folded(fw, sufs)
+            nw = langs._normalize_folded(fw, char_map_items, construct_endings)
+            for art in articles:
+                if nw.startswith(art) and len(nw) - len(art) >= 3:
+                    nw = nw[len(art):]
+                    break
+            s = langs._stem_folded(nw, sufs)
             probes.append((s, s[:max(3, len(s) - 1)], fw))
     n = len(probes)
     need = n if n <= 3 else round(n * 0.75)
@@ -354,9 +363,10 @@ def _term_probes(
 def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[dict]:
     """Warnings for glossary terms whose agreed translation does not appear in ``target``.
 
-    Greek nouns decline, so words are compared by stem (accent-folded). An ambiguous term (an everyday
-    word, or one with a written-down sense) is only checked where a game tag marks it as the term:
-    elsewhere the translator decides from the sentence whether the word is meant that way."""
+    Inflected nouns decline or take proclitics, so words are compared by stem (accent-folded and
+    normalized per language profile). An ambiguous term (an everyday word, or one with a written-down
+    sense) is only checked where a game tag marks it as the term: elsewhere the translator decides
+    from the sentence whether the word is meant that way."""
     if not matches:
         return []
     out: list[dict] = []
@@ -366,6 +376,9 @@ def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[
     tgt_fold: str | None = None
     suffixes = lang.suffixes
     stopwords = lang.stopwords
+    definite_articles = lang.definite_articles
+    char_map_items = tuple(sorted(lang.char_map.items())) if lang.char_map else ()
+    construct_endings = lang.construct_endings
     for m in matches:
         if m.get("ambiguous") and not m.get("in_tag"):
             continue
@@ -378,11 +391,11 @@ def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[
         tr = (m.get("translation") or "").strip()
         if not tr:
             continue
-        probes, need = _term_probes(tr, suffixes, stopwords)
+        probes, need = _term_probes(tr, suffixes, stopwords, definite_articles, char_map_items, construct_endings)
         if not probes:
             continue
         if tgt_stems is None:
-            tgt_stems = {langs.stem(w, lang) for w in langs.words(tgt)}
+            tgt_stems = {s for w in langs.words(tgt) for s in langs.stem_variants(w, lang)}
             tgt_fold = langs.fold(tgt)
         hits = 0
         for s, probe, fw in probes:

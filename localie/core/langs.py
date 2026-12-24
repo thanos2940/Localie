@@ -221,6 +221,82 @@ def _folded_suffix_set(suffixes: tuple[str, ...]) -> frozenset[str]:
     return frozenset(_folded_suffixes(suffixes))
 
 
+@lru_cache(maxsize=64)
+def _char_table(char_map_items: tuple[tuple[str, str], ...]) -> dict[int, str] | None:
+    if not char_map_items:
+        return None
+    table: dict[int, str] = {}
+    for src, dst in char_map_items:
+        fsrc = fold(src)
+        if len(fsrc) == 1:
+            table[ord(fsrc)] = fold(dst)
+    return table or None
+
+
+@lru_cache(maxsize=64)
+def _normalized_suffixes(
+    suffixes: tuple[str, ...],
+    char_map_items: tuple[tuple[str, str], ...],
+) -> tuple[str, ...]:
+    base = _folded_suffixes(suffixes)
+    table = _char_table(char_map_items)
+    if not base or not table:
+        return base
+    return tuple(sorted({s.translate(table) for s in base if s}, key=lambda s: (-len(s), s)))
+
+
+@lru_cache(maxsize=64)
+def _folded_prefixes(
+    prefixes: tuple[str, ...],
+    char_map_items: tuple[tuple[str, str], ...],
+) -> tuple[str, ...]:
+    if not prefixes:
+        return ()
+    table = _char_table(char_map_items)
+    out = []
+    for p in prefixes:
+        fp = fold(p)
+        if table:
+            fp = fp.translate(table)
+        if fp:
+            out.append(fp)
+    return tuple(sorted(set(out), key=lambda p: (-len(p), p)))
+
+
+@lru_cache(maxsize=64)
+def _folded_construct_endings(
+    construct_endings: tuple[tuple[str, str], ...],
+    char_map_items: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str], ...]:
+    if not construct_endings:
+        return ()
+    table = _char_table(char_map_items)
+    out: list[tuple[str, str]] = []
+    for src, dst in construct_endings:
+        fsrc, fdst = fold(src), fold(dst)
+        if table:
+            fsrc, fdst = fsrc.translate(table), fdst.translate(table)
+        if fsrc and fdst:
+            out.append((fsrc, fdst))
+    return tuple(out)
+
+
+def _normalize_folded(
+    w: str,
+    char_map_items: tuple[tuple[str, str], ...],
+    construct_endings: tuple[tuple[str, str], ...],
+) -> str:
+    table = _char_table(char_map_items)
+    if table:
+        w = w.translate(table)
+    if construct_endings and len(w) >= 3:
+        for src_end, dst_end in _folded_construct_endings(construct_endings, char_map_items):
+            if w.endswith(src_end):
+                w = w[: -len(src_end)] + dst_end
+                break
+    return w
+
+
 def _stem_folded(w: str, suffixes: tuple[str, ...]) -> str:
     if len(w) <= 3:
         return w
@@ -231,7 +307,29 @@ def _stem_folded(w: str, suffixes: tuple[str, ...]) -> str:
 
 
 def stem(word: str, lang: Language) -> str:
-    return _stem_folded(fold(word), _folded_suffixes(lang.suffixes))
+    char_items = tuple(sorted(lang.char_map.items())) if lang.char_map else ()
+    fw = _normalize_folded(fold(word), char_items, lang.construct_endings)
+    return _stem_folded(fw, _normalized_suffixes(lang.suffixes, char_items))
+
+
+def stem_variants(word: str, lang: Language) -> tuple[str, ...]:
+    """Candidate stems for ``word`` after profile folding/normalization, suffix stripping, and conservative proclitic stripping."""
+    char_items = tuple(sorted(lang.char_map.items())) if lang.char_map else ()
+    sufs = _normalized_suffixes(lang.suffixes, char_items)
+    base = _normalize_folded(fold(word), char_items, lang.construct_endings)
+    base_stem = _stem_folded(base, sufs)
+    if not lang.prefixes:
+        return (base_stem,)
+    variants: list[str] = [base_stem]
+    seen: set[str] = {base_stem}
+    for pref in _folded_prefixes(lang.prefixes, char_items):
+        if base.startswith(pref) and len(base) - len(pref) >= 3:
+            rem = base[len(pref):]
+            st = _stem_folded(rem, sufs)
+            if st not in seen:
+                seen.add(st)
+                variants.append(st)
+    return tuple(variants)
 
 
 @lru_cache(maxsize=64)

@@ -12,6 +12,7 @@ CODES = {
     "shifted": "Translation belongs to another line (the reply slipped)",
     "markup": "Tags / placeholders differ from the source",
     "script": "Letters of two scripts mixed in a word",
+    "bidi": "Unpaired Unicode BiDi directional controls",
     "newlines": "Line breaks differ from the source",
     "format": "The game's file cannot hold this text as written",
     "untranslated": "Still in the source language",
@@ -27,9 +28,9 @@ CODES = {
     "emphasis": "Emphasis (italics/bold) differs",
 }
 # problems a new translation fixes; strings flagged with them can be sent back to the queue
-RETRANSLATE = ("shifted", "markup", "script", "newlines", "untranslated", "empty", "format")
+RETRANSLATE = ("shifted", "markup", "script", "bidi", "newlines", "untranslated", "empty", "format")
 # issue codes that are always hard errors and can never be dismissed
-ERROR_CODES = frozenset({"empty", "markup", "format", "script", "untranslated", "shifted"})
+ERROR_CODES = frozenset({"empty", "markup", "format", "script", "bidi", "untranslated", "shifted"})
 
 PAGE_SIZE = 2000
 WRITE_CHUNK = 500
