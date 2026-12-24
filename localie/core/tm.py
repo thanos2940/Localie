@@ -7,7 +7,7 @@ import sqlite3
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from . import db, glossary, langs, markup, risk
+from . import db, glossary, langs, markup, qa, risk
 from . import project as project_mod
 
 TM_SCHEMA_VERSION = 1
@@ -219,6 +219,21 @@ def _upsert_entries(
     return total
 
 
+def _has_error_flags(raw_flags) -> bool:
+    """Return True if raw unit flags (JSON string or list of issue dicts) contain a blocking error."""
+    if not raw_flags:
+        return False
+    if isinstance(raw_flags, str):
+        issues = risk._parse_flags(raw_flags)
+    elif isinstance(raw_flags, list):
+        issues = raw_flags
+    else:
+        return False
+    if not issues:
+        return False
+    return markup.has_errors([i for i in issues if isinstance(i, dict) and "level" in i])
+
+
 def sync_units(project: project_mod.Project, unit_rows: Iterable[dict | sqlite3.Row]) -> int:
     """Sync approved/reviewed/checked units from an opted-in project into workspace tm.db."""
     if not project.settings.get("share_tm", True):
@@ -234,6 +249,9 @@ def sync_units(project: project_mod.Project, unit_rows: Iterable[dict | sqlite3.
         if not source.strip() or not target.strip():
             continue
         if status not in ("reviewed", "checked"):
+            continue
+        flags = r["flags"] if "flags" in r.keys() else None
+        if _has_error_flags(flags):
             continue
         origin = (r["origin"] if "origin" in r.keys() else None) or "human"
         if origin.startswith("tm:"):
@@ -268,7 +286,7 @@ def sync_unit_ids(project: project_mod.Project, unit_ids: Iterable[int]) -> int:
         placeholders = ",".join("?" * len(chunk))
         rows.extend(
             project.conn.execute(
-                f"SELECT source, source_hash, target, status, origin, updated_at "
+                f"SELECT source, source_hash, target, status, origin, flags, updated_at "
                 f"FROM units WHERE id IN ({placeholders}) AND status IN ('reviewed', 'checked') AND source_plural IS NULL "
                 f"AND target IS NOT NULL AND trim(target) != ''",
                 chunk,
@@ -284,7 +302,7 @@ def sync_project(project: project_mod.Project, *, force: bool = False, _checkpoi
 
     def _fetch_page(last_id: int) -> list[sqlite3.Row]:
         return project.conn.execute(
-            "SELECT id, source, source_hash, target, status, origin, updated_at "
+            "SELECT id, source, source_hash, target, status, origin, flags, updated_at "
             "FROM units WHERE id > ? AND status IN ('reviewed', 'checked') "
             "AND source_plural IS NULL AND coalesce(origin, '') NOT LIKE 'tm:%' "    # one text per string
             "AND source IS NOT NULL AND trim(source) != '' "
@@ -305,6 +323,8 @@ def sync_project(project: project_mod.Project, *, force: bool = False, _checkpoi
         page = first_page
         while page:
             for r in page:
+                if _has_error_flags(r["flags"]):
+                    continue
                 source = r["source"] or ""
                 target = r["target"] or ""
                 if not source.strip() or not target.strip():
@@ -489,38 +509,19 @@ def _validate_tm_candidate(
     matcher: glossary.Matcher | None = None,
     check_stored: bool = True,
 ) -> list[dict]:
-    free = getattr(project.adapter, "free_line_breaks", None)
-    if val_ctx is None:
-        issues = markup.validate(
-            source,
-            target,
-            project.adapter,
-            project.lang,
-            kind,
-            allow_latin=keep_original,
-            vocab=vocab,
-            strict_breaks=not (free and free(uid)),
-        )
-    else:
-        issues = markup.validate(
-            source,
-            target,
-            project.adapter,
-            project.lang,
-            kind,
-            strict_breaks=not (free and free(uid)),
-            ctx=val_ctx,
-        )
-    tgt_stripped = target.strip()
-    if tgt_stripped and tgt_stripped != source.strip():
-        stored_as = getattr(project.adapter, "stored_as", None) if check_stored else None
-        if stored_as:
-            issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
-        active_matcher = matcher if matcher is not None else glossary.matcher(project.conn, vocab, project=project)
-        hits = active_matcher.find(source)
-        if hits:
-            issues += glossary.check_terms(target, hits, project.lang)
-    return issues
+    return qa.validate_unit(
+        project,
+        uid,
+        source,
+        target,
+        kind,
+        val_ctx=val_ctx,
+        matcher=matcher,
+        keep_original=keep_original,
+        vocab=vocab,
+        include_glossary=True,
+        check_stored=check_stored,
+    )
 
 
 def _iter_row_chunks(
@@ -621,12 +622,12 @@ def pretranslate_units(
             candidates.append((r, old_target, new_target, best, issues))
             if stored_as and r["uid"] and new_target.strip() != r["source"].strip():
                 stored_texts[r["uid"]] = new_target
-        differ = stored_as(stored_texts) if stored_texts else {}
+        format_issues = qa.check_stored_batch(project, stored_texts)
 
         to_apply: list[tuple[int, str, str, str, str | None]] = []
         for r, old_target, new_target, best, issues in candidates:
-            if r["uid"] in differ:
-                issues.append(markup.format_issue(differ[r["uid"]]))
+            if r["uid"] in format_issues:
+                issues.append(format_issues[r["uid"]])
             has_err = markup.has_errors(issues)
             origin = f"tm:{best['project_slug']}"
             if has_err:

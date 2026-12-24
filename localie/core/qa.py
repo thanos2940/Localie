@@ -127,6 +127,99 @@ def _inconsistent_counts(conn) -> tuple[int, dict[str, int]]:
     return total, inconsistent
 
 
+_UNSET = object()
+
+
+def validate_unit(
+    project: Project,
+    uid: str,
+    source: str,
+    target: str,
+    kind: str,
+    *,
+    val_ctx: markup.ValidationContext | None = None,
+    matcher: glossary.Matcher | None = None,
+    free: Callable[[str], bool] | None | object = _UNSET,
+    keep_original: set[str] | None = None,
+    vocab: set[str] | None = None,
+    include_glossary: bool = True,
+    check_stored: bool = False,
+    stored_value: str | None = None,
+    inconsistent_count: int = 0,
+) -> list[dict]:
+    """Validate one translated unit with markup, kept-original downgrade, format, and glossary checks."""
+    free_fn = getattr(project.adapter, "free_line_breaks", None) if free is _UNSET else free
+    strict_breaks = not (free_fn and free_fn(uid))
+    if val_ctx is not None:
+        issues = markup.validate(
+            source,
+            target,
+            project.adapter,
+            project.lang,
+            kind,
+            strict_breaks=strict_breaks,
+            ctx=val_ctx,
+        )
+    else:
+        issues = markup.validate(
+            source,
+            target,
+            project.adapter,
+            project.lang,
+            kind,
+            allow_latin=keep_original,
+            vocab=vocab,
+            strict_breaks=strict_breaks,
+        )
+    src_stripped = source.strip()
+    tgt_stripped = target.strip()
+    if tgt_stripped and tgt_stripped == src_stripped and any(i["code"] == "untranslated" for i in issues):
+        # saved unchanged on purpose (a translator's "keep as is": incantations, voice cues, key names)
+        issues = [i for i in issues if i["code"] not in ("untranslated", "kept")]
+        issues.append(
+            markup.issue(
+                markup.WARNING,
+                "kept",
+                "left unchanged — check that it should stay in the original language",
+            )
+        )
+    if tgt_stripped and tgt_stripped != src_stripped:
+        if stored_value is not None:
+            issues.append(markup.format_issue(stored_value))
+        elif check_stored:
+            stored_as = getattr(project.adapter, "stored_as", None)
+            if stored_as and uid:
+                issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
+        if include_glossary:
+            active_matcher = matcher
+            if active_matcher is None:
+                active_vocab = vocab if vocab is not None else (val_ctx.vocab if val_ctx is not None else project.vocab())
+                active_matcher = glossary.matcher(project.conn, active_vocab, project=project)
+            hits = active_matcher.find(source)
+            if hits:
+                issues += glossary.check_terms(target, hits, project.lang)
+    if inconsistent_count:
+        issues.append(
+            markup.issue(
+                markup.WARNING,
+                "inconsistent",
+                f"this text has {inconsistent_count} different translations",
+            )
+        )
+    return issues
+
+
+def check_stored_batch(project: Project, texts_by_uid: dict[str, str | dict[str, str]]) -> dict[str, dict]:
+    """Run adapter.stored_as in one batched call and return uid -> format QA issue."""
+    if not texts_by_uid:
+        return {}
+    stored_as = getattr(project.adapter, "stored_as", None)
+    if stored_as is None:
+        return {}
+    differ = stored_as(texts_by_uid)
+    return {uid: markup.format_issue(stored) for uid, stored in differ.items()}
+
+
 def _validate_unit(
     r,
     project: Project,
@@ -136,28 +229,19 @@ def _validate_unit(
     inconsistent: dict[str, int],
 ) -> list[dict]:
     """Compute base QA issues for one translated unit row."""
-    src = r["source"]
-    tgt = r["target"]
-    issues = markup.validate(
-        src, tgt, project.adapter, project.lang, r["kind"],
-        strict_breaks=not (free and free(r["uid"])),
-        ctx=val_ctx,
+    return validate_unit(
+        project,
+        r["uid"],
+        r["source"],
+        r["target"],
+        r["kind"],
+        val_ctx=val_ctx,
+        matcher=matcher,
+        free=free,
+        include_glossary=True,
+        check_stored=False,
+        inconsistent_count=inconsistent.get(r["source_hash"], 0),
     )
-    src_stripped = src.strip()
-    tgt_stripped = tgt.strip()
-    if tgt_stripped == src_stripped and any(i["code"] == "untranslated" for i in issues):
-        # saved unchanged on purpose (a translator's "keep as is": incantations, voice cues, key names)
-        issues = [i for i in issues if i["code"] not in ("untranslated", "kept")]
-        issues.append(markup.issue(markup.WARNING, "kept", "left unchanged — check that it should stay in the original language"))
-    if tgt_stripped != src_stripped:  # a line kept as it is has no renderings to check
-        hits = matcher.find(src)
-        if hits:
-            issues += glossary.check_terms(tgt, hits, project.lang)
-    n_diff = inconsistent.get(r["source_hash"])
-    if n_diff:
-        issues.append(markup.issue(markup.WARNING, "inconsistent",
-                                   f"this text has {n_diff} different translations"))
-    return issues
 
 
 def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> dict:
@@ -271,10 +355,9 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
     extra_issues: dict[int, list[dict]] = defaultdict(list)
     if stored_as is not None:
         progress("Checking that the game's files can hold every translation…")
-        differ = stored_as(stored_texts) if stored_texts else {}
-        for uid, stored in differ.items():
+        for uid, fmt_issue in check_stored_batch(project, stored_texts).items():
             unit_id = by_uid[uid]
-            extra_issues[unit_id].append(markup.format_issue(stored))
+            extra_issues[unit_id].append(fmt_issue)
             error_ids.add(unit_id)
         by_uid.clear()
         stored_texts.clear()

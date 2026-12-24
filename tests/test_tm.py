@@ -1541,3 +1541,120 @@ def test_tmx_regional_same_base_api_roundtrip_and_dtd_rejection(tmp_path, isolat
     finally:
         p.close()
 
+
+def test_tm_sync_gates_blocking_error_flags_across_sync_functions_and_api(tmp_path, isolated_projects, client):
+    from localie.core.project import text_hash
+
+    p = Project.create("Error Gate TM", "bg3", "German", "de")
+    try:
+        stamp = db.now()
+        err_flags = json.dumps([{"level": "error", "code": "markup", "msg": "missing placeholder {0}"}])
+        warn_flags = json.dumps([{"level": "warning", "code": "kept", "msg": "left unchanged"}])
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, target, status, origin, flags, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("e1", 1, "Deal {0} damage.", text_hash("Deal {0} damage."), "rules", "Verursache Schaden.", "checked", "agent:claude", err_flags, stamp),
+            )
+            p.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, target, status, origin, flags, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("e2", 1, "Heal {0} HP.", text_hash("Heal {0} HP."), "rules", "Heile LP.", "reviewed", "human", err_flags, stamp),
+            )
+            p.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, target, status, origin, flags, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("e3", 1, "Restore {0} MP.", text_hash("Restore {0} MP."), "rules", "Stelle MP wieder her.", "translated", "agent:claude", err_flags, stamp),
+            )
+            p.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, target, status, origin, flags, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("e4", 1, "Gain [1] XP.", text_hash("Gain [1] XP."), "rules", None, "new", None, None, stamp),
+            )
+
+        rows = {
+            r["uid"]: r
+            for r in p.conn.execute("SELECT id, uid, source, source_hash, target, status, origin, flags, updated_at FROM units")
+        }
+
+        # 1. sync_project, sync_unit_ids, and sync_units all reject checked/reviewed rows with error flags
+        assert tm.sync_project(p) == 0
+        assert tm.sync_unit_ids(p, [rows["e1"]["id"], rows["e2"]["id"]]) == 0
+        assert tm.sync_units(p, [rows["e1"], rows["e2"]]) == 0
+        assert tm.lookup_exact(p, [rows["e1"]["source_hash"], rows["e2"]["source_hash"]]) == {}
+
+        # 2. Bulk-approve on an errored unit must not sync it into tm.db
+        res_bulk = client.post(
+            f"/api/p/{p.slug}/units/bulk",
+            json={"action": "approve", "ids": [rows["e3"]["id"]]},
+            headers=_headers(),
+        )
+        assert res_bulk.status_code == 200
+        assert tm.lookup_exact(p, [rows["e3"]["source_hash"]]) == {}
+
+        # 3. Warning-only flags are still allowed to sync
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, target, status, origin, flags, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("w1", 1, "Shadowheart", text_hash("Shadowheart"), "name", "Shadowheart", "reviewed", "human", warn_flags, stamp),
+            )
+        assert tm.sync_project(p) == 1
+        found = tm.lookup_exact(p, [text_hash("Shadowheart")])
+        assert text_hash("Shadowheart") in found
+
+        # 4. Single-unit force-save with approve=True on an errored translation must not sync it into tm.db
+        res_save = client.put(
+            f"/api/p/{p.slug}/units/{rows['e4']['id']}",
+            json={"target": "Erhalte EP.", "approve": True, "force": True},
+            headers=_headers(),
+        )
+        assert res_save.status_code == 200
+        assert res_save.json()["ok"] is True
+        assert tm.lookup_exact(p, [rows["e4"]["source_hash"]]) == {}
+    finally:
+        p.close()
+
+
+def test_pretranslate_accepts_kept_original_tm_match_with_kept_warning(tmp_path, isolated_projects):
+    from localie.core.project import text_hash
+
+    src_text = "The Watch of the Citadel"
+    sh = text_hash(src_text)
+    stamp = db.now()
+
+    p_src = Project.create("Kept Source", "bg3", "German", "de")
+    p_dst = Project.create("Kept Dest", "bg3", "German", "de")
+    try:
+        with db.Tx(p_src.conn):
+            p_src.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, target, status, origin, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                ("k1", 1, src_text, sh, "name", src_text, "reviewed", "human", stamp),
+            )
+        assert tm.sync_project(p_src) == 1
+
+        with db.Tx(p_dst.conn):
+            p_dst.conn.execute(
+                "INSERT INTO units(uid, version, source, source_hash, kind, status, updated_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                ("k1", 1, src_text, sh, "name", "new", stamp),
+            )
+
+        res = tm.pretranslate_project(p_dst, conflict_mode="fill_empty", dry_run=False)
+        assert res["matched"] == 1
+        assert res["valid"] == 1
+        assert res["invalid"] == 0
+        assert res["updated"] == 1
+
+        row = p_dst.conn.execute("SELECT target, status, flags FROM units WHERE uid='k1'").fetchone()
+        assert row["target"] == src_text
+        assert row["status"] == "translated"
+        flags = json.loads(row["flags"] or "[]")
+        assert any(i["code"] == "kept" and i["level"] == "warning" for i in flags), flags
+        assert not any(i["code"] == "untranslated" for i in flags), flags
+    finally:
+        p_src.close()
+        p_dst.close()
+
+
