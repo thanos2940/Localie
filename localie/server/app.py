@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import webbrowser
+from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -1494,6 +1495,133 @@ def _units_query(status: str = "", kind: str = "", q: str = "", field: str = "bo
     return from_sql, where, params
 
 
+_GRP_ORD_EXPRS = (
+    "(u.grp IS NULL OR u.grp = '')",
+    "coalesce(u.grp, '')",
+    "(u.ord IS NULL)",
+    "coalesce(u.ord, 0)",
+    "u.id",
+)
+
+
+def _build_unit_seek_branches(
+    norm_sort: str,
+    cur_vals: list | None,
+    direction: str,
+) -> list[tuple[list[str], list, str, str | None]]:
+    """Build ordered, disjoint prefix-equality seek branches aligned with units sort indexes."""
+    empty_pred = "(u.updated_at IS NULL OR u.updated_at = '')"
+    if norm_sort == "updated_desc":
+        if cur_vals is None:
+            return [
+                (["u.updated_at > ''"], [], "u.updated_at DESC, u.id ASC", None),
+                ([empty_pred], [], "u.id ASC", "ix_units_updated_empty"),
+            ]
+        c_upd, c_id = cur_vals
+        if direction == "prev":
+            if not c_upd:
+                return [
+                    ([empty_pred, "u.id < ?"], [c_id], "u.id DESC", "ix_units_updated_empty"),
+                    (["u.updated_at > ''"], [], "u.updated_at ASC, u.id DESC", None),
+                ]
+            return [
+                (["u.updated_at = ?", "u.id < ?"], [c_upd, c_id], "u.id DESC", None),
+                (["u.updated_at > ?"], [c_upd], "u.updated_at ASC, u.id DESC", None),
+            ]
+        if c_upd:
+            return [
+                (["u.updated_at = ?", "u.id > ?"], [c_upd, c_id], "u.id ASC", None),
+                (["u.updated_at < ?", "u.updated_at > ''"], [c_upd], "u.updated_at DESC, u.id ASC", None),
+                ([empty_pred], [], "u.id ASC", "ix_units_updated_empty"),
+            ]
+        return [
+            ([empty_pred, "u.id > ?"], [c_id], "u.id ASC", "ix_units_updated_empty"),
+        ]
+
+    if norm_sort == "updated_asc":
+        if cur_vals is None:
+            return [
+                (["u.updated_at > ''"], [], "u.updated_at ASC, u.id ASC", None),
+                ([empty_pred], [], "u.id ASC", "ix_units_updated_empty"),
+            ]
+        c_null, c_upd, c_id = cur_vals
+        c_null_int = 1 if c_null else 0
+        if direction == "prev":
+            if c_null_int:
+                return [
+                    ([empty_pred, "u.id < ?"], [c_id], "u.id DESC", "ix_units_updated_empty"),
+                    (["u.updated_at > ''"], [], "u.updated_at DESC, u.id DESC", None),
+                ]
+            return [
+                (["u.updated_at = ?", "u.id < ?"], [c_upd, c_id], "u.id DESC", None),
+                (["u.updated_at < ?", "u.updated_at > ''"], [c_upd], "u.updated_at DESC, u.id DESC", None),
+            ]
+        if not c_null_int:
+            return [
+                (["u.updated_at = ?", "u.id > ?"], [c_upd, c_id], "u.id ASC", None),
+                (["u.updated_at > ?"], [c_upd], "u.updated_at ASC, u.id ASC", None),
+                ([empty_pred], [], "u.id ASC", "ix_units_updated_empty"),
+            ]
+        return [
+            ([empty_pred, "u.id > ?"], [c_id], "u.id ASC", "ix_units_updated_empty"),
+        ]
+
+    if norm_sort == "grp_ord":
+        if cur_vals is None:
+            return [([], [], ", ".join(f"{e} ASC" for e in _GRP_ORD_EXPRS), None)]
+        c_gnull, c_grp, c_onull, c_ord, c_id = cur_vals
+        c_gnull_int = 1 if c_gnull else 0
+        c_onull_int = 1 if c_onull else 0
+        vals = (c_gnull_int, c_grp, c_onull_int, c_ord, c_id)
+        op = "<" if direction == "prev" else ">"
+        dir_sql = "DESC" if direction == "prev" else "ASC"
+        branches: list[tuple[list[str], list, str, str | None]] = []
+        for k in range(4, -1, -1):
+            if k == 3 and c_onull_int:
+                continue
+            if k == 2 and ((direction == "next" and c_onull_int) or (direction == "prev" and not c_onull_int)):
+                continue
+            if k == 1 and c_gnull_int:
+                continue
+            if k == 0 and ((direction == "next" and c_gnull_int) or (direction == "prev" and not c_gnull_int)):
+                continue
+            extra_where = [f"{_GRP_ORD_EXPRS[i]} = ?" for i in range(k)] + [f"{_GRP_ORD_EXPRS[k]} {op} ?"]
+            extra_params = list(vals[: k + 1])
+            order_sql = ", ".join(f"{e} {dir_sql}" for e in _GRP_ORD_EXPRS[k:])
+            branches.append((extra_where, extra_params, order_sql, None))
+        return branches
+
+    return []
+
+
+def _fetch_unit_seek_rows(
+    conn: sqlite3.Connection,
+    from_sql: str,
+    select_cols: str,
+    base_where_parts: list[str],
+    base_params: list,
+    branches: list[tuple[list[str], list, str, str | None]],
+    need: int,
+) -> list[sqlite3.Row]:
+    can_hint_empty = (
+        from_sql == "units u"
+        and (not base_where_parts or base_where_parts == ["u.status != 'obsolete'"])
+    )
+    fetched: list[sqlite3.Row] = []
+    for extra_where, extra_params, order_sql, force_index in branches:
+        remaining = need - len(fetched)
+        if remaining <= 0:
+            break
+        branch_from = f"units u INDEXED BY {force_index}" if (force_index and can_hint_empty) else from_sql
+        where_sql = " AND ".join([*base_where_parts, *extra_where]) or "1=1"
+        rows = conn.execute(
+            f"SELECT {select_cols} FROM {branch_from} WHERE {where_sql} ORDER BY {order_sql} LIMIT ?",
+            (*base_params, *extra_params, remaining),
+        ).fetchall()
+        fetched.extend(rows)
+    return fetched
+
+
 @app.get("/api/p/{slug}/units")
 def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str = "both", flagged: bool = False,
           ignored: bool = False,
@@ -1514,6 +1642,7 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
     base_where = " AND ".join(where) or "1=1"
     page_where = list(where)
     page_params = list(params)
+    seek_branches: list[tuple[list[str], list, str, str | None]] | None = None
 
     if norm_sort == "risk":
         cur_vals = _decode_cursor(cursor, 2)
@@ -1532,29 +1661,17 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
     elif norm_sort == "updated_desc":
         cur_vals = _decode_cursor(cursor, 2)
         key_fn = lambda r: [r["updated_at"] or "", r["id"]]
-        if cur_vals is not None:
-            c_upd, c_id = cur_vals
-            if direction == "prev":
-                page_where.append("(coalesce(u.updated_at, '') > ? OR (coalesce(u.updated_at, '') = ? AND u.id < ?))")
-                order_sql = "coalesce(u.updated_at, '') ASC, u.id DESC"
-            else:
-                page_where.append("(coalesce(u.updated_at, '') < ? OR (coalesce(u.updated_at, '') = ? AND u.id > ?))")
-                order_sql = "coalesce(u.updated_at, '') DESC, u.id ASC"
-            page_params += [c_upd, c_upd, c_id]
+        if cur_vals is not None or offset <= 0:
+            seek_branches = _build_unit_seek_branches(norm_sort, cur_vals, direction)
+            order_sql = ""
         else:
             order_sql = "coalesce(u.updated_at, '') DESC, u.id ASC"
     elif norm_sort == "updated_asc":
         cur_vals = _decode_cursor(cursor, 3)
         key_fn = lambda r: [1 if not r["updated_at"] else 0, r["updated_at"] or "", r["id"]]
-        if cur_vals is not None:
-            c_null, c_upd, c_id = cur_vals
-            if direction == "prev":
-                page_where.append("((u.updated_at IS NULL OR u.updated_at = ''), coalesce(u.updated_at, ''), u.id) < (?, ?, ?)")
-                order_sql = "(u.updated_at IS NULL OR u.updated_at = '') DESC, coalesce(u.updated_at, '') DESC, u.id DESC"
-            else:
-                page_where.append("((u.updated_at IS NULL OR u.updated_at = ''), coalesce(u.updated_at, ''), u.id) > (?, ?, ?)")
-                order_sql = "(u.updated_at IS NULL OR u.updated_at = '') ASC, coalesce(u.updated_at, '') ASC, u.id ASC"
-            page_params += [c_null, c_upd, c_id]
+        if cur_vals is not None or offset <= 0:
+            seek_branches = _build_unit_seek_branches(norm_sort, cur_vals, direction)
+            order_sql = ""
         else:
             order_sql = "(u.updated_at IS NULL OR u.updated_at = '') ASC, coalesce(u.updated_at, '') ASC, u.id ASC"
     elif norm_sort == "grp_ord":
@@ -1566,19 +1683,9 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
             r["ord"] if r["ord"] is not None else 0,
             r["id"],
         ]
-        if cur_vals is not None:
-            c_gnull, c_grp, c_onull, c_ord, c_id = cur_vals
-            if direction == "prev":
-                page_where.append(
-                    "((u.grp IS NULL OR u.grp = ''), coalesce(u.grp, ''), (u.ord IS NULL), coalesce(u.ord, 0), u.id) < (?, ?, ?, ?, ?)"
-                )
-                order_sql = "(u.grp IS NULL OR u.grp = '') DESC, coalesce(u.grp, '') DESC, (u.ord IS NULL) DESC, coalesce(u.ord, 0) DESC, u.id DESC"
-            else:
-                page_where.append(
-                    "((u.grp IS NULL OR u.grp = ''), coalesce(u.grp, ''), (u.ord IS NULL), coalesce(u.ord, 0), u.id) > (?, ?, ?, ?, ?)"
-                )
-                order_sql = "(u.grp IS NULL OR u.grp = '') ASC, coalesce(u.grp, '') ASC, (u.ord IS NULL) ASC, coalesce(u.ord, 0) ASC, u.id ASC"
-            page_params += [c_gnull, c_grp, c_onull, c_ord, c_id]
+        if cur_vals is not None or offset <= 0:
+            seek_branches = _build_unit_seek_branches(norm_sort, cur_vals, direction)
+            order_sql = ""
         else:
             order_sql = "(u.grp IS NULL OR u.grp = '') ASC, coalesce(u.grp, '') ASC, (u.ord IS NULL) ASC, coalesce(u.ord, 0) ASC, u.id ASC"
     else:
@@ -1605,7 +1712,11 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
     with opened(slug) as p:
         total = (p.conn.execute(f"SELECT count(*) FROM {from_sql} WHERE {base_where}", params).fetchone()[0]
                  if include_total else None)
-        if cur_vals is not None:
+        if seek_branches is not None:
+            fetched = _fetch_unit_seek_rows(
+                p.conn, from_sql, select_cols, where, params, seek_branches, page_limit + 1,
+            )
+        elif cur_vals is not None:
             fetched = p.conn.execute(
                 f"SELECT {select_cols} "
                 f"FROM {from_sql} WHERE {sql_page_where} ORDER BY {order_sql} LIMIT ?",
@@ -1640,11 +1751,42 @@ def units(slug: str, status: str = "", kind: str = "", q: str = "", field: str =
         }
 
 
+_FACETS_CACHE_MAX = 64
+_FACETS_CACHE_LOCK = threading.Lock()
+_FACETS_CACHE: OrderedDict[tuple[str, bool], tuple[int | tuple[int, int], dict[str, list[dict]]]] = OrderedDict()
+
+
+def _copy_facets(payload: dict[str, list[dict]]) -> dict[str, list[dict]]:
+    return {k: [dict(item) for item in v] for k, v in payload.items()}
+
+
+def _evict_facets_cache(db_key: str | None = None) -> None:
+    with _FACETS_CACHE_LOCK:
+        if db_key is None:
+            _FACETS_CACHE.clear()
+        else:
+            for k in [k for k in _FACETS_CACHE if k[0] == db_key]:
+                _FACETS_CACHE.pop(k, None)
+
+
+db.register_pool_close_hook(_evict_facets_cache)
+
+
 @app.get("/api/p/{slug}/units/facets")
 def unit_facets(slug: str, include_obsolete: bool = False):
     obs_sql = "" if include_obsolete else "status != 'obsolete' AND "
     label_obs_sql = "" if include_obsolete else "WHERE u.status != 'obsolete' "
     with opened(slug) as p:
+        path_key = db.pool_key(p.folder / "localie.db")
+        token = db.change_token(p.conn)
+        cache_key = (path_key, bool(include_obsolete)) if path_key is not None else None
+        if cache_key is not None:
+            with _FACETS_CACHE_LOCK:
+                cached = _FACETS_CACHE.get(cache_key)
+                if cached is not None and cached[0] == token:
+                    _FACETS_CACHE.move_to_end(cache_key)
+                    return _copy_facets(cached[1])
+
         def _facet(col: str) -> list[dict]:
             rows = p.conn.execute(
                 f"SELECT {col} AS value, count(*) AS count FROM units "
@@ -1660,12 +1802,19 @@ def unit_facets(slug: str, include_obsolete: bool = False):
             f"GROUP BY ul.label ORDER BY count DESC, ul.label ASC LIMIT 500"
         ).fetchall()
 
-        return {
+        result = {
             "grp": _facet("grp"),
             "speaker": _facet("speaker"),
             "origin": _facet("origin"),
             "label": [{"value": r["value"], "count": r["count"]} for r in label_rows],
         }
+        if cache_key is not None:
+            with _FACETS_CACHE_LOCK:
+                _FACETS_CACHE[cache_key] = (token, result)
+                _FACETS_CACHE.move_to_end(cache_key)
+                while len(_FACETS_CACHE) > _FACETS_CACHE_MAX:
+                    _FACETS_CACHE.popitem(last=False)
+        return _copy_facets(result)
 
 
 def _sanitize_saved_filters(raw: dict) -> dict:

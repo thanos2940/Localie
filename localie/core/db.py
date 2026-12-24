@@ -11,7 +11,7 @@ from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS units (
@@ -267,6 +267,76 @@ _POOL_GEN: dict[str, int] = {}
 _CHECKED_OUT: dict[int, tuple[str, int]] = {}
 _INITIALIZED: set[str] = set()
 _PATH_CACHE: dict[str, str] = {}
+_DB_WRITE_GEN: dict[str, int] = {}
+# Maps id(conn) -> [pool_key, last_total_changes, last_data_version]
+_CONN_STATE: dict[int, list] = {}
+_POOL_CLOSE_HOOKS: list[Callable[[str | None], None]] = []
+
+
+def register_pool_close_hook(fn: Callable[[str | None], None]) -> None:
+    """Register a callback invoked with ``pool_key`` (or ``None`` on ``close_all_pools``) when pools close."""
+    with _POOL_LOCK:
+        if fn not in _POOL_CLOSE_HOOKS:
+            _POOL_CLOSE_HOOKS.append(fn)
+
+
+def _notify_pool_close(key: str | None) -> None:
+    with _POOL_LOCK:
+        hooks = list(_POOL_CLOSE_HOOKS)
+    for fn in hooks:
+        try:
+            fn(key)
+        except Exception:
+            pass
+
+
+def pool_key(path: str | Path) -> str | None:
+    """Return the normalized pool key for a file-backed SQLite path, or None for in-memory DBs."""
+    return _pool_key(path)
+
+
+def _note_conn_changes(conn: sqlite3.Connection) -> None:
+    """If ``conn.total_changes`` increased since last observed, bump the per-database write generation."""
+    try:
+        tc = conn.total_changes
+    except sqlite3.Error:
+        return
+    with _POOL_LOCK:
+        state = _CONN_STATE.get(id(conn))
+        if state is not None and tc > state[1]:
+            state[1] = tc
+            key = state[0]
+            _DB_WRITE_GEN[key] = _DB_WRITE_GEN.get(key, 0) + 1
+
+
+def change_token(conn: sqlite3.Connection) -> int | tuple[int, int]:
+    """Return a lightweight change token that advances on any in-process or external database write."""
+    try:
+        tc = conn.total_changes
+    except sqlite3.Error:
+        tc = 0
+    try:
+        row = conn.execute("PRAGMA data_version").fetchone()
+        dv = int(row[0]) if row else 0
+    except sqlite3.Error:
+        dv = 0
+    with _POOL_LOCK:
+        state = _CONN_STATE.get(id(conn))
+        if state is not None:
+            key, last_tc, last_dv = state
+            bumped = False
+            if tc > last_tc:
+                state[1] = tc
+                bumped = True
+            if last_dv is None:
+                state[2] = dv
+            elif dv != last_dv:
+                state[2] = dv
+                bumped = True
+            if bumped:
+                _DB_WRITE_GEN[key] = _DB_WRITE_GEN.get(key, 0) + 1
+            return _DB_WRITE_GEN.get(key, 0)
+    return (tc, dv)
 
 
 def _pool_key(path: str | Path) -> str | None:
@@ -308,6 +378,7 @@ def _evict_expired_locked(key: str, now_mono: float) -> list[sqlite3.Connection]
     expired: list[sqlite3.Connection] = []
     while idle and (now_mono - idle[0][1]) > POOL_IDLE_TTL:
         conn, _ = idle.popleft()
+        _CONN_STATE.pop(id(conn), None)
         expired.append(conn)
     if not idle:
         _POOLS.pop(key, None)
@@ -750,6 +821,33 @@ def _review_index_with_attempts(conn: sqlite3.Connection) -> None:
     )
 
 
+def _facet_and_sort_indexes(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_facet_grp "
+        "ON units(grp, status) WHERE grp IS NOT NULL AND grp != ''"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_facet_speaker "
+        "ON units(speaker, status) WHERE speaker IS NOT NULL AND speaker != ''"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_facet_origin "
+        "ON units(origin, status) WHERE origin IS NOT NULL AND origin != ''"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_updated_asc "
+        "ON units(updated_at ASC, id ASC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_updated_empty "
+        "ON units(id ASC) WHERE updated_at IS NULL OR updated_at = ''"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_units_grp_ord "
+        "ON units((grp IS NULL OR grp = '') ASC, coalesce(grp, '') ASC, (ord IS NULL) ASC, coalesce(ord, 0) ASC, id ASC)"
+    )
+
+
 # Step n takes a database from version n-1 to n. SCHEMA above stays as it is from now on: a new database is
 # created from it and walks the same steps as an old one. Every step can run twice without harm (databases
 # made before versions were recorded already have the columns of steps 1-3).
@@ -776,6 +874,7 @@ MIGRATIONS = [
     _unit_labels,
     _review_index_with_attempts,
     _plural_target_sync,
+    _facet_and_sort_indexes,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -849,12 +948,16 @@ def acquire(path: str | Path, *, initialize: bool = True) -> sqlite3.Connection:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
             except sqlite3.Error:
+                with _POOL_LOCK:
+                    _CONN_STATE.pop(id(conn), None)
                 _safe_close(conn)
                 continue
             if initialize and not already_init:
                 try:
                     init(conn, _path_key=key)
                 except BaseException:
+                    with _POOL_LOCK:
+                        _CONN_STATE.pop(id(conn), None)
                     _safe_close(conn)
                     raise
             with _POOL_LOCK:
@@ -868,8 +971,11 @@ def acquire(path: str | Path, *, initialize: bool = True) -> sqlite3.Connection:
             except BaseException:
                 _safe_close(conn)
                 raise
+        tc = conn.total_changes
         with _POOL_LOCK:
             _CHECKED_OUT[id(conn)] = (key, gen)
+            _CONN_STATE[id(conn)] = [key, tc, None]
+            _DB_WRITE_GEN[key] = _DB_WRITE_GEN.get(key, 0) + 1
         return conn
 
 
@@ -879,13 +985,17 @@ def release(conn: sqlite3.Connection) -> None:
         meta = _CHECKED_OUT.pop(id(conn), None)
 
     healthy = True
+    tc: int | None = None
     try:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
+        tc = conn.total_changes
     except sqlite3.Error:
         healthy = False
 
     if not healthy or meta is None:
+        with _POOL_LOCK:
+            _CONN_STATE.pop(id(conn), None)
         _safe_close(conn)
         return
     key, gen = meta
@@ -893,12 +1003,18 @@ def release(conn: sqlite3.Connection) -> None:
     to_close: list[sqlite3.Connection] = []
     keep = False
     with _POOL_LOCK:
+        state = _CONN_STATE.get(id(conn))
+        if state is not None and tc is not None and tc > state[1]:
+            state[1] = tc
+            _DB_WRITE_GEN[key] = _DB_WRITE_GEN.get(key, 0) + 1
         to_close = _evict_expired_locked(key, now_mono)
         if gen == _POOL_GEN.get(key, 0):
             idle = _POOLS.setdefault(key, deque())
             if len(idle) < POOL_MAX_IDLE:
                 idle.append((conn, now_mono))
                 keep = True
+        if not keep:
+            _CONN_STATE.pop(id(conn), None)
     for stale in to_close:
         _safe_close(stale)
     if not keep:
@@ -922,10 +1038,15 @@ def close_pool(path: str | Path) -> int:
         return 0
     with _POOL_LOCK:
         _POOL_GEN[key] = _POOL_GEN.get(key, 0) + 1
+        _DB_WRITE_GEN.pop(key, None)
         _INITIALIZED.discard(key)
         for raw in [k for k, v in _PATH_CACHE.items() if v == key]:
             _PATH_CACHE.pop(raw, None)
         idle = _POOLS.pop(key, None)
+        if idle:
+            for conn, _ in idle:
+                _CONN_STATE.pop(id(conn), None)
+    _notify_pool_close(key)
     if not idle:
         return 0
     for conn, _ in idle:
@@ -939,10 +1060,15 @@ def close_all_pools() -> int:
         keys = set(_POOLS.keys()) | {k for k, _ in _CHECKED_OUT.values()}
         for k in keys:
             _POOL_GEN[k] = _POOL_GEN.get(k, 0) + 1
+        _DB_WRITE_GEN.clear()
         _INITIALIZED.clear()
         _PATH_CACHE.clear()
         all_idle = list(_POOLS.values())
         _POOLS.clear()
+        for idle in all_idle:
+            for conn, _ in idle:
+                _CONN_STATE.pop(id(conn), None)
+    _notify_pool_close(None)
     closed = 0
     for idle in all_idle:
         for conn, _ in idle:
@@ -970,6 +1096,7 @@ class Tx:
                 self.conn.execute("ROLLBACK")
         elif self.conn.in_transaction:
             self.conn.execute("COMMIT")
+            _note_conn_changes(self.conn)
         return False
 
 
