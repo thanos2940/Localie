@@ -458,3 +458,31 @@ def test_ue5_iostore_and_asset_text_errors_surface_in_report_notes(tmp_path, mon
     scanner._asset_text(rep, FailingPak(), "Game/Content/Paks/Game-Windows.pak", [], "en", scanner._Budget(30), lambda m: None)
     assert any("bad AES key for pak" in n for n in rep.notes)
 
+
+def test_scan_file_skips_read_bytes_when_exceeding_max_file(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    big = tmp_path / "huge_strings.json"
+    big.write_text('{"hello": "world"}', encoding="utf-8")
+
+    monkeypatch.setattr(scanner, "MAX_FILE", 8)
+    orig_read_bytes = Path.read_bytes
+
+    def fail_read_bytes(self):
+        if self == big:
+            raise AssertionError("scan_file must not call read_bytes() on files larger than MAX_FILE")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read_bytes)
+
+    rep = scanner.scan_file(big, "en", "el")
+    assert len(rep.resources) == 1
+    res = rep.resources[0]
+    assert res.path == "huge_strings.json"
+    assert res.support == "detected"
+    assert not res.selected
+    assert "too large" in res.why
+    assert any("too large" in n for n in rep.notes)
+    assert rep.suggested["resources"] == []
+
+

@@ -16,6 +16,7 @@ from .. import archives, paths
 from ..scan import fonts as fontscan
 from ..scan.scanner import ENGINE_TEXT, FONT_EXTS, SKIP_DIRS
 from . import db
+from .pathguard import resolve_contained_relative
 from .project import Project
 
 META_KEY = "font_replacements"
@@ -145,7 +146,15 @@ def scan_project_fonts(
                 pak_rels.append(sib)
 
     for rel in pak_rels:
-        pak_path = game_dir / rel
+        try:
+            pak_path = resolve_contained_relative(game_dir, rel, label="manifest archive path")
+        except ValueError as exc:
+            _diag(diagnostics, "unsafe_path", f"Skipped archive path outside game folder ({rel}): {exc}", path=rel)
+            continue
+        raw_pak = game_dir.resolve() / rel.replace("\\", "/")
+        if raw_pak.is_symlink():
+            _diag(diagnostics, "unsafe_path", f"Skipped symlinked archive {rel}", path=rel)
+            continue
         if not pak_path.is_file():
             continue
         progress(f"Checking fonts in {pak_path.name}…")
@@ -223,9 +232,16 @@ def scan_project_fonts(
                     st = e.stat(follow_symlinks=False)
                     if st.st_size >= 40 * 1024 * 1024:
                         continue
+                    font_path = Path(e.path)
+                    if font_path.is_symlink():
+                        _diag(diagnostics, "unsafe_path", f"Skipped symlinked font {rel}", path=rel)
+                        continue
                     # Read from backup if Localie already replaced this loose font
-                    bak = Path(e.path).with_name(e.name + ".localie-original")
-                    data = bak.read_bytes() if bak.is_file() else Path(e.path).read_bytes()
+                    bak = font_path.with_name(e.name + ".localie-original")
+                    if bak.is_symlink():
+                        _diag(diagnostics, "unsafe_path", f"Skipped symlinked backup for {rel}", path=rel)
+                        continue
+                    data = bak.read_bytes() if bak.is_file() else font_path.read_bytes()
                     cov = fontscan.coverage(data, script)
                     if cov is None:
                         _diag(diagnostics, "unreadable_font", f"Could not parse font cmap for {rel}", path=rel)
@@ -354,20 +370,52 @@ def _scan_unity_fonts(game_dir: Path, man: dict, script: str, found: list[dict],
     static_missing_names: list[str] = []
     settings_candidates: list[tuple[str, dict]] = []
 
+    resolved_sources: dict[str, Path] = {}
+    game_dir_resolved = game_dir.resolve()
+
+    def _resolve_safe_source(rel: str, record_diag: bool = True) -> Path | None:
+        try:
+            live = resolve_contained_relative(game_dir_resolved, rel, label="Unity asset path")
+        except ValueError as exc:
+            if record_diag:
+                _diag(diagnostics, "unsafe_path", f"Skipped Unity asset path outside game folder ({rel}): {exc}", path=rel)
+            return None
+        cleaned = rel.replace("\\", "/")
+        raw_live = game_dir_resolved / cleaned
+        if raw_live.is_symlink():
+            if record_diag:
+                _diag(diagnostics, "unsafe_path", f"Skipped symlinked Unity asset {rel}", path=rel)
+            return None
+        bak_rel = cleaned + ".localie-original"
+        raw_bak = game_dir_resolved / bak_rel
+        if raw_bak.is_symlink():
+            if record_diag:
+                _diag(diagnostics, "unsafe_path", f"Skipped symlinked backup for Unity asset {rel}", path=rel)
+            return None
+        if raw_bak.exists():
+            try:
+                bak = resolve_contained_relative(game_dir_resolved, bak_rel, label="Unity asset backup path")
+            except ValueError as exc:
+                if record_diag:
+                    _diag(diagnostics, "unsafe_path", f"Skipped Unity backup outside game folder ({rel}): {exc}", path=rel)
+                return None
+            if bak.is_file():
+                return bak
+        return live if live.is_file() else None
+
     def _source_sha1(rel: str) -> str:
         if rel not in file_sha1:
-            live = game_dir / rel
-            bak = live.with_name(live.name + ".localie-original")
-            src = bak if bak.is_file() else live
-            file_sha1[rel] = _sha1_file(src) if src.is_file() else ""
+            src = resolved_sources.get(rel)
+            if src is None:
+                src = _resolve_safe_source(rel, record_diag=False)
+            file_sha1[rel] = _sha1_file(src) if src is not None and src.is_file() else ""
         return file_sha1[rel]
 
     for i, rel in enumerate(candidates):
-        live = game_dir / rel
-        bak = live.with_name(live.name + ".localie-original")
-        source = bak if bak.is_file() else live
-        if not source.is_file():
+        source = _resolve_safe_source(rel, record_diag=True)
+        if source is None:
             continue
+        resolved_sources[rel] = source
         if i % 8 == 0:
             progress(f"Checking Unity fonts ({i + 1}/{len(candidates)})…")
         try:

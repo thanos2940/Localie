@@ -5,6 +5,8 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from ...core.atomic import atomic_write_bytes
+from ...core.pathguard import resolve_contained_relative
 from .game import (BACKUP_SUFFIX, character_names, default_work_dir, detect_game_dirs, game_paths,  # noqa: F401
                    iter_dialogs, player_ids)
 from .loca import LocaEntry, read_loca, to_xml, write_loca
@@ -142,14 +144,7 @@ def _apply_texts(entries: list[LocaEntry], texts: dict[str, str]) -> int:
 
 
 def _write_atomic(out_path: Path, data: bytes) -> None:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_name(out_path.name + ".tmp")
-    try:
-        tmp.write_bytes(data)
-        tmp.replace(out_path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    atomic_write_bytes(out_path, data)
 
 
 def extract(path: str | Path) -> list[LocaEntry]:
@@ -212,7 +207,15 @@ def verify_build(out_path: str | Path) -> dict:
 
 def install_target(game_dir: Path, file_name: str) -> Path:
     """Where a built localization pak goes inside a BG3 install."""
-    return Path(game_dir) / "Data" / "Localization" / file_name
+    loc_dir = resolve_contained_relative(
+        Path(game_dir),
+        "Data/Localization",
+        label="localization directory",
+    )
+    target = resolve_contained_relative(loc_dir, file_name, label="install target")
+    if (loc_dir / file_name.replace("\\", "/")).is_symlink():
+        raise ValueError(f"install target must not be a symlink: {file_name!r}")
+    return target
 
 
 def export_xml(entries: list[LocaEntry], out_path: str | Path) -> None:
