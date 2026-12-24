@@ -1077,3 +1077,100 @@ def test_direct_translate_and_review_prompts_omit_proposed_and_tooltip_notes(pro
         assert "- Shar → Σαρ  (deity, feminine) — indeclinable" in parts.batch
 
 
+def test_fix_prompt_merges_claim_and_live_neighbors_in_chronological_order(project):
+    """_fix_around places claim-time neighbors outside closer live siblings and keeps chronological order."""
+    # Case 1: 1 claim-time neighbor + 1 live sibling on each side -> [claim_before, live_before, target, live_after, claim_after]
+    ctx1 = {
+        "kinds": ["dialogue", "dialogue", "dialogue"],
+        "speakers": ["Shadowheart", "Astarion", "Shadowheart"],
+        "groups": ["dlg_merge", "dlg_merge", "dlg_merge"],
+        "around": {
+            "2": {
+                "before": [["Gale", "Claim before 1.", "Πριν 1."]],
+                "after": [["Lae'zel", "Claim after 1.", "Μετά 1."]],
+            }
+        },
+    }
+    sources1 = {1: "Live line 1.", 2: "Target line 2.", 3: "Live line 3."}
+    current1 = {1: "Ζωντανή 1.", 2: "Σπασμένη 2", 3: "Ζωντανή 3."}
+    report1 = {"remaining": [], "errors": {2: [{"msg": "missing tag"}]}}
+    orig_ctx1 = json.dumps(ctx1["around"], sort_keys=True)
+
+    parts1 = prompts.fix_prompt_parts(project, "translate", ctx1, report1, sources1, current1)
+    assert json.dumps(ctx1["around"], sort_keys=True) == orig_ctx1
+    lines1 = parts1.batch.splitlines()
+    idx_cb1 = next(i for i, ln in enumerate(lines1) if "Claim before 1. → Πριν 1." in ln)
+    idx_lb1 = next(i for i, ln in enumerate(lines1) if "Live line 1. → Ζωντανή 1." in ln)
+    idx_tgt = lines1.index("2| Target line 2.")
+    idx_la1 = next(i for i, ln in enumerate(lines1) if "Live line 3. → Ζωντανή 3." in ln)
+    idx_ca1 = next(i for i, ln in enumerate(lines1) if "Claim after 1. → Μετά 1." in ln)
+    assert idx_cb1 < idx_lb1 < idx_tgt < idx_la1 < idx_ca1
+
+    # Case 2: 2 claim-time neighbors + 1 live sibling on each side -> drops outer claim-time lines, keeps closer live siblings
+    ctx2 = {
+        "kinds": ["dialogue", "dialogue", "dialogue"],
+        "speakers": ["Shadowheart", "Astarion", "Shadowheart"],
+        "groups": ["dlg_merge", "dlg_merge", "dlg_merge"],
+        "around": {
+            "2": {
+                "before": [
+                    ["Gale", "Claim before 1.", "Πριν 1."],
+                    ["Gale", "Claim before 2.", "Πριν 2."],
+                ],
+                "after": [
+                    ["Lae'zel", "Claim after 1.", "Μετά 1."],
+                    ["Lae'zel", "Claim after 2.", "Μετά 2."],
+                ],
+            }
+        },
+    }
+    orig_ctx2 = json.dumps(ctx2["around"], sort_keys=True)
+    parts2 = prompts.fix_prompt_parts(project, "translate", ctx2, report1, sources1, current1)
+    assert json.dumps(ctx2["around"], sort_keys=True) == orig_ctx2
+    lines2 = parts2.batch.splitlines()
+    assert "Claim before 1." not in parts2.batch
+    assert "Claim after 2." not in parts2.batch
+    idx_cb2 = next(i for i, ln in enumerate(lines2) if "Claim before 2. → Πριν 2." in ln)
+    idx_lb2 = next(i for i, ln in enumerate(lines2) if "Live line 1. → Ζωντανή 1." in ln)
+    idx_tgt2 = lines2.index("2| Target line 2.")
+    idx_la2 = next(i for i, ln in enumerate(lines2) if "Live line 3. → Ζωντανή 3." in ln)
+    idx_ca2 = next(i for i, ln in enumerate(lines2) if "Claim after 1. → Μετά 1." in ln)
+    assert idx_cb2 < idx_lb2 < idx_tgt2 < idx_la2 < idx_ca2
+
+    # Case 3: 2 claim-time neighbors + 2 live siblings on each side -> keeps both immediate live siblings
+    ctx3 = {
+        "kinds": ["dialogue"] * 5,
+        "speakers": ["Shadowheart", "Gale", "Astarion", "Gale", "Shadowheart"],
+        "groups": ["dlg_merge"] * 5,
+        "around": {
+            "3": {
+                "before": [
+                    ["Wyll", "Claim before 1.", "Πριν 1."],
+                    ["Wyll", "Claim before 2.", "Πριν 2."],
+                ],
+                "after": [
+                    ["Lae'zel", "Claim after 1.", "Μετά 1."],
+                    ["Lae'zel", "Claim after 2.", "Μετά 2."],
+                ],
+            }
+        },
+    }
+    sources3 = {i: f"Live line {i}." for i in range(1, 6)}
+    current3 = {i: f"Ζωντανή {i}." for i in range(1, 6)}
+    current3[3] = "Σπασμένη 3"
+    report3 = {"remaining": [], "errors": {3: [{"msg": "missing tag"}]}}
+    parts3 = prompts.fix_prompt_parts(project, "translate", ctx3, report3, sources3, current3)
+    lines3 = parts3.batch.splitlines()
+    assert "Claim before 1." not in parts3.batch
+    assert "Claim before 2." not in parts3.batch
+    assert "Claim after 1." not in parts3.batch
+    assert "Claim after 2." not in parts3.batch
+    idx_1 = next(i for i, ln in enumerate(lines3) if "Live line 1. → Ζωντανή 1." in ln)
+    idx_2 = next(i for i, ln in enumerate(lines3) if "Live line 2. → Ζωντανή 2." in ln)
+    idx_3 = lines3.index("3| Live line 3.")
+    idx_4 = next(i for i, ln in enumerate(lines3) if "Live line 4. → Ζωντανή 4." in ln)
+    idx_5 = next(i for i, ln in enumerate(lines3) if "Live line 5. → Ζωντανή 5." in ln)
+    assert idx_1 < idx_2 < idx_3 < idx_4 < idx_5
+
+
+

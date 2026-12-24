@@ -729,42 +729,219 @@ def test_review_row_delta_caps_cumulative_around_chars_and_refunds_picked_neighb
     assert nb_len < 420
 
     grp_headers = {"g1": 30, "g2": 30}
-    grp_neighbors = {
-        "g1": [(101, 1, 300), (102, 3, 300)],
-        "g2": [(201, 1, 300), (202, 3, 300)],
+    neighbors_by_id = {
+        10: [(101, 300), (102, 300)],
+        20: [(201, 300), (202, 300)],
+        102: [(10, 300), (103, 150)],
     }
     r1 = {"id": 10, "grp": "g1", "ord": 2, "source": "hello", "target": "γεια", "context": None, "flags": None}
     r2 = {"id": 20, "grp": "g2", "ord": 2, "source": "world", "target": "κόσμε", "context": None, "flags": None}
+    r3 = {"id": 102, "grp": "g1", "ord": 3, "source": "next", "target": "επόμενο", "context": None, "flags": None}
 
     counted: dict[int, int] = {}
     picked_ids: set[int] = set()
-    picked_ords: dict[str, set[int]] = {}
 
     # With around_chars=500, r1 has 600 raw neighbor chars -> only 500 charged
     d1, new1 = tasks._review_row_delta(
-        r1, None, picked_ids, picked_ords, counted, grp_headers, grp_neighbors,
+        r1, None, picked_ids, counted, grp_headers, neighbors_by_id,
         counted_around_total=0, around_chars=500,
     )
     assert d1 == len("hello") + len("γεια") + 30 + 500
     for nb_id, l in new1:
         counted[nb_id] = l
     picked_ids.add(r1["id"])
-    picked_ords.setdefault("g1", set()).add(2)
 
     # Already past around_chars=500 (raw=600) -> r2 charges 0 extra neighbor chars
     d2, new2 = tasks._review_row_delta(
-        r2, "g1", picked_ids, picked_ords, counted, grp_headers, grp_neighbors,
+        r2, "g1", picked_ids, counted, grp_headers, neighbors_by_id,
         counted_around_total=600, around_chars=500,
     )
     assert d2 == len("world") + len("κόσμε") + 30 + 0
     assert len(new2) == 2
 
+    # Picking r3 (previously counted as neighbor 102 with 300 chars) refunds 300, skips picked id 10,
+    # and adds new neighbor 103 (150): net total drops 400 -> 250, so around delta is -150
+    counted_refund = {101: 100, 102: 300}
+    d3, new3 = tasks._review_row_delta(
+        r3, "g1", {10}, counted_refund, grp_headers, neighbors_by_id,
+        counted_around_total=400, around_chars=500,
+    )
+    assert d3 == len("next") + len("επόμενο") - 150
+    assert new3 == [(103, 150)]
+
     # With around_chars=0, zero neighbor chars are charged from the start
     d_zero, new_zero = tasks._review_row_delta(
-        r1, None, set(), {}, {}, grp_headers, grp_neighbors,
+        r1, None, set(), {}, grp_headers, neighbors_by_id,
         counted_around_total=0, around_chars=0,
     )
     assert d_zero == len("hello") + len("γεια") + 30
     assert new_zero == []
+
+
+def test_claim_packing_positional_neighbors_sparse_duplicate_and_null_ords(tmp_path, monkeypatch):
+    """Positional neighbor prefetching and packing work accurately for sparse, duplicate, and null ord groups."""
+    # 1. Sparse ord gaps (Ren'Py-style script line numbers: 10, 20, 30, 40, 50)
+    sparse_entries = []
+    for s in range(20):
+        for k in range(5):
+            sparse_entries.append((f"sp{s:02}_{k}", f"Sparse {s:02} line {k}: " + "p" * 782))
+    p_sparse = _make_project(tmp_path, monkeypatch, sparse_entries, name="Sparse Ord Packing")
+    try:
+        with db.Tx(p_sparse.conn):
+            for s in range(20):
+                grp = f"renpy_{s:02}"
+                for k in range(5):
+                    uid = f"sp{s:02}_{k}"
+                    ord_val = (k + 1) * 10
+                    if k == 2:
+                        p_sparse.conn.execute(
+                            "UPDATE units SET kind='dialogue', grp=?, ord=?, speaker='Alice', status='new' WHERE uid=?",
+                            (grp, ord_val, uid),
+                        )
+                    else:
+                        tgt = f"Σκηνή {s:02} γραμμή {k}: " + "β" * 780
+                        p_sparse.conn.execute(
+                            "UPDATE units SET kind='dialogue', grp=?, ord=?, speaker='Bob', "
+                            "target=?, status='translated', origin='agent:test' WHERE uid=?",
+                            (grp, ord_val, tgt, uid),
+                        )
+
+        cand_rows = p_sparse.conn.execute("SELECT * FROM units WHERE status='new' ORDER BY grp, ord, id").fetchall()
+        prefetched = tasks._prefetch_around_neighbors(p_sparse.conn, cand_rows)
+        assert len(prefetched) == 20
+        assert all(len(nbs) == 4 for nbs in prefetched.values())
+
+        batch_cap = DEFAULT_SETTINGS["batch_chars"]
+        around_cap = DEFAULT_SETTINGS["around_chars"]
+        batches = 0
+        claimed = 0
+        while (info := tasks.claim(p_sparse, kind="translate", agent="test", commands=False)) is not None:
+            batches += 1
+            claimed += info["unit_count"]
+            folder = p_sparse.path("work", info["id"])
+            manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
+            ctx = json.loads((folder / tasks.CONTEXT).read_text(encoding="utf-8"))
+            sources = {int(k): v for k, v in manifest["sources"].items()}
+            parts = prompts.translate_prompt_parts(p_sparse, ctx, sorted(sources), sources)
+            around_used = sum(
+                tasks._around_line_chars(sp, src, tgt)
+                for entry in ctx["around"].values()
+                for side in ("before", "after")
+                for sp, src, tgt in entry.get(side, [])
+            )
+            assert around_used <= around_cap
+            assert len(parts.batch) <= batch_cap + 4000
+        assert claimed == 20
+        assert batches >= 2
+    finally:
+        p_sparse.close()
+
+    # 2. Duplicate ord values in the same group (translate + review refund without ord suppression)
+    dup_entries = [(f"dup_{k}", f"Duplicate ord line {k}: " + "d" * 60) for k in range(4)]
+    p_dup = _make_project(tmp_path, monkeypatch, dup_entries, name="Duplicate Ord Packing")
+    try:
+        with db.Tx(p_dup.conn):
+            for k in range(4):
+                uid = f"dup_{k}"
+                if k == 2:
+                    p_dup.conn.execute(
+                        "UPDATE units SET kind='dialogue', grp='grp_dup', ord=4, speaker='Hero', status='new' WHERE uid=?",
+                        (uid,),
+                    )
+                else:
+                    p_dup.conn.execute(
+                        "UPDATE units SET kind='dialogue', grp='grp_dup', ord=4, speaker='Hero', "
+                        "target=?, status='translated', origin='agent:test', risk=80 WHERE uid=?",
+                        (f"Διπλή γραμμή {k}: " + "δ" * 60, uid),
+                    )
+
+        # Translate: candidate dup_2 (ord=4) gets all 3 duplicate-ord translated siblings counted
+        new_row = p_dup.conn.execute("SELECT * FROM units WHERE uid='dup_2'").fetchone()
+        dup_nbs = tasks._prefetch_around_neighbors(p_dup.conn, [new_row])
+        assert len(dup_nbs[new_row["id"]]) == 3
+        delta, new_nbs, next_total = tasks._translate_row_delta(
+            new_row, set(), {}, 0, dup_nbs, around_chars=tasks.DEFAULT_AROUND_CHARS,
+        )
+        assert len(new_nbs) == 3
+        assert delta == len(new_row["source"]) + next_total
+        assert next_total > 0
+
+        # Review: dup_0 and dup_1 share ord=4; picking dup_0 counts dup_1 & dup_3, then picking dup_1 refunds dup_1
+        # without suppressing dup_3 (which also has ord=4)
+        rev_rows = p_dup.conn.execute(
+            "SELECT * FROM units WHERE uid IN ('dup_0', 'dup_1') ORDER BY id"
+        ).fetchall()
+        grp_hdrs, rev_nbs = tasks._prefetch_review_context(p_dup.conn, rev_rows)
+        r_a, r_b = rev_rows
+        picked_ids: set[int] = set()
+        counted: dict[int, int] = {}
+        d_a, nbs_a = tasks._review_row_delta(r_a, None, picked_ids, counted, grp_hdrs, rev_nbs)
+        assert any(nb_id == r_b["id"] for nb_id, _ in nbs_a)
+        picked_ids.add(r_a["id"])
+        for nb_id, nb_len in nbs_a:
+            counted[nb_id] = nb_len
+        dup3_id = p_dup.conn.execute("SELECT id FROM units WHERE uid='dup_3'").fetchone()["id"]
+        d_b, nbs_b = tasks._review_row_delta(r_b, "grp_dup", picked_ids, counted, grp_hdrs, rev_nbs)
+        # dup_3 (same ord=4) is newly counted when dup_1 is picked, while dup_1 itself was refunded
+        assert [nb_id for nb_id, _ in nbs_b] == [dup3_id]
+        assert d_b == tasks._review_base_chars(r_b) - counted[r_b["id"]] + nbs_b[0][1]
+    finally:
+        p_dup.close()
+
+    # 3. ord IS NULL groups
+    null_entries = []
+    for s in range(20):
+        for k in range(5):
+            null_entries.append((f"nl{s:02}_{k}", f"Null ord {s:02} line {k}: " + "n" * 780))
+    p_null = _make_project(tmp_path, monkeypatch, null_entries, name="Null Ord Packing")
+    try:
+        with db.Tx(p_null.conn):
+            for s in range(20):
+                grp = f"nullgrp_{s:02}"
+                for k in range(5):
+                    uid = f"nl{s:02}_{k}"
+                    if k == 2:
+                        p_null.conn.execute(
+                            "UPDATE units SET kind='dialogue', grp=?, ord=NULL, speaker='Guide', status='new' WHERE uid=?",
+                            (grp, uid),
+                        )
+                    else:
+                        tgt = f"Κενή σειρά {s:02} γρ {k}: " + "ν" * 780
+                        p_null.conn.execute(
+                            "UPDATE units SET kind='dialogue', grp=?, ord=NULL, speaker='Guide', "
+                            "target=?, status='translated', origin='agent:test' WHERE uid=?",
+                            (grp, tgt, uid),
+                        )
+
+        null_cands = p_null.conn.execute("SELECT * FROM units WHERE status='new' ORDER BY grp, id").fetchall()
+        null_nbs = tasks._prefetch_around_neighbors(p_null.conn, null_cands)
+        assert len(null_nbs) == 20
+        assert all(len(nbs) == 4 for nbs in null_nbs.values())
+
+        batch_cap = DEFAULT_SETTINGS["batch_chars"]
+        around_cap = DEFAULT_SETTINGS["around_chars"]
+        batches = 0
+        claimed = 0
+        while (info := tasks.claim(p_null, kind="translate", agent="test", commands=False)) is not None:
+            batches += 1
+            claimed += info["unit_count"]
+            folder = p_null.path("work", info["id"])
+            manifest = json.loads((folder / tasks.MANIFEST).read_text(encoding="utf-8"))
+            ctx = json.loads((folder / tasks.CONTEXT).read_text(encoding="utf-8"))
+            sources = {int(k): v for k, v in manifest["sources"].items()}
+            parts = prompts.translate_prompt_parts(p_null, ctx, sorted(sources), sources)
+            around_used = sum(
+                tasks._around_line_chars(sp, src, tgt)
+                for entry in ctx["around"].values()
+                for side in ("before", "after")
+                for sp, src, tgt in entry.get(side, [])
+            )
+            assert around_used <= around_cap
+            assert len(parts.batch) <= batch_cap + 4000
+        assert claimed == 20
+        assert batches >= 2
+    finally:
+        p_null.close()
+
 
 
