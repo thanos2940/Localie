@@ -174,6 +174,116 @@ def test_po_polish_4_forms_and_arabic_6_forms_roundtrip():
     assert back_ar["%d iron sword"].plural_forms == ar_forms
 
 
+def test_po_wrapped_plural_header_and_header_without_trailing_newline():
+    # 1. Wrapped multi-line Plural-Forms header (GNU msgmerge/xgettext style)
+    wrapped_po = (
+        'msgid ""\n'
+        'msgstr ""\n'
+        '"Content-Type: text/plain; charset=UTF-8\\n"\n'
+        '"Plural-Forms: nplurals=4; plural=(n==1 ? 0 : (n%10>=2 && n%10<=4) "\n'
+        '"&& (n%100<12 || n%100>14) ? 1 : n!=1 && (n%10>=0 && n%10<=1) || "\n'
+        '"(n%10>=5 && n%10<=9) || (n%100>=12 && n%100<=14) ? 2 : 3);\\n"\n\n'
+        'msgid "%d item"\n'
+        'msgid_plural "%d items"\n'
+        'msgstr[0] ""\n'
+        'msgstr[1] ""\n'
+    ).encode("utf-8")
+    fmt = formats.get("po")
+    out_en = fmt.write(
+        wrapped_po,
+        {"%d item": {"one": "%d item", "other": "%d items"}},
+        {"target_code": "en"},
+    )
+    decoded_en = out_en.decode("utf-8")
+    assert '"Plural-Forms: nplurals=2; plural=(n != 1);\\n"' in decoded_en
+    assert "&& (n%100<12" not in decoded_en
+    assert "(n%10>=5" not in decoded_en
+    back_en = {e.key: e for e in fmt.read(out_en, {"view": "written"})}
+    assert back_en["%d item"].plural_forms == {"one": "%d item", "other": "%d items"}
+
+    # 2. Header without trailing \n before appending Plural-Forms (also test CRLF)
+    no_nl_po = (
+        'msgid ""\r\n'
+        'msgstr ""\r\n'
+        '"Content-Type: text/plain; charset=UTF-8"\r\n\r\n'
+        'msgid "%d item"\r\n'
+        'msgid_plural "%d items"\r\n'
+    ).encode("utf-8")
+    out_pl = fmt.write(
+        no_nl_po,
+        {"%d item": {"one": "%d rzecz", "few": "%d rzeczy", "many": "%d rzeczy", "other": "%d rzeczy"}},
+        {"target_code": "pl"},
+    )
+    decoded_pl = out_pl.decode("utf-8")
+    assert "charset=UTF-8Plural-Forms:" not in decoded_pl
+    assert '"Content-Type: text/plain; charset=UTF-8\\n"\r\n"Plural-Forms: nplurals=4;' in decoded_pl
+    assert 'msgstr[0] "%d rzecz"\r\nmsgstr[1] "%d rzeczy"' in decoded_pl
+    back_pl = {e.key: e for e in fmt.read(out_pl, {"view": "written", "target_code": "pl"})}
+    assert back_pl["%d item"].plural_forms == {
+        "one": "%d rzecz",
+        "few": "%d rzeczy",
+        "many": "%d rzeczy",
+        "other": "%d rzeczy",
+    }
+
+
+def test_po_partial_plural_write_preserves_untouched_slots_and_handles_clear_and_shrink():
+    src_po = (
+        'msgid ""\n'
+        'msgstr ""\n'
+        '"Content-Type: text/plain; charset=UTF-8\\n"\n'
+        '"Plural-Forms: nplurals=4; plural=(n==1 ? 0 : (n%10>=2 && n%10<=4) && (n%100<12 || n%100>14) ? 1 : n!=1 && (n%10>=0 && n%10<=1) || (n%10>=5 && n%10<=9) || (n%100>=12 && n%100<=14) ? 2 : 3);\\n"\n\n'
+        'msgid "%d iron sword"\n'
+        'msgid_plural "%d iron swords"\n'
+        'msgstr[0] "%d żelazny miecz"\n'
+        'msgstr[1] "%d żelazne miecze"\n'
+        'msgstr[2] "%d żelaznych mieczy"\n'
+        'msgstr[3] "%d żelaznego miecza"\n'
+    ).encode("utf-8")
+    fmt = formats.get("po")
+
+    # Partial update only changes "one", preserving "few", "many", and "other"
+    out_partial = fmt.write(
+        src_po,
+        {"%d iron sword": {"one": "%d stalowy miecz"}},
+        {"target_code": "pl"},
+    )
+    back_partial = {e.key: e for e in fmt.read(out_partial, {"view": "written", "target_code": "pl"})}
+    assert back_partial["%d iron sword"].plural_forms == {
+        "one": "%d stalowy miecz",
+        "few": "%d żelazne miecze",
+        "many": "%d żelaznych mieczy",
+        "other": "%d żelaznego miecza",
+    }
+
+    # Explicit empty string clears only the specified category
+    out_clear = fmt.write(
+        out_partial,
+        {"%d iron sword": {"few": ""}},
+        {"target_code": "pl"},
+    )
+    back_clear = {e.key: e for e in fmt.read(out_clear, {"view": "written", "target_code": "pl"})}
+    assert back_clear["%d iron sword"].plural_forms == {
+        "one": "%d stalowy miecz",
+        "few": "",
+        "many": "%d żelaznych mieczy",
+        "other": "%d żelaznego miecza",
+    }
+
+    # Shrinking to a 1-form language (Japanese) cleanly emits only msgstr[0]
+    out_ja = fmt.write(
+        src_po,
+        {"%d iron sword": {"other": "%d本の鉄の剣"}},
+        {"target_code": "ja"},
+    )
+    decoded_ja = out_ja.decode("utf-8")
+    assert "nplurals=1;" in decoded_ja
+    assert 'msgstr[0] "%d本の鉄の剣"' in decoded_ja
+    assert "msgstr[1]" not in decoded_ja
+    back_ja = {e.key: e for e in fmt.read(out_ja, {"view": "written", "target_code": "ja"})}
+    assert back_ja["%d iron sword"].plural_forms == {"other": "%d本の鉄の剣"}
+
+
 def test_mo_polish_4_forms_roundtrip():
     mo = _make_mo([
         ("", "Content-Type: text/plain; charset=UTF-8\nPlural-Forms: nplurals=2; plural=(n != 1);\n"),

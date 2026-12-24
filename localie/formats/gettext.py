@@ -19,7 +19,6 @@ _CONT = re.compile(r'^\s*(".*")\s*$')
 _PO_CHARSET = re.compile(r'(Content-Type:\s*[^"\r\n;]+;\s*charset=)([\w-]+)', re.I)
 _PO_LANG = re.compile(r'^Language:\s*([A-Za-z0-9_-]+)', re.I | re.M)
 _PO_NPLURALS = re.compile(r'Plural-Forms:\s*[^\r\n]*?nplurals\s*=\s*(\d+)', re.I)
-_PO_PLURAL_LINE = re.compile(r'(Plural-Forms:\s*)([^"\r\n\\]*)', re.I)
 _MSGSTR_IDX = re.compile(r'^msgstr\[(\d+)\]$')
 _ESC = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\", "a": "\a", "b": "\b", "f": "\f", "v": "\v"}
 
@@ -89,21 +88,37 @@ def _resolve_plural_spec(
     return cats, header_expr
 
 
-def _update_po_header_raw(hdr_raw: str, *, force_utf8: bool, plural_header: str | None, nl: str) -> str:
-    """Update Content-Type charset and/or Plural-Forms inside a PO header's raw quoted literal span."""
-    out = hdr_raw
+def _update_po_header_raw(
+    hdr_raw: str,
+    hdr_text: str,
+    *,
+    force_utf8: bool,
+    plural_header: str | None,
+    nl: str,
+) -> str:
+    """Update Content-Type charset and/or Plural-Forms from decoded PO header text."""
+    out_text = hdr_text
     if force_utf8:
-        out = _PO_CHARSET.sub(
+        out_text = _PO_CHARSET.sub(
             lambda m: m.group(1) + "UTF-8" if m.group(2).lower() != "utf-8" else m.group(0),
-            out,
+            out_text,
             count=1,
         )
     if plural_header:
-        if _PO_PLURAL_LINE.search(out):
-            out = _PO_PLURAL_LINE.sub(lambda m: m.group(1) + plural_header, out, count=1)
+        if re.search(r"(?im)^Plural-Forms:\s*.*$", out_text):
+            out_text = re.sub(
+                r"(?im)^(Plural-Forms:\s*).*$",
+                lambda m: m.group(1) + plural_header,
+                out_text,
+                count=1,
+            )
         else:
-            out = out + nl + _q(f"Plural-Forms: {plural_header}\n")
-    return out
+            if out_text and not out_text.endswith("\n"):
+                out_text += "\n"
+            out_text += f"Plural-Forms: {plural_header}\n"
+    if out_text == hdr_text:
+        return hdr_raw
+    return nl.join(['""', *(_q(line) for line in out_text.splitlines(keepends=True))])
 
 
 class _PoEntry:
@@ -278,7 +293,11 @@ class PoFormat(Format):
                 slots = _po_msgstr_slots(e)
                 if isinstance(val, dict):
                     wrote_plural = True
-                    slot_vals = [str(val.get(cat, "")) for cat in target_cats]
+                    existing_by_idx = {idx: existing_val for idx, _, existing_val in slots}
+                    slot_vals = [
+                        str(val[cat]) if cat in val else existing_by_idx.get(i, "")
+                        for i, cat in enumerate(target_cats)
+                    ]
                     replacement = nl.join(f"msgstr[{i}] {_q(v)}" for i, v in enumerate(slot_vals))
                     if slots:
                         span_start = min(e.kw_starts[kw] for _, kw, _ in slots)
@@ -316,6 +335,7 @@ class PoFormat(Format):
             hdr_raw = doc.text[hs:hend]
             new_hdr = _update_po_header_raw(
                 hdr_raw,
+                hdr_text,
                 force_utf8=need_utf8_hdr,
                 plural_header=target_plural_hdr if need_plural_hdr else None,
                 nl=nl,
