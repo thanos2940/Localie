@@ -1,6 +1,7 @@
 """Validation of a translation against its source: markup, completeness, script."""
 from __future__ import annotations
 
+import inspect
 import re
 from collections import Counter
 from dataclasses import dataclass
@@ -113,12 +114,42 @@ def _style_pairs(toks: list[str], adapter) -> int:
     return pairs
 
 
-def strip_markup(text: str, protected: re.Pattern, adapter=None) -> str:
+@lru_cache(maxsize=64)
+def _accepts_uid(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if "uid" in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
+def _protected_for(adapter, uid: str | None = None) -> re.Pattern:
+    if uid is not None:
+        fn = getattr(adapter, "protected_for", None)
+        if fn is not None:
+            return fn(uid)
+    return adapter.PROTECTED
+
+
+def strip_markup(text: str, protected: re.Pattern | None = None, adapter=None, uid: str | None = None) -> str:
     raw = text or ""
     if adapter is not None:
         extract = getattr(adapter, "extract_translatable", None)
         if extract is not None:
-            raw = extract(raw)
+            if uid is not None and _accepts_uid(getattr(extract, "__func__", extract)):
+                raw = extract(raw, uid=uid)
+            else:
+                raw = extract(raw)
+        if protected is None or uid is not None:
+            protected_fn = getattr(adapter, "protected_for", None)
+            if protected_fn is not None and uid is not None:
+                protected = protected_fn(uid)
+            elif protected is None:
+                protected = adapter.PROTECTED
+    if protected is None:
+        return raw
     return protected.sub(" ", raw)
 
 
@@ -135,25 +166,27 @@ def format_issue(stored: str | None) -> dict:
 
 def validate(source: str, target: str, adapter, lang: langs.Language, kind: str = "",
              allow_latin: set[str] | None = None, vocab: set[str] | None = None,
-             strict_breaks: bool = True, *, ctx: ValidationContext | None = None) -> list[dict]:
+             strict_breaks: bool = True, *, ctx: ValidationContext | None = None,
+             uid: str | None = None) -> list[dict]:
     """Issues for one translated string. Errors block a submit; warnings are kept for QA.
 
     ``allow_latin``: words that may legitimately stay in Latin script (glossary keep-original terms).
     ``strict_breaks``: False for formats whose text may be re-wrapped (subtitles).
     ``ctx``: optional precomputed ValidationContext reused across units in a sweep.
+    ``uid``: optional unit id for adapters that scope markup rules per resource/format.
     """
     out: list[dict] = []
     t = (target or "").strip()
     if not t:
         return [issue(ERROR, "empty", "translation is empty")]
-    protected = adapter.PROTECTED
+    protected = _protected_for(adapter, uid)
     src_raw = source or ""
     tgt_raw = target or ""
     src_all = tokens(_drop_empty_style(src_raw), protected)
     tgt_all = tokens(_drop_empty_style(tgt_raw), protected)
     has_extractor = getattr(adapter, "extract_translatable", None) is not None
-    src_plain = src_raw if not src_all and not has_extractor and "<" not in src_raw else strip_markup(src_raw, protected, adapter)
-    tgt_plain = tgt_raw if not tgt_all and not has_extractor and "<" not in tgt_raw else strip_markup(tgt_raw, protected, adapter)
+    src_plain = src_raw if not src_all and not has_extractor and "<" not in src_raw else strip_markup(src_raw, protected, adapter, uid=uid)
+    tgt_plain = tgt_raw if not tgt_all and not has_extractor and "<" not in tgt_raw else strip_markup(tgt_raw, protected, adapter, uid=uid)
 
     if ctx is not None:
         style = ctx.style
@@ -167,7 +200,10 @@ def validate(source: str, target: str, adapter, lang: langs.Language, kind: str 
     handled: set[str] = set()
     validate_hook = getattr(adapter, "validate_markup", None)
     if validate_hook is not None:
-        hook_res = validate_hook(src_raw, tgt_raw)
+        if uid is not None and _accepts_uid(getattr(validate_hook, "__func__", validate_hook)):
+            hook_res = validate_hook(src_raw, tgt_raw, uid=uid)
+        else:
+            hook_res = validate_hook(src_raw, tgt_raw)
         if hook_res:
             hook_issues, hook_handled = hook_res
             out.extend(hook_issues)

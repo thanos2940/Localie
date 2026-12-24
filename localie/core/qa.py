@@ -142,6 +142,7 @@ def _validate_unit(
         src, tgt, project.adapter, project.lang, r["kind"],
         strict_breaks=not (free and free(r["uid"])),
         ctx=val_ctx,
+        uid=r["uid"],
     )
     src_stripped = src.strip()
     tgt_stripped = tgt.strip()
@@ -407,7 +408,7 @@ def alignment(
         else:
             lines = [(r["source"], r["target"] if align.usable(r) and r["origin"] != "human"
                       and (error_ids is None or r["id"] not in error_ids) else None, r["ref"]) for r in rows]
-        for i, issue in align.check_lines(project, lines, model).items():
+        for i, issue in align.check_lines(project, lines, model, uids=[r["uid"] for r in rows]).items():
             found.setdefault(rows[i]["id"], issue)
     if found:  # copies made for identical originals carry the same mistake
         ids = list(found)

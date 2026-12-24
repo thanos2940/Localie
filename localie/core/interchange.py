@@ -780,6 +780,7 @@ class BulkImportValidator:
             kind,
             strict_breaks=not (self.free and self.free(uid)),
             ctx=self.val_ctx,
+            uid=uid,
         )
         tgt_stripped = target.strip()
         if tgt_stripped and tgt_stripped != source.strip():

@@ -2819,6 +2819,16 @@ class Runner:
             self._release_probe(model, lane)
             return
         items_all = sorted(sources)
+        raw_items = manifest.get("items") or {}
+        item_uids: dict[int, str] = {}
+        if raw_items and phase != "glossary":
+            n_to_id = {int(k): int(v) for k, v in raw_items.items()}
+            ids_list = list(set(n_to_id.values()))
+            if ids_list:
+                uid_by_id = dict(project.conn.execute(
+                    f"SELECT id, uid FROM units WHERE id IN ({','.join('?' * len(ids_list))})", ids_list
+                ))
+                item_uids = {n: uid_by_id[i] for n, i in n_to_id.items() if i in uid_by_id}
         ctx = tasks.batch_context(task)
         self.lanes[lane].update(state="working", task=task_id, phase=phase, model=model, items=len(items_all),
                                 since=db.now(), slipped=False)
@@ -2886,7 +2896,7 @@ class Runner:
                         updates, terms = tasks.parse_reply(safe_text, allowed=set(ch["items"]))
                         if updates or terms:
                             if phase != "glossary" and updates:
-                                tasks.mark_kept(updates, sources, project.adapter, project.vocab())
+                                tasks.mark_kept(updates, sources, project.adapter, project.vocab(), uids=item_uids)
                             chunk_engine = "api" if api_engine.is_api(ch["model"]) else engine
                             if updates:
                                 tasks.apply_lines(folder, phase, updates)
@@ -2969,7 +2979,7 @@ class Runner:
                     if reply.truncated:
                         first["truncated"] = True
                 if phase != "glossary":
-                    tasks.mark_kept(updates, sources, project.adapter, project.vocab())
+                    tasks.mark_kept(updates, sources, project.adapter, project.vocab(), uids=item_uids)
                 chunk_engine = "api" if api_engine.is_api(ch["model"]) else engine
                 if phase == "review" and round_no == 0:
                     seen = ch["items"]
