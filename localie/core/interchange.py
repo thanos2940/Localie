@@ -13,7 +13,7 @@ from xml.sax.saxutils import escape as xml_escape
 from xml.sax.saxutils import quoteattr as xml_quoteattr
 
 from .. import formats
-from ..formats import csvtable, gettext as po_fmt
+from ..formats import csvtable, gettext as po_fmt, language
 from ..formats.base import decode
 from . import db, glossary, langs, markup, plurals, risk, tm
 from .project import Project, clear_caches, slugify, unit_hash
@@ -51,6 +51,9 @@ def _xml_attr(text: str | None) -> str:
 
 _BCP47_RE = re.compile(r"[a-z]{2,3}(?:-[a-z0-9]{1,8})*")
 _XML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_LANG_NAME_TO_CODE = {name.strip().lower(): code for code, name in language.NAMES.items()}
+_SOURCE_PLURAL_HEADERS = {"source_plural", "msgid_plural", "plural_source"}
+_PLURAL_TARGET_HEADERS = {f"target_{cat}": cat for cat in langs.CLDR_PLURAL_ORDER}
 
 
 def _normalize_lang_tag(tag: str | None) -> str:
@@ -60,8 +63,37 @@ def _normalize_lang_tag(tag: str | None) -> str:
     return ""
 
 
+def _resolve_lang_tag(value: str | None) -> str:
+    """Resolve a BCP-47 tag, full language name, or known alias to a normalized BCP-47 tag."""
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    direct = _normalize_lang_tag(raw)
+    if direct:
+        return direct
+    by_name = _LANG_NAME_TO_CODE.get(raw.lower())
+    if by_name:
+        return _normalize_lang_tag(by_name)
+    from_tm = _normalize_lang_tag(tm.source_lang_tag(raw))
+    if from_tm:
+        return from_tm
+    tok = language.from_token(raw, short_ok=True)
+    if tok:
+        return _normalize_lang_tag(tok)
+    return ""
+
+
 def _source_lang_code(project: Project) -> str:
-    return _normalize_lang_tag(project.config.get("source_lang")) or "en"
+    return _resolve_lang_tag(project.config.get("source_lang")) or "en"
+
+
+def _plural_categories_for_code(code: str | None) -> tuple[str, ...]:
+    if not code:
+        return langs.CLDR_PLURAL_ORDER
+    try:
+        return langs.get(code).plural_categories
+    except Exception:
+        return langs.CLDR_PLURAL_ORDER
 
 
 _XML_NS = "{http://www.w3.org/XML/1998/namespace}"
@@ -79,8 +111,23 @@ def _counting_pages(pages: Iterator[list], counter: list[int]) -> Iterator[list]
 
 def _csv_safe(value: str | None) -> str:
     text = value or ""
-    if text and text[0] in _FORMULA_PREFIXES:
+    if not text:
+        return text
+    if text[0] in _FORMULA_PREFIXES:
         return "'" + text
+    if text[0] == "'":
+        stripped = text.lstrip("'")
+        if stripped and stripped[0] in _FORMULA_PREFIXES:
+            return "'" + text
+    return text
+
+
+def _csv_unescape(value: str | None) -> str:
+    text = value or ""
+    if text.startswith("'"):
+        stripped = text.lstrip("'")
+        if stripped and stripped[0] in _FORMULA_PREFIXES:
+            return text[1:]
     return text
 
 
@@ -160,24 +207,57 @@ def _iter_units_for_export(project: Project, scope: str, page_size: int = PAGE_S
         last_id = page[-1]["id"]
 
 
-def _stream_strings_csv(conn, pages: Iterator[list]) -> Iterator[bytes]:
+def _stream_strings_csv(
+    conn,
+    pages: Iterator[list],
+    *,
+    plural_categories: tuple[str, ...] = (),
+    primary_plural_category: str = "other",
+) -> Iterator[bytes]:
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(["uid", "source", "target", "status", "note", "tags"])
+    if plural_categories:
+        writer.writerow([
+            "uid", "source", "source_plural", "target",
+            *[f"target_{cat}" for cat in plural_categories],
+            "status", "note", "tags",
+        ])
+    else:
+        writer.writerow(["uid", "source", "target", "status", "note", "tags"])
     yield buf.getvalue().encode("utf-8")
     for page in pages:
         buf = io.StringIO(newline="")
         writer = csv.writer(buf, lineterminator="\n")
         labels_by_id = db.load_unit_labels(conn, [r["id"] for r in page])
         for r in page:
-            writer.writerow([
-                _csv_safe(r["uid"]),
-                _csv_safe(r["source"]),
-                _csv_safe(r["target"]),
-                _csv_safe(r["status"]),
-                _csv_safe(r["note"]),
-                _csv_safe(", ".join(labels_by_id.get(r["id"], ()))),
-            ])
+            if plural_categories:
+                src_plural = r["source_plural"] or ""
+                if src_plural:
+                    forms = plurals.parse(r["plural_forms"]) or (
+                        {primary_plural_category: r["target"]} if r["target"] else {}
+                    )
+                    plural_cells = [_csv_safe(forms.get(cat, "")) for cat in plural_categories]
+                else:
+                    plural_cells = [""] * len(plural_categories)
+                writer.writerow([
+                    _csv_safe(r["uid"]),
+                    _csv_safe(r["source"]),
+                    _csv_safe(src_plural),
+                    _csv_safe(r["target"]),
+                    *plural_cells,
+                    _csv_safe(r["status"]),
+                    _csv_safe(r["note"]),
+                    _csv_safe(", ".join(labels_by_id.get(r["id"], ()))),
+                ])
+            else:
+                writer.writerow([
+                    _csv_safe(r["uid"]),
+                    _csv_safe(r["source"]),
+                    _csv_safe(r["target"]),
+                    _csv_safe(r["status"]),
+                    _csv_safe(r["note"]),
+                    _csv_safe(", ".join(labels_by_id.get(r["id"], ()))),
+                ])
         yield buf.getvalue().encode("utf-8")
 
 
@@ -204,21 +284,46 @@ def _stream_strings_xliff(project: Project, pages: Iterator[list]) -> Iterator[b
     yield header.encode("utf-8")
     for page in pages:
         lines: list[str] = []
+        cats = project.lang.plural_categories
+        has_one = "one" in cats
         for r in page:
             uid = r["uid"]
             source = r["source"] or ""
+            source_plural = r["source_plural"] or ""
             target = r["target"] or ""
             status = r["status"] or "new"
             note = r["note"] or ""
             approved = "yes" if status == "reviewed" else "no"
-            state = _xliff_state(status, target)
-            lines.append(f'      <trans-unit id={_xml_attr(uid)} approved="{approved}">')
-            lines.append(f"        <source>{_xml_text(source)}</source>")
-            lines.append(f'        <target state="{state}">{_xml_text(target)}</target>')
-            lines.append(f'        <note from="status">{_xml_text(status)}</note>')
-            if note:
-                lines.append(f'        <note from="localie">{_xml_text(note)}</note>')
-            lines.append("      </trans-unit>")
+            if source_plural:
+                forms = plurals.parse(r["plural_forms"]) or (
+                    {project.lang.primary_plural_category: target} if target else {}
+                )
+                lines.append(f'      <group id={_xml_attr(uid)} restype="x-gettext-plurals">')
+                lines.append(f'        <note from="status">{_xml_text(status)}</note>')
+                if not has_one:
+                    lines.append(f'        <note from="source-plural">{_xml_text(source_plural)}</note>')
+                if note:
+                    lines.append(f'        <note from="localie">{_xml_text(note)}</note>')
+                for idx, cat in enumerate(cats):
+                    cat_src = source if (cat == "one" or (not has_one and idx == 0)) else source_plural
+                    cat_tgt = forms.get(cat, "")
+                    cat_state = _xliff_state(status, cat_tgt)
+                    lines.append(
+                        f'        <trans-unit id={_xml_attr(f"{uid}[{cat}]")} resname={_xml_attr(cat)} approved="{approved}">'
+                    )
+                    lines.append(f"          <source>{_xml_text(cat_src)}</source>")
+                    lines.append(f'          <target state="{cat_state}">{_xml_text(cat_tgt)}</target>')
+                    lines.append("        </trans-unit>")
+                lines.append("      </group>")
+            else:
+                state = _xliff_state(status, target)
+                lines.append(f'      <trans-unit id={_xml_attr(uid)} approved="{approved}">')
+                lines.append(f"        <source>{_xml_text(source)}</source>")
+                lines.append(f'        <target state="{state}">{_xml_text(target)}</target>')
+                lines.append(f'        <note from="status">{_xml_text(status)}</note>')
+                if note:
+                    lines.append(f'        <note from="localie">{_xml_text(note)}</note>')
+                lines.append("      </trans-unit>")
         if lines:
             yield ("\n".join(lines) + "\n").encode("utf-8")
     yield b"    </body>\n  </file>\n</xliff>\n"
@@ -275,7 +380,7 @@ def _tmx_timestamp(iso: str | None) -> str:
 
 def build_tmx(entries: list[dict], source_lang: str, target_code: str) -> bytes:
     """Serialize translation entries into a standards-compliant TMX 1.4b document."""
-    src_code = tm.source_lang_tag(source_lang)
+    src_code = _resolve_lang_tag(source_lang) or tm.source_lang_tag(source_lang)
     tgt_code = tm.normalize_target_code(target_code)
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -323,7 +428,7 @@ def build_tmx(entries: list[dict], source_lang: str, target_code: str) -> bytes:
 
 
 def _stream_strings_tmx(project: Project, pages: Iterator[list]) -> Iterator[bytes]:
-    src_code = tm.source_lang_tag(_source_lang_code(project))
+    src_code = _source_lang_code(project)
     tgt_code = tm.normalize_target_code(project.config.get("target_code") or "el")
     header = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -334,10 +439,12 @@ def _stream_strings_tmx(project: Project, pages: Iterator[list]) -> Iterator[byt
     )
     yield header.encode("utf-8")
     slug = project.slug
+    cats = project.lang.plural_categories
     for page in pages:
         lines: list[str] = []
         for r in page:
             source = r["source"] or ""
+            source_plural = r["source_plural"] or ""
             target = r["target"] or ""
             if not source.strip():
                 continue
@@ -346,20 +453,42 @@ def _stream_strings_tmx(project: Project, pages: Iterator[list]) -> Iterator[byt
             if tuid:
                 attrs.append(f"tuid={_xml_attr(str(tuid))}")
             attr_str = (" " + " ".join(attrs)) if attrs else ""
-            lines.append(f"    <tu{attr_str}>")
-            if slug:
-                lines.append(f'      <prop type="x-project">{_xml_text(slug)}</prop>')
-            if r["status"]:
-                lines.append(f'      <prop type="x-status">{_xml_text(r["status"])}</prop>')
-            if r["note"]:
-                lines.append(f"      <note>{_xml_text(r['note'])}</note>")
-            lines.append(f"      <tuv xml:lang={_xml_attr(src_code)}>")
-            lines.append(f"        <seg>{_xml_text(source)}</seg>")
-            lines.append("      </tuv>")
-            lines.append(f"      <tuv xml:lang={_xml_attr(tgt_code)}>")
-            lines.append(f"        <seg>{_xml_text(target)}</seg>")
-            lines.append("      </tuv>")
-            lines.append("    </tu>")
+            if source_plural:
+                forms = plurals.parse(r["plural_forms"]) or (
+                    {project.lang.primary_plural_category: target} if target else {}
+                )
+                for cat in cats:
+                    lines.append(f"    <tu{attr_str}>")
+                    if slug:
+                        lines.append(f'      <prop type="x-project">{_xml_text(slug)}</prop>')
+                    if r["status"]:
+                        lines.append(f'      <prop type="x-status">{_xml_text(r["status"])}</prop>')
+                    lines.append(f'      <prop type="x-plural-category">{_xml_text(cat)}</prop>')
+                    lines.append(f'      <prop type="x-source-plural">{_xml_text(source_plural)}</prop>')
+                    if r["note"]:
+                        lines.append(f"      <note>{_xml_text(r['note'])}</note>")
+                    lines.append(f"      <tuv xml:lang={_xml_attr(src_code)}>")
+                    lines.append(f"        <seg>{_xml_text(source)}</seg>")
+                    lines.append("      </tuv>")
+                    lines.append(f"      <tuv xml:lang={_xml_attr(tgt_code)}>")
+                    lines.append(f"        <seg>{_xml_text(forms.get(cat, ''))}</seg>")
+                    lines.append("      </tuv>")
+                    lines.append("    </tu>")
+            else:
+                lines.append(f"    <tu{attr_str}>")
+                if slug:
+                    lines.append(f'      <prop type="x-project">{_xml_text(slug)}</prop>')
+                if r["status"]:
+                    lines.append(f'      <prop type="x-status">{_xml_text(r["status"])}</prop>')
+                if r["note"]:
+                    lines.append(f"      <note>{_xml_text(r['note'])}</note>")
+                lines.append(f"      <tuv xml:lang={_xml_attr(src_code)}>")
+                lines.append(f"        <seg>{_xml_text(source)}</seg>")
+                lines.append("      </tuv>")
+                lines.append(f"      <tuv xml:lang={_xml_attr(tgt_code)}>")
+                lines.append(f"        <seg>{_xml_text(target)}</seg>")
+                lines.append("      </tuv>")
+                lines.append("    </tu>")
         if lines:
             yield ("\n".join(lines) + "\n").encode("utf-8")
     yield b"  </body>\n</tmx>\n"
@@ -380,12 +509,26 @@ def _prepare_string_stream(
     if norm_fmt not in STRING_EXPORT_FORMATS:
         raise ValueError(f"unsupported export format: {fmt!r} (expected csv, xliff, po, or tmx)")
     norm_scope = (scope or "active").strip().lower()
-    _export_units_where(norm_scope)  # validate eagerly before returning stream
+    where = _export_units_where(norm_scope)  # validate eagerly before returning stream
     counter = [0]
     pages = _counting_pages(_iter_units_for_export(project, norm_scope, page_size=page_size), counter)
     suffix = f"-{norm_scope}" if norm_scope != "active" else ""
     if norm_fmt == "csv":
-        return _stream_strings_csv(project.conn, pages), f"{project.slug}{suffix}.csv", "text/csv; charset=utf-8", counter
+        has_plurals = project.conn.execute(
+            f"SELECT 1 FROM units WHERE ({where}) AND source_plural IS NOT NULL AND source_plural != '' LIMIT 1"
+        ).fetchone() is not None
+        plural_cats = project.lang.plural_categories if has_plurals else ()
+        return (
+            _stream_strings_csv(
+                project.conn,
+                pages,
+                plural_categories=plural_cats,
+                primary_plural_category=project.lang.primary_plural_category,
+            ),
+            f"{project.slug}{suffix}.csv",
+            "text/csv; charset=utf-8",
+            counter,
+        )
     if norm_fmt == "xliff":
         return (
             _stream_strings_xliff(project, pages),
@@ -491,23 +634,43 @@ def _parse_csv_import(data: bytes, filename: str, target_code: str, target_lang:
     tgt_aliases = set(_TARGET_HEADERS) | {target_code.lower(), target_lang.lower()}
     tgt_col = next((i for i, h in enumerate(low) if h in tgt_aliases), None)
     src_col = next((i for i, h in enumerate(low) if h in _SOURCE_HEADERS), None)
+    src_plural_col = next((i for i, h in enumerate(low) if h in _SOURCE_PLURAL_HEADERS), None)
+    plural_cols = [(cat, i) for i, h in enumerate(low) if (cat := _PLURAL_TARGET_HEADERS.get(h))]
     note_col = next((i for i, h in enumerate(low) if h in _NOTE_HEADERS), None)
     tags_col = next((i for i, h in enumerate(low) if h in _TAG_HEADERS), None)
     if uid_col is None:
         raise ValueError("CSV must contain a 'uid' (or 'id'/'key') column")
-    if tgt_col is None:
+    if tgt_col is None and not plural_cols:
         raise ValueError("CSV must contain a 'target' (or 'translation') column")
+    target_cats = _plural_categories_for_code(target_code)
     records = []
     for row in rows[1:]:
-        uid = row[uid_col].value.strip() if uid_col < len(row) else ""
+        uid = _csv_unescape(row[uid_col].value).strip() if uid_col < len(row) else ""
         if not uid:
             continue
-        target = row[tgt_col].value.replace("\r\n", "\n") if tgt_col < len(row) else ""
-        source = row[src_col].value.replace("\r\n", "\n") if src_col is not None and src_col < len(row) else ""
-        note = row[note_col].value.strip() if note_col is not None and note_col < len(row) else ""
-        raw_tags = row[tags_col].value.strip() if tags_col is not None and tags_col < len(row) else ""
+        target = _csv_unescape(row[tgt_col].value.replace("\r\n", "\n")) if tgt_col is not None and tgt_col < len(row) else ""
+        source = _csv_unescape(row[src_col].value.replace("\r\n", "\n")) if src_col is not None and src_col < len(row) else ""
+        source_plural = (
+            _csv_unescape(row[src_plural_col].value.replace("\r\n", "\n"))
+            if src_plural_col is not None and src_plural_col < len(row)
+            else ""
+        )
+        note = _csv_unescape(row[note_col].value).strip() if note_col is not None and note_col < len(row) else ""
+        raw_tags = _csv_unescape(row[tags_col].value).strip() if tags_col is not None and tags_col < len(row) else ""
         tags = [t.strip() for t in raw_tags.split(",") if t.strip()] if raw_tags else []
-        rec = {"uid": uid, "target": target, "source": source, "note": note}
+        plural_forms: dict[str, str] = {}
+        for cat, col_idx in plural_cols:
+            if col_idx < len(row):
+                val = _csv_unescape(row[col_idx].value.replace("\r\n", "\n"))
+                if val.strip():
+                    plural_forms[cat] = val
+        if plural_forms and not target.strip():
+            target = langs.primary_plural_text(plural_forms, target_cats)
+        rec: dict = {"uid": uid, "target": target, "source": source, "note": note}
+        if source_plural:
+            rec["source_plural"] = source_plural
+        if plural_forms:
+            rec["plural_forms"] = plural_forms
         if tags:
             rec["tags"] = tags
         records.append(rec)
@@ -525,7 +688,10 @@ def _xliff_attr(el: ET.Element, name: str) -> str | None:
     return None
 
 
-def _parse_xliff_import(data: bytes) -> list[dict]:
+_XLIFF_PLURAL_SUFFIX_RE = re.compile(r"\[([^\]]+)\]$")
+
+
+def _parse_xliff_import(data: bytes, target_code: str = "") -> list[dict]:
     doc = decode(data)
     try:
         root = _safe_xml_fromstring(doc.text)
@@ -534,9 +700,91 @@ def _parse_xliff_import(data: bytes) -> list[dict]:
     if _local_tag(root.tag) != "xliff":
         raise ValueError("not a valid XLIFF document (missing <xliff> root element)")
 
+    target_cats = _plural_categories_for_code(target_code)
+    consumed: set[ET.Element] = set()
     records = []
     for node in root.iter():
+        if node in consumed:
+            continue
         tag = _local_tag(node.tag)
+        if tag == "group" and (_xliff_attr(node, "restype") or "").strip().lower() == "x-gettext-plurals":
+            child_units = [c for c in node.iter() if c is not node and _local_tag(c.tag) == "trans-unit"]
+            consumed.update(child_units)
+            if not child_units:
+                continue
+            group_uid = (_xliff_attr(node, "id") or "").strip()
+            if not group_uid:
+                first_id = (_xliff_attr(child_units[0], "id") or "").strip()
+                group_uid = _XLIFF_PLURAL_SUFFIX_RE.sub("", first_id)
+            if not group_uid:
+                continue
+
+            group_note_parts: list[str] = []
+            source_plural_note = ""
+            for n in node.iter():
+                if n is not node and _local_tag(n.tag) == "note":
+                    nfrom = (_xliff_attr(n, "from") or "").strip().lower()
+                    val = "".join(n.itertext()).strip()
+                    if nfrom == "source-plural" and val:
+                        source_plural_note = val.replace("\r\n", "\n")
+                        continue
+                    if nfrom in ("status", "plural-category"):
+                        continue
+                    if val and val not in group_note_parts:
+                        group_note_parts.append(val)
+
+            fallback_cats = (
+                target_cats
+                if target_code and len(target_cats) >= len(child_units)
+                else langs.categories_for_nplurals(len(child_units))
+            )
+            plural_forms: dict[str, str] = {}
+            source = ""
+            source_plural = source_plural_note
+            for idx, tu in enumerate(child_units):
+                resname = (_xliff_attr(tu, "resname") or "").strip().lower()
+                tu_id = (_xliff_attr(tu, "id") or "").strip()
+                cat = ""
+                if resname in langs.CLDR_PLURAL_ORDER:
+                    cat = resname
+                else:
+                    m = _XLIFF_PLURAL_SUFFIX_RE.search(tu_id)
+                    if m:
+                        suf = m.group(1).strip().lower()
+                        if suf in langs.CLDR_PLURAL_ORDER:
+                            cat = suf
+                        elif suf.isdigit() and int(suf) < len(fallback_cats):
+                            cat = fallback_cats[int(suf)]
+                if not cat and idx < len(fallback_cats):
+                    cat = fallback_cats[idx]
+                if not cat:
+                    continue
+                src_el = next((c for c in tu if _local_tag(c.tag) == "source"), None)
+                tgt_el = next((c for c in tu if _local_tag(c.tag) == "target"), None)
+                src_text = "".join(src_el.itertext()).replace("\r\n", "\n") if src_el is not None else ""
+                tgt_text = "".join(tgt_el.itertext()).replace("\r\n", "\n") if tgt_el is not None else ""
+                if cat == "one" or (not source and idx == 0):
+                    if src_text:
+                        source = src_text
+                elif src_text and not source_plural:
+                    source_plural = src_text
+                if tgt_text.strip():
+                    plural_forms[cat] = tgt_text
+
+            primary_target = langs.primary_plural_text(plural_forms, target_cats) if plural_forms else ""
+            rec: dict = {
+                "uid": group_uid,
+                "target": primary_target,
+                "source": source,
+                "note": "; ".join(group_note_parts),
+            }
+            if source_plural:
+                rec["source_plural"] = source_plural
+            if plural_forms:
+                rec["plural_forms"] = plural_forms
+            records.append(rec)
+            continue
+
         if tag not in ("trans-unit", "unit"):
             continue
         unit_id = _xliff_attr(node, "id")
@@ -663,21 +911,23 @@ def parse_tmx(data: bytes, source_code: str, target_code: str, *, include_invali
     if _local_tag(root.tag).lower() != "tmx":
         raise ValueError("not a valid TMX document (missing <tmx> root element)")
 
-    src_wanted = tm.source_lang_tag(source_code)
+    src_wanted = _resolve_lang_tag(source_code) or tm.source_lang_tag(source_code)
     tgt_wanted = tm.normalize_target_code(target_code)
     header_srclang = ""
     for child in root:
         if _local_tag(child.tag).lower() == "header":
             raw_srclang = (child.attrib.get("srclang") or "").strip().lower()
             if raw_srclang and raw_srclang != "*all*":
-                header_srclang = tm.source_lang_tag(raw_srclang)
+                header_srclang = _resolve_lang_tag(raw_srclang) or tm.source_lang_tag(raw_srclang)
             break
     if not src_wanted and header_srclang:
         src_wanted = header_srclang
 
     allow_base_fallback = src_wanted.split("-")[0] != tgt_wanted.split("-")[0]
+    target_cats = _plural_categories_for_code(tgt_wanted)
 
     records: list[dict] = []
+    plural_groups: dict[tuple, dict] = {}
     for tu in root.iter():
         if _local_tag(tu.tag).lower() != "tu":
             continue
@@ -685,6 +935,8 @@ def parse_tmx(data: bytes, source_code: str, target_code: str, *, include_invali
         origin = (tu.attrib.get("creationid") or "").strip()
         changedate = (tu.attrib.get("changedate") or "").strip()
         note_parts: list[str] = []
+        plural_cat = ""
+        source_plural = ""
         src_best = (0, "")
         tgt_best = (0, "")
 
@@ -694,6 +946,12 @@ def parse_tmx(data: bytes, source_code: str, target_code: str, *, include_invali
                 val = "".join(child.itertext()).strip()
                 if val:
                     note_parts.append(val)
+            elif cname == "prop":
+                ptype = (child.attrib.get("type") or "").strip().lower()
+                if ptype == "x-plural-category":
+                    plural_cat = "".join(child.itertext()).strip().lower()
+                elif ptype == "x-source-plural":
+                    source_plural = "".join(child.itertext()).replace("\r\n", "\n")
             elif cname == "tuv":
                 lang = _tuv_lang_code(child)
                 seg_el = next((c for c in child if _local_tag(c.tag).lower() == "seg"), None)
@@ -707,6 +965,47 @@ def parse_tmx(data: bytes, source_code: str, target_code: str, *, include_invali
 
         source = src_best[1]
         target = tgt_best[1]
+
+        if plural_cat and plural_cat in langs.CLDR_PLURAL_ORDER:
+            if not source.strip():
+                if include_invalid:
+                    records.append({
+                        "uid": tuid,
+                        "source": source,
+                        "target": target,
+                        "note": "; ".join(note_parts),
+                        "origin": origin or "tmx:import",
+                        "updated_at": changedate,
+                        "error": f"Missing source segment ({src_wanted})",
+                    })
+                continue
+            gkey = ("uid", tuid) if tuid else ("src", source, source_plural)
+            grp = plural_groups.get(gkey)
+            if grp is None:
+                grp = {
+                    "uid": tuid,
+                    "source": source,
+                    "target": "",
+                    "note": "; ".join(note_parts),
+                    "origin": origin or "tmx:import",
+                    "updated_at": changedate,
+                    "plural_forms": {},
+                }
+                if source_plural:
+                    grp["source_plural"] = source_plural
+                plural_groups[gkey] = grp
+                records.append(grp)
+            else:
+                if source_plural and not grp.get("source_plural"):
+                    grp["source_plural"] = source_plural
+                if note_parts and not grp.get("note"):
+                    grp["note"] = "; ".join(note_parts)
+                if changedate and not grp.get("updated_at"):
+                    grp["updated_at"] = changedate
+            if target.strip():
+                grp["plural_forms"][plural_cat] = target
+            continue
+
         error = ""
         if not source.strip():
             error = f"Missing source segment ({src_wanted})"
@@ -726,6 +1025,21 @@ def parse_tmx(data: bytes, source_code: str, target_code: str, *, include_invali
         if error:
             rec["error"] = error
         records.append(rec)
+
+    if plural_groups:
+        finalized: list[dict] = []
+        for rec in records:
+            pf = rec.get("plural_forms")
+            if isinstance(pf, dict):
+                if pf:
+                    rec["target"] = langs.primary_plural_text(pf, target_cats)
+                    finalized.append(rec)
+                elif include_invalid:
+                    rec["error"] = f"Missing target segment ({tgt_wanted})"
+                    finalized.append(rec)
+            else:
+                finalized.append(rec)
+        return finalized
     return records
 
 
@@ -737,7 +1051,7 @@ def parse_string_import(project: Project, data: bytes, filename: str = "", fmt: 
     if detected == "csv":
         return detected, _parse_csv_import(data, filename, project.config["target_code"], project.config["target_lang"])
     if detected == "xliff":
-        return detected, _parse_xliff_import(data)
+        return detected, _parse_xliff_import(data, target_code=project.config.get("target_code") or "")
     if detected == "tmx":
         return detected, parse_tmx(data, _source_lang_code(project), project.config["target_code"])
     return detected, _parse_po_import(data, target_code=project.config.get("target_code") or "")
@@ -755,21 +1069,25 @@ class BulkImportValidator:
         self.matcher = glossary.Matcher(usable, vocab)
         self.free = getattr(project.adapter, "free_line_breaks", None)
         self.stored_as = getattr(project.adapter, "stored_as", None)
-        self._asked: dict[str, str] = {}
-        self._stored: dict[str, str] = {}
+        self._asked: dict[str, str | dict[str, str]] = {}
+        self._stored: dict[str, str | None] = {}
 
-    def look_up(self, texts: dict[str, str]) -> None:
+    def look_up(self, texts: dict[str, str | dict[str, str]]) -> None:
         """Ask the file formats about many ``{uid: translation}`` at once: each call opens the files again."""
         if self.stored_as and texts:
             self._asked.update(texts)
             self._stored.update(self.stored_as(texts))
 
-    def _format_issues(self, uid: str, target: str) -> list[dict]:
+    def _format_issues(self, uid: str, target: str | dict[str, str]) -> list[dict]:
         if not self.stored_as:
             return []
         if self._asked.get(uid) == target:
             return [markup.format_issue(self._stored[uid])] if uid in self._stored else []
         return [markup.format_issue(stored) for stored in self.stored_as({uid: target}).values()]
+
+    def format_issues(self, uid: str, target: str | dict[str, str]) -> list[dict]:
+        """Check whether ``target`` (a string or completed plural dict) can be stored cleanly."""
+        return self._format_issues(uid, target)
 
     def validate(self, uid: str, source: str, target: str, kind: str, stored: bool = True) -> list[dict]:
         issues = markup.validate(
@@ -1001,13 +1319,19 @@ def import_strings(
     def _incoming(rec: dict) -> str:
         return (rec.get("target") or "").replace("\r\n", "\n")
 
-    new_texts: dict[str, str] = {}
+    new_texts: dict[str, str | dict[str, str]] = {}
     for rec in records:
         unit = by_uid.get(rec["uid"]) if rec["uid"] else None
         for u in [unit] if unit is not None else by_source.get(rec.get("source") or "", []):
-            text = _incoming(rec)
-            if text.strip() and text.strip() != u["source"].strip() and text != (u["target"] or ""):
-                new_texts.setdefault(u["uid"], text)
+            new_pf = rec.get("plural_forms")
+            if isinstance(new_pf, dict) and u["source_plural"]:
+                cleaned_pf = {str(k): str(v).replace("\r\n", "\n") for k, v in new_pf.items() if str(v).strip()}
+                if cleaned_pf and cleaned_pf != plurals.parse(u["plural_forms"]):
+                    new_texts.setdefault(u["uid"], plurals.complete(cleaned_pf, project.lang))
+            else:
+                text = _incoming(rec)
+                if text.strip() and text.strip() != u["source"].strip() and text != (u["target"] or ""):
+                    new_texts.setdefault(u["uid"], text)
     validator.look_up(new_texts)
 
     for rec in records:
@@ -1018,6 +1342,12 @@ def import_strings(
             matched_units = [unit]
         elif rec.get("source"):
             cands = by_source.get(rec["source"], [])
+            if rec.get("source_plural"):
+                plural_cands = [c for c in cands if c["source_plural"] == rec["source_plural"]]
+                if plural_cands:
+                    cands = plural_cands
+            elif cands and any(not c["source_plural"] for c in cands):
+                cands = [c for c in cands if not c["source_plural"]]
             if detected_fmt == "tmx" and cands:
                 matched_units = cands
             elif not uid and len(cands) == 1:
@@ -1070,7 +1400,7 @@ def import_strings(
                 new_target = langs.primary_plural_text(cleaned_pf, project.lang.plural_categories) or _incoming(rec)
             else:
                 cleaned_pf = {}
-                new_pf_json = unit["plural_forms"]
+                new_pf_json = None
                 new_target = _incoming(rec)
             if not new_target.strip():
                 if norm_tags:
@@ -1079,7 +1409,33 @@ def import_strings(
                 continue
 
             old_target = (unit["target"] or "").replace("\r\n", "\n")
-            if new_target == old_target and new_pf_json == unit["plural_forms"]:
+            if unit["source_plural"] and not cleaned_pf:
+                cats_str = ", ".join(project.lang.plural_categories)
+                err_msg = (
+                    f"Plural unit requires plural forms ({cats_str}); "
+                    f"re-export or include plural columns/groups instead of a flat target-only import."
+                )
+                invalid += 1
+                skipped += 1
+                err_entry = {"uid": uid, "errors": [err_msg]}
+                if len(errors) < preview_limit:
+                    errors.append(err_entry)
+                _add_preview({
+                    "uid": uid,
+                    "source": unit["source"],
+                    "old_target": old_target,
+                    "new_target": new_target,
+                    "action": "invalid",
+                    "reason": err_msg,
+                })
+                continue
+
+            pf_unchanged = (
+                cleaned_pf == plurals.parse(unit["plural_forms"])
+                if unit["source_plural"]
+                else new_pf_json == unit["plural_forms"]
+            )
+            if new_target == old_target and pf_unchanged:
                 if norm_tags:
                     labels_to_apply.append((unit["id"], norm_tags))
                 unchanged += 1
@@ -1133,6 +1489,7 @@ def import_strings(
             if cleaned_pf:
                 issues = plurals.check_forms(unit, cleaned_pf, lambda source, text: validator.validate(
                     unit["uid"], source, text, unit["kind"], stored=False))
+                issues += validator.format_issues(unit["uid"], plurals.complete(cleaned_pf, project.lang))
             else:
                 issues = validator.validate(uid, unit["source"], new_target, unit["kind"])
             err_msgs = [i["msg"] for i in issues if i["level"] == markup.ERROR]
@@ -1390,7 +1747,7 @@ def export_glossary(project: Project, fmt: str = "csv", status: str = "") -> tup
 
 
 def _export_workspace_glossary_tbx(source_lang: str, target_code: str, rows: list[dict]) -> bytes:
-    src_lang = _normalize_lang_tag(source_lang) or source_lang or "en"
+    src_lang = _resolve_lang_tag(source_lang) or source_lang or "en"
     tgt_lang = _normalize_lang_tag(target_code) or target_code or "el"
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -1532,7 +1889,7 @@ def _parse_glossary_delimited(data: bytes, delim: str, target_code: str, target_
         data_rows = rows
 
     def _get(r, idx):
-        return r[idx].strip() if idx is not None and idx < len(r) else ""
+        return _csv_unescape(r[idx]).strip() if idx is not None and idx < len(r) else ""
 
     items = []
     for r in data_rows:
@@ -1570,7 +1927,7 @@ def _parse_glossary_tbx(data: bytes, source_code: str, target_code: str) -> list
     if top not in ("martif", "tbx"):
         raise ValueError("not a valid TBX document (expected <martif> or <tbx> root)")
 
-    src_tag = _normalize_lang_tag(source_code) or (source_code or "en").strip().replace("_", "-").lower()
+    src_tag = _resolve_lang_tag(source_code) or (source_code or "en").strip().replace("_", "-").lower()
     tgt_tag = _normalize_lang_tag(target_code) or (target_code or "el").strip().replace("_", "-").lower()
     src_base = src_tag.split("-")[0]
     tgt_base = tgt_tag.split("-")[0]

@@ -1428,3 +1428,370 @@ def test_editable_reference_imports_persist_flags_and_risk(tmp_path, isolated_pr
         assert risk.review_floor(p_gen.conn, 50) < 101
     finally:
         p_gen.close()
+
+
+# ---- Lossless Plurals, CSV Formula Unescaping & Non-English Source Language Tags --------------
+
+def _seed_russian_plural_po_project(tmp_path: Path, isolated_projects: Path) -> Project:
+    from localie import formats
+
+    game_dir = tmp_path / "ru_game"
+    loc = game_dir / "locale"
+    loc.mkdir(parents=True, exist_ok=True)
+    po_bytes = (
+        'msgid ""\n'
+        'msgstr ""\n'
+        '"Content-Type: text/plain; charset=UTF-8\\n"\n'
+        '"Plural-Forms: nplurals=2; plural=(n != 1);\\n"\n\n'
+        'msgid "Start"\n'
+        'msgstr ""\n\n'
+        'msgid "%d iron sword"\n'
+        'msgid_plural "%d iron swords"\n'
+        'msgstr[0] ""\n'
+        'msgstr[1] ""\n'
+    ).encode("utf-8")
+    rel = "locale/en.po"
+    (game_dir / rel).write_bytes(po_bytes)
+    opts = formats.get("po").detect(po_bytes, rel, "en")
+    created = gamefolder.create_project(
+        name="Russian Plurals",
+        target_lang="Russian",
+        target_code="ru",
+        game_dir=str(game_dir),
+        resources=[{
+            "id": "r00",
+            "path": rel,
+            "format": "po",
+            "options": opts,
+            "language": "en",
+            "install": "replace",
+            "strings": 2,
+        }],
+        title="Russian Plurals",
+        engine={"id": "custom"},
+        source_lang="en",
+    )
+    p = Project(isolated_projects / created["slug"])
+    initial_forms = {
+        "one": "%d железный меч",
+        "few": "%d железных меча",
+        "many": "%d железных мечей",
+        "other": "%d железного меча",
+    }
+    stamp = db.now()
+    with db.Tx(p.conn):
+        p.conn.execute(
+            "UPDATE units SET target=?, status='translated', origin='human', updated_at=? WHERE source='Start'",
+            ("Начать", stamp),
+        )
+        p.conn.execute(
+            "UPDATE units SET target=?, plural_forms=?, status='translated', origin='human', note='Weapon plural', updated_at=? "
+            "WHERE source='%d iron sword'",
+            (initial_forms["one"], json.dumps(initial_forms, ensure_ascii=False), stamp),
+        )
+    return p
+
+
+@pytest.mark.parametrize("fmt", ["csv", "xliff", "tmx", "po"])
+def test_russian_plurals_lossless_roundtrip_across_all_formats(tmp_path, isolated_projects, fmt):
+    p = _seed_russian_plural_po_project(tmp_path, isolated_projects)
+    try:
+        plural_uid = p.conn.execute("SELECT uid FROM units WHERE source='%d iron sword'").fetchone()["uid"]
+        exported, fname, _, count = interchange.export_strings(p, fmt, "active")
+        assert count == 2
+        text = exported.decode("utf-8")
+
+        # Verify format-specific plural structures are emitted
+        if fmt == "csv":
+            rows = list(csv.DictReader(io.StringIO(text)))
+            assert "source_plural" in rows[0]
+            for cat in ("one", "few", "many", "other"):
+                assert f"target_{cat}" in rows[0]
+        elif fmt == "xliff":
+            assert 'restype="x-gettext-plurals"' in text
+            for cat in ("one", "few", "many", "other"):
+                assert f'resname="{cat}"' in text
+        elif fmt == "tmx":
+            assert '<prop type="x-source-plural">%d iron swords</prop>' in text
+            for cat in ("one", "few", "many", "other"):
+                assert f'<prop type="x-plural-category">{cat}</prop>' in text
+        elif fmt == "po":
+            assert 'msgid_plural "%d iron swords"' in text
+
+        # Edit every Russian plural category in the exported file and re-import
+        updated_forms = {
+            "one": "%d стальной меч",
+            "few": "%d стальных меча",
+            "many": "%d стальных мечей",
+            "other": "%d стального меча",
+        }
+        edited = (
+            text.replace("%d железный меч", updated_forms["one"])
+            .replace("%d железных меча", updated_forms["few"])
+            .replace("%d железных мечей", updated_forms["many"])
+            .replace("%d железного меча", updated_forms["other"])
+        ).encode("utf-8")
+
+        res = interchange.import_strings(p, edited, fname, dry_run=False, conflict_mode="overwrite_all")
+        assert res["invalid"] == 0, res["errors"]
+        assert res["updated"] == 1
+
+        row = p.conn.execute("SELECT target, plural_forms FROM units WHERE uid=?", (plural_uid,)).fetchone()
+        assert row["target"] == updated_forms["one"]
+        assert json.loads(row["plural_forms"]) == updated_forms
+
+        # Verify build.collect_texts emits exact updated plural forms with zero stale categories
+        texts, _ = builder.collect_texts(p)
+        assert texts[plural_uid] == updated_forms
+
+        # Streaming export with page_size=1 must be byte-identical to export_strings
+        expected2, _, _, _ = interchange.export_strings(p, fmt, "active")
+        chunks, _, _ = interchange.stream_strings(p, fmt, "active", page_size=1)
+        assert b"".join(chunks) == expected2
+    finally:
+        p.close()
+
+
+def test_flat_csv_and_xliff_reject_partial_non_plural_update_for_plural_unit(tmp_path, isolated_projects):
+    p = _seed_russian_plural_po_project(tmp_path, isolated_projects)
+    try:
+        plural_uid = p.conn.execute("SELECT uid FROM units WHERE source='%d iron sword'").fetchone()["uid"]
+        before = p.conn.execute("SELECT target, plural_forms FROM units WHERE uid=?", (plural_uid,)).fetchone()
+
+        # Flat CSV omitting target_* plural columns
+        flat_csv = (
+            "uid,source,target\n"
+            f"{plural_uid},%d iron sword,%d новый меч\n"
+        ).encode("utf-8")
+        res_csv = interchange.import_strings(p, flat_csv, "flat.csv", dry_run=False, conflict_mode="overwrite_all")
+        assert res_csv["updated"] == 0
+        assert res_csv["invalid"] == 1
+        assert res_csv["errors"] and "plural" in res_csv["errors"][0]["errors"][0].lower()
+
+        # Flat XLIFF <trans-unit> without <group restype="x-gettext-plurals">
+        flat_xliff = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2">\n'
+            '  <file original="test" source-language="en" target-language="ru" datatype="plaintext">\n'
+            '    <body>\n'
+            f'      <trans-unit id="{plural_uid}">\n'
+            '        <source>%d iron sword</source>\n'
+            '        <target>%d новый меч</target>\n'
+            '      </trans-unit>\n'
+            '    </body>\n'
+            '  </file>\n'
+            '</xliff>\n'
+        ).encode("utf-8")
+        res_xlf = interchange.import_strings(p, flat_xliff, "flat.xliff", dry_run=False, conflict_mode="overwrite_all")
+        assert res_xlf["updated"] == 0
+        assert res_xlf["invalid"] == 1
+        assert res_xlf["errors"] and "plural" in res_xlf["errors"][0]["errors"][0].lower()
+
+        # DB remained completely untouched (no mixed stale plural_forms)
+        after = p.conn.execute("SELECT target, plural_forms FROM units WHERE uid=?", (plural_uid,)).fetchone()
+        assert after["target"] == before["target"]
+        assert after["plural_forms"] == before["plural_forms"]
+    finally:
+        p.close()
+
+
+def test_plural_import_runs_stored_as_validation(tmp_path, isolated_projects, monkeypatch):
+    p = _seed_russian_plural_po_project(tmp_path, isolated_projects)
+    try:
+        plural_uid = p.conn.execute("SELECT uid FROM units WHERE source='%d iron sword'").fetchone()["uid"]
+        before = p.conn.execute("SELECT target, plural_forms FROM units WHERE uid=?", (plural_uid,)).fetchone()
+
+        calls: list[dict] = []
+        real_stored_as = p.adapter.stored_as
+
+        def spy_stored_as(texts):
+            calls.append(dict(texts))
+            out = real_stored_as(texts)
+            for uid, val in texts.items():
+                if isinstance(val, dict) and any("BAD_FORM" in v for v in val.values()):
+                    out[uid] = None
+            return out
+
+        monkeypatch.setattr(p.adapter, "stored_as", spy_stored_as)
+
+        csv_bytes, fname, _, _ = interchange.export_strings(p, "csv", "active")
+        bad_csv = csv_bytes.decode("utf-8").replace("%d железных мечей", "%d BAD_FORM мечей").encode("utf-8")
+
+        res = interchange.import_strings(p, bad_csv, fname, dry_run=False, conflict_mode="overwrite_all")
+        assert res["updated"] == 0
+        assert res["invalid"] == 1
+        assert res["errors"] and "file format cannot hold" in res["errors"][0]["errors"][0]
+        # Verify stored_as was called once with the completed plural dict
+        assert len(calls) == 1
+        assert plural_uid in calls[0]
+        assert isinstance(calls[0][plural_uid], dict)
+        assert set(calls[0][plural_uid].keys()) == {"one", "few", "many", "other"}
+
+        after = p.conn.execute("SELECT target, plural_forms FROM units WHERE uid=?", (plural_uid,)).fetchone()
+        assert after["target"] == before["target"]
+        assert after["plural_forms"] == before["plural_forms"]
+    finally:
+        p.close()
+
+
+def test_csv_and_tsv_reversible_formula_escaping_for_strings_and_glossary(tmp_path, isolated_projects):
+    formula_strings = [
+        ("u01", "- Hello!", "- Γεια σου!"),
+        ("u02", "+5 HP", "+5 Ζωή"),
+        ("u03", "=SUM(A1:A2)", "=ΑΘΡΟΙΣΜΑ(A1:A2)"),
+        ("u04", "@mention", "@αναφορά"),
+        ("u05", "'- already quoted dash", "'- ήδη με απόστροφο"),
+        ("u06", "'+ already quoted plus", "'+ ήδη με συν"),
+        ("u07", "'Tis a fine day", "'Όμορφη μέρα"),
+    ]
+    src = _make_bg3_xml(tmp_path / "en.xml", [(uid, s) for uid, s, _ in formula_strings])
+    p = Project.create("Formula Roundtrip", "bg3", "Greek", "el", source_path=str(src))
+    try:
+        p.import_source()
+        stamp = db.now()
+        with db.Tx(p.conn):
+            for uid, _, tgt in formula_strings:
+                p.conn.execute(
+                    "UPDATE units SET target=?, status='translated', updated_at=? WHERE uid=?",
+                    (tgt, stamp, uid),
+                )
+
+        csv_bytes, _, _, count = interchange.export_strings(p, "csv", "active")
+        assert count == len(formula_strings)
+
+        # Raw exported CSV must still protect spreadsheets against formula execution
+        raw_rows = {r["uid"]: r for r in csv.DictReader(io.StringIO(csv_bytes.decode("utf-8")))}
+        assert raw_rows["u01"]["target"] == "'- Γεια σου!"
+        assert raw_rows["u02"]["target"] == "'+5 Ζωή"
+        assert raw_rows["u03"]["target"] == "'=ΑΘΡΟΙΣΜΑ(A1:A2)"
+        assert raw_rows["u04"]["target"] == "'@αναφορά"
+        assert raw_rows["u05"]["target"] == "''- ήδη με απόστροφο"
+        assert raw_rows["u06"]["target"] == "''+ ήδη με συν"
+        assert raw_rows["u07"]["target"] == "'Όμορφη μέρα"
+
+        # Parsing & re-importing restores exact byte-identical strings
+        _, parsed = interchange.parse_string_import(p, csv_bytes, "export.csv")
+        by_uid = {r["uid"]: r for r in parsed}
+        for uid, orig_src, orig_tgt in formula_strings:
+            assert by_uid[uid]["source"] == orig_src
+            assert by_uid[uid]["target"] == orig_tgt
+
+        # Clear targets and re-import to verify DB stores exact original text
+        with db.Tx(p.conn):
+            p.conn.execute("UPDATE units SET target=NULL, status='new'")
+        res = interchange.import_strings(p, csv_bytes, "export.csv", dry_run=False)
+        assert res["updated"] == len(formula_strings)
+        for uid, _, orig_tgt in formula_strings:
+            got = p.conn.execute("SELECT target FROM units WHERE uid=?", (uid,)).fetchone()["target"]
+            assert got == orig_tgt
+
+        # Glossary CSV and TSV round-trip with formula-prefixed terms and translations
+        glossary_items = [
+            ("- Dash Term", "- Όρος παύλας"),
+            ("+5 HP", "+5 Ζωή"),
+            ("=Equal", "=Ίσον"),
+            ("@Tag", "@Ετικέτα"),
+            ("'- Quoted Dash", "'- Απόστροφος παύλα"),
+            ("'+ Quoted Plus", "'+ Απόστροφος συν"),
+            ("'Tis", "'Είναι"),
+        ]
+        with db.Tx(p.conn):
+            for term, tr in glossary_items:
+                p.conn.execute(
+                    "INSERT INTO glossary(term, translation, type, status, updated_at) VALUES (?,?,?,?,?)",
+                    (term, tr, "item", "approved", stamp),
+                )
+
+        for gfmt in ("csv", "tsv"):
+            g_bytes, g_name, _, g_count = interchange.export_glossary(p, gfmt)
+            assert g_count == len(glossary_items)
+            with db.Tx(p.conn):
+                p.conn.execute("DELETE FROM glossary")
+            g_res = interchange.import_glossary(p, g_bytes, g_name, target_status="approved", dry_run=False, propagate=False)
+            assert g_res["created"] == len(glossary_items)
+            rows = {r["term"]: r["translation"] for r in p.conn.execute("SELECT term, translation FROM glossary")}
+            assert rows == dict(glossary_items)
+    finally:
+        p.close()
+
+
+@pytest.mark.parametrize(
+    "src_code,expected_tag,src_text,tgt_text",
+    [
+        ("ja", "ja", "冒険が始まる。", "Η περιπέτεια ξεκινά."),
+        ("ru", "ru", "Приключение начинается.", "Η περιπέτεια ξεκινά."),
+        ("zh-hans", "zh-hans", "冒险开始了。", "Η περιπέτεια ξεκινά."),
+        ("es-419", "es-419", "La aventura comienza.", "Η περιπέτεια ξεκινά."),
+    ],
+)
+def test_non_english_source_projects_emit_bcp47_and_match_tmx(
+    tmp_path, isolated_projects, src_code, expected_tag, src_text, tgt_text
+):
+    game_dir = tmp_path / f"game_{src_code}"
+    game_dir.mkdir()
+    (game_dir / "strings.csv").write_text(f"key,{src_code}\nk1,{src_text}\n", encoding="utf-8")
+    created = gamefolder.create_project(
+        name=f"Game {src_code}",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=[{
+            "id": "r01",
+            "path": "strings.csv",
+            "format": "csv",
+            "options": {"delimiter": ",", "quoting": True, "header": True, "key_col": 0, "text_col": 1},
+            "language": src_code,
+            "install": "replace",
+            "strings": 1,
+        }],
+        title=f"Game {src_code}",
+        engine={"id": "custom"},
+        source_lang=src_code,
+    )
+    p = Project(isolated_projects / created["slug"])
+    try:
+        # Confirm gamefolder.create_project stored the full English name in config
+        assert p.config["source_lang"] != expected_tag
+
+        # XLIFF header uses resolved BCP-47 tag
+        xlf_bytes, _, _, _ = interchange.export_strings(p, "xliff", "active")
+        xlf_root = ET.fromstring(xlf_bytes.decode("utf-8"))
+        ns = {"x": "urn:oasis:names:tc:xliff:document:1.2"}
+        assert xlf_root.find("x:file", ns).attrib["source-language"] == expected_tag
+
+        # TBX header and langSet use resolved BCP-47 tag
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "INSERT INTO glossary(term, translation, type, status, updated_at) VALUES (?,?,?,?,?)",
+                (src_text, tgt_text, "item", "approved", db.now()),
+            )
+        tbx_bytes, _, _, _ = interchange.export_glossary(p, "tbx")
+        tbx_text = tbx_bytes.decode("utf-8")
+        assert f'<martif type="TBX" xml:lang="{expected_tag}">' in tbx_text
+        assert f'<langSet xml:lang="{expected_tag}">' in tbx_text
+
+        # TMX export uses resolved BCP-47 tag and TMX import matches 100% of segments
+        tmx_bytes, _, _, _ = interchange.export_strings(p, "tmx", "active")
+        tmx_root = ET.fromstring(tmx_bytes.decode("utf-8"))
+        assert tmx_root.find("header").attrib["srclang"] == expected_tag
+
+        incoming_tmx = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<tmx version="1.4">\n'
+            f'  <header srclang="{expected_tag}" datatype="plaintext"/>\n'
+            '  <body>\n'
+            '    <tu tuid="r01:k1">\n'
+            f'      <tuv xml:lang="{expected_tag}"><seg>{src_text}</seg></tuv>\n'
+            f'      <tuv xml:lang="el"><seg>{tgt_text}</seg></tuv>\n'
+            '    </tu>\n'
+            '  </body>\n'
+            '</tmx>\n'
+        ).encode("utf-8")
+        res = interchange.import_strings(p, incoming_tmx, "mem.tmx", dry_run=False)
+        assert res["total"] == 1
+        assert res["matched"] == 1
+        assert res["updated"] == 1
+        assert p.conn.execute("SELECT target FROM units WHERE uid='r01:k1'").fetchone()["target"] == tgt_text
+    finally:
+        p.close()
+
