@@ -56,11 +56,11 @@ export async function agentsPage() {
 
   const agyReviewPicker = antigravityModelSelect({
     value: cfg.review_model || '',
-    defaultLabel: 'same as the main model',
+    defaultLabel: 'same as main',
   });
   const textReviewInput = h('input', {
     value: cfg.review_model || '',
-    placeholder: 'same as the main model',
+    placeholder: 'same as main',
   });
   const reviewHost = h('div');
 
