@@ -741,6 +741,7 @@ def test_unsaved_draft_url_with_draft_key_sends_only_draft_key(fake_api_server, 
     stored_secret = "sk-stored-must-not-leak-1111"
     draft_secret = "sk-draft-only-2222"
     paths.save_config(keys={"openai_api_key": stored_secret})
+    saved_raw_key = paths.load_config()["keys"]["openai_api_key"]
 
     def fail_key_for(_provider: str) -> str:
         raise AssertionError("key_for must not be called when testing unsaved draft origin with draft key")
@@ -763,7 +764,9 @@ def test_unsaved_draft_url_with_draft_key_sends_only_draft_key(fake_api_server, 
     assert res["draft"] is True
     assert recorded[-1][0] == "/models"
     assert recorded[-1][1]["authorization"] == f"Bearer {draft_secret}"
-    assert paths.load_config()["keys"]["openai_api_key"] == stored_secret
+    stored_after = paths.load_config()["keys"]["openai_api_key"]
+    assert stored_after == saved_raw_key
+    assert paths.unprotect_secret(stored_after) == stored_secret
     assert "openai_base_url" not in paths.load_config()["keys"]
     with server._PROVIDER_CACHE_LOCK:
         assert ("api", "openai") not in server._PROVIDER_TEST_CACHE
