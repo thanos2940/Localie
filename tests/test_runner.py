@@ -3346,4 +3346,93 @@ def test_safety_block_failover_does_not_trip_zero_progress_exit(project, monkeyp
     assert rows and all(row["status"] == "translated" for row in rows)
 
 
+def test_lane0_project_open_failure_unblocks_sibling_lane_and_sets_error(project, monkeypatch):
+    import threading
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    real_project = runner_mod.Project
+    lane1_opened = threading.Event()
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def failing_project(folder):
+        nonlocal calls
+        name = threading.current_thread().name
+        if name.endswith("-0"):
+            # Let lane 1 open and enter its ready.wait() loop first to verify unblocking.
+            lane1_opened.wait(timeout=5.0)
+            raise RuntimeError("corrupt project.json")
+        with calls_lock:
+            calls += 1
+        p = real_project(folder)
+        lane1_opened.set()
+        return p
+
+    monkeypatch.setattr(runner_mod, "Project", failing_project)
+    r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "lanes": 2})
+    wait_done(r, timeout=10)
+
+    assert calls == 1
+    assert r.ready.is_set()
+    assert r.status == "error"
+    assert r.enabled is False
+    assert r._active_lanes == 0
+    assert any("Lane 1 crashed" in e["text"] and "corrupt project.json" in e["text"] for e in r.log_lines)
+    assert r.lanes[0]["state"] == "stopped"
+    assert r.lanes[1]["state"] == "stopped"
+
+
+def test_concurrent_lane_exit_runs_wrap_up_and_final_export_once(project, monkeypatch):
+    import threading
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    barrier = threading.Barrier(2, timeout=5.0)
+    real_project = runner_mod.Project
+
+    class BarrierProject:
+        def __init__(self, folder):
+            self._inner = real_project(folder)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def close(self):
+            self._inner.close()
+            # Force both lanes to reach the active-lane decrement at the same instant.
+            barrier.wait()
+
+    monkeypatch.setattr(runner_mod, "Project", BarrierProject)
+    monkeypatch.setattr(r, "_prepare", lambda _proj: r.ready.set())
+    # Exit immediately as if draining so both lanes head straight to finally:.
+    monkeypatch.setattr(r, "_no_new_work", lambda: "draining")
+
+    wrap_up_calls = 0
+    final_export_calls = 0
+    count_lock = threading.Lock()
+    orig_wrap_up = r._wrap_up
+
+    def counted_wrap_up():
+        nonlocal wrap_up_calls
+        with count_lock:
+            wrap_up_calls += 1
+        orig_wrap_up()
+
+    def counted_maybe_export(final: bool = False, settings=None):
+        nonlocal final_export_calls
+        if final:
+            with count_lock:
+                final_export_calls += 1
+
+    monkeypatch.setattr(r, "_wrap_up", counted_wrap_up)
+    monkeypatch.setattr(r, "maybe_export", counted_maybe_export)
+
+    r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "lanes": 2})
+    wait_done(r, timeout=10)
+
+    assert r._active_lanes == 0
+    assert wrap_up_calls == 1
+    assert final_export_calls == 1
+
+
+
 

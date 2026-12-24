@@ -1212,6 +1212,7 @@ class Runner:
         self._model_warnings: set[tuple] = set()
         self.started = 0                    # batches taken this session (for "stop after N batches")
         self.threads: list[threading.Thread] = []
+        self._active_lanes: int = 0
         self.procs: dict[int, subprocess.Popen] = {}
         self.lanes: dict[int, dict] = {}
         self.held: set[str] = set()
@@ -1377,8 +1378,14 @@ class Runner:
                     self.log(f"{'Resumed after restart' if resumed else 'Started'}: {ENGINES[cfg['engine']]} ({models}), "
                              f"{cfg['lanes']} lane(s), work: {', '.join(cfg['phases'])}"
                              f"{f', stop after {limit} batch(es)' if limit else ''}.", "ok")
+                    self._active_lanes = 0
                     for t in self.threads:  # started under the lock: a second click cannot start a second set of lanes
-                        t.start()
+                        self._active_lanes += 1
+                        try:
+                            t.start()
+                        except Exception:
+                            self._active_lanes = max(0, self._active_lanes - 1)
+                            raise
         if already_running:
             return self.info()
         if no_models:
@@ -2252,9 +2259,10 @@ class Runner:
 
     # ---- lane loop -----------------------------------------------------------------------------
     def _lane(self, lane: int) -> None:
-        project = Project(self.folder)
+        project: Project | None = None
         self.lanes[lane] = {"state": "starting", "task": None, "model": None, "since": db.now()}
         try:
+            project = Project(self.folder)
             if lane == 0:
                 self._prepare(project)
             else:
@@ -2328,10 +2336,15 @@ class Runner:
             self.log(f"Lane {lane + 1} crashed: {exc!r}", "error")
             self._finish("error", f"Stopped after an unexpected error: {exc}", "error")
         finally:
+            if lane == 0:
+                self.ready.set()
             self.lanes[lane].update(state="stopped", task=None)
-            project.close()
-            others = [t for t in self.threads if t is not threading.current_thread() and t.is_alive()]
-            if not others:  # last lane out: final status, and export what is new if exports are automatic
+            if project is not None:
+                project.close()
+            with self.lock:
+                self._active_lanes = max(0, self._active_lanes - 1)
+                last_lane = self._active_lanes == 0
+            if last_lane:  # last lane out: final status, and export what is new if exports are automatic
                 self._wrap_up()
                 self.maybe_export(final=True)
 
@@ -3071,8 +3084,9 @@ class Runner:
     def _export(self, pending: int, final: bool) -> None:
         from ..core import gamefiles
 
-        p = Project(self.folder)
+        p: Project | None = None
         try:
+            p = Project(self.folder)
             res = gamefiles.export_to_game(p, reason="final" if final else "automatic")
             problems = list(res.get("problems") or [])
             written = list(res.get("written_files") or [])
@@ -3111,9 +3125,12 @@ class Runner:
         except (gamefiles.GameLocked, gamefiles.GameBusy) as exc:
             self.log(f"Export postponed: {exc}", "warn")
         except Exception as exc:
+            with self.lock:
+                self.last_export = time.time()
             self.log(f"Export failed: {exc}", "error")
         finally:
-            p.close()
+            if p is not None:
+                p.close()
 
     @staticmethod
     def _filter_examples(examples: list[dict], items: list[int], sources: dict[int, str]) -> list[dict]:

@@ -257,6 +257,31 @@ def test_runner_export_respects_status_and_unexported(tmp_path: Path, monkeypatc
         db.close_all_pools()
 
 
+def test_runner_export_handles_project_open_failure(tmp_path: Path, monkeypatch):
+    p, _game_dir, _a_path, _b_path = _make_two_file_generic_project(tmp_path, monkeypatch)
+    folder = p.folder
+    p.close()
+    try:
+        r = Runner(folder)
+        r.log_lines.clear()
+        r.unexported = 5
+        r.last_export = 0.0
+
+        def boom(_folder):
+            raise RuntimeError("project open boom")
+
+        monkeypatch.setattr(runner_mod, "Project", boom)
+
+        r._export(pending=5, final=True)
+
+        assert r.unexported == 5
+        assert r.last_export > 0.0
+        assert r.log_lines[-1]["level"] == "error"
+        assert "Export failed: project open boom" in r.log_lines[-1]["text"]
+    finally:
+        db.close_all_pools()
+
+
 # ---- 4. Server API: POST /api/p/{slug}/game/export & GET /api/p/{slug}/fonts ---------------------
 
 def test_api_manual_export_preserves_unexported_on_failed(tmp_path: Path, monkeypatch):
