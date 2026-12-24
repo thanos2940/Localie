@@ -433,12 +433,14 @@ def antigravity_models(force: bool = False, exe: list[str] | tuple[str, ...] | N
 
 
 # ---- reading quota / rate-limit errors ---------------------------------------------------------
-QUOTA_WORDS = ("quota", "exhausted", "usage limit", "limit reached", "limit will reset", "out of credits",
-               "capacity on this model", "resource_exhausted", "credit balance", "credits balance", "ai credits", "billing")
+QUOTA_WORDS = ("quota", "usage limit", "limit reached", "limit will reset", "out of credits",
+               "capacity on this model", "credit balance", "credits balance", "ai credits", "billing",
+               "credits exhausted", "credit exhausted", "capacity exhausted")
 RATE_WORDS = ("rate limit", "rate-limit", "ratelimit", "too many requests", "overloaded", "unavailable",
-              "try again later", "temporarily")
+              "try again later", "temporarily", "resource_exhausted")
 AUTH_WORDS = ("not logged in", "please run /login", "/login", "authenticat", "oauth", "unauthorized",
-              "not authenticated", "invalid api key", "api key not valid", "unsupported client", "no longer supported")
+              "not authenticated", "invalid api key", "api key not valid", "unsupported client", "no longer supported",
+              "permission_denied")
 BLOCK_WORDS = api_engine.SHARED_BLOCK_TERMS
 REFUSAL_PROSE = re.compile(
     r"(?:"
@@ -486,18 +488,23 @@ def classify_failure(text: str) -> str:
     t = raw.lower()
     if any(w in t for w in BLOCK_WORDS):
         return "blocked"
-    for m in re.finditer(r"AGY_ERROR:\s*(\{.*\})", raw):  # Antigravity's structured error is the best signal
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r"AGY_ERROR:\s*", raw):  # Antigravity's structured error is the best signal
         try:
-            err = json.loads(m.group(1))
+            err, _ = decoder.raw_decode(raw, m.end())
         except json.JSONDecodeError:
             continue
+        if not isinstance(err, dict):
+            continue
         status, code = str(err.get("status", "")).upper(), err.get("error_code")
-        if status in ("UNAUTHENTICATED", "PERMISSION_DENIED") or code in (401, 403):
+        if status in ("UNAUTHENTICATED", "PERMISSION_DENIED") or code in (401, 403, "401", "403"):
             return "auth"
-        if status == "RESOURCE_EXHAUSTED" or code == 429:
-            return "quota" if any(w in t for w in QUOTA_WORDS) else "rate"
+        if status == "RESOURCE_EXHAUSTED" or code in (429, "429"):
+            err_body = {k: v for k, v in err.items() if k not in ("status", "error_code")}
+            target = json.dumps(err_body).lower() if err_body else t
+            return "quota" if any(w in target for w in QUOTA_WORDS) else "rate"
     codes = {int(c) for c in _HTTP_CODE.findall(raw)}
-    if any(w in t for w in AUTH_WORDS) or 401 in codes:
+    if any(w in t for w in AUTH_WORDS) or codes & {401, 403}:
         return "auth"
     if any(w in t for w in QUOTA_WORDS):
         return "quota"
@@ -506,23 +513,35 @@ def classify_failure(text: str) -> str:
     return "error"
 
 
-_DUR = re.compile(r"(?:(\d+)\s*h(?:ours?|rs?)?)?[\s,]*(?:(\d+)\s*m(?:in(?:ute)?s?)?)?[\s,]*(?:(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?)?\b", re.I)
+_DUR = re.compile(
+    r"(?<![a-z0-9.])"
+    r"(?:(\d+)\s*h(?:ours?|rs?)?(?![a-z]))?[\s,]*"
+    r"(?:(\d+)\s*m(?:in(?:ute)?s?)?(?![a-z]))?[\s,]*"
+    r"(?:(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?(?![a-z]))?[\s,]*"
+    r"(?:(\d+(?:\.\d+)?)\s*(?:ms|milliseconds?)(?![a-z]))?",
+    re.I,
+)
 _CUE = re.compile(r"(reset|retry|try again|available|wait|in about|after|resets)", re.I)
+_RETRY_AFTER_BARE = re.compile(
+    r"retry[- ]after[\"':\s]+(\d+(?:\.\d+)?)"
+    r"(?!\s*(?:h(?:ours?|rs?)?|m(?:in(?:ute)?s?|s|illiseconds?)?|s(?:ec(?:ond)?s?)?|d(?:ays?)?)\b)"
+    r"(?![a-z0-9:/-]|\.\d)",
+    re.I,
+)
+_RESET_CLOCK = re.compile(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2})(?:\s*(am|pm)\b)?|\s*(am|pm)\b)", re.I)
 
 
 def parse_wait(text: str, now: datetime | None = None) -> float | None:
     """Seconds until a quota resets, read from an error message; None when it does not say."""
     if not text:
         return None
+    explicit_now = now is not None
     now = now or datetime.now()
+    now_ts = now.timestamp() if explicit_now else time.time()
     m = re.search(r"\|(\d{10})\b", text)                       # Claude: "usage limit reached|1760000000"
     if m:
-        return max(0.0, int(m.group(1)) - time.time())
-    m = re.search(r"retry[- ]after[\"':\s]+(\d+(?:\.\d+)?)", text, re.I)
-    if m:
-        return float(m.group(1))
+        return max(0.0, int(m.group(1)) - now_ts)
     if _CUE.search(text):
-        now_ts = time.time()
         for m in re.finditer(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)", text):
             try:
                 ts = datetime.fromisoformat(m.group(1).replace("Z", "+00:00"))
@@ -534,17 +553,24 @@ def parse_wait(text: str, now: datetime | None = None) -> float | None:
     for cue in _CUE.finditer(text):                             # "reset after 4h3m12s", "retry in 37.5s"
         tail = text[cue.end(): cue.end() + 60]
         for d in _DUR.finditer(tail):
-            h, mi, s = d.groups()
-            if h or mi or s:
-                return int(h or 0) * 3600 + int(mi or 0) * 60 + float(s or 0)
-    m = re.search(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", text, re.I)  # "resets 5pm"
+            h, mi, s, ms = d.groups()
+            if h or mi or s or ms:
+                return int(h or 0) * 3600 + int(mi or 0) * 60 + float(s or 0) + float(ms or 0) / 1000.0
+    m = _RETRY_AFTER_BARE.search(text)
     if m:
-        hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
-        if ampm == "pm" and hour < 12:
-            hour += 12
-        if ampm == "am" and hour == 12:
-            hour = 0
-        if hour < 24:
+        return float(m.group(1))
+    for m in _RESET_CLOCK.finditer(text):                       # "resets 5pm", "resets at 14:30"
+        hour = int(m.group(1))
+        minute = int(m.group(2) or 0)
+        ampm = (m.group(3) or m.group(4) or "").lower()
+        if ampm:
+            if not (1 <= hour <= 12):
+                continue
+            if ampm == "pm" and hour < 12:
+                hour += 12
+            elif ampm == "am" and hour == 12:
+                hour = 0
+        if 0 <= hour < 24 and 0 <= minute < 60:
             target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             if target <= now:
                 target += timedelta(days=1)
