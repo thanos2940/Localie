@@ -127,10 +127,21 @@ async function renderSidebar(page) {
             {
               id: 'sibling-lang-select',
               'aria-label': 'Switch target language',
-              onchange: (e) => {
-                if (e.target.value && e.target.value !== state.slug) {
-                  location.hash = `#/p/${e.target.value}/${targetPage}`;
+              onchange: async (e) => {
+                const nextSlug = e.target.value;
+                const prevSlug = state.slug || '';
+                if (!nextSlug || nextSlug === prevSlug) return;
+                if (hasUnsavedChanges()) {
+                  const ok = await confirmDiscardChanges({
+                    message: 'You have unsaved changes. Switching languages will discard them.',
+                  });
+                  if (!ok) {
+                    e.target.value = prevSlug;
+                    return;
+                  }
+                  clearDirtyGuard();
                 }
+                location.hash = `#/p/${nextSlug}/${targetPage}`;
               },
             },
           )),
@@ -213,6 +224,8 @@ let lastCommittedHash = location.hash || '#/';
 function syncProjectSwitch() {
   const sel = $('#project-switch select');
   if (sel) sel.value = state.slug || '';
+  const langSel = $('#sibling-lang-select');
+  if (langSel) langSel.value = state.slug || '';
 }
 
 function hashFromUrl(url) {

@@ -521,6 +521,7 @@ def meta():
             "models": {
                 "antigravity": agy_models,
                 "default_antigravity": _default_antigravity_model(agy_models),
+                "api": api_engine.priced_models(),
             },
             "agents_ready": agents_ready,
             "agents_verified": agents_verified,
@@ -554,11 +555,16 @@ _PROVIDER_TEST_CACHE: dict[tuple[str, str], dict] = {}
 
 def _provider_payload() -> dict:
     api_rows = []
+    priced_by_provider = api_engine.priced_models()
     with _PROVIDER_CACHE_LOCK:
         cache_snap = dict(_PROVIDER_TEST_CACHE)
     for info in api_engine.all_provider_info():
         last = cache_snap.get(("api", info["id"]))
-        api_rows.append({**info, "last_test": last})
+        api_rows.append({
+            **info,
+            "models": list(priced_by_provider.get(info["id"], [])),
+            "last_test": last,
+        })
     cli_rows = []
     for info in runner.cli_status():
         last = cache_snap.get(("cli", info["id"]))

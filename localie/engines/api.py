@@ -485,6 +485,15 @@ def price_updated() -> str:
     return str(price_table().get("updated") or "")
 
 
+def priced_models() -> dict[str, list[str]]:
+    """Return bundled priced model IDs grouped by direct API provider."""
+    providers = price_table().get("providers") or {}
+    return {
+        p: list((providers.get(p) or {}).keys())
+        for p in PROVIDERS
+    }
+
+
 _MODEL_PREFIXES = ("models/", "openai/", "anthropic/", "google/", "gemini/")
 
 
