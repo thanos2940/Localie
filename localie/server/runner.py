@@ -2378,8 +2378,24 @@ class Runner:
             if not game_dir.is_dir():
                 return
             self.lanes[0].update(state="checking game fonts", model=None)
-            missing = fontfix.scan_project_fonts(project)
+            diagnostics: list[dict] = []
+            missing = fontfix.scan_project_fonts(project, diagnostics=diagnostics)
+            status = fontfix.scan_status(missing, diagnostics)
+
+            def _diag_summary(items: list[dict]) -> str:
+                parts = [d.get("message") or d.get("code") or "scan error" for d in items[:3]]
+                if len(items) > 3:
+                    parts.append(f"+{len(items) - 3} more")
+                return "; ".join(parts)
+
             if not missing:
+                if diagnostics:
+                    self.log(
+                        f"Font check incomplete ({status}): {_diag_summary(diagnostics)}; "
+                        f"skipping cache so a later run can retry.",
+                        "warn",
+                    )
+                    return
                 db.set_meta(project.conn, fontfix.PREPARED_META_KEY,
                             {"at": db.now(), "used_ai": False, "model": "", "count": 0})
                 self.log("Font check: all detected game fonts support the target script.")
@@ -2408,10 +2424,17 @@ class Runner:
                         return reply.text, model or ""
                 return "", ""
 
-            res = fontfix.match_with_ai(project, missing_fonts=missing, call_fn=_call_ai)
+            res = fontfix.match_with_ai(project, missing_fonts=missing, call_fn=_call_ai, diagnostics=diagnostics)
             how = f"AI ({res['model'] or 'default'})" if res.get("used_ai") else "style matching"
-            self.log(f"Font check: prepared {res.get('count', 0)} font repair(s) via {how} "
-                     f"(inspect on Game files).", "ok")
+            if res.get("diagnostics"):
+                self.log(
+                    f"Font check ({res.get('scan_status') or status}): prepared {res.get('count', 0)} font repair(s) "
+                    f"via {how}, but scan had warnings ({_diag_summary(res['diagnostics'])}); inspect on Game files.",
+                    "warn",
+                )
+            else:
+                self.log(f"Font check: prepared {res.get('count', 0)} font repair(s) via {how} "
+                         f"(inspect on Game files).", "ok")
         except Exception as exc:
             self.log(f"Font check failed: {exc!r}; translating without automatic font repair.", "warn")
 
