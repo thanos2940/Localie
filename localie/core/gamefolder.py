@@ -19,21 +19,22 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from .. import archives, formats
 from ..adapters import generic
-from . import db, fontfix, markup, pathguard
+from . import db, fontfix, markup, pathguard, project as project_mod
 from .atomic import atomic_write_bytes, atomic_write_text, replace_file, snapshot_file, staged_file
 from .build import collect_texts, hard_qa_error_counts
 from .gamefiles import (  # noqa: F401  (the runner waits and retries on GameLocked)
     GameLocked,
     _acquire_lock,
+    _lock_key,
     atomic_copy,
     export_destination,
     export_status,
 )
-from .project import Project
+from .project import Project, normalize_game_dir
 
 BACKUP = ".localie-original"
 FORMAT_LABEL = "The game's file cannot hold this text as written"
@@ -1076,6 +1077,72 @@ def _link_or_write_original_atomic(src_file: Path | None, dst: Path, data: bytes
     _write_original_atomic(dst, data)
 
 
+def _collect_export_hashes(projects: Iterable[Project]) -> tuple[dict[str, set[str]], bool]:
+    """Aggregate ``game_export`` ``files``/``pending`` SHA-1 hashes and ``in_progress`` flags."""
+    known_ours_by_path: dict[str, set[str]] = {}
+    any_in_progress = False
+    for proj in projects:
+        last_meta = db.get_meta(proj.conn, "game_export") or {}
+        if last_meta.get("in_progress"):
+            any_in_progress = True
+        for mapping in (last_meta.get("files") or {}, last_meta.get("pending") or {}):
+            for rel_path, sha in mapping.items():
+                if sha:
+                    known_ours_by_path.setdefault(rel_path, set()).add(sha)
+    return known_ours_by_path, any_in_progress
+
+
+def _collect_game_dir_export_hashes(p: Project, game_dir: Path) -> tuple[dict[str, set[str]], bool, bool]:
+    """Aggregate export hashes across ``p`` and all sibling projects sharing normalized ``game_dir``.
+
+    Returns ``(known_ours_by_path, any_in_progress, unreadable_siblings)``. If a sibling sharing
+    ``game_dir`` cannot be opened or its database cannot be inspected, ``unreadable_siblings`` is
+    set to ``True`` so callers treat unrecognized live files conservatively.
+    """
+    known_ours_by_path, any_in_progress = _collect_export_hashes([p])
+    unreadable_siblings = False
+    norm_dir = normalize_game_dir(game_dir)
+    if not norm_dir or not project_mod.PROJECTS_DIR.is_dir():
+        return known_ours_by_path, any_in_progress, unreadable_siblings
+    try:
+        self_folder = p.folder.resolve()
+    except OSError:
+        self_folder = p.folder
+    for d in sorted(project_mod.PROJECTS_DIR.iterdir()):
+        if not d.is_dir() or not (d / "project.json").is_file():
+            continue
+        try:
+            if d.resolve() == self_folder:
+                continue
+        except OSError:
+            if d == self_folder:
+                continue
+        try:
+            _, cfg = project_mod.read_project_config(d)
+        except Exception:
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        sib_settings = cfg.get("settings") if isinstance(cfg.get("settings"), dict) else {}
+        sib_dir = normalize_game_dir(sib_settings.get("game_dir") or cfg.get("game_dir") or "")
+        if sib_dir != norm_dir:
+            continue
+        sib: Project | None = None
+        try:
+            sib = Project(d)
+            sib_known, sib_in_progress = _collect_export_hashes([sib])
+            if sib_in_progress:
+                any_in_progress = True
+            for rel_path, shas in sib_known.items():
+                known_ours_by_path.setdefault(rel_path, set()).update(shas)
+        except Exception:
+            unreadable_siblings = True
+        finally:
+            if sib is not None:
+                sib.close()
+    return known_ours_by_path, any_in_progress, unreadable_siblings
+
+
 def _refresh_locked(
     p: Project,
     progress: Callable[[str], None] = lambda m: None,
@@ -1097,7 +1164,7 @@ def _refresh_locked(
     last_meta = db.get_meta(p.conn, "game_export") or {}
     last_files = dict(last_meta.get("files") or {})
     last_pending = dict(last_meta.get("pending") or {})
-    in_progress = bool(last_meta.get("in_progress"))
+    known_ours_by_path, any_in_progress, unreadable_siblings = _collect_game_dir_export_hashes(p, game_dir)
     meta_dirty = False
     backup_decisions: dict[str, tuple[Path, bool]] = {}
     live_archive_facts: dict[str, dict] = {}
@@ -1120,16 +1187,16 @@ def _refresh_locked(
                 backup = _sibling_in_game_dir(game_dir, live, BACKUP)
                 if backup.is_file() and live.is_file():
                     live_sha1 = _sha1_file(live)
-                    known_ours = {s for s in (last_files.get(rel), last_pending.get(rel)) if s}
+                    known_ours = known_ours_by_path.get(rel, set())
                     orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
                     if live_sha1 in known_ours:
                         source = backup                      # the game still has our export
-                    elif in_progress:
+                    elif any_in_progress or unreadable_siblings:
                         if live_sha1 == orig_sha1:
                             if not dry_run:
                                 backup_updates[backup] = live    # live matches recorded original; non-destructive
                         else:
-                            source = backup                  # incomplete export: block destructive backup overwrite
+                            source = backup                  # incomplete export or unreadable sibling: keep backup
                     else:
                         if not dry_run:
                             backup_updates[backup] = live        # the game put a new original in place
@@ -1255,6 +1322,7 @@ def refresh_group(
     keep_all: bool = False,
     exclude_uids: list[str] | set[str] | tuple[str, ...] | None = None,
     keep_approvals: bool = False,
+    unreadable_siblings: bool = False,
 ) -> dict:
     """Sync a game patch across all healthy sibling generic projects by reading ``game_dir`` once.
 
@@ -1272,13 +1340,17 @@ def refresh_group(
 
     group_id = leader.game_group
 
-    # Backups and the game folder are shared: nobody may export (or rescan) while the group is read.
+    # Backups and the game folder are shared: acquire each unique lock key once in sorted order.
+    by_lock_key: dict[str, Project] = {}
+    for p in projects:
+        by_lock_key.setdefault(_lock_key(p), p)
     with contextlib.ExitStack() as locks:
-        for p in projects:
-            locks.enter_context(_acquire_lock(p, blocking=False, action="rescan"))
+        for key in sorted(by_lock_key):
+            locks.enter_context(_acquire_lock(by_lock_key[key], blocking=False, action="rescan"))
         return _refresh_group_locked(
             projects, game_dir, group_id, progress, keep_uids=keep_uids, keep_all=keep_all,
-            exclude_uids=exclude_uids, keep_approvals=keep_approvals)
+            exclude_uids=exclude_uids, keep_approvals=keep_approvals,
+            unreadable_siblings=unreadable_siblings)
 
 
 def _forget_exports(p: Project, paths: set[str]) -> None:
@@ -1303,18 +1375,11 @@ def _refresh_group_locked(
     keep_all: bool,
     exclude_uids: list[str] | set[str] | tuple[str, ...] | None,
     keep_approvals: bool,
+    unreadable_siblings: bool = False,
 ) -> dict:
     # Aggregate export hashes from all siblings so any sibling's live export is recognised as ours.
-    known_ours_by_path: dict[str, set[str]] = {}
-    any_in_progress = False
-    for p in projects:
-        last_meta = db.get_meta(p.conn, "game_export") or {}
-        if last_meta.get("in_progress"):
-            any_in_progress = True
-        for mapping in (last_meta.get("files") or {}, last_meta.get("pending") or {}):
-            for rel_path, sha in mapping.items():
-                if sha:
-                    known_ours_by_path.setdefault(rel_path, set()).add(sha)
+    known_ours_by_path, any_in_progress = _collect_export_hashes(projects)
+    conservative = any_in_progress or unreadable_siblings
 
     # Collect unique resource descriptors across the group (preserving order, keyed by (path, member)).
     unique_resources: dict[tuple[str, str], dict] = {}
@@ -1341,11 +1406,11 @@ def _refresh_group_locked(
                 orig_sha1 = (r.get("archive") or {}).get("sha1") if r.get("install") == "archive" else r.get("sha1")
                 if live_sha1 in known_ours_by_path.get(rel, set()):
                     source = backup                          # the game still has our export
-                elif any_in_progress and live_sha1 != orig_sha1:
-                    source = backup                          # incomplete export: keep the backup
+                elif conservative and live_sha1 != orig_sha1:
+                    source = backup                          # incomplete export or unreadable sibling: keep backup
                 else:
                     atomic_copy(live, backup)
-                    if not any_in_progress:
+                    if not conservative:
                         new_originals.add(rel)
             sources[rel] = source
         progress(f"Reading {r.get('member') or rel}…")
@@ -1375,6 +1440,7 @@ def _refresh_group_locked(
     errors: list[dict] = []
 
     for p in projects:
+        progress(f"Checking {p.config['target_lang']} ({p.slug})…")
         old_man = p.adapter.manifest
         old_export = db.get_meta(p.conn, "game_export")
         undo = _Undo()
@@ -1446,7 +1512,7 @@ def _refresh_group_locked(
                 "total": imp.get("total", 0),
             })
             undo.__exit__(None, None, None)
-        except Exception as exc:
+        except BaseException as exc:
             # this project stays as it was and can be synced again; its files are no source for the others
             undo.__exit__(type(exc), exc, None)
             restored = {path for path, _snap in undo.files}
@@ -1454,6 +1520,10 @@ def _refresh_group_locked(
             p.adapter.manifest = old_man
             if old_export and db.get_meta(p.conn, "game_export") != old_export:
                 db.set_meta(p.conn, "game_export", old_export)
+            if not isinstance(exc, Exception) or (
+                exc.__class__.__name__ == "Cancelled" and exc.__class__.__module__.endswith(".jobs")
+            ):
+                raise
             errors.append({
                 "slug": p.slug,
                 "name": p.name,

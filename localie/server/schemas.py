@@ -238,6 +238,17 @@ class GameRescanRequest(BaseModel):
     diff_limit: StrictInt = Field(default=200, gt=0)
 
 
+class GroupRescanRequest(BaseModel):
+    """Request body for ``POST /api/game-groups/{group_id}/rescan``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    keep_uids: StrictStrList | None = None
+    keep_all: StrictBool = False
+    exclude_uids: StrictStrList | None = None
+    keep_approvals: StrictBool = False
+
+
 class TMPretranslateRequest(BaseModel):
     """Request body for ``POST /api/p/{slug}/tm/pretranslate``."""
 

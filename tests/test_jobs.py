@@ -139,3 +139,77 @@ def test_start_requires_explicit_project_argument():
     with pytest.raises(TypeError):
         jobs.start("qa", lambda progress: 1)  # type: ignore[call-arg]
 
+
+def test_group_rescan_is_cancellable_and_scoped_to_member_projects():
+    gate = threading.Event()
+    entered = threading.Event()
+    reached: list[str] = []
+
+    def work(progress):
+        progress("starting")
+        entered.set()
+        gate.wait(5)
+        progress("after-gate")
+        reached.append("done")
+
+    job_id = jobs.start("group-rescan", work, project=None, projects=["proj-el", "proj-fr"])
+    assert jobs.get(job_id)["can_cancel"] is True
+    assert entered.wait(5)
+
+    # Unrelated slug must not cancel or block on this job
+    assert jobs.cancel_and_wait("proj-de", timeout=0.05) is True
+    assert jobs.get(job_id)["status"] == "running"
+
+    # Member slug cancels and waits for worker exit
+    def release_soon():
+        time.sleep(0.05)
+        gate.set()
+
+    releaser = threading.Thread(target=release_soon)
+    releaser.start()
+    try:
+        assert jobs.cancel_and_wait("proj-fr", timeout=5.0) is True
+    finally:
+        releaser.join(timeout=5.0)
+
+    j = jobs.get(job_id)
+    assert j["status"] == "cancelled"
+    assert reached == []
+
+
+def test_coalesce_tracks_projects_collection_for_cancel_and_wait():
+    gate = threading.Event()
+    entered = threading.Event()
+    seen_batches: list[list] = []
+
+    def work(batch, progress):
+        seen_batches.append(list(batch))
+        progress("processing")
+        entered.set()
+        gate.wait(5)
+        progress("next")
+        return {"count": len(batch)}
+
+    key = "test-multi-proj-coalesce"
+    job_id = jobs.coalesce(key, "glossary-propagate", ["a"], work, project=None, projects=["p-one", "p-two"])
+    assert entered.wait(5)
+    # Queue another item while running
+    job_id_2 = jobs.coalesce(key, "glossary-propagate", ["b"], work, project=None, projects=["p-three"])
+    assert job_id_2 == job_id
+
+    def release_soon():
+        time.sleep(0.05)
+        gate.set()
+
+    releaser = threading.Thread(target=release_soon)
+    releaser.start()
+    try:
+        assert jobs.cancel_and_wait("p-three", timeout=5.0) is True
+    finally:
+        releaser.join(timeout=5.0)
+
+    j = jobs.get(job_id)
+    assert j["status"] == "cancelled"
+    assert len(seen_batches) == 1
+
+

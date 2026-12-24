@@ -147,6 +147,79 @@ def test_export_fails_fast_while_refresh_holds_lock(tmp_path: Path, monkeypatch)
     assert not errors
 
 
+def test_siblings_sharing_game_dir_share_lock_and_serialize_exports(tmp_path: Path, monkeypatch):
+    p_el, game_dir, _a_path = _make_generic_project(tmp_path, monkeypatch, "SharedLock Greek")
+    res_fr = gamefolder.create_project(
+        "SharedLock French",
+        "French",
+        "fr",
+        str(game_dir) + os.sep,
+        [{
+            "id": "r1",
+            "path": "Localization/a.json",
+            "format": "json",
+            "install": "replace",
+            "options": {},
+            "strings": 1,
+        }],
+        "SharedLock",
+        {"id": "generic"},
+    )
+    p_fr = Project(p_el.folder.parent / res_fr["slug"])
+    try:
+        # Siblings sharing one normalized game_dir receive the exact same threading.Lock instance
+        assert gamefiles._lock(p_el) is gamefiles._lock(p_fr)
+
+        # Fallback to project.slug when game_dir is empty
+        p_el.settings["game_dir"] = ""
+        p_fr.settings["game_dir"] = ""
+        assert gamefiles._lock(p_el) is not gamefiles._lock(p_fr)
+        p_el.settings["game_dir"] = str(game_dir)
+        p_fr.settings["game_dir"] = str(game_dir)
+
+        entered = threading.Event()
+        release = threading.Event()
+        real_export = gamefolder.export
+
+        def blocking_export(proj, *args, **kwargs):
+            entered.set()
+            assert release.wait(timeout=5.0)
+            return real_export(proj, *args, **kwargs)
+
+        monkeypatch.setattr(gamefolder, "export", blocking_export)
+
+        errors: list[BaseException] = []
+
+        def run_el_export():
+            proj = Project(p_el.folder)
+            try:
+                gamefiles.export_to_game(proj)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                proj.close()
+
+        t = threading.Thread(target=run_el_export)
+        t.start()
+        try:
+            assert entered.wait(timeout=5.0)
+            with pytest.raises(gamefiles.GameBusy):
+                gamefiles.export_to_game(p_fr)
+            with pytest.raises(gamefiles.GameBusy):
+                gamefolder.refresh(p_fr)
+            with pytest.raises(gamefiles.GameBusy):
+                gamefiles.restore_original(p_fr)
+        finally:
+            release.set()
+            t.join(timeout=5.0)
+
+        assert not errors
+    finally:
+        p_el.close()
+        p_fr.close()
+        db.close_all_pools()
+
+
 def test_delete_one_project_stops_runner_waits_for_lock_and_restores(tmp_path: Path, monkeypatch):
     p, game_dir, a_path = _make_generic_project(tmp_path, monkeypatch, "DeleteWait")
     orig_bytes = a_path.read_bytes()

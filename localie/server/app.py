@@ -51,7 +51,9 @@ from ..core.project import (
     ProjectLoadError,
     classify_project_error,
     clone_project_language,
+    compute_game_group,
     delete_project,
+    read_project_config,
     slugify,
 )
 from ..engines import api as api_engine
@@ -882,39 +884,75 @@ def add_target_language(slug: str, body: dict = Body(...)):
 
 
 @app.post("/api/game-groups/{group_id}/rescan")
-def rescan_game_group(group_id: str, body: dict = Body(default={})):
+def rescan_game_group(
+    group_id: str,
+    body: schemas.GroupRescanRequest = Body(default_factory=schemas.GroupRescanRequest),
+):
     """Sync a game patch across all healthy sibling projects in ``group_id`` by reading source files once."""
     from ..core import gamefolder
 
     slugs: list[str] = []
+    initial_errors: list[dict] = []
     for item in Project.all_safe():
-        if not isinstance(item, Project):
-            continue
-        try:
-            if not _is_deleting(item.slug) and item.game_group == group_id:
-                slugs.append(item.slug)
-        finally:
-            item.close()
+        if isinstance(item, Project):
+            try:
+                if not _is_deleting(item.slug) and item.game_group == group_id:
+                    slugs.append(item.slug)
+            finally:
+                item.close()
+        else:
+            if _is_deleting(item.slug):
+                continue
+            try:
+                _, cfg = read_project_config(item.folder)
+            except Exception:
+                continue
+            if isinstance(cfg, dict) and compute_game_group(cfg, item.folder) == group_id:
+                initial_errors.append({
+                    "slug": item.slug,
+                    "name": item.name,
+                    "target_code": str(cfg.get("target_code") or ""),
+                    "target_lang": str(cfg.get("target_lang") or ""),
+                    "error": item.error,
+                })
 
-    if not slugs:
+    if not slugs and not initial_errors:
         raise HTTPException(404, f"no game group '{group_id}'")
 
-    payload = body if isinstance(body, dict) else {}
-    keep_uids = payload.get("keep_uids")
-    keep_all = bool(payload.get("keep_all", False))
-    exclude_uids = payload.get("exclude_uids")
-    keep_approvals = bool(payload.get("keep_approvals", False))
+    keep_uids = body.keep_uids
+    keep_all = body.keep_all
+    exclude_uids = body.exclude_uids
+    keep_approvals = body.keep_approvals
+    tracked_slugs = list(dict.fromkeys([*slugs, *(e["slug"] for e in initial_errors)]))
 
     def work(progress):
         opened_projects: list[Project] = []
+        open_errors: list[dict] = list(initial_errors)
         try:
             for s in slugs:
+                progress(f"Opening {s}…")
                 if _is_deleting(s):
                     continue
+                p_open: Project | None = None
                 try:
-                    opened_projects.append(proj(s))
-                except Exception:
-                    continue
+                    p_open = proj(s)
+                    _ = p_open.conn
+                    opened_projects.append(p_open)
+                except jobs.Cancelled:
+                    if p_open is not None:
+                        p_open.close()
+                    raise
+                except Exception as exc:
+                    err_entry = {
+                        "slug": s,
+                        "name": p_open.name if p_open is not None else s,
+                        "target_code": p_open.config.get("target_code", "") if p_open is not None else "",
+                        "target_lang": p_open.config.get("target_lang", "") if p_open is not None else "",
+                        "error": str(exc),
+                    }
+                    if p_open is not None:
+                        p_open.close()
+                    open_errors.append(err_entry)
             if not opened_projects:
                 raise ValueError(f"no healthy projects available in game group '{group_id}'")
 
@@ -924,7 +962,7 @@ def rescan_game_group(group_id: str, body: dict = Body(default={})):
             all_changed: list[str] = []
             seen_changed: set[str] = set()
             per_project: list[dict] = []
-            errors: list[dict] = []
+            errors: list[dict] = list(open_errors)
 
             if generic_projects:
                 res = gamefolder.refresh_group(
@@ -934,6 +972,7 @@ def rescan_game_group(group_id: str, body: dict = Body(default={})):
                     keep_all=keep_all,
                     exclude_uids=exclude_uids,
                     keep_approvals=keep_approvals,
+                    unreadable_siblings=bool(open_errors),
                 )
                 for f in res.get("changed_files") or []:
                     if f not in seen_changed:
@@ -945,6 +984,7 @@ def rescan_game_group(group_id: str, body: dict = Body(default={})):
             if other_projects:
                 extracted_by_path: dict[str, list] = {}
                 for p in other_projects:
+                    progress(f"Updating {p.config['target_lang']} ({p.slug})…")
                     try:
                         src_path = p.resolve_source_path()
                         if src_path is None or not src_path.is_file():
@@ -955,7 +995,6 @@ def rescan_game_group(group_id: str, body: dict = Body(default={})):
                             progress(f"Reading {src_path.name}…")
                             entries = p.adapter.extract(str(src_path))
                             extracted_by_path[key] = entries
-                        progress(f"Updating {p.config['target_lang']} ({p.slug})…")
                         imp = p.import_source(
                             progress=progress,
                             keep_uids=keep_uids,
@@ -981,6 +1020,8 @@ def rescan_game_group(group_id: str, body: dict = Body(default={})):
                             "obsolete": imp.get("obsolete", 0),
                             "total": imp.get("total", 0),
                         })
+                    except jobs.Cancelled:
+                        raise
                     except Exception as exc:
                         errors.append({
                             "slug": p.slug,
@@ -1001,7 +1042,7 @@ def rescan_game_group(group_id: str, body: dict = Body(default={})):
             for p in opened_projects:
                 p.close()
 
-    return {"job": jobs.start("group-rescan", work, project=None), "group_id": group_id}
+    return {"job": jobs.start("group-rescan", work, project=None, projects=tracked_slugs), "group_id": group_id}
 
 
 @app.get("/api/p/{slug}/sections")

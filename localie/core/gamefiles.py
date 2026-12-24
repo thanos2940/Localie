@@ -13,8 +13,9 @@ from typing import Callable, Iterator
 from . import db, pathguard
 from .atomic import atomic_copy_file, staged_file
 from .build import ExportBlockedError, collect_texts, hard_qa_error_counts, verify_entries
-from .project import Project
+from .project import Project, normalize_game_dir
 
+_LOCKS_LOCK = threading.Lock()
 _LOCKS: dict[str, threading.Lock] = {}
 _LANG_CACHE: dict[tuple, str] = {}
 
@@ -37,8 +38,20 @@ def atomic_copy(src: Path, dst: Path, locked_msg: str | None = None) -> None:
     )
 
 
+def _lock_key(project: Project) -> str:
+    """Return the mutex key for ``project``: normalized ``game_dir`` when set, else ``project.slug``."""
+    norm = normalize_game_dir(project.settings.get("game_dir") or project.config.get("game_dir") or "")
+    return f"dir:{norm}" if norm else f"slug:{project.slug}"
+
+
 def _lock(project: Project) -> threading.Lock:
-    return _LOCKS.setdefault(project.slug, threading.Lock())
+    key = _lock_key(project)
+    with _LOCKS_LOCK:
+        lock = _LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _LOCKS[key] = lock
+        return lock
 
 
 @contextmanager
