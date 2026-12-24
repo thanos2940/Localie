@@ -1628,4 +1628,331 @@ def test_refresh_two_phase_rolls_back_files_when_import_source_fails(projects, m
         p.close()
 
 
+def test_refresh_group_aborts_cleanly_on_second_resource_read_error(projects):
+    from localie.core import db, gamefolder
+
+    game_dir = projects / "group_multi_res_abort"
+    game_dir.mkdir(parents=True)
+    a_live = game_dir / "a.json"
+    b_live = game_dir / "b.json"
+    a_live.write_text(json.dumps({"A1": "Hello world"}), encoding="utf-8")
+    b_live.write_text(json.dumps({"B1": "Goodbye world"}), encoding="utf-8")
+
+    resources = [
+        {"path": "a.json", "format": "json", "language": "en", "install": "replace", "strings": 1},
+        {"path": "b.json", "format": "json", "language": "en", "install": "replace", "strings": 1},
+    ]
+    res1 = gamefolder.create_project(
+        name="GroupAbort-el",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=resources,
+        title="GroupAbort",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    res2 = gamefolder.create_project(
+        name="GroupAbort-fr",
+        target_lang="French",
+        target_code="fr",
+        game_dir=str(game_dir),
+        resources=resources,
+        title="GroupAbort",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    p1 = Project(projects / "projects" / res1["slug"])
+    p2 = Project(projects / "projects" / res2["slug"])
+    try:
+        _translate_all(p1)
+        exp = gamefolder.export(p1)
+        assert not exp["problems"], exp["problems"]
+
+        a_backup = game_dir / ("a.json" + gamefolder.BACKUP)
+        b_backup = game_dir / ("b.json" + gamefolder.BACKUP)
+        assert a_backup.is_file() and b_backup.is_file()
+
+        a_backup_before = a_backup.read_bytes()
+        snapshots = []
+        for p in (p1, p2):
+            a_orig = p.adapter.manifest_path.parent / p.adapter.manifest["resources"][0]["original"]
+            snapshots.append((
+                a_orig,
+                a_orig.read_bytes(),
+                p.adapter.manifest_path.read_text(encoding="utf-8"),
+                json.dumps(p.adapter.manifest, sort_keys=True),
+                db.get_meta(p.conn, "game_export"),
+                [tuple(r) for r in p.conn.execute("SELECT uid, source, status FROM units ORDER BY uid").fetchall()],
+            ))
+
+        # Patch resource 1 (new game file), delete resource 2 so Phase 1 fails with FileNotFoundError
+        a_live.write_text(json.dumps({"A1": "Patched hello world"}), encoding="utf-8")
+        b_live.unlink()
+        b_backup.unlink()
+
+        with pytest.raises(FileNotFoundError):
+            gamefolder.refresh_group([p1, p2])
+
+        assert a_backup.read_bytes() == a_backup_before
+        for p, (a_orig, orig_before, man_before, man_mem_before, export_before, units_before) in zip((p1, p2), snapshots):
+            assert a_orig.read_bytes() == orig_before
+            assert p.adapter.manifest_path.read_text(encoding="utf-8") == man_before
+            assert json.dumps(p.adapter.manifest, sort_keys=True) == man_mem_before
+            assert db.get_meta(p.conn, "game_export") == export_before
+            units_after = [
+                tuple(r) for r in p.conn.execute("SELECT uid, source, status FROM units ORDER BY uid").fetchall()
+            ]
+            assert units_after == units_before
+    finally:
+        p1.close()
+        p2.close()
+        db.close_all_pools()
+
+
+def test_refresh_group_keeps_backups_intact_when_all_projects_fail_phase2(projects):
+    from localie.core import db, gamefolder
+
+    game_dir = projects / "group_all_fail_phase2"
+    game_dir.mkdir(parents=True)
+    a_live = game_dir / "a.json"
+    b_live = game_dir / "b.json"
+    a_live.write_text(json.dumps({"A1": "Hello world"}), encoding="utf-8")
+    b_live.write_text(json.dumps({"B1": "Goodbye world"}), encoding="utf-8")
+
+    resources = [
+        {"path": "a.json", "format": "json", "language": "en", "install": "replace", "strings": 1},
+        {"path": "b.json", "format": "json", "language": "en", "install": "replace", "strings": 1},
+    ]
+    res1 = gamefolder.create_project(
+        name="GroupAllFail-el",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=resources,
+        title="GroupAllFail",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    res2 = gamefolder.create_project(
+        name="GroupAllFail-fr",
+        target_lang="French",
+        target_code="fr",
+        game_dir=str(game_dir),
+        resources=resources,
+        title="GroupAllFail",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    p1 = Project(projects / "projects" / res1["slug"])
+    p2 = Project(projects / "projects" / res2["slug"])
+    try:
+        _translate_all(p1)
+        exp = gamefolder.export(p1)
+        assert not exp["problems"], exp["problems"]
+
+        a_backup = game_dir / ("a.json" + gamefolder.BACKUP)
+        b_backup = game_dir / ("b.json" + gamefolder.BACKUP)
+        a_backup_before = a_backup.read_bytes()
+        b_backup_before = b_backup.read_bytes()
+        snapshots = []
+        for p in (p1, p2):
+            a_orig = p.adapter.manifest_path.parent / p.adapter.manifest["resources"][0]["original"]
+            b_orig = p.adapter.manifest_path.parent / p.adapter.manifest["resources"][1]["original"]
+            snapshots.append((
+                a_orig,
+                a_orig.read_bytes(),
+                b_orig,
+                b_orig.read_bytes(),
+                p.adapter.manifest_path.read_text(encoding="utf-8"),
+                json.dumps(p.adapter.manifest, sort_keys=True),
+                db.get_meta(p.conn, "game_export"),
+            ))
+
+        # Patch resource 1 with valid JSON and resource 2 with invalid JSON so extraction fails for every sibling
+        a_live.write_text(json.dumps({"A1": "Patched A"}), encoding="utf-8")
+        b_live.write_text("{not valid json", encoding="utf-8")
+
+        result = gamefolder.refresh_group([p1, p2])
+        assert result["projects"] == []
+        assert len(result["errors"]) == 2
+        assert {e["slug"] for e in result["errors"]} == {p1.slug, p2.slug}
+
+        assert a_backup.read_bytes() == a_backup_before
+        assert b_backup.read_bytes() == b_backup_before
+        for p, (a_orig, a_before, b_orig, b_before, man_before, man_mem_before, export_before) in zip((p1, p2), snapshots):
+            assert a_orig.read_bytes() == a_before
+            assert b_orig.read_bytes() == b_before
+            assert p.adapter.manifest_path.read_text(encoding="utf-8") == man_before
+            assert json.dumps(p.adapter.manifest, sort_keys=True) == man_mem_before
+            assert db.get_meta(p.conn, "game_export") == export_before
+    finally:
+        p1.close()
+        p2.close()
+        db.close_all_pools()
+
+
+def test_refresh_group_partial_success_updates_only_committed_backups_and_allows_retry(projects, monkeypatch):
+    from localie.core import db, gamefolder
+
+    game_dir = projects / "group_partial_success"
+    game_dir.mkdir(parents=True)
+    a_live = game_dir / "a.json"
+    b_live = game_dir / "b.json"
+    a_live.write_text(json.dumps({"A1": "Hello world"}), encoding="utf-8")
+    b_live.write_text(json.dumps({"B1": "Goodbye world"}), encoding="utf-8")
+
+    res1 = gamefolder.create_project(
+        name="GroupPartial-el",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=[
+            {"path": "a.json", "format": "json", "language": "en", "install": "replace", "strings": 1},
+        ],
+        title="GroupPartial",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    res2 = gamefolder.create_project(
+        name="GroupPartial-fr",
+        target_lang="French",
+        target_code="fr",
+        game_dir=str(game_dir),
+        resources=[
+            {"path": "a.json", "format": "json", "language": "en", "install": "replace", "strings": 1},
+            {"path": "b.json", "format": "json", "language": "en", "install": "replace", "strings": 1},
+        ],
+        title="GroupPartial",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    p1 = Project(projects / "projects" / res1["slug"])
+    p2 = Project(projects / "projects" / res2["slug"])
+    try:
+        _translate_all(p2)
+        assert not gamefolder.export(p2)["problems"]
+
+        a_backup = game_dir / ("a.json" + gamefolder.BACKUP)
+        b_backup = game_dir / ("b.json" + gamefolder.BACKUP)
+        assert a_backup.is_file() and b_backup.is_file()
+        b_backup_before = b_backup.read_bytes()
+
+        p2_a_orig = p2.adapter.manifest_path.parent / p2.adapter.manifest["resources"][0]["original"]
+        p2_b_orig = p2.adapter.manifest_path.parent / p2.adapter.manifest["resources"][1]["original"]
+        p2_a_before = p2_a_orig.read_bytes()
+        p2_b_before = p2_b_orig.read_bytes()
+        p2_man_before = p2.adapter.manifest_path.read_text(encoding="utf-8")
+        p2_export_before = db.get_meta(p2.conn, "game_export")
+
+        # Patch both files on disk; p1 (a.json only) succeeds, p2 (a.json + b.json) fails during import_source
+        patched_a = json.dumps({"A1": "Patched A"}).encode("utf-8")
+        patched_b = json.dumps({"B1": "Patched B"}).encode("utf-8")
+        a_live.write_bytes(patched_a)
+        b_live.write_bytes(patched_b)
+
+        orig_p2_import = p2.import_source
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("simulated p2 failure")
+
+        monkeypatch.setattr(p2, "import_source", _boom)
+
+        result = gamefolder.refresh_group([p1, p2])
+        assert [row["slug"] for row in result["projects"]] == [p1.slug]
+        assert [row["slug"] for row in result["errors"]] == [p2.slug]
+
+        # Committed path a.json has its backup updated; uncommitted path b.json keeps its pre-patch backup
+        assert a_backup.read_bytes() == patched_a
+        assert b_backup.read_bytes() == b_backup_before
+
+        # Failed sibling p2 rolled back completely
+        assert p2_a_orig.read_bytes() == p2_a_before
+        assert p2_b_orig.read_bytes() == p2_b_before
+        assert p2.adapter.manifest_path.read_text(encoding="utf-8") == p2_man_before
+        assert db.get_meta(p2.conn, "game_export") == p2_export_before
+
+        # Retry after transient failure: p2 catches up, b.json backup updates, and stale export hashes are cleared
+        monkeypatch.setattr(p2, "import_source", orig_p2_import)
+        retry = gamefolder.refresh_group([p1, p2])
+        assert retry["errors"] == []
+        assert {row["slug"] for row in retry["projects"]} == {p1.slug, p2.slug}
+        assert b_backup.read_bytes() == patched_b
+        p2_export_after = db.get_meta(p2.conn, "game_export") or {}
+        assert not (p2_export_after.get("files") or {})
+        p2_sources = {
+            r["uid"].split(":", 1)[1]: r["source"]
+            for r in p2.conn.execute("SELECT uid, source FROM units").fetchall()
+        }
+        assert p2_sources == {"A1": "Patched A", "B1": "Patched B"}
+    finally:
+        p1.close()
+        p2.close()
+        db.close_all_pools()
+
+
+def test_refresh_group_rolls_back_partial_backup_writes_on_copy_error(projects, monkeypatch):
+    from localie.core import db, gamefolder
+
+    game_dir = projects / "group_backup_copy_rollback"
+    game_dir.mkdir(parents=True)
+    a_live = game_dir / "a.json"
+    b_live = game_dir / "b.json"
+    a_live.write_text(json.dumps({"A1": "Hello world"}), encoding="utf-8")
+    b_live.write_text(json.dumps({"B1": "Goodbye world"}), encoding="utf-8")
+
+    resources = [
+        {"path": "a.json", "format": "json", "language": "en", "install": "replace", "strings": 1},
+        {"path": "b.json", "format": "json", "language": "en", "install": "replace", "strings": 1},
+    ]
+    res1 = gamefolder.create_project(
+        name="GroupCopyErr-el",
+        target_lang="Greek",
+        target_code="el",
+        game_dir=str(game_dir),
+        resources=resources,
+        title="GroupCopyErr",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    res2 = gamefolder.create_project(
+        name="GroupCopyErr-fr",
+        target_lang="French",
+        target_code="fr",
+        game_dir=str(game_dir),
+        resources=resources,
+        title="GroupCopyErr",
+        engine={"id": "unknown", "name": "Unknown"},
+    )
+    p1 = Project(projects / "projects" / res1["slug"])
+    p2 = Project(projects / "projects" / res2["slug"])
+    try:
+        _translate_all(p1)
+        assert not gamefolder.export(p1)["problems"]
+
+        a_backup = game_dir / ("a.json" + gamefolder.BACKUP)
+        b_backup = game_dir / ("b.json" + gamefolder.BACKUP)
+        a_backup_before = a_backup.read_bytes()
+        b_backup_before = b_backup.read_bytes()
+
+        a_live.write_text(json.dumps({"A1": "Patched A"}), encoding="utf-8")
+        b_live.write_text(json.dumps({"B1": "Patched B"}), encoding="utf-8")
+
+        real_atomic_copy = gamefolder.atomic_copy
+        copy_calls = 0
+
+        def _fail_second_copy(src, dst):
+            nonlocal copy_calls
+            copy_calls += 1
+            if copy_calls == 2:
+                raise OSError("simulated disk full during backup copy")
+            return real_atomic_copy(src, dst)
+
+        monkeypatch.setattr(gamefolder, "atomic_copy", _fail_second_copy)
+
+        with pytest.raises(OSError, match="simulated disk full during backup copy"):
+            gamefolder.refresh_group([p1, p2])
+
+        assert copy_calls == 2
+        assert a_backup.read_bytes() == a_backup_before
+        assert b_backup.read_bytes() == b_backup_before
+    finally:
+        p1.close()
+        p2.close()
+        db.close_all_pools()
+
+
 
