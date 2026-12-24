@@ -4451,10 +4451,24 @@ def tm_sync(slug: str, body: dict = Body(default={})):
 
 @app.get("/api/p/{slug}/tm/export")
 def tm_export(slug: str):
-    with opened(slug) as p:
-        data, filename, media_type, _ = interchange.export_workspace_tm_tmx(p)
-    return Response(
-        content=data,
+    p = proj(slug)
+    try:
+        chunks, filename, media_type = interchange.stream_workspace_tm_tmx(p)
+    except ValueError as exc:
+        p.close()
+        raise HTTPException(400, str(exc)) from None
+    except BaseException:
+        p.close()
+        raise
+
+    def _body():
+        try:
+            yield from chunks
+        finally:
+            p.close()
+
+    return StreamingResponse(
+        _closing(_body()),
         media_type=media_type,
         headers={"Content-Disposition": _content_disposition(filename)},
     )
@@ -4467,25 +4481,30 @@ async def tm_import(
     dry_run: bool = Form(True),
 ):
     data = await _read_upload_bounded(file)
-    with opened(slug) as p:
-        try:
+    filename = file.filename or ""
+
+    def _work():
+        with opened(slug) as p:
             result = interchange.import_workspace_tm_tmx(
                 p,
                 data,
-                filename=file.filename or "",
+                filename=filename,
                 dry_run=dry_run,
             )
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
-        pretranslated = 0
-        tm_invalid = 0
-        if not dry_run and result.get("imported", 0) > 0 and p.settings.get("auto_pretranslate_tm", True):
-            pre = tm.pretranslate_project(p, conflict_mode="fill_empty", dry_run=False)
-            pretranslated = pre["updated"]
-            tm_invalid = pre["invalid"]
-        result["pretranslated"] = pretranslated
-        result["tm_invalid"] = tm_invalid
-        return result
+            pretranslated = 0
+            tm_invalid = 0
+            if not dry_run and result.get("imported", 0) > 0 and p.settings.get("auto_pretranslate_tm", True):
+                pre = tm.pretranslate_project(p, conflict_mode="fill_empty", dry_run=False)
+                pretranslated = pre["updated"]
+                tm_invalid = pre["invalid"]
+            result["pretranslated"] = pretranslated
+            result["tm_invalid"] = tm_invalid
+            return result
+
+    try:
+        return await asyncio.to_thread(_work)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 @app.post("/api/p/{slug}/tm/pretranslate")

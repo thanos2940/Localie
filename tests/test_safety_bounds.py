@@ -443,8 +443,8 @@ def test_tm_export_content_disposition_sanitized(tmp_path, isolated_projects, cl
     # Unsafe / non-ASCII filename is sanitized and RFC 5987 encoded via _content_disposition
     monkeypatch.setattr(
         interchange,
-        "export_workspace_tm_tmx",
-        lambda _p: (b'<tmx version="1.4"><header/><body/></tmx>', 'tm"bad/έλλην\r\nX-Inject: 1;.tmx', "application/x-tmx+xml; charset=utf-8", 0),
+        "stream_workspace_tm_tmx",
+        lambda _p: (iter([b'<tmx version="1.4"><header/><body/></tmx>']), 'tm"bad/έλλην\r\nX-Inject: 1;.tmx', "application/x-tmx+xml; charset=utf-8"),
     )
     r_sanitized = client.get(f"/api/p/{slug}/tm/export", headers=_headers())
     assert r_sanitized.status_code == 200

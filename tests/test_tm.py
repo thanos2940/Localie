@@ -1541,3 +1541,241 @@ def test_tmx_regional_same_base_api_roundtrip_and_dtd_rejection(tmp_path, isolat
     finally:
         p.close()
 
+
+def test_import_entries_uses_indexed_hash_lookup_not_full_scan(tmp_path, isolated_projects, monkeypatch):
+    from localie.core.project import text_hash
+
+    p = _create_project(tmp_path, "Hash Lookup", [("u1", "Keep moving.")])
+    try:
+        # Seed workspace tm.db with several unrelated entries plus two known entries
+        seed_segments = [
+            {"uid": f"seed-{i}", "source": f"Unrelated segment {i}.", "target": f"Άσχετο {i}."}
+            for i in range(25)
+        ] + [
+            {"uid": "s-match-same", "source": "Keep moving.", "target": "Συνέχισε."},
+            {"uid": "s-match-diff", "source": "Hold the line.", "target": "Κράτα τη γραμμή."},
+        ]
+        seeded = tm.import_entries(p, seed_segments, source_slug="tmx:seed", dry_run=False)
+        assert seeded["imported"] == 27
+
+        # Spy on _lookup_exact_conn to verify only unique valid incoming hashes are queried
+        queried_batches: list[list[str]] = []
+        orig_lookup = tm._lookup_exact_conn
+
+        def _spy_lookup(conn, src_lang, tgt_code, hashes, **kwargs):
+            h_list = list(hashes)
+            queried_batches.append(h_list)
+            # Verify the exact SQL plan uses ix_tm_lookup
+            if h_list:
+                placeholders = ",".join("?" * len(h_list))
+                plan_rows = conn.execute(
+                    f"EXPLAIN QUERY PLAN SELECT id, source_hash, source, target, project_slug, origin, status, updated_at "
+                    f"FROM tm_entries WHERE source_lang=? AND target_code=? AND source_hash IN ({placeholders})",
+                    [src_lang, tgt_code, *h_list],
+                ).fetchall()
+                plan_text = "\n".join(r[3] for r in plan_rows)
+                assert "ix_tm_lookup" in plan_text
+            return orig_lookup(conn, src_lang, tgt_code, h_list, **kwargs)
+
+        monkeypatch.setattr(tm, "_lookup_exact_conn", _spy_lookup)
+
+        incoming = [
+            {"uid": "in-1", "source": "Keep moving.", "target": "Συνέχισε."},          # matched (same)
+            {"uid": "in-2", "source": "Hold the line.", "target": "Κρατήστε τη γραμμή."},  # matched (updated)
+            {"uid": "in-3", "source": "Brand new line.", "target": "Νέα γραμμή."},      # new
+            {"uid": "in-4", "source": "Brand new line.", "target": "Διπλότυπο."},       # duplicate hash -> skipped
+            {"uid": "in-5", "source": "   ", "target": "Κενή πηγή."},                   # invalid
+            {"uid": "in-6", "source": "Bad row", "target": "Κακό", "error": "Missing target"},  # invalid
+        ]
+
+        dry = tm.import_entries(p, incoming, source_slug="tmx:incoming", dry_run=True)
+        assert len(queried_batches) == 1
+        assert queried_batches[0] == [
+            text_hash("Keep moving."),
+            text_hash("Hold the line."),
+            text_hash("Brand new line."),
+        ]
+        assert dry["dry_run"] is True
+        assert dry["total"] == 6
+        assert dry["new"] == 1
+        assert dry["matched"] == 2
+        assert dry["imported"] == 3
+        assert dry["invalid"] == 2
+        assert dry["skipped"] == 3  # 2 invalid + 1 duplicate hash
+        assert len(dry["errors"]) == 2
+        assert [row["action"] for row in dry["preview"]] == ["matched", "matched", "new", "invalid", "invalid"]
+        assert dry["preview"][0]["reason"] == "Already in workspace TM"
+        assert dry["preview"][1]["reason"] == "Updates existing TM segment"
+        assert dry["preview"][1]["old_target"] == "Κράτα τη γραμμή."
+
+        committed = tm.import_entries(p, incoming, source_slug="tmx:incoming", dry_run=False)
+        assert committed["dry_run"] is False
+        assert committed["new"] == 1
+        assert committed["matched"] == 2
+        assert committed["imported"] == 3
+        assert committed["invalid"] == 2
+        assert committed["skipped"] == 3
+        assert tm.workspace_stats(p)["total_segments"] == 30  # 27 from seed + 3 from tmx:incoming
+    finally:
+        p.close()
+
+
+def test_iter_workspace_entries_keyset_plan_and_streaming_export(tmp_path, isolated_projects):
+    import asyncio
+
+    p_el = _create_project(tmp_path, "Stream EL", [("e1", "One.")], target_lang="Greek", target_code="el")
+    p_fr = _create_project(tmp_path, "Stream FR", [("f1", "One.")], target_lang="French", target_code="fr")
+    slug = p_el.slug
+    tm_path = tm.tm_db_path(p_el)
+    try:
+        # Interleave Greek and French segments so id gaps exist for each language pair
+        for i in range(1, 6):
+            tm.import_entries(
+                p_el,
+                [{"uid": f"el-{i}", "source": f"Greek line {i}", "target": f"Ελληνικά {i}"}],
+                source_slug="tmx:el",
+                dry_run=False,
+            )
+            tm.import_entries(
+                p_fr,
+                [{"uid": f"fr-{i}", "source": f"French line {i}", "target": f"Français {i}"}],
+                source_slug="tmx:fr",
+                dry_run=False,
+            )
+
+        # Verify EXPLAIN QUERY PLAN has no USE TEMP B-TREE FOR ORDER BY (before and after ANALYZE)
+        with db.pooled(tm_path, initialize=False) as conn:
+            tm.init_tm(conn)
+            for run_analyze in (False, True):
+                if run_analyze:
+                    conn.execute("ANALYZE")
+                plan = "\n".join(
+                    r[3]
+                    for r in conn.execute(
+                        "EXPLAIN QUERY PLAN " + tm._WORKSPACE_EXPORT_PAGE_SQL,
+                        ("en", "el", 0, 2),
+                    ).fetchall()
+                )
+                assert "USE TEMP B-TREE FOR ORDER BY" not in plan.upper(), plan
+                assert "INTEGER PRIMARY KEY" in plan.upper(), plan
+
+        # Keyset pagination yields bounded pages in ascending id order for only en->el
+        pages = list(tm.iter_workspace_entries(p_el, page_size=2))
+        assert [len(pg) for pg in pages] == [2, 2, 1]
+        flat = [row for pg in pages for row in pg]
+        assert [r["id"] for r in flat] == sorted(r["id"] for r in flat)
+        assert [r["source"] for r in flat] == [f"Greek line {i}" for i in range(1, 6)]
+
+        # Streaming TMX export yields header + per-page chunks + footer and matches build_tmx for same order
+        chunks, filename, media_type = interchange.stream_workspace_tm_tmx(p_el, page_size=2)
+        chunk_list = list(chunks)
+        assert len(chunk_list) == 5  # header + 3 pages + footer
+        assert filename == "workspace-tm-en-el.tmx"
+        assert media_type == "application/x-tmx+xml; charset=utf-8"
+        streamed_bytes = b"".join(chunk_list)
+        assert streamed_bytes == interchange.build_tmx(flat, "en", "el")
+        root = ET.fromstring(streamed_bytes.decode("utf-8"))
+        assert root.tag == "tmx"
+        assert root.attrib["version"] == "1.4"
+        assert len(root.findall("./body/tu")) == 5
+    finally:
+        p_el.close()
+        p_fr.close()
+
+    def _checked_out(path: Path) -> int:
+        key = str(path.resolve())
+        return sum(k == key for k, _ in db._CHECKED_OUT.values())
+
+    # Mid-stream client disconnect must deterministically release both project DB and tm.db connections
+    async def _check_disconnect():
+        resp = server.tm_export(slug)
+        it = resp.body_iterator
+        header_chunk = await anext(it)
+        assert b"<tmx" in header_chunk
+        first_page = await anext(it)
+        assert b"<tu" in first_page
+        assert _checked_out(tm_path) >= 1
+        await it.aclose()
+        assert _checked_out(p_el.folder / "localie.db") == 0
+        assert _checked_out(tm_path) == 0
+
+    asyncio.run(_check_disconnect())
+
+
+def test_tm_import_offloads_to_threadpool_without_blocking_event_loop(tmp_path, isolated_projects, monkeypatch):
+    import asyncio
+    import io
+    import time
+    from starlette.datastructures import UploadFile
+
+    p = _create_project(tmp_path, "Async TM Import", [
+        ("a1", "Open the door."),
+        ("a2", "Close the window."),
+    ])
+    slug = p.slug
+    p.close()
+
+    tmx_payload = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<tmx version="1.4"><header srclang="en" datatype="plaintext"/><body>'
+        '<tu tuid="a1">'
+        '<tuv xml:lang="en"><seg>Open the door.</seg></tuv>'
+        '<tuv xml:lang="el"><seg>Άνοιξε την πόρτα.</seg></tuv>'
+        '</tu>'
+        '</body></tmx>'
+    ).encode("utf-8")
+
+    orig_import = tm.import_entries
+    orig_pretranslate = tm.pretranslate_project
+
+    def _slow_import(*args, **kwargs):
+        time.sleep(0.08)
+        return orig_import(*args, **kwargs)
+
+    def _slow_pretranslate(*args, **kwargs):
+        time.sleep(0.08)
+        return orig_pretranslate(*args, **kwargs)
+
+    monkeypatch.setattr(tm, "import_entries", _slow_import)
+    monkeypatch.setattr(tm, "pretranslate_project", _slow_pretranslate)
+
+    async def _run_with_monitor(dry_run: bool) -> tuple[dict, int, float]:
+        ticks = 0
+        max_gap = 0.0
+        stop = False
+
+        async def _ticker():
+            nonlocal ticks, max_gap
+            last = time.monotonic()
+            while not stop:
+                await asyncio.sleep(0.01)
+                now = time.monotonic()
+                gap = now - last
+                if gap > max_gap:
+                    max_gap = gap
+                last = now
+                ticks += 1
+
+        task = asyncio.create_task(_ticker())
+        try:
+            uf = UploadFile(filename="async.tmx", file=io.BytesIO(tmx_payload))
+            res = await server.tm_import(slug, file=uf, dry_run=dry_run)
+            return res, ticks, max_gap
+        finally:
+            stop = True
+            await task
+
+    dry_res, dry_ticks, dry_max_gap = asyncio.run(_run_with_monitor(dry_run=True))
+    assert dry_res["dry_run"] is True
+    assert dry_res["new"] == 1
+    assert dry_ticks >= 3, f"event loop blocked during dry-run tm_import (ticks={dry_ticks})"
+    assert dry_max_gap < 0.06, f"event loop stalled for {dry_max_gap:.3f}s during dry-run tm_import"
+
+    commit_res, commit_ticks, commit_max_gap = asyncio.run(_run_with_monitor(dry_run=False))
+    assert commit_res["dry_run"] is False
+    assert commit_res["imported"] == 1
+    assert commit_res["pretranslated"] == 1
+    assert commit_ticks >= 6, f"event loop blocked during commit tm_import (ticks={commit_ticks})"
+    assert commit_max_gap < 0.06, f"event loop stalled for {commit_max_gap:.3f}s during commit tm_import"
+
+

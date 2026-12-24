@@ -432,6 +432,79 @@ def export_strings(project: Project, fmt: str = "csv", scope: str = "active") ->
     return b"".join(chunks), filename, media_type, counter[0]
 
 
+def _stream_workspace_tm_tmx_pages(
+    pages: Iterator[list[dict]],
+    source_lang: str,
+    target_code: str,
+) -> Iterator[bytes]:
+    src_code = tm.source_lang_tag(source_lang)
+    tgt_code = tm.normalize_target_code(target_code)
+    header = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<tmx version="1.4">\n'
+        f'  <header creationtool="Localie" creationtoolversion="1.0" datatype="plaintext" '
+        f'segtype="sentence" adminlang="en" srclang={_xml_attr(src_code)} o-tmf="Localie"/>\n'
+        "  <body>\n"
+    )
+    try:
+        yield header.encode("utf-8")
+        for page in pages:
+            lines: list[str] = []
+            for r in page:
+                source = r.get("source") or ""
+                target = r.get("target") or ""
+                if not source.strip():
+                    continue
+                attrs = []
+                tuid = r.get("uid") or r.get("tuid") or ""
+                if tuid:
+                    attrs.append(f"tuid={_xml_attr(str(tuid))}")
+                cdate = _tmx_timestamp(r.get("updated_at"))
+                if cdate:
+                    attrs.append(f"changedate={_xml_attr(cdate)}")
+                origin = r.get("origin") or ""
+                if origin:
+                    attrs.append(f"creationid={_xml_attr(origin)}")
+                attr_str = (" " + " ".join(attrs)) if attrs else ""
+                lines.append(f"    <tu{attr_str}>")
+                if r.get("project_slug"):
+                    lines.append(f'      <prop type="x-project">{_xml_text(r["project_slug"])}</prop>')
+                if r.get("status"):
+                    lines.append(f'      <prop type="x-status">{_xml_text(r["status"])}</prop>')
+                if r.get("note"):
+                    lines.append(f"      <note>{_xml_text(r['note'])}</note>")
+                lines.append(f"      <tuv xml:lang={_xml_attr(src_code)}>")
+                lines.append(f"        <seg>{_xml_text(source)}</seg>")
+                lines.append("      </tuv>")
+                lines.append(f"      <tuv xml:lang={_xml_attr(tgt_code)}>")
+                lines.append(f"        <seg>{_xml_text(target)}</seg>")
+                lines.append("      </tuv>")
+                lines.append("    </tu>")
+            if lines:
+                yield ("\n".join(lines) + "\n").encode("utf-8")
+        yield b"  </body>\n</tmx>\n"
+    finally:
+        close = getattr(pages, "close", None)
+        if callable(close):
+            close()
+
+
+def stream_workspace_tm_tmx(
+    project: Project,
+    *,
+    page_size: int = tm.TM_PAGE_SIZE,
+) -> tuple[Iterator[bytes], str, str]:
+    """Stream the workspace shared TM for the project's language pair as TMX 1.4b.
+
+    Returns ``(chunk_iterator, filename, media_type)``.
+    """
+    src_code, tgt_code = tm.project_lang_pair(project)
+    pages = tm.iter_workspace_entries(project, page_size=page_size)
+    chunks = _stream_workspace_tm_tmx_pages(pages, src_code, tgt_code)
+    filename = f"workspace-tm-{src_code}-{tgt_code}.tmx"
+    return chunks, filename, "application/x-tmx+xml; charset=utf-8"
+
+
 def export_workspace_tm_tmx(project: Project) -> tuple[bytes, str, str, int]:
     """Export the workspace shared TM for the project's language pair as TMX 1.4b."""
     src_code, tgt_code = tm.project_lang_pair(project)
