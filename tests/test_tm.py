@@ -797,6 +797,207 @@ def test_pretranslate_project_chunked_commits_and_exact_counts(tmp_path, isolate
         p_dst.close()
 
 
+def test_pretranslate_fill_empty_preserves_concurrent_edits_and_status_changes(tmp_path, isolated_projects, monkeypatch):
+    p_src = _create_project(tmp_path, "Race Fill Donor", [
+        ("d1", "Keep empty."),
+        ("d2", "Ascii ws."),
+        ("d3", "Nbsp ws."),
+        ("d4", "Concurrent translated."),
+        ("d5", "Concurrent checked."),
+        ("d6", "Concurrent skip."),
+        ("d7", "Concurrent obsolete."),
+    ])
+    p_dst = _create_project(tmp_path, "Race Fill Target", [
+        ("u_keep", "Keep empty."),
+        ("u_ws", "Ascii ws."),
+        ("u_nbsp", "Nbsp ws."),
+        ("u_translated", "Concurrent translated."),
+        ("u_checked", "Concurrent checked."),
+        ("u_skip", "Concurrent skip."),
+        ("u_obsolete", "Concurrent obsolete."),
+    ])
+    try:
+        stamp = db.now()
+        with db.Tx(p_src.conn):
+            for uid, tgt in [
+                ("d1", "Νέα 1."),
+                ("d2", "Νέα 2."),
+                ("d3", "Νέα 3."),
+                ("d4", "Νέα 4."),
+                ("d5", "Νέα 5."),
+                ("d6", "Νέα 6."),
+                ("d7", "Νέα 7."),
+            ]:
+                p_src.conn.execute(
+                    "UPDATE units SET target=?, status='reviewed', updated_at=? WHERE uid=?",
+                    (tgt, stamp, uid),
+                )
+        assert tm.sync_project(p_src) == 7
+
+        ids = {r["uid"]: r["id"] for r in p_dst.conn.execute("SELECT id, uid FROM units").fetchall()}
+        orig_tx = db.Tx
+        mutated = False
+
+        class ConcurrentEditTx(orig_tx):
+            def __enter__(self):
+                nonlocal mutated
+                if not mutated and self.conn is p_dst.conn:
+                    mutated = True
+                    with orig_tx(p_dst.conn):
+                        p_dst.conn.execute(
+                            "UPDATE units SET target='  \t\n  ', status='new', updated_at=? WHERE id=?",
+                            (stamp, ids["u_ws"]),
+                        )
+                        p_dst.conn.execute(
+                            "UPDATE units SET target='\u00a0', status='new', updated_at=? WHERE id=?",
+                            (stamp, ids["u_nbsp"]),
+                        )
+                        p_dst.conn.execute(
+                            "UPDATE units SET target='Χειροκίνητη.', status='translated', origin='human', updated_at=? WHERE id=?",
+                            (stamp, ids["u_translated"]),
+                        )
+                        p_dst.conn.execute(
+                            "UPDATE units SET target='Ελεγμένη.', status='checked', origin='human', updated_at=? WHERE id=?",
+                            (stamp, ids["u_checked"]),
+                        )
+                        p_dst.conn.execute(
+                            "UPDATE units SET status='skip', updated_at=? WHERE id=?",
+                            (stamp, ids["u_skip"]),
+                        )
+                        p_dst.conn.execute(
+                            "UPDATE units SET status='obsolete', updated_at=? WHERE id=?",
+                            (stamp, ids["u_obsolete"]),
+                        )
+                return super().__enter__()
+
+        monkeypatch.setattr(db, "Tx", ConcurrentEditTx)
+
+        res = tm.pretranslate_project(p_dst, conflict_mode="fill_empty", dry_run=False)
+        assert mutated is True
+        assert res["updated"] == 2  # u_keep + u_ws
+        assert res["skipped_conflict"] == 2  # u_translated + u_checked
+        assert res["skipped_locked"] == 0
+
+        rows = {
+            r["uid"]: (r["target"], r["status"])
+            for r in p_dst.conn.execute("SELECT uid, target, status FROM units").fetchall()
+        }
+        assert rows["u_keep"] == ("Νέα 1.", "checked")
+        assert rows["u_ws"] == ("Νέα 2.", "checked")
+        assert rows["u_nbsp"] == ("\u00a0", "new")
+        assert rows["u_translated"] == ("Χειροκίνητη.", "translated")
+        assert rows["u_checked"] == ("Ελεγμένη.", "checked")
+        assert rows["u_skip"] == (None, "skip")
+        assert rows["u_obsolete"] == (None, "obsolete")
+
+        hist = p_dst.conn.execute(
+            "SELECT unit_id FROM history WHERE origin=?", (f"tm:{p_src.slug}",)
+        ).fetchall()
+        assert {r["unit_id"] for r in hist} == {ids["u_keep"], ids["u_ws"]}
+    finally:
+        p_src.close()
+        p_dst.close()
+
+
+def test_pretranslate_overwrite_unapproved_preserves_concurrent_skip_obsolete_and_identical_target(
+    tmp_path, isolated_projects, monkeypatch
+):
+    p_src = _create_project(tmp_path, "Race Overwrite Donor", [
+        ("d1", "Stale line."),
+        ("d2", "Line A\nLine B"),
+        ("d3", "Reviewed line."),
+        ("d4", "Skipped line."),
+        ("d5", "Obsolete line."),
+    ])
+    p_dst = _create_project(tmp_path, "Race Overwrite Target", [
+        ("u_stale", "Stale line."),
+        ("u_same", "Line A\nLine B"),
+        ("u_reviewed", "Reviewed line."),
+        ("u_skip", "Skipped line."),
+        ("u_obsolete", "Obsolete line."),
+    ])
+    try:
+        stamp = db.now()
+        with db.Tx(p_src.conn):
+            for uid, tgt in [
+                ("d1", "Νέα ενημερωμένη."),
+                ("d2", "Γραμμή Α\nΓραμμή Β"),
+                ("d3", "Από TM 3."),
+                ("d4", "Από TM 4."),
+                ("d5", "Από TM 5."),
+            ]:
+                p_src.conn.execute(
+                    "UPDATE units SET target=?, status='reviewed', updated_at=? WHERE uid=?",
+                    (tgt, stamp, uid),
+                )
+        assert tm.sync_project(p_src) == 5
+
+        ids = {r["uid"]: r["id"] for r in p_dst.conn.execute("SELECT id, uid FROM units").fetchall()}
+        with db.Tx(p_dst.conn):
+            for uid in ("u_stale", "u_same", "u_reviewed", "u_skip", "u_obsolete"):
+                p_dst.conn.execute(
+                    "UPDATE units SET target='Παλιά.', status='translated', origin='human', updated_at=? WHERE id=?",
+                    (stamp, ids[uid]),
+                )
+
+        orig_tx = db.Tx
+        mutated = False
+
+        class ConcurrentEditTx(orig_tx):
+            def __enter__(self):
+                nonlocal mutated
+                if not mutated and self.conn is p_dst.conn:
+                    mutated = True
+                    with orig_tx(p_dst.conn):
+                        p_dst.conn.execute(
+                            "UPDATE units SET target='Άλλη παλιά.', status='checked', updated_at=? WHERE id=?",
+                            (stamp, ids["u_stale"]),
+                        )
+                        p_dst.conn.execute(
+                            "UPDATE units SET target='Γραμμή Α\r\nΓραμμή Β', status='translated', updated_at=? WHERE id=?",
+                            (stamp, ids["u_same"]),
+                        )
+                        p_dst.conn.execute(
+                            "UPDATE units SET target='Εγκεκριμένη.', status='reviewed', updated_at=? WHERE id=?",
+                            (stamp, ids["u_reviewed"]),
+                        )
+                        p_dst.conn.execute(
+                            "UPDATE units SET status='skip', updated_at=? WHERE id=?",
+                            (stamp, ids["u_skip"]),
+                        )
+                        p_dst.conn.execute(
+                            "UPDATE units SET status='obsolete', updated_at=? WHERE id=?",
+                            (stamp, ids["u_obsolete"]),
+                        )
+                return super().__enter__()
+
+        monkeypatch.setattr(db, "Tx", ConcurrentEditTx)
+
+        res = tm.pretranslate_project(p_dst, conflict_mode="overwrite_unapproved", dry_run=False)
+        assert mutated is True
+        assert res["updated"] == 1  # u_stale
+        assert res["skipped_conflict"] == 2  # u_same + u_reviewed
+        assert res["skipped_locked"] == 0
+
+        rows = {
+            r["uid"]: (r["target"], r["status"])
+            for r in p_dst.conn.execute("SELECT uid, target, status FROM units").fetchall()
+        }
+        assert rows["u_stale"] == ("Νέα ενημερωμένη.", "checked")
+        assert rows["u_same"] == ("Γραμμή Α\r\nΓραμμή Β", "translated")
+        assert rows["u_reviewed"] == ("Εγκεκριμένη.", "reviewed")
+        assert rows["u_skip"] == ("Παλιά.", "skip")
+        assert rows["u_obsolete"] == ("Παλιά.", "obsolete")
+
+        hist = p_dst.conn.execute(
+            "SELECT unit_id FROM history WHERE origin=?", (f"tm:{p_src.slug}",)
+        ).fetchall()
+        assert [r["unit_id"] for r in hist] == [ids["u_stale"]]
+    finally:
+        p_src.close()
+        p_dst.close()
+
+
 def test_pretranslate_batched_stored_as_generic_json_and_bulk_filter_stream(tmp_path, isolated_projects, monkeypatch, client):
     import json as _json
     from localie.adapters.generic import GenericAdapter

@@ -655,32 +655,45 @@ def pretranslate_units(
         with db.Tx(conn):
             now = {
                 row["id"]: row for row in conn.execute(
-                    f"SELECT id, task_id, status FROM units WHERE id IN ({','.join('?' * len(to_apply))})",
+                    f"SELECT id, task_id, status, target FROM units WHERE id IN ({','.join('?' * len(to_apply))})",
                     [item[0] for item in to_apply],
                 )
             }
             active = []
-            for item in to_apply:      # a lane may have claimed it, or someone approved it, since it was read
+            for item in to_apply:      # a lane or human may have changed it since it was read
                 row = now.get(item[0])
-                if row is None:
+                if row is None or row["status"] in ("skip", "obsolete"):
                     continue
                 if row["task_id"] is not None:
                     locked_count += 1
                 elif row["status"] == "reviewed":
                     skipped_conflict += 1
+                elif conflict_mode == "fill_empty" and (row["target"] or "").strip():
+                    skipped_conflict += 1
+                elif conflict_mode == "overwrite_unapproved" and (row["target"] or "").replace("\r\n", "\n") == item[1]:
+                    skipped_conflict += 1
                 else:
                     active.append(item)
             if active:
-                conn.executemany(
-                    "UPDATE units SET target=?, status=?, origin=?, flags=?, updated_at=?, attempts=0 WHERE id=?",
-                    [(target, status, origin, flags, stamp, uid) for uid, target, status, origin, flags in active],
+                update_sql = (
+                    "UPDATE units SET target=?, status=?, origin=?, flags=?, updated_at=?, attempts=0 "
+                    "WHERE id=? AND task_id IS NULL AND status NOT IN ('reviewed', 'skip', 'obsolete')"
                 )
-                conn.executemany(
-                    "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                    [(uid, target, origin, stamp) for uid, target, _status, origin, _flags in active],
-                )
-                risk.rescore(conn, ids=[item[0] for item in active], expansion=project.lang.expansion)
-                updated += len(active)
+                if conflict_mode == "fill_empty":
+                    update_sql += f" AND (target IS NULL OR trim(target, {_SQL_WS_CHARS}) = '')"
+                applied = []
+                for item in active:
+                    uid, target, status, origin, flags = item
+                    cur = conn.execute(update_sql, (target, status, origin, flags, stamp, uid))
+                    if cur.rowcount == 1:
+                        applied.append(item)
+                if applied:
+                    conn.executemany(
+                        "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                        [(uid, target, origin, stamp) for uid, target, _status, origin, _flags in applied],
+                    )
+                    risk.rescore(conn, ids=[item[0] for item in applied], expansion=project.lang.expansion)
+                    updated += len(applied)
         chunks_committed += 1
         if chunks_committed % _WAL_CHECKPOINT_INTERVAL == 0:
             _wal_checkpoint_passive(conn)
