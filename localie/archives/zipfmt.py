@@ -49,7 +49,20 @@ class ZipArchive(Archive):
             self.zf = zipfile.ZipFile(self.path)
         except (zipfile.BadZipFile, OSError) as exc:
             raise ArchiveError(f"{self.path.name}: {exc}") from None
-        self._by = {norm(i.filename): i for i in self.zf.infolist() if not i.is_dir()}
+        self._index()
+
+    def _index(self) -> None:
+        files = [i for i in self.zf.infolist() if not i.is_dir()]
+        self._by_exact: dict[str, zipfile.ZipInfo] = {i.filename: i for i in files}
+        self._by: dict[str, zipfile.ZipInfo] = {}
+        for i in files:
+            n = norm(i.filename)
+            if n not in self._by or i.filename == n or self._by[n].filename != n:
+                self._by[n] = i
+
+    def _resolve(self, name: str) -> zipfile.ZipInfo | None:
+        n = norm(name)
+        return self._by_exact.get(name) or self._by_exact.get(n) or self._by.get(n)
 
     def members(self) -> list[Member]:
         out = []
@@ -61,7 +74,7 @@ class ZipArchive(Archive):
         return out
 
     def read(self, name: str, max_size: int | None = None) -> bytes:
-        info = self._by.get(norm(name))
+        info = self._resolve(name)
         if info is None:
             raise ArchiveError(f"{name} is not in {self.path.name}")
         limit = _base.DEFAULT_MAX_DECOMPRESSED_BYTES if max_size is None else max_size
@@ -89,8 +102,14 @@ class ZipArchive(Archive):
             raise ArchiveError(f"{self.path.name}: {name}: {exc}") from None
 
     def rebuild(self, out_path, replace: dict[str, bytes]) -> dict:
-        replace = {norm(k): v for k, v in replace.items()}
-        missing = [k for k in replace if k not in self._by]
+        repl_by_id: dict[int, bytes] = {}
+        missing: list[str] = []
+        for k, v in replace.items():
+            target = self._resolve(k)
+            if target is None:
+                missing.append(norm(k))
+            else:
+                repl_by_id[id(target)] = v
         if missing:
             raise ArchiveError(f"not in {self.path.name}: {', '.join(missing[:3])}")
         out_path = Path(out_path)
@@ -107,12 +126,11 @@ class ZipArchive(Archive):
         try:
             with zipfile.ZipFile(tmp_path, "w", allowZip64=True) as out:
                 for info in self.zf.infolist():
-                    name = norm(info.filename)
-                    if name in replace:
+                    if not info.is_dir() and id(info) in repl_by_id:
                         ctype = info.compress_type if info.compress_type in _SUPPORTED_COMPRESS else zipfile.ZIP_DEFLATED
                         new = _clone_info(info, compress_type=ctype)
                         compresslevel = 9 if new.compress_type == zipfile.ZIP_DEFLATED else None
-                        out.writestr(new, replace[name], compresslevel=compresslevel)
+                        out.writestr(new, repl_by_id[id(info)], compresslevel=compresslevel)
                     else:
                         self._copy_raw(info, out)
                 out.comment = self.zf.comment
@@ -120,7 +138,7 @@ class ZipArchive(Archive):
                 self.zf.close()
                 os.replace(tmp_path, out_path)
                 self.zf = zipfile.ZipFile(self.path)
-                self._by = {norm(i.filename): i for i in self.zf.infolist() if not i.is_dir()}
+                self._index()
             else:
                 os.replace(tmp_path, out_path)
         except Exception:
@@ -131,11 +149,11 @@ class ZipArchive(Archive):
             if same_file and self.zf.fp is None:
                 try:
                     self.zf = zipfile.ZipFile(self.path)
-                    self._by = {norm(i.filename): i for i in self.zf.infolist() if not i.is_dir()}
+                    self._index()
                 except (zipfile.BadZipFile, OSError):
                     pass
             raise
-        return {"members": len(self._by), "replaced": len(replace)}
+        return {"members": len(self._by), "replaced": len(repl_by_id)}
 
     def _copy_raw(self, info: zipfile.ZipInfo, out: zipfile.ZipFile) -> None:
         """Copy an unchanged member (same name, date and compression method)."""

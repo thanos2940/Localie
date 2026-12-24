@@ -561,3 +561,142 @@ def test_unpacked_omitted_or_none_size_fallback(tmp_path: Path, entry_fields):
     assert members_present[0].size == 9
     assert members_present[0].readable is True
 
+
+def test_colliding_normalized_paths_repack_all_nodes_and_preserve_shadowed(tmp_path: Path):
+    first_bytes = b'{"v":"canonical"}'
+    second_bytes = b'{"v":"shadowed-dot-slash"}'
+    third_bytes = b"tail-payload"
+    tree = {
+        "files": {
+            "a.json": {"size": len(first_bytes), "offset": "0"},
+            "./a.json": {"size": len(second_bytes), "offset": str(len(first_bytes))},
+            "tail.txt": {"size": len(third_bytes), "offset": str(len(first_bytes) + len(second_bytes))},
+        }
+    }
+    asar_path = tmp_path / "colliding.asar"
+    asar_path.write_bytes(_make_manual_asar(tree, first_bytes + second_bytes + third_bytes))
+
+    archive = AsarArchive(asar_path)
+    assert archive.read("a.json") == first_bytes
+    assert archive.read("./a.json") == second_bytes
+    assert archive.read("tail.txt") == third_bytes
+
+    # Rebuild with a shorter replacement for a.json; previously ./a.json or a.json was dropped
+    # from packed_names while keeping its stale offset in new_tree, causing EOF corruption.
+    out_path = tmp_path / "colliding_rebuilt.asar"
+    new_first = b'{"v":"ok"}'
+    res = archive.rebuild(out_path, {"a.json": new_first})
+    assert res == {"path": str(out_path), "replaced": 1, "files": 2}
+
+    rebuilt = AsarArchive(out_path)
+    assert rebuilt.read("a.json") == new_first
+    assert rebuilt.read("./a.json") == second_bytes
+    assert rebuilt.read("tail.txt") == third_bytes
+
+    # Verify every raw header node's offset + size fits inside rebuilt file size
+    rebuilt_size = out_path.stat().st_size
+    for raw_key in ("a.json", "./a.json", "tail.txt"):
+        node = rebuilt._header_json["files"][raw_key]
+        off = int(node["offset"])
+        sz = int(node["size"])
+        assert off >= 0 and sz >= 0
+        assert rebuilt._base_offset + off + sz <= rebuilt_size
+
+    # Also test nested "." directory colliding with root "a.json" in-place
+    nested_tree = {
+        "files": {
+            "a.json": {"size": len(first_bytes), "offset": "0"},
+            ".": {
+                "files": {
+                    "a.json": {"size": len(second_bytes), "offset": str(len(first_bytes))},
+                }
+            },
+        }
+    }
+    nested_path = tmp_path / "nested_colliding.asar"
+    nested_path.write_bytes(_make_manual_asar(nested_tree, first_bytes + second_bytes))
+    nested = AsarArchive(nested_path)
+    assert nested.read("a.json") == first_bytes
+    assert nested.read("./a.json") == second_bytes
+
+    nested.rebuild(nested_path, {"./a.json": b'{"v":"updated-shadow"}'})
+    assert nested.read("a.json") == first_bytes
+    assert nested.read("./a.json") == b'{"v":"updated-shadow"}'
+
+    reopened_nested = AsarArchive(nested_path)
+    assert reopened_nested.read("a.json") == first_bytes
+    assert reopened_nested.read("./a.json") == b'{"v":"updated-shadow"}'
+
+
+def test_zero_byte_packed_entry_without_offset_loads_reads_and_rebuilds(tmp_path: Path):
+    asar_path = tmp_path / "zero_no_offset.asar"
+    tree = {
+        "files": {
+            "empty.txt": {"size": 0},
+            "data.txt": {"size": 5, "offset": "0"},
+        }
+    }
+    asar_path.write_bytes(_make_manual_asar(tree, b"hello"))
+
+    archive = AsarArchive(asar_path)
+    assert archive.read("empty.txt") == b""
+    assert archive.read("data.txt") == b"hello"
+
+    # Rebuild replacing data.txt while leaving zero-byte entry untouched
+    out1 = tmp_path / "rebuilt_keep_empty.asar"
+    archive.rebuild(out1, {"data.txt": b"world!"})
+    r1 = AsarArchive(out1)
+    assert r1.read("empty.txt") == b""
+    assert r1.read("data.txt") == b"world!"
+
+    # Rebuild replacing the zero-byte entry with non-empty data
+    out2 = tmp_path / "rebuilt_fill_empty.asar"
+    archive.rebuild(out2, {"empty.txt": b"now filled"})
+    r2 = AsarArchive(out2)
+    assert r2.read("empty.txt") == b"now filled"
+    assert r2.read("data.txt") == b"hello"
+
+    # Non-zero packed entry without offset must still be rejected
+    bad_path = tmp_path / "nonzero_no_offset.asar"
+    bad_tree = {"files": {"broken.txt": {"size": 4}}}
+    bad_path.write_bytes(_make_manual_asar(bad_tree, b"1234"))
+    with pytest.raises(ArchiveError, match="invalid offset or size"):
+        AsarArchive(bad_path)
+
+
+@pytest.mark.parametrize(
+    "bad_integrity",
+    [
+        {"algorithm": "UNKNOWN_HASH", "hash": "00", "blockSize": 8, "blocks": []},
+        {"algorithm": "", "hash": "00", "blockSize": 8, "blocks": []},
+        {"algorithm": 123, "hash": "00", "blockSize": 8, "blocks": []},
+        {"algorithm": "shake_128", "hash": "00", "blockSize": 8, "blocks": []},
+        {"algorithm": "SHA256", "hash": "00", "blockSize": 0, "blocks": []},
+        {"algorithm": "SHA256", "hash": "00", "blockSize": -4, "blocks": []},
+        {"algorithm": "SHA256", "hash": "00", "blockSize": False, "blocks": []},
+        {"algorithm": "SHA256", "hash": "00", "blockSize": True, "blocks": []},
+        {"algorithm": "SHA256", "hash": "00", "blockSize": "8", "blocks": []},
+        {"algorithm": "SHA256", "hash": "00", "blockSize": 1.5, "blocks": []},
+        {"algorithm": "SHA256", "hash": "00", "blockSize": None, "blocks": []},
+    ],
+)
+def test_recompute_integrity_rejects_invalid_algorithm_or_block_size(tmp_path: Path, bad_integrity: dict):
+    asar_path = tmp_path / "bad_integrity.asar"
+    tree = {
+        "files": {
+            "secure.dat": {
+                "size": 4,
+                "offset": "0",
+                "integrity": bad_integrity,
+            }
+        }
+    }
+    asar_path.write_bytes(_make_manual_asar(tree, b"data"))
+
+    archive = AsarArchive(asar_path)
+    out_path = tmp_path / "out.asar"
+    with pytest.raises(ArchiveError):
+        archive.rebuild(out_path, {"secure.dat": b"updated data"})
+    assert not out_path.exists()
+
+

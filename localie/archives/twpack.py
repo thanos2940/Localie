@@ -70,7 +70,12 @@ class TotalWarPack(Archive):
             e.offset = offset
             offset += e.size
             self.entries.append(e)
+        self._by_exact = {e.name: e for e in self.entries}
         self._by = {e.name.lower(): e for e in self.entries}
+
+    def _resolve(self, name: str) -> _Entry | None:
+        n = norm(name)
+        return self._by_exact.get(n) or self._by.get(n.lower())
 
     def members(self) -> list[Member]:
         zstd_ok = has_zstd()
@@ -94,7 +99,7 @@ class TotalWarPack(Archive):
         return out
 
     def read(self, name: str) -> bytes:
-        e = self._by.get(norm(name).lower())
+        e = self._resolve(name)
         if e is None:
             raise ArchiveError(f"{name} is not in {self.path.name}")
         with BoundedReader.open(self.path) as r:
@@ -120,13 +125,19 @@ class TotalWarPack(Archive):
             raise ArchiveCorruptError(f"{self.path.name}: {name}: {exc}") from None
 
     def rebuild(self, out_path, replace: dict[str, bytes]) -> dict:
-        repl = {norm(k).lower(): v for k, v in replace.items()}
-        missing = [k for k in repl if k not in self._by]
+        repl_by_id: dict[int, bytes] = {}
+        missing: list[str] = []
+        for k, v in replace.items():
+            target = self._resolve(k)
+            if target is None:
+                missing.append(norm(k))
+            else:
+                repl_by_id[id(target)] = v
         if missing:
             raise ArchiveError(f"not in {self.path.name}: {', '.join(missing[:3])}")
         index = bytearray()
         for e in self.entries:
-            new = repl.get(e.name.lower())
+            new = repl_by_id.get(id(e))
             size = len(new) if new is not None else e.size
             index += struct.pack("<I", size)
             if self.flags & F_TIMESTAMPS:
@@ -153,7 +164,7 @@ class TotalWarPack(Archive):
                 dst.write(self.pack_index)
                 dst.write(index)
                 for e in self.entries:
-                    new = repl.get(e.name.lower())
+                    new = repl_by_id.get(id(e))
                     if new is not None:
                         dst.write(new)
                         continue
@@ -174,4 +185,4 @@ class TotalWarPack(Archive):
             except OSError:
                 pass
             raise
-        return {"members": len(self.entries), "replaced": len(repl)}
+        return {"members": len(self.entries), "replaced": len(repl_by_id)}
