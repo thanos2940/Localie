@@ -284,8 +284,8 @@ def test_yaml_validate_and_baseline_gating(projects, monkeypatch):
     finally:
         p.close()
 
-    # Baseline-gated: original YAML with pre-existing trailing colon stays exportable
-    nonstandard_yaml = b"en:\n  legacy: AlreadyHasColon:\n  farewell: Goodbye\n"
+    # Baseline-gated: original YAML with a custom tag (valid event stream, fails strict safe_load_all) stays exportable
+    nonstandard_yaml = b"en:\n  legacy: !custom AlreadyHasTag\n  farewell: Goodbye\n"
     with pytest.raises(FormatError):
         fmt.validate(nonstandard_yaml)
     p2, _ = _make_single_file_project(projects, "yaml_nonstd", "loc/nonstd.yml", nonstandard_yaml, "yaml")
