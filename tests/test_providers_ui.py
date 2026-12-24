@@ -671,3 +671,107 @@ def test_inline_verify_and_providers_link_across_readiness_surfaces(live_server,
     assert "claude" in probe_calls
     assert not drawer.is_visible()
 
+
+def test_unsaved_draft_url_blocked_inline_and_toast_for_stored_and_env_keys(live_server, browser_page, monkeypatch):
+    import http.server
+    import json
+
+    base_url, _, _ = live_server
+    monkeypatch.setattr(runner, "engine_command", lambda eng: None)
+
+    recorded: list[tuple[str, dict[str, str]]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            recorded.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+            payload = json.dumps({"data": [{"id": "gpt-4o-mini"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    fake_api_base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    stored_secret = "sk-stored-ui-secret-4444"
+    draft_secret = "sk-draft-ui-secret-5555"
+    paths.save_config(keys={"openai_api_key": stored_secret})
+
+    try:
+        page = browser_page
+        page.goto(f"{base_url}/#/providers")
+        openai_row = page.locator('[data-provider="openai"]')
+        openai_url = openai_row.locator('input[type="url"]')
+        openai_url.wait_for(state="visible")
+
+        # 1. Stored key + unsaved draft URL without draft key -> blocked before connecting
+        openai_url.fill(fake_api_base)
+        openai_row.locator('button:has-text("Test")').click()
+
+        status_el = openai_row.locator('.provider-status:not(.provider-unsaved)')
+        page.wait_for_function(
+            "() => (document.querySelector('[data-provider=\"openai\"] .provider-status:not(.provider-unsaved)')?.textContent || '').includes('Enter a draft API key')",
+            timeout=5000,
+        )
+        assert "warn" in (status_el.get_attribute("class") or "")
+        assert stored_secret not in status_el.inner_text()
+
+        warn_toast = page.locator('.toast.warn').last
+        warn_toast.wait_for(state="visible", timeout=5000)
+        assert "Enter a draft API key" in warn_toast.inner_text()
+        assert stored_secret not in warn_toast.inner_text()
+        assert recorded == []
+
+        # 2. Providing a draft key allows testing the unsaved URL with only the draft key
+        openai_row.locator('.key-input-wrap input').fill(draft_secret)
+        openai_row.locator('button:has-text("Test")').click()
+        page.wait_for_function(
+            "() => document.querySelector('[data-provider=\"openai\"] .provider-status:not(.provider-unsaved)')?.textContent === 'Draft verified · Save to persist'",
+            timeout=5000,
+        )
+        assert len(recorded) == 1
+        assert recorded[-1][1]["authorization"] == f"Bearer {draft_secret}"
+
+        # 3. Environment key + unsaved draft URL -> blocked before connecting; Save persists & auto-verifies
+        recorded.clear()
+        env_secret = "sk-env-ui-secret-6666"
+        monkeypatch.setenv("ANTHROPIC_API_KEY", env_secret)
+        page.goto(f"{base_url}/#/providers")
+        page.reload()
+        ant_row = page.locator('[data-provider="anthropic"]')
+        ant_row.wait_for(state="visible")
+        ant_row.locator('button:has-text("+ URL")').click()
+        ant_row.locator('input[type="url"]').fill(fake_api_base)
+        ant_row.locator('button:has-text("Test")').click()
+
+        page.wait_for_function(
+            "() => (document.querySelector('[data-provider=\"anthropic\"] .provider-status:not(.provider-unsaved)')?.textContent || '').includes('environment API key')",
+            timeout=5000,
+        )
+        assert recorded == []
+        env_toast = page.locator('.toast.warn').last
+        env_toast.wait_for(state="visible", timeout=5000)
+        assert "environment API key" in env_toast.inner_text()
+        assert env_secret not in env_toast.inner_text()
+
+        # Clicking Save persists the custom base URL and auto-verifies with the environment key
+        ant_row.locator('button:has-text("Save")').click()
+        page.wait_for_function(
+            "() => (document.querySelector('[data-provider=\"anthropic\"] .provider-status:not(.provider-unsaved)')?.textContent || '').startsWith('Connected · environment variable')",
+            timeout=5000,
+        )
+        assert len(recorded) == 1
+        assert recorded[-1][1]["x-api-key"] == env_secret
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2)
+
+

@@ -332,6 +332,50 @@ def _extract_error_detail(body: str) -> str:
     return text
 
 
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    """Normalize an HTTP(S) URL to ``(scheme, lowercase_host, effective_port)``."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    parsed = urllib.parse.urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, port
+
+
+def _has_stored_key(provider: str) -> bool:
+    """Return True when ``localie.json`` contains a non-empty stored API key for ``provider``."""
+    p = provider.lower()
+    if p not in _KEY_VARS:
+        return False
+    cfg = paths.load_config()
+    keys_cfg = cfg.get("keys") if isinstance(cfg.get("keys"), dict) else {}
+    return any(bool(str(keys_cfg.get(v.lower()) or "").strip()) for v in _KEY_VARS[p])
+
+
+def _is_unsaved_draft_origin(provider: str, draft_url: str) -> bool:
+    """Return True when ``draft_url`` differs in origin from both configured and default URLs."""
+    draft_origin = _url_origin(draft_url)
+    if draft_origin is None:
+        return True
+    allowed = {
+        origin
+        for candidate in (_configured_base_url(provider), _DEFAULT_URLS.get(provider, ""))
+        if (origin := _url_origin(candidate)) is not None
+    }
+    return draft_origin not in allowed
+
+
 def test_connection(
     provider: str,
     timeout: float = 8.0,
@@ -343,7 +387,8 @@ def test_connection(
 
     Optional ``api_key`` and ``base_url`` overrides are evaluated strictly in memory without
     persisting to ``localie.json``. Environment-variable-controlled credentials and base URLs
-    always take precedence and cannot be overridden by draft values.
+    always take precedence and cannot be overridden by draft values. Stored or environment
+    API keys are never sent to unsaved draft URL origins.
     """
     p = (provider or "").strip().lower()
     if p not in PROVIDERS:
@@ -371,16 +416,18 @@ def test_connection(
             out["draft"] = True
         return out
 
-    key = api_key.strip() if has_key_override else key_for(p)
+    is_unsaved_origin = False
     if has_url_override:
         cleaned_url = base_url.strip()
         if cleaned_url:
             try:
                 validated = validate_base_url(cleaned_url)
             except ValueError as exc:
-                return _result("unreachable", False, _scrub(str(exc), key)[:260] or "Invalid base URL", 0)
+                scrub_key = api_key.strip() if has_key_override else ""
+                return _result("unreachable", False, _scrub(str(exc), scrub_key)[:260] or "Invalid base URL", 0)
             custom_url = validated
             base = validated
+            is_unsaved_origin = _is_unsaved_draft_origin(p, validated)
         else:
             custom_url = ""
             base = _DEFAULT_URLS[p].rstrip("/")
@@ -388,8 +435,30 @@ def test_connection(
         custom_url = setting(_URL_VARS[p])
         base = _configured_base_url(p)
 
+    if is_unsaved_origin:
+        if env_key_controlled:
+            return _result(
+                "blocked",
+                False,
+                "Save the custom base URL before testing with the environment API key.",
+                0,
+            )
+        if has_key_override:
+            key = api_key.strip()
+        else:
+            if _has_stored_key(p):
+                return _result(
+                    "blocked",
+                    False,
+                    "Enter a draft API key or save the custom base URL before testing.",
+                    0,
+                )
+            key = ""
+    else:
+        key = api_key.strip() if has_key_override else key_for(p)
+
     if not key and not (p == "openai" and custom_url):
-        key_err = None if has_key_override else _provider_key_error(p)
+        key_err = None if (has_key_override or is_unsaved_origin) else _provider_key_error(p)
         if key_err:
             return _result("auth_error", False, key_err)
         return _result("not_configured", False, "Not configured")
