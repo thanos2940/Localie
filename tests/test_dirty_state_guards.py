@@ -29,6 +29,7 @@ def test_static_js_modules_pass_syntax_check() -> None:
             input=path.read_text(encoding="utf-8"),
             capture_output=True,
             text=True,
+            encoding="utf-8",
         )
         assert proc.returncode == 0, f"Syntax error in {path.name}: {proc.stderr}"
 
@@ -119,7 +120,12 @@ unregister2();
 
 console.log(JSON.stringify(results));
 """
-    proc = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
     assert proc.returncode == 0, f"Node test failed: {proc.stderr}"
     data = json.loads(proc.stdout.strip())
     assert data["beforeunloadListeners"] == 1
@@ -340,7 +346,12 @@ console.log(JSON.stringify({{
   reentrantClosed: !reDlg.open,
 }}));
 """
-    proc = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
     assert proc.returncode == 0, f"Node test failed: {proc.stderr}"
     data = json.loads(proc.stdout.strip())
     assert data["compatResult"] == {"open": False, "closed": True}
@@ -640,7 +651,12 @@ console.log(JSON.stringify({{
   afterLangConfirmHash,
 }}));
 """
-    proc = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
     assert proc.returncode == 0, f"Node test failed: {proc.stderr}"
     data = json.loads(proc.stdout.strip())
     assert data["hasOnRouteRefresh"] is True
