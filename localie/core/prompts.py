@@ -368,8 +368,8 @@ def _fix_around(ctx: dict, target: list[int], report: dict, sources: dict[int, s
             live_before = [_entry(grp_lines[i]) for i in range(lo, idx) if _valid_sibling(grp_lines[i])]
             live_after = [_entry(grp_lines[i]) for i in range(idx + 1, hi + 1) if _valid_sibling(grp_lines[i])]
             claim_near = merged.get(str(n)) or {}
-            before = (live_before + list(claim_near.get("before") or []))[-AROUND:]
-            after = (list(claim_near.get("after") or []) + live_after)[:AROUND]
+            before = (list(claim_near.get("before") or []) + live_before)[-AROUND:]
+            after = (live_after + list(claim_near.get("after") or []))[:AROUND]
             if before or after:
                 merged[str(n)] = {"before": before, "after": after}
     return merged
