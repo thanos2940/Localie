@@ -677,6 +677,27 @@ class Reply:
     finish_reason: str = ""
 
 
+def _reply_from_api(r: api_engine.ApiReply) -> Reply:
+    cached = r.cached_in or r.cached_tokens
+    cache_write = max(0, int(getattr(r, "cache_write_in", 0) or 0))
+    return Reply(
+        text=r.text,
+        tokens_in=r.tokens_in + cache_write,
+        tokens_out=r.tokens_out,
+        cached_tokens=cached,
+        cached_in=cached,
+        cache_write_in=cache_write,
+        cost_usd=r.cost_usd,
+        cost_unknown=r.cost_unknown,
+        seconds=r.seconds,
+        failure=r.failure,
+        message=r.message,
+        wait=r.wait,
+        truncated=bool(getattr(r, "truncated", False)),
+        finish_reason=str(getattr(r, "finish_reason", "") or ""),
+    )
+
+
 @dataclass(frozen=True)
 class ModelEligibility:
     """Result of checking whether a model may currently be scheduled."""
@@ -2831,22 +2852,7 @@ class Runner:
                         thinking_budget=_setting_text(s, "api_thinking_budget"),
                         reasoning_effort=_setting_text(s, "api_reasoning_effort"),
                     )
-                    cached = r.cached_in or r.cached_tokens
-                    cache_write = max(0, int(getattr(r, "cache_write_in", 0) or 0))
-                    reply = Reply(
-                        text=r.text,
-                        tokens_in=r.tokens_in + cache_write,
-                        tokens_out=r.tokens_out,
-                        cached_tokens=cached,
-                        cached_in=cached,
-                        cache_write_in=cache_write,
-                        cost_usd=r.cost_usd,
-                        cost_unknown=r.cost_unknown,
-                        seconds=r.seconds,
-                        failure=r.failure,
-                        message=r.message,
-                        wait=r.wait,
-                    )
+                    reply = _reply_from_api(r)
                     self._record_call_usage("api", model, reply, record_recent_out=False)
                 finally:
                     if reservation_id is not None:
@@ -2901,13 +2907,7 @@ class Runner:
                     thinking_budget=_setting_text(settings, "api_thinking_budget"),
                     reasoning_effort=_setting_text(settings, "api_reasoning_effort"),
                 )
-                cached = r.cached_in or r.cached_tokens
-                cache_write = max(0, int(getattr(r, "cache_write_in", 0) or 0))
-                reply = Reply(text=r.text, tokens_in=r.tokens_in + cache_write, tokens_out=r.tokens_out,
-                              cached_tokens=cached, cached_in=cached, cache_write_in=cache_write,
-                              cost_usd=r.cost_usd, cost_unknown=r.cost_unknown, seconds=r.seconds,
-                              failure=r.failure, message=r.message, wait=r.wait,
-                              truncated=r.truncated, finish_reason=r.finish_reason)
+                reply = _reply_from_api(r)
                 engine = "api"
             else:
                 def _on_proc(proc: subprocess.Popen) -> None:

@@ -829,7 +829,8 @@ _GEMINI_VERSION_RE = re.compile(r"^gemini-(\d+)(?:\.(\d+))?(?:-|$)")
 _GEMINI_PRO_RE = re.compile(r"^gemini-\d+(?:\.\d+)?-pro(?:-|$)")
 _GEMINI_PRO_MIN_THINKING_BUDGET = 128
 _GEMINI_REVIEW_DEFAULT_THINKING_BUDGET = 128
-_OPENAI_REASONING_PREFIXES = ("gpt-5", "o3", "o4")
+_OPENAI_REASONING_PREFIXES = ("gpt-5", "o1", "o3", "o4")
+_OPENAI_REASONING_EFFORT_PREFIXES = ("gpt-5", "o3", "o4")
 _OPENAI_KNOWN_PREFIXES = ("gpt-5", "gpt-4.1", "gpt-4o", "o1", "o3", "o4")
 _OPENAI_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high"})
 
@@ -856,9 +857,15 @@ def _is_gemini_pro_model(model_name: str) -> bool:
 
 
 def _is_openai_reasoning_model(model_name: str) -> bool:
-    """Return True for OpenAI reasoning models (``gpt-5*``, ``o3*``, ``o4*``)."""
+    """Return True for OpenAI reasoning models (``gpt-5*``, ``o1*``, ``o3*``, ``o4*``)."""
     target = _normalize_model_name(model_name, "openai")
     return _matches_model_prefix(target, _OPENAI_REASONING_PREFIXES)
+
+
+def _supports_openai_reasoning_effort(model_name: str) -> bool:
+    """Return True for OpenAI models that accept the ``reasoning_effort`` parameter."""
+    target = _normalize_model_name(model_name, "openai")
+    return _matches_model_prefix(target, _OPENAI_REASONING_EFFORT_PREFIXES)
 
 
 def _is_openai_cache_key_model(model_name: str) -> bool:
@@ -926,7 +933,7 @@ def _resolve_reasoning_effort(
     reasoning_effort: str | None = None,
 ) -> str | None:
     """Resolve OpenAI ``reasoning_effort`` from caller override, env var, or default ``"low"``."""
-    if not _is_openai_reasoning_model(model_name):
+    if not _supports_openai_reasoning_effort(model_name):
         return None
     for raw in (reasoning_effort, os.environ.get("LOCALIE_API_REASONING_EFFORT")):
         if raw is None:
@@ -976,8 +983,16 @@ def _build_request(
             payload["systemInstruction"] = {"parts": [{"text": p} for p in prefix_blocks]}
         payload["contents"] = [{"role": "user", "parts": [{"text": dynamic}]}]
         payload["safetySettings"] = [{"category": c, "threshold": "BLOCK_NONE"} for c in _SAFETY_CATEGORIES]
+        limit = _output_token_limit("gemini", model_name)
         budget = _resolve_thinking_budget(model_name, phase=phase, thinking_budget=thinking_budget)
-        gen_cfg: dict = {"maxOutputTokens": _capped_output(MAX_OUTPUT_TOKENS, max_tokens, budget or 0)}
+        max_out = _capped_output(limit, max_tokens, budget or 0)
+        if budget is not None:
+            max_budget = max(0, max_out - 1)
+            if budget > max_budget:
+                budget = max_budget
+            if _is_gemini_pro_model(model_name) and max_budget >= _GEMINI_PRO_MIN_THINKING_BUDGET:
+                budget = max(budget, _GEMINI_PRO_MIN_THINKING_BUDGET)
+        gen_cfg: dict = {"maxOutputTokens": max_out}
         if budget is not None:
             gen_cfg["thinkingConfig"] = {"thinkingBudget": budget}
         payload["generationConfig"] = gen_cfg
@@ -1047,7 +1062,7 @@ def _parse_gemini(data: dict) -> ApiReply:
                         failure="blocked", message="no candidates")
     cand = candidates[0]
     parts = (cand.get("content") or {}).get("parts") or []
-    text = "".join(p.get("text") or "" for p in parts if isinstance(p, dict))
+    text = "".join(p.get("text") or "" for p in parts if isinstance(p, dict) and not p.get("thought"))
     finish = str(cand.get("finishReason") or "")
     if finish in _GEMINI_BLOCK_REASONS:
         return ApiReply(tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
@@ -1079,18 +1094,28 @@ def _parse_anthropic(data: dict) -> ApiReply:
 
 
 def _parse_openai(data: dict) -> ApiReply:
-    choice = data["choices"][0]
-    msg = choice.get("message") or {}
-    content = msg.get("content")
-    text = "" if content is None else str(content)
-    refusal = msg.get("refusal")
-    refusal_text = str(refusal).strip() if refusal is not None else ""
-    usage = data.get("usage") or {}
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
     details = usage.get("prompt_tokens_details") or {}
     cached_in = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     tokens_in = max(0, prompt_tokens - cached_in)
     tokens_out = int(usage.get("completion_tokens") or 0)
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return ApiReply(
+            tokens_in=tokens_in, tokens_out=tokens_out, cached_in=cached_in,
+            failure="error", message="no choices",
+        )
+    choice = choices[0]
+    msg = choice.get("message")
+    if not isinstance(msg, dict):
+        msg = {}
+    content = msg.get("content")
+    text = "" if content is None else str(content)
+    refusal = msg.get("refusal")
+    refusal_text = str(refusal).strip() if refusal is not None else ""
     finish_reason = str(choice.get("finish_reason") or "")
     if finish_reason == "content_filter":
         return ApiReply(
