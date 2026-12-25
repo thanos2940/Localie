@@ -1212,6 +1212,37 @@ tr.row-overridden td { background: color-mix(in srgb, var(--panel-2) 55%, var(--
 .lock-banner-main svg { flex: none; margin-top: 2px; }
 .lock-banner-text { min-width: 0; color: var(--text); }
 .lock-banner-link { flex: none; white-space: nowrap; font-size: 12.5px; font-weight: 600; color: var(--accent); }
+.stale-banner-slot.hidden { display: none; }
+.stale-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 10px 0 4px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--border));
+  color: var(--warn);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.stale-banner-main { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 220px; }
+.stale-banner-main svg { flex: none; }
+.stale-banner-text { min-width: 0; color: var(--text); }
+.stale-banner-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.stale-banner-reload {
+  background: var(--panel);
+  border-color: color-mix(in srgb, var(--warn) 35%, var(--border));
+  color: var(--text);
+  font-weight: 600;
+}
+.stale-banner-reload:hover:not(:disabled) {
+  border-color: var(--warn);
+}
+.stale-banner-dismiss { color: var(--muted); }
+.stale-banner-dismiss:hover:not(:disabled) { color: var(--text); }
 .editor textarea[readonly],
 .editor input[readonly] {
   background: var(--panel-2);

@@ -113,6 +113,8 @@ export async function strings(params = {}) {
   let concordanceSearched = false;
   let concordanceReqSeq = 0;
   let editorRenderSeq = 0;
+  let editorRefreshSeq = 0;
+  let activeEditor = null;
   let activeEditorActions = null;
   let cleanupSourceSelection = null;
 
@@ -728,7 +730,7 @@ export async function strings(params = {}) {
         closeFn();
         clearSelection();
         await Promise.all([loadFacets(true), load(true)]);
-        if (selected) open(selected).catch(() => {});
+        if (selected) refreshOpenEditor().catch(() => {});
       } catch (e) {
         fail(e);
         submitBtn.disabled = false;
@@ -822,7 +824,7 @@ export async function strings(params = {}) {
           closeFn();
           clearSelection();
           await load();
-          if (selected) open(selected).catch(() => {});
+          if (selected) refreshOpenEditor().catch(() => {});
           state.onSidebarRefresh?.();
         } catch (e) {
           fail(e);
@@ -858,7 +860,7 @@ export async function strings(params = {}) {
       toast(parts.join(' '), res.updated > 0 ? 'ok' : 'warn');
       clearSelection();
       await load();
-      if (selected) open(selected).catch(() => {});
+      if (selected) refreshOpenEditor().catch(() => {});
       state.onSidebarRefresh?.();
     } catch (e) {
       fail(e);
@@ -894,7 +896,7 @@ export async function strings(params = {}) {
       toast(parts.join(' '), res.updated > 0 ? 'ok' : 'warn');
       clearSelection();
       await load();
-      if (selected) open(selected).catch(() => {});
+      if (selected) refreshOpenEditor().catch(() => {});
       state.onSidebarRefresh?.();
     } catch (e) {
       fail(e);
@@ -978,7 +980,7 @@ export async function strings(params = {}) {
               closeFn();
               clearSelection();
               await load();
-              if (selected) open(selected).catch(() => {});
+              if (selected) refreshOpenEditor().catch(() => {});
               state.onSidebarRefresh?.();
             } catch (e) {
               fail(e);
@@ -1152,7 +1154,7 @@ export async function strings(params = {}) {
           closeFn();
           clearSelection();
           await load();
-          if (selected) open(selected).catch(() => {});
+          if (selected) refreshOpenEditor().catch(() => {});
           state.onSidebarRefresh?.();
         } catch (e) {
           fail(e);
@@ -1626,6 +1628,70 @@ export async function strings(params = {}) {
     }
   }
 
+  function editorBaselineSignature(unitLike) {
+    const rawPlurals = (unitLike?.plural_forms && typeof unitLike.plural_forms === 'object')
+      ? unitLike.plural_forms
+      : {};
+    const pluralEntries = Object.entries(rawPlurals)
+      .map(([k, v]) => [String(k), String(v || '')])
+      .filter(([, v]) => v !== '')
+      .sort(([a], [b]) => a.localeCompare(b));
+    const labels = [...(unitLike?.labels || [])].map(String).sort();
+    const issues = [...(unitLike?.issues || [])]
+      .map((x) => `${x?.level || ''}:${x?.code || ''}:${x?.msg || ''}`)
+      .sort();
+    const dismissed = [...(unitLike?.dismissed_issues || [])]
+      .map((x) => `${x?.code || ''}:${x?.msg || ''}`)
+      .sort();
+    return JSON.stringify({
+      target: String(unitLike?.target || ''),
+      target_f: String(unitLike?.target_f || ''),
+      plural_forms: pluralEntries,
+      status: String(unitLike?.status || ''),
+      labels,
+      issues,
+      dismissed_issues: dismissed,
+      task_id: unitLike?.task_id ? String(unitLike.task_id) : '',
+    });
+  }
+
+  async function refreshOpenEditor({ mode = 'bulk', expectedId = null } = {}) {
+    const targetId = expectedId ?? selected;
+    if (!targetId || targetId !== selected || !editor.isConnected) return false;
+    if (!editor.querySelector('textarea.target') || !activeEditor || activeEditor.id !== targetId) return false;
+
+    const startRenderSeq = editorRenderSeq;
+    const reqSeq = ++editorRefreshSeq;
+    const fresh = await api(`/p/${state.slug}/units/${targetId}`);
+    if (
+      reqSeq !== editorRefreshSeq
+      || startRenderSeq !== editorRenderSeq
+      || selected !== targetId
+      || !editor.isConnected
+      || !activeEditor
+      || activeEditor.id !== targetId
+    ) {
+      return false;
+    }
+
+    if (mode === 'glossary') {
+      activeEditor.updateGlossary(fresh.glossary || []);
+      return true;
+    }
+
+    if (!editorDirtyCheck()) {
+      renderEditor(fresh, { focusTarget: false });
+      return true;
+    }
+
+    const baselineSig = editorBaselineSignature(activeEditor.getBaseline());
+    const freshSig = editorBaselineSignature(fresh);
+    if (freshSig !== baselineSig) {
+      activeEditor.showStaleBanner(freshSig);
+    }
+    return true;
+  }
+
   async function open(id, { force = false, triggerEl = null } = {}) {
     if (!force && id === selected && editor.querySelector('textarea.target')) {
       openDrawer(triggerEl);
@@ -1641,7 +1707,9 @@ export async function strings(params = {}) {
       tr.classList.toggle('selected', isSel);
       if (tr.hasAttribute('aria-selected')) tr.setAttribute('aria-selected', isSel ? 'true' : 'false');
     });
+    const openSeq = ++editorRenderSeq;
     const u = await api(`/p/${state.slug}/units/${id}`);
+    if (openSeq !== editorRenderSeq || selected !== id || !editor.isConnected) return false;
     renderEditor(u);
     openDrawer(triggerEl);
     return true;
@@ -1666,7 +1734,7 @@ export async function strings(params = {}) {
     }
   }
 
-  function renderEditor(u) {
+  function renderEditor(u, { focusTarget = true } = {}) {
     cleanupSourceSelection?.();
     cleanupSourceSelection = null;
     const renderSeq = ++editorRenderSeq;
@@ -2029,7 +2097,9 @@ export async function strings(params = {}) {
 
     let ignoredOpen = true;
     let currentIssues = u.issues || [];
+    let baselineIssues = [...currentIssues];
     let currentDismissed = u.dismissed_issues || [];
+    let baselineDismissed = [...currentDismissed];
 
     async function dismissWarning(code, btn) {
       if (btn) btn.disabled = true;
@@ -2038,6 +2108,8 @@ export async function strings(params = {}) {
           method: 'POST',
           body: { code },
         });
+        baselineIssues = [...(res.issues || [])];
+        baselineDismissed = [...(res.dismissed_issues || [])];
         showIssues(res.issues || [], res.dismissed_issues || []);
         toast(`Ignored "${code}" warning.`, 'ok', {
           action: {
@@ -2060,6 +2132,8 @@ export async function strings(params = {}) {
         const res = await api(`/p/${state.slug}/units/${u.id}/dismissals?code=${encodeURIComponent(code)}`, {
           method: 'DELETE',
         });
+        baselineIssues = [...(res.issues || [])];
+        baselineDismissed = [...(res.dismissed_issues || [])];
         showIssues(res.issues || [], res.dismissed_issues || []);
         toast(`Restored "${code}" warning.`, 'ok');
         await load(false);
@@ -2250,7 +2324,7 @@ export async function strings(params = {}) {
       const phrase = (explicitTerm || getSelectedSourcePhrase() || '').trim();
       openAddTermModal({
         term: phrase,
-        onAdded: () => open(u.id).catch(fail),
+        onAdded: () => refreshOpenEditor({ mode: 'glossary', expectedId: u.id }).catch(fail),
       });
     }
 
@@ -2926,6 +3000,98 @@ export async function strings(params = {}) {
     const atQueueStart = rows.length === 0 || (currentIdx <= 0 && !prevCursor);
     const atQueueEnd = rows.length === 0 || ((currentIdx === -1 || currentIdx >= rows.length - 1) && !nextCursor);
 
+    const staleBannerSlot = h('div', { class: 'stale-banner-slot hidden' });
+    let dismissedStaleSig = null;
+
+    function hideStaleBanner() {
+      staleBannerSlot.classList.add('hidden');
+      staleBannerSlot.replaceChildren();
+    }
+
+    function showStaleBanner(serverSig = null) {
+      if (serverSig && serverSig === dismissedStaleSig) return;
+      const reloadBtn = h('button', {
+        type: 'button',
+        class: 'small stale-banner-reload',
+        onclick: async () => {
+          reloadBtn.disabled = true;
+          try {
+            const reloadSeq = ++editorRenderSeq;
+            const fresh = await api(`/p/${state.slug}/units/${u.id}`);
+            if (reloadSeq !== editorRenderSeq || selected !== u.id || !editor.isConnected) return;
+            renderEditor(fresh);
+          } catch (e) {
+            fail(e);
+            if (reloadBtn.isConnected) reloadBtn.disabled = false;
+          }
+        },
+      }, 'Reload latest');
+      const dismissBtn = h('button', {
+        type: 'button',
+        class: 'ghost small stale-banner-dismiss',
+        onclick: () => {
+          dismissedStaleSig = serverSig;
+          hideStaleBanner();
+        },
+      }, 'Dismiss');
+      staleBannerSlot.replaceChildren(
+        h('div', { class: 'stale-banner', role: 'status', 'data-purpose': 'stale-editor-banner' },
+          h('div', { class: 'stale-banner-main' },
+            svgIcon('M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z', 16),
+            h('span', { class: 'stale-banner-text' }, 'Updated by a bulk action. Your unsaved edits are still shown.')),
+          h('div', { class: 'stale-banner-actions' }, reloadBtn, dismissBtn)),
+      );
+      staleBannerSlot.classList.remove('hidden');
+    }
+
+    const glossaryBodyEl = h('div', { class: 'glossary-body', 'data-purpose': 'editor-glossary-body' });
+
+    function renderGlossaryChips(glossaryList) {
+      const list = Array.isArray(glossaryList) ? glossaryList : [];
+      if (list.length) {
+        glossaryBodyEl.replaceChildren(
+          h('div', { class: 'glossary-chips' }, list.map((g) => {
+            const insertText = (g.keep_original ? g.term : g.translation) || g.term;
+            const metaTitle = [g.type, g.gender, g.note, 'Click to insert at cursor'].filter(Boolean).join(' · ');
+            return h('button', {
+              type: 'button',
+              class: 'chip chip-btn glossary-chip-btn',
+              disabled: isLocked,
+              'data-term': insertText,
+              title: metaTitle,
+              onmousedown: (e) => e.preventDefault(),
+              onclick: () => insertAtCursor(insertText),
+            },
+            h('b', {}, g.term), h('span', { class: 'muted', 'aria-hidden': 'true' }, '→'), insertText,
+            g.status === 'proposed' ? h('span', { class: 'muted' }, '(proposed)') : null);
+          })),
+        );
+      } else {
+        glossaryBodyEl.replaceChildren(h('div', { class: 'small muted' }, 'No matching glossary terms yet.'));
+      }
+    }
+    renderGlossaryChips(u.glossary || []);
+
+    activeEditor = {
+      id: u.id,
+      getBaseline: () => ({
+        target: origTarget,
+        target_f: origTargetF,
+        plural_forms: u.plural_forms || null,
+        status: u.status,
+        labels: currentLabels,
+        issues: baselineIssues,
+        dismissed_issues: baselineDismissed,
+        task_id: u.task_id || null,
+      }),
+      showStaleBanner,
+      hideStaleBanner,
+      updateGlossary: (nextGlossary) => {
+        u.glossary = Array.isArray(nextGlossary) ? nextGlossary : [];
+        renderGlossaryChips(u.glossary);
+      },
+    };
+
     const lockBanner = isLocked
       ? h('div', { class: 'lock-banner', role: 'alert', 'data-purpose': 'task-lock-banner' },
           h('div', { class: 'lock-banner-main' },
@@ -2964,6 +3130,7 @@ export async function strings(params = {}) {
             onclick: () => move(1).catch(fail),
           }, '↓'),
           h('button', { type: 'button', class: 'small editor-close', 'aria-label': 'Close editor', title: 'Close (Esc)', onclick: () => closeDrawer() }, '✕'))),
+      staleBannerSlot,
       lockBanner,
       sourceHeader,
       h('div', { class: 'source-block-wrap' }, sourceBlock, selectionGlossaryBtn),
@@ -3069,23 +3236,7 @@ export async function strings(params = {}) {
             title: 'Add a glossary term (Ctrl/Cmd+Shift+G)',
             onclick: () => openEditorAddTerm(),
           }, '+ Add term')),
-        u.glossary.length
-          ? h('div', { class: 'glossary-chips' }, u.glossary.map((g) => {
-              const insertText = (g.keep_original ? g.term : g.translation) || g.term;
-              const metaTitle = [g.type, g.gender, g.note, 'Click to insert at cursor'].filter(Boolean).join(' · ');
-              return h('button', {
-                type: 'button',
-                class: 'chip chip-btn glossary-chip-btn',
-                disabled: isLocked,
-                'data-term': insertText,
-                title: metaTitle,
-                onmousedown: (e) => e.preventDefault(),
-                onclick: () => insertAtCursor(insertText),
-              },
-              h('b', {}, g.term), h('span', { class: 'muted', 'aria-hidden': 'true' }, '→'), insertText,
-              g.status === 'proposed' ? h('span', { class: 'muted' }, '(proposed)') : null);
-            }))
-          : h('div', { class: 'small muted' }, 'No matching glossary terms yet.')),
+        glossaryBodyEl),
       buildConcordance(),
       u.similar.length
         ? h('div', { class: 'tm-section' },
@@ -3111,7 +3262,7 @@ export async function strings(params = {}) {
               }, 'Apply')))))
         : null,
       buildHistory());
-    ta.focus();
+    if (focusTarget) ta.focus();
   }
 
   const go = async (keepView = false, { skipDirtyCheck = false } = {}) => {
