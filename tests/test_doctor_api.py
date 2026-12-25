@@ -68,10 +68,11 @@ def test_doctor_requires_auth_token():
     assert status == 403
 
 
-def test_doctor_returns_all_13_grouped_checks(monkeypatch, tmp_path):
+def test_doctor_returns_all_14_grouped_checks(monkeypatch, tmp_path):
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     monkeypatch.setattr(paths, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(paths, "CONFIG_FILE", tmp_path / "localie.json")
     monkeypatch.setattr(paths, "antigravity_cli", lambda: None)
     monkeypatch.setattr(paths, "claude_cli", lambda: None)
     monkeypatch.setattr(paths, "gemini_cli", lambda: None)
@@ -85,11 +86,11 @@ def test_doctor_returns_all_13_grouped_checks(monkeypatch, tmp_path):
         assert isinstance(data[key], list)
 
     all_items = data["runtime"] + data["agents"] + data["extractors"] + data["storage"]
-    assert len(all_items) == 13
-    assert len(data["checks"]) == 13
+    assert len(all_items) == 14
+    assert len(data["checks"]) == 14
 
     assert [c["name"] for c in data["runtime"]] == ["Python"]
-    assert [c["name"] for c in data["storage"]] == ["projects_dir"]
+    assert [c["name"] for c in data["storage"]] == ["projects_dir", "localie_config"]
     assert [c["name"] for c in data["agents"]] == ["antigravity", "claude", "gemini"]
     assert {c["name"] for c in data["extractors"]} == {
         "UnityPy + TypeTreeGeneratorAPI",
@@ -125,9 +126,12 @@ def test_doctor_returns_all_13_grouped_checks(monkeypatch, tmp_path):
 
 
 def test_doctor_separates_fix_command_and_fix_instruction(monkeypatch, tmp_path):
-    # Force every check to fail so we can assert fix_command vs fix_instruction on all 13 entries.
+    # Force every check to fail so we can assert fix_command vs fix_instruction on all 14 entries.
     unwritable_dir = tmp_path / "missing_parent" / "projects"
+    corrupt_cfg = tmp_path / "localie.json"
+    corrupt_cfg.write_text("{broken", encoding="utf-8")
     monkeypatch.setattr(paths, "PROJECTS_DIR", unwritable_dir)
+    monkeypatch.setattr(paths, "CONFIG_FILE", corrupt_cfg)
     monkeypatch.setattr(paths, "LSLIB_DIVINE", tmp_path / "missing_divine.exe")
     monkeypatch.setattr(paths, "aesdumpster_exe", lambda: None)
     monkeypatch.setattr(paths, "retoc_exe", lambda: None)
@@ -156,6 +160,7 @@ def test_doctor_separates_fix_command_and_fix_instruction(monkeypatch, tmp_path)
         assert item["fix"], f"{name} should preserve backward-compatible fix"
 
     command_only = {
+        "localie_config": "localie doctor --repair-config",
         "claude": "npm i -g @anthropic-ai/claude-code",
         "gemini": "npm i -g @google/gemini-cli",
         "UnityPy + TypeTreeGeneratorAPI": "pip install UnityPy TypeTreeGeneratorAPI",
@@ -319,4 +324,54 @@ def test_doctor_reports_configured_api_providers(monkeypatch, tmp_path):
     doc = json.loads(body)
     assert doc["api_providers_configured"] == 1
     assert doc["configured_api_providers"] == ["OpenAI-compatible API"]
+
+
+def test_doctor_reports_localie_config_states(monkeypatch, tmp_path):
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir()
+    cfg_file = tmp_path / "localie.json"
+    monkeypatch.setattr(paths, "PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(paths, "CONFIG_FILE", cfg_file)
+    monkeypatch.setattr(paths, "antigravity_cli", lambda: None)
+    monkeypatch.setattr(paths, "claude_cli", lambda: "/usr/local/bin/claude")
+    monkeypatch.setattr(paths, "gemini_cli", lambda: None)
+    monkeypatch.setattr(
+        runner,
+        "engine_status",
+        lambda: {"antigravity": None, "claude": "/usr/local/bin/claude", "gemini": None},
+    )
+
+    # 1. Missing config -> ok: True
+    status, body = _call("GET", "/api/doctor", AUTH)
+    assert status == 200
+    doc = json.loads(body)
+    cfg_check = next(c for c in doc["storage"] if c["name"] == "localie_config")
+    assert cfg_check["ok"] is True
+    assert cfg_check["fix"] == ""
+    assert cfg_check["fix_command"] is None
+    assert doc["required_ok"] is True
+
+    # 2. Valid config -> ok: True
+    cfg_file.write_text(json.dumps({"projects_dir": str(projects_dir)}), encoding="utf-8")
+    status, body = _call("GET", "/api/doctor", AUTH)
+    assert status == 200
+    doc = json.loads(body)
+    cfg_check = next(c for c in doc["storage"] if c["name"] == "localie_config")
+    assert cfg_check["ok"] is True
+    assert doc["required_ok"] is True
+
+    # 3. Corrupt config -> ok: False with repair command and required_ok: False
+    cfg_file.write_bytes(b"\xff\xfe")
+    status, body = _call("GET", "/api/doctor", AUTH)
+    assert status == 200
+    doc = json.loads(body)
+    cfg_check = next(c for c in doc["storage"] if c["name"] == "localie_config")
+    assert cfg_check["ok"] is False
+    assert "utf-8" in cfg_check["detail"].lower()
+    assert cfg_check["fix"] == "localie doctor --repair-config"
+    assert cfg_check["fix_command"] == "localie doctor --repair-config"
+    assert cfg_check["fix_instruction"] is None
+    assert doc["required_ok"] is False
+    assert doc["missing_required"] == 1
+
 
