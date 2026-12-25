@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from localie.core import db, glossary, risk, tasks
+from localie.core import db, glossary, risk, tasks, workspace_glossary
 from localie.core.project import Project
 from localie.server import app as server
 from localie.server import jobs
@@ -425,3 +425,168 @@ def test_renaming_term_clears_old_flags_and_flags_new_matches(project):
 
 def test_schema_version_matches_current_without_extra_migration(project):
     assert db.schema_version(project.conn) == db.SCHEMA_VERSION
+
+
+def test_propagate_tracks_negative_workspace_ids_and_surfaces_stale_count(project):
+    ws_entry = workspace_glossary.add_entry(
+        {
+            "source_lang": "en",
+            "target_code": "el",
+            "term": "Emerald Grove",
+            "translation": "Σμαραγδένιο Άλσος",
+            "type": "location",
+        },
+        projects_dir=project.folder.parent,
+    )
+    neg_key = str(-int(ws_entry["id"]))
+
+    res = glossary.propagate(
+        project.conn,
+        project.lang,
+        ordinary=project.vocab(),
+        terms=["Emerald Grove"],
+        project=project,
+    )
+    assert res["stale"] == {neg_key: 2}
+    assert glossary.get_stale_counts(project.conn).get(neg_key) == 2
+    assert [f["code"] for f in _flags(project.conn, "u02")] == ["glossary"]
+    assert _risk(project.conn, "u02") == 40
+
+    # Inherited workspace listing surfaces cached stale_count for negative workspace ID
+    ws_listing = api_json("GET", f"/api/p/{project.slug}/glossary/workspace")
+    row = next(r for r in ws_listing["rows"] if r["id"] == ws_entry["id"])
+    assert row["override_state"] == "inherited"
+    assert row["stale_count"] == 2
+
+
+def test_workspace_mutations_and_settings_fanout_coalesced_propagation(tmp_path, monkeypatch):
+    projects_dir = tmp_path / "projects"
+    monkeypatch.setattr("localie.paths.PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(server, "PROJECTS_DIR", projects_dir)
+
+    def _make_proj(name: str, target_lang: str = "Greek", target_code: str = "el", *, use_ws: bool = True) -> Project:
+        pak = make_english_pak(
+            tmp_path / f"{name.lower().replace(' ', '_')}.pak",
+            [
+                ("u01", "Meet me at the Emerald Grove tonight."),
+                ("u02", "Watch the Moonrise Towers from afar."),
+            ],
+        )
+        p = Project.create(name, "bg3", target_lang, target_code, source_path=str(pak))
+        p.import_source()
+        if not use_ws:
+            p.update_settings({"use_workspace_glossary": False})
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='agent:test' WHERE uid='u01'",
+                ("Συνάντησέ με στο δάσος απόψε.",),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='translated', origin='agent:test' WHERE uid='u02'",
+                ("Κοίτα τους πύργους από μακριά.",),
+            )
+            risk.rescore(p.conn)
+        return p
+
+    p_inherit = _make_proj("Inherit Alpha")
+    p_opt_out = _make_proj("Opt Out Beta", use_ws=False)
+    p_french = _make_proj("French Gamma", target_lang="French", target_code="fr")
+    p_deleting = _make_proj("Deleting Delta")
+    # Folder missing project.json must be skipped silently
+    (projects_dir / "broken-folder").mkdir(parents=True, exist_ok=True)
+    server._DELETING_SLUGS.add(p_deleting.slug)
+
+    try:
+        # 1) Add workspace term -> fans out only to p_inherit
+        r_add = api_json(
+            "POST",
+            "/api/workspace/glossary",
+            {
+                "source_lang": "en",
+                "target_code": "el",
+                "term": "Emerald Grove",
+                "translation": "Σμαραγδένιο Άλσος",
+                "type": "location",
+            },
+        )
+        ws_id = r_add["row"]["id"]
+        neg_key = str(-int(ws_id))
+        assert set(r_add.get("propagation_jobs", {}).keys()) == {p_inherit.slug}
+        assert wait_job(r_add["propagation_jobs"][p_inherit.slug])["status"] == "done"
+
+        assert [f["code"] for f in _flags(p_inherit.conn, "u01")] == ["glossary"]
+        assert _risk(p_inherit.conn, "u01") == 40
+        assert glossary.get_stale_counts(p_inherit.conn).get(neg_key) == 1
+        assert _flags(p_opt_out.conn, "u01") == [] and _risk(p_opt_out.conn, "u01") == 0
+        assert _flags(p_french.conn, "u01") == [] and _risk(p_french.conn, "u01") == 0
+        assert _flags(p_deleting.conn, "u01") == [] and _risk(p_deleting.conn, "u01") == 0
+
+        # 2) Non-propagating workspace edit (note only) does not schedule propagation
+        r_note = api_json("PUT", f"/api/workspace/glossary/{ws_id}", {"note": "druids"})
+        assert "propagation_jobs" not in r_note
+
+        # 3) Editing translation to match u01 clears flag and stale count in p_inherit
+        r_edit = api_json("PUT", f"/api/workspace/glossary/{ws_id}", {"translation": "δάσος"})
+        assert set(r_edit.get("propagation_jobs", {}).keys()) == {p_inherit.slug}
+        assert wait_job(r_edit["propagation_jobs"][p_inherit.slug])["status"] == "done"
+        assert _flags(p_inherit.conn, "u01") == []
+        assert _risk(p_inherit.conn, "u01") == 0
+        assert neg_key not in glossary.get_stale_counts(p_inherit.conn)
+
+        # Edit back to mismatch, then delete -> clears flag and prunes negative ID
+        r_edit2 = api_json("PUT", f"/api/workspace/glossary/{ws_id}", {"translation": "Σμαραγδένιο Άλσος"})
+        assert wait_job(r_edit2["propagation_jobs"][p_inherit.slug])["status"] == "done"
+        assert _risk(p_inherit.conn, "u01") == 40
+        assert glossary.get_stale_counts(p_inherit.conn).get(neg_key) == 1
+
+        r_del = api_json("DELETE", f"/api/workspace/glossary/{ws_id}")
+        assert set(r_del.get("propagation_jobs", {}).keys()) == {p_inherit.slug}
+        assert wait_job(r_del["propagation_jobs"][p_inherit.slug])["status"] == "done"
+        assert _flags(p_inherit.conn, "u01") == []
+        assert _risk(p_inherit.conn, "u01") == 0
+        assert neg_key not in glossary.get_stale_counts(p_inherit.conn)
+
+        # 4) Workspace sync fans out to inheriting projects
+        with db.Tx(p_opt_out.conn):
+            p_opt_out.conn.execute(
+                "INSERT INTO glossary(term, translation, type, status, origin, updated_at) VALUES (?,?,?,?,?,?)",
+                ("Moonrise Towers", "Πύργοι της Σεληνανατολής", "location", "approved", "human", db.now()),
+            )
+        r_sync = api_json("POST", "/api/workspace/glossary/sync")
+        assert set(r_sync.get("propagation_jobs", {}).keys()) == {p_inherit.slug}
+        assert wait_job(r_sync["propagation_jobs"][p_inherit.slug])["status"] == "done"
+        assert [f["code"] for f in _flags(p_inherit.conn, "u02")] == ["glossary"]
+        assert _risk(p_inherit.conn, "u02") == 40
+        ws_stale_before = glossary.get_stale_counts(p_inherit.conn)
+        assert any(k.startswith("-") and v == 1 for k, v in ws_stale_before.items())
+
+        # 5) Toggling use_workspace_glossary off clears workspace flags & stale counts; toggling back on restores them
+        r_off = api_json(
+            "PUT",
+            f"/api/p/{p_inherit.slug}/glossary/workspace/settings",
+            {"use_workspace_glossary": False},
+        )
+        assert r_off.get("propagation_job")
+        assert wait_job(r_off["propagation_job"])["status"] == "done"
+        assert _flags(p_inherit.conn, "u02") == []
+        assert _risk(p_inherit.conn, "u02") == 0
+        assert not any(k.startswith("-") for k in glossary.get_stale_counts(p_inherit.conn))
+
+        r_on = api_json(
+            "PUT",
+            f"/api/p/{p_inherit.slug}/glossary/workspace/settings",
+            {"use_workspace_glossary": True},
+        )
+        assert r_on.get("propagation_job")
+        assert wait_job(r_on["propagation_job"])["status"] == "done"
+        assert [f["code"] for f in _flags(p_inherit.conn, "u02")] == ["glossary"]
+        assert _risk(p_inherit.conn, "u02") == 40
+        assert any(k.startswith("-") and v == 1 for k, v in glossary.get_stale_counts(p_inherit.conn).items())
+    finally:
+        server._DELETING_SLUGS.discard(p_deleting.slug)
+        p_inherit.close()
+        p_opt_out.close()
+        p_french.close()
+        p_deleting.close()
+        db.close_all_pools()

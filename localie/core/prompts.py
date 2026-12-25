@@ -461,20 +461,33 @@ def review_prompt(project: Project, ctx: dict, items: list[int], sources: dict[i
 
 
 def _any_decided(project: Project, terms: set[str]) -> bool:
-    found = {(r["term"] or "").lower() for r in project.conn.execute(
-        "SELECT term FROM glossary WHERE status IN ('approved','proposed')")} if terms else set()
-    return bool(found & terms)
+    if not terms:
+        return False
+    target_terms = {(t or "").strip().lower() for t in terms if (t or "").strip()}
+    if not target_terms:
+        return False
+    found = {
+        (r.get("term") or "").strip().lower()
+        for r in glossary.usable_rows(project.conn, project=project)
+        if (r.get("term") or "").strip()
+    }
+    return bool(found & target_terms)
 
 
 def glossary_decided_section(project: Project, exclude: set[str] | frozenset[str] = frozenset()) -> str:
     """The most used terms already decided (at most ``GLOSSARY_KNOWN_LIMIT``), without those in ``exclude``
     (lower case). The same for every batch of a run, so a model's prompt cache can hold it."""
-    known_rows = project.conn.execute(
-        "SELECT term, translation, type, gender, status, keep_original, note, sense FROM glossary "
-        "WHERE status IN ('approved','proposed') ORDER BY status='approved' DESC, freq DESC LIMIT ?",
-        (GLOSSARY_KNOWN_LIMIT + len(exclude),),
-    ).fetchall()
-    known = [dict(k) for k in known_rows if (k["term"] or "").lower() not in exclude][:GLOSSARY_KNOWN_LIMIT]
+    excluded = {(e or "").strip().lower() for e in exclude}
+    known_rows = [
+        k for k in glossary.usable_rows(project.conn, project=project)
+        if (k.get("term") or "").strip().lower() not in excluded
+    ]
+    known_rows.sort(key=lambda k: (
+        0 if k.get("status") == "approved" else 1,
+        -int(k.get("freq") or 0),
+        (k.get("term") or "").lower(),
+    ))
+    known = known_rows[:GLOSSARY_KNOWN_LIMIT]
     if not known:
         return ""
     return "## Terms already decided (keep the same style)\n" + "\n".join(glossary.brief_lines(known))
