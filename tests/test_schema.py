@@ -415,7 +415,7 @@ def test_section_covering_index_migration_and_query_plan(tmp_path):
     conn = db.connect(tmp_path / "sec_idx.db")
     try:
         conn.executescript(db.SCHEMA)
-        pre_ver = len(db.MIGRATIONS) - 1
+        pre_ver = db.MIGRATIONS.index(db._section_covering_index)
         for step in db.MIGRATIONS[:pre_ver]:
             step(conn)
         db.set_meta(conn, "schema_version", pre_ver)
