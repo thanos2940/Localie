@@ -23,6 +23,7 @@ MAX_PROVIDER_TEST_TIMEOUT = 10.0
 DEFAULT_PROVIDER_TEST_TIMEOUT = 8.0
 
 GlossaryStatus = Literal["candidate", "proposed", "approved", "rejected"]
+GlossaryOverrideStatus = Literal["approved", "proposed", "rejected"]
 GlossaryBulkAction = Literal["delete", "approve_all_proposed", "candidate", "proposed", "approved", "rejected"]
 UnitsBulkAction = Literal[
     "approve",
@@ -37,6 +38,84 @@ UnitsBulkAction = Literal[
     "remove_labels",
 ]
 PretranslateConflictMode = Literal["fill_empty", "overwrite_unapproved"]
+FallbackMode = Literal["reference", "source"]
+ExportMinStatus = Literal["translated", "checked", "reviewed"]
+ExportQaGate = Literal["off", "skip", "block"]
+ExportMode = Literal["manual", "batch", "interval"]
+UnitAction = Literal["save", "skip", "unskip", "reset", "dismiss_diff", "set_labels", "labels"]
+
+
+def _empty_str_to_none(value: Any) -> Any:
+    if value == "":
+        return None
+    return value
+
+
+def _coerce_non_negative_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("must be a non-negative integer")
+    if isinstance(value, int):
+        ival = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            ival = int(raw)
+        except ValueError as exc:
+            raise ValueError("must be a non-negative integer") from exc
+    else:
+        raise ValueError("must be a non-negative integer")
+    if ival < 0:
+        raise ValueError("must be non-negative")
+    return ival
+
+
+def _coerce_non_negative_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("must be a non-negative number")
+    if isinstance(value, (int, float)):
+        fval = float(value)
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            fval = float(raw)
+        except ValueError as exc:
+            raise ValueError("must be a non-negative number") from exc
+    else:
+        raise ValueError("must be a non-negative number")
+    if not math.isfinite(fval) or fval < 0:
+        raise ValueError("must be a non-negative number")
+    return fval
+
+
+def _coerce_settings_bool(value: Any) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off", ""):
+            return False
+    raise ValueError("must be a boolean")
+
+
+OptionalFallbackMode = Annotated[FallbackMode | None, BeforeValidator(_empty_str_to_none)]
+OptionalExportMinStatus = Annotated[ExportMinStatus | None, BeforeValidator(_empty_str_to_none)]
+OptionalExportQaGate = Annotated[ExportQaGate | None, BeforeValidator(_empty_str_to_none)]
+OptionalExportMode = Annotated[ExportMode | None, BeforeValidator(_empty_str_to_none)]
+OptionalNonNegativeInt = Annotated[int | None, BeforeValidator(_coerce_non_negative_int)]
+OptionalNonNegativeFloat = Annotated[float | None, BeforeValidator(_coerce_non_negative_float)]
+OptionalSettingsBool = Annotated[bool | None, BeforeValidator(_coerce_settings_bool)]
 
 
 def _require_int_list(value: Any) -> list[int]:
@@ -334,6 +413,7 @@ class TMPretranslateRequest(BaseModel):
         return value
 
 
+# ---- Projects and scan ----------------------------------------------------------------------
 class ProjectCreateRequest(BaseModel):
     """Request body for ``POST /api/projects``."""
 
@@ -374,6 +454,43 @@ class ProjectCreateRequest(BaseModel):
         return value.strip().strip('"').strip()
 
 
+class ScanRequest(BaseModel):
+    """Request body for ``POST /api/scan``."""
+
+    folder: StrictStr | None = None
+    file: StrictStr | None = None
+    source_lang: StrictStr | None = "en"
+    target_code: StrictStr | None = None
+
+
+class ScanResourceItem(BaseModel):
+    """Resource descriptor item inside ``POST /api/projects/from-scan``."""
+
+    model_config = ConfigDict(extra="allow")
+
+    path: StrictStr | None = None
+    format: StrictStr | None = None
+    id: StrictStr | None = None
+    engine_text: StrictBool | None = None
+
+
+class ProjectFromScanRequest(BaseModel):
+    """Request body for ``POST /api/projects/from-scan``."""
+
+    name: StrictStr = ""
+    target_code: StrictStr | None = None
+    target_lang: StrictStr | None = None
+    game_dir: StrictStr | None = None
+    resources: list[ScanResourceItem] = Field(default_factory=list)
+    reference: list[ScanResourceItem] | None = None
+    reference_path: StrictStr | None = None
+    import_reference_as_editable: StrictBool = False
+    title: StrictStr | None = None
+    engine: dict[StrictStr, Any] | None = None
+    source_lang: StrictStr | None = "en"
+    start: StrictBool = False
+
+
 class AddTargetLanguageRequest(BaseModel):
     """Request body for ``POST /api/p/{slug}/add-language``."""
 
@@ -390,6 +507,379 @@ class AddTargetLanguageRequest(BaseModel):
         if not code:
             raise ValueError("choose a target language")
         return pathguard.validate_target_code(code)
+
+
+class GameGroupRescanRequest(BaseModel):
+    """Request body for ``POST /api/game-groups/{group_id}/rescan``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    keep_uids: StrictStrList | None = None
+    keep_all: StrictBool = False
+    exclude_uids: StrictStrList | None = None
+    keep_approvals: StrictBool = False
+
+
+class SectionSwitchRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/sections``."""
+
+    ids: StrictStrList = Field(default_factory=list)
+    skip: StrictBool = False
+
+
+class ProjectDeleteRequest(BaseModel):
+    """Request body for ``DELETE /api/p/{slug}``."""
+
+    restore: StrictBool = False
+    force_delete_without_restore: StrictBool = False
+
+
+class ProjectReimportRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/import``."""
+
+    source_path: StrictStr | None = None
+    reference_path: StrictStr | None = None
+    import_reference_as_editable: StrictBool = False
+    dry_run: StrictBool = False
+    keep_uids: StrictStrList | None = None
+    keep_all: StrictBool = False
+    exclude_uids: StrictStrList | None = None
+    keep_approvals: StrictBool = False
+    diff_offset: StrictInt = Field(default=0, ge=0)
+    diff_limit: StrictInt = Field(default=200, gt=0)
+
+
+# ---- Providers and settings -----------------------------------------------------------------
+class ProviderSaveRequest(BaseModel):
+    """Request body for ``PUT /api/providers/{provider}``."""
+
+    api_key: StrictStr | None = None
+    base_url: StrictStr | None = None
+
+
+class PickFileRequest(BaseModel):
+    """Request body for ``POST /api/pick-file``."""
+
+    folder: StrictBool = False
+    title: StrictStr | None = None
+    types: list[list[StrictStr]] | None = None
+
+
+class ProjectSettingsRequest(BaseModel):
+    """Request body for ``PUT /api/p/{slug}/settings``."""
+
+    batch_units: OptionalNonNegativeInt = None
+    batch_chars: OptionalNonNegativeInt = None
+    review_units: OptionalNonNegativeInt = None
+    review_chars: OptionalNonNegativeInt = None
+    review_share: OptionalNonNegativeInt = None
+    keep_work_days: OptionalNonNegativeInt = None
+    keep_history: OptionalNonNegativeInt = None
+    keep_builds: OptionalNonNegativeInt = None
+    glossary_units: OptionalNonNegativeInt = None
+    include_reference: OptionalSettingsBool = None
+    stage_notes: OptionalSettingsBool = None
+    tm_examples: OptionalNonNegativeInt = None
+    tm_example_chars: OptionalNonNegativeInt = None
+    around_chars: OptionalNonNegativeInt = None
+    share_tm: OptionalSettingsBool = None
+    auto_pretranslate_tm: OptionalSettingsBool = None
+    share_glossary: OptionalSettingsBool = None
+    use_workspace_glossary: OptionalSettingsBool = None
+    build_fallback: OptionalFallbackMode = None
+    export_min_status: OptionalExportMinStatus = None
+    export_qa_gate: OptionalExportQaGate = None
+    game_dir: StrictStr | None = None
+    game_source_file: StrictStr | None = None
+    game_context_files: StrictStr | None = None
+    work_dir: StrictStr | None = None
+    export_mode: OptionalExportMode = None
+    export_min_gap: OptionalNonNegativeInt = None
+    export_interval: OptionalNonNegativeInt = None
+    claude_model: StrictStr | None = None
+    antigravity_model: StrictStr | None = None
+    antigravity_fallbacks: StrictStr | None = None
+    api_fallbacks: StrictStr | None = None
+    api_thinking_budget: StrictStr | StrictInt | None = None
+    api_reasoning_effort: StrictStr | None = None
+    cli_only: OptionalSettingsBool = None
+    budget_tokens_day: OptionalNonNegativeInt = None
+    budget_tokens_project: OptionalNonNegativeInt = None
+    budget_cost_project: OptionalNonNegativeFloat = None
+    claude_fallbacks: StrictStr | None = None
+    gemini_fallbacks: StrictStr | None = None
+    gemini_model: StrictStr | None = None
+
+
+class MigrateModelRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/migrate-model``."""
+
+    model: StrictStr | None = None
+
+
+# ---- Units and labels -----------------------------------------------------------------------
+class SavedFilterPayload(BaseModel):
+    """Filter object for ``POST /api/p/{slug}/saved-filters``."""
+
+    status: StrictStr | None = None
+    kind: StrictStr | None = None
+    q: StrictStr | None = None
+    field: StrictStr | None = None
+    code: StrictStr | None = None
+    sort: StrictStr | None = None
+    flagged: StrictBool | StrictStr | None = None
+    has_note: StrictBool | StrictStr | None = None
+    include_obsolete: StrictBool | StrictStr | None = None
+    grp: StrictStr | None = None
+    speaker: StrictStr | None = None
+    origin: StrictStr | None = None
+    label: StrictStr | None = None
+
+
+class SavedFilterCreateRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/saved-filters``."""
+
+    name: StrictStr
+    filters: SavedFilterPayload
+
+
+class UnitValidateRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/units/{uid}/validate``."""
+
+    target: StrictStr = ""
+    target_f: StrictStr | None = None
+    plural_forms: dict[StrictStr, StrictStr] | None = None
+
+
+class UnitDismissalCreateRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/units/{uid}/dismissals``."""
+
+    code: StrictStr
+
+
+class UnitDismissalDeleteRequest(BaseModel):
+    """Request body for ``DELETE /api/p/{slug}/units/{uid}/dismissals``."""
+
+    code: StrictStr | None = None
+
+
+class UnitLabelsRequest(BaseModel):
+    """Request body for ``POST`` and ``DELETE /api/p/{slug}/units/{uid}/labels``."""
+
+    label: StrictStr | None = None
+    labels: StrictStrList | None = None
+
+
+class UnitSaveRequest(BaseModel):
+    """Request body for ``PUT /api/p/{slug}/units/{uid}``."""
+
+    action: UnitAction = "save"
+    target: StrictStr = ""
+    target_f: StrictStr | None = None
+    plural_forms: dict[StrictStr, StrictStr] | None = None
+    note: StrictStr | None = None
+    approve: StrictBool | None = None
+    force: StrictBool = False
+    propagate: StrictBool = True
+    label: StrictStr | None = None
+    labels: StrictStrList | None = None
+
+
+class UnitHistoryRestoreRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/units/{uid}/history/{hid}/restore``."""
+
+    revert_batch: StrictBool = False
+
+
+# ---- Project and workspace glossaries -------------------------------------------------------
+class GlossaryWorkspaceSettingsRequest(BaseModel):
+    """Request body for ``PUT /api/p/{slug}/glossary/workspace/settings``."""
+
+    share_glossary: StrictBool | None = None
+    use_workspace_glossary: StrictBool | None = None
+
+
+class GlossaryWorkspaceSyncRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/glossary/workspace/sync``."""
+
+    all_projects: StrictBool = True
+    force: StrictBool = False
+
+
+class GlossaryWorkspaceOverrideRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/glossary/workspace/override``."""
+
+    term: StrictStr
+    translation: StrictStr | None = ""
+    type: StrictStr | None = ""
+    gender: StrictStr | None = ""
+    note: StrictStr | None = ""
+    sense: StrictStr | None = ""
+    status: GlossaryOverrideStatus = "approved"
+    case_sensitive: StrictBool | None = None
+    keep_original: StrictBool = False
+
+    @field_validator("term")
+    @classmethod
+    def _validate_term(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("term is empty")
+        return cleaned
+
+
+class GlossaryBootstrapRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/glossary/bootstrap``."""
+
+    min_freq: StrictInt = Field(default=3, gt=0)
+    limit: StrictInt = Field(default=4000, gt=0)
+
+
+class WorkspaceGlossaryAddRequest(BaseModel):
+    """Request body for ``POST /api/workspace/glossary``."""
+
+    term: StrictStr
+    source_lang: StrictStr | None = "en"
+    target_code: StrictStr | None = "el"
+    translation: StrictStr | None = ""
+    type: StrictStr | None = ""
+    gender: StrictStr | None = ""
+    note: StrictStr | None = ""
+    sense: StrictStr | None = ""
+    case_sensitive: StrictBool = False
+    keep_original: StrictBool = False
+    origin_project: StrictStr | None = ""
+
+    @field_validator("term")
+    @classmethod
+    def _validate_term(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("term is empty")
+        return cleaned
+
+
+class WorkspaceGlossaryEditRequest(BaseModel):
+    """Request body for ``PUT /api/workspace/glossary/{entry_id}``."""
+
+    term: StrictStr | None = None
+    translation: StrictStr | None = None
+    type: StrictStr | None = None
+    gender: StrictStr | None = None
+    note: StrictStr | None = None
+    sense: StrictStr | None = None
+    case_sensitive: StrictBool | None = None
+    keep_original: StrictBool | None = None
+    origin_project: StrictStr | None = None
+
+    @model_validator(mode="after")
+    def _validate_term(self) -> WorkspaceGlossaryEditRequest:
+        if "term" in self.model_fields_set and (self.term is None or not self.term.strip()):
+            raise ValueError("term is empty")
+        return self
+
+
+# ---- Tasks and runner -----------------------------------------------------------------------
+class TaskCreateRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/tasks``."""
+
+    kind: StrictStr = "translate"
+    unit_kind: StrictStr | None = None
+    agent: StrictStr | None = None
+    max_units: StrictInt | None = Field(default=None, gt=0)
+
+
+class TaskActionRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/tasks/{task_id}/{action}``."""
+
+    partial: StrictBool = False
+    agent: StrictStr | None = None
+
+
+class RunnerActionRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/runner/{action}``."""
+
+    engine: StrictStr | None = None
+    model: StrictStr | None = None
+    fallback_models: StrictStr | StrictStrList | None = None
+    review_model: StrictStr | None = None
+    lanes: StrictInt | None = Field(default=None, gt=0)
+    phases: StrictStrList | None = None
+    unit_kind: StrictStr | None = None
+    batch_units: StrictInt | None = Field(default=None, ge=0)
+    fix_rounds: StrictInt | None = Field(default=None, ge=0)
+    max_batches: StrictInt | None = Field(default=None, ge=0)
+    auto_guides: StrictBool | None = None
+    auto_fonts: StrictBool | None = None
+
+
+# ---- Game and build -------------------------------------------------------------------------
+class GameSettingsRequest(BaseModel):
+    """Request body for ``PUT /api/p/{slug}/game``."""
+
+    game_dir: StrictStr | None = None
+    game_source_file: StrictStr | None = None
+    game_context_files: StrictStr | None = None
+    work_dir: StrictStr | None = None
+    export_mode: OptionalExportMode = None
+    export_min_gap: OptionalNonNegativeInt = None
+    export_interval: OptionalNonNegativeInt = None
+    build_fallback: OptionalFallbackMode = None
+    export_min_status: OptionalExportMinStatus = None
+    export_qa_gate: OptionalExportQaGate = None
+
+
+class GameActionRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/game/{action}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    candidate: StrictStr | None = None
+    fallback: OptionalFallbackMode = None
+    min_status: OptionalExportMinStatus = None
+    qa_gate: OptionalExportQaGate = None
+    dry_run: StrictBool = False
+    keep_uids: StrictStrList | None = None
+    keep_all: StrictBool = False
+    exclude_uids: StrictStrList | None = None
+    keep_approvals: StrictBool = False
+    diff_offset: StrictInt = Field(default=0, ge=0)
+    diff_limit: StrictInt = Field(default=200, gt=0)
+
+
+class FontReplacementItem(BaseModel):
+    """Single font replacement entry for ``PUT /api/p/{slug}/fonts``."""
+
+    model_config = ConfigDict(extra="allow")
+
+    font_id: StrictStr | None = None
+    action: StrictStr | None = None
+    install: StrictStr | None = None
+    path: StrictStr | None = None
+    member: StrictStr | None = None
+    container: StrictStr | None = None
+    name: StrictStr | None = None
+    reason: StrictStr | None = None
+
+
+class ProjectFontsSaveRequest(BaseModel):
+    """Request body for ``PUT /api/p/{slug}/fonts``."""
+
+    replacements: dict[StrictStr, FontReplacementItem] = Field(default_factory=dict)
+
+
+class QaSendBackRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/qa/send-back``."""
+
+    codes: StrictStrList = Field(default_factory=list)
+
+
+class BuildRunRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/build``."""
+
+    fallback: OptionalFallbackMode = None
+    min_status: OptionalExportMinStatus = None
+    qa_gate: OptionalExportQaGate = None
 
 
 class InstallRequest(BaseModel):
@@ -471,3 +961,27 @@ class ProjectSettingsUpdateRequest(BaseModel):
         if self.export_qa_gate is not None and self.export_qa_gate not in EXPORT_QA_GATES:
             raise ValueError(f"export_qa_gate must be one of {', '.join(EXPORT_QA_GATES)}")
         return self
+
+
+# ---- TM and storage -------------------------------------------------------------------------
+class TMSettingsRequest(BaseModel):
+    """Request body for ``PUT /api/p/{slug}/tm/settings``."""
+
+    share_tm: StrictBool | None = None
+    auto_pretranslate_tm: StrictBool | None = None
+
+
+class TMSyncRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/tm/sync``."""
+
+    all_projects: StrictBool = False
+    force: StrictBool = False
+
+
+class StorageCleanRequest(BaseModel):
+    """Request body for ``POST /api/p/{slug}/storage/clean``."""
+
+    keep_work_days: OptionalNonNegativeInt = None
+    keep_history: OptionalNonNegativeInt = None
+    keep_builds: OptionalNonNegativeInt = None
+    vacuum: StrictBool = True

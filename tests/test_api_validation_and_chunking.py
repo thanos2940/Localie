@@ -415,3 +415,198 @@ def test_game_rescan_validation_and_project_delete_cancels_rescan_job(tmp_path: 
     finally:
         runner.drop(slug)
         db.close_all_pools()
+
+
+def test_all_mutating_routes_use_typed_schemas_no_untyped_dict_bodies():
+    """AST regression check: zero mutating routes in localie/server/app.py accept untyped dict bodies."""
+    import ast
+
+    app_path = Path(server.__file__)
+    tree = ast.parse(app_path.read_text(encoding="utf-8"))
+    mutating_methods = {"post", "put", "patch", "delete"}
+    total_mutating = 0
+    offenders: list[str] = []
+
+    def _contains_dict(ann: ast.AST | None) -> bool:
+        if ann is None:
+            return False
+        for node in ast.walk(ann):
+            if isinstance(node, ast.Name) and node.id == "dict":
+                return True
+        return False
+
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        is_mutating = False
+        for dec in node.decorator_list:
+            if (
+                isinstance(dec, ast.Call)
+                and isinstance(dec.func, ast.Attribute)
+                and isinstance(dec.func.value, ast.Name)
+                and dec.func.value.id == "app"
+                and dec.func.attr in mutating_methods
+            ):
+                is_mutating = True
+                break
+        if not is_mutating:
+            continue
+        total_mutating += 1
+        for arg in node.args.args + node.args.kwonlyargs:
+            if _contains_dict(arg.annotation):
+                offenders.append(f"{node.name}({arg.arg}: {ast.unparse(arg.annotation)}) at L{node.lineno}")
+
+    assert total_mutating >= 59, f"expected at least 59 mutating routes, found {total_mutating}"
+    assert offenders == [], f"Found untyped dict body parameters on mutating routes: {offenders}"
+
+
+def test_malformed_payloads_return_400_across_hardened_mutating_routes(tmp_path: Path, monkeypatch):
+    slug, _folder, unit_ids = _seed_generic_project(tmp_path, monkeypatch, name="Hardened Schemas")
+    client = _client()
+    uid = unit_ids[0]
+
+    try:
+        # create_from_scan
+        for bad in (
+            {"name": 123, "target_code": "el", "game_dir": str(tmp_path), "resources": []},
+            {"name": "X", "target_code": "el", "game_dir": str(tmp_path), "resources": "not-a-list"},
+            {"name": "X", "target_code": "el", "game_dir": str(tmp_path), "resources": [123]},
+            {"name": "X", "target_code": "el", "game_dir": str(tmp_path), "resources": [], "engine": "bad"},
+        ):
+            _assert_validation_error(client.post("/api/projects/from-scan", headers=AUTH, json=bad))
+
+        # reimport
+        for bad in (
+            {"diff_offset": -1},
+            {"diff_offset": True},
+            {"diff_limit": 0},
+            {"diff_limit": "200"},
+            {"keep_uids": "u1"},
+            {"exclude_uids": [123]},
+            {"dry_run": "yes"},
+        ):
+            _assert_validation_error(client.post(f"/api/p/{slug}/import", headers=AUTH, json=bad))
+
+        # save_unit
+        for bad in (
+            {"target": 123},
+            {"target": None},
+            {"action": "bogus_action"},
+            {"approve": "yes"},
+            {"plural_forms": "not-a-dict"},
+            {"plural_forms": {"one": 42}},
+            {"labels": "not-a-list"},
+        ):
+            _assert_validation_error(client.put(f"/api/p/{slug}/units/{uid}", headers=AUTH, json=bad))
+
+        # glossary_workspace_override
+        for bad in (
+            {"term": 123},
+            {"term": "   "},
+            {"term": "Sword", "status": "bogus"},
+            {"term": "Sword", "keep_original": "yes"},
+            {"term": "Sword", "case_sensitive": 1},
+        ):
+            _assert_validation_error(client.post(f"/api/p/{slug}/glossary/workspace/override", headers=AUTH, json=bad))
+
+        # glossary_bootstrap
+        for bad in (
+            {"min_freq": 0},
+            {"min_freq": -2},
+            {"min_freq": "3"},
+            {"min_freq": True},
+            {"limit": 0},
+            {"limit": -5},
+            {"limit": False},
+        ):
+            _assert_validation_error(client.post(f"/api/p/{slug}/glossary/bootstrap", headers=AUTH, json=bad))
+
+        # workspace_glossary_add
+        for bad in (
+            {"term": 123, "translation": "x"},
+            {"term": "", "translation": "x"},
+            {"term": "Hero", "translation": ["x"]},
+            {"term": "Hero", "keep_original": "true"},
+        ):
+            _assert_validation_error(client.post("/api/workspace/glossary", headers=AUTH, json=bad))
+
+        # game_action (export) and build_run reject invalid fallback, min_status, qa_gate
+        for bad in (
+            {"fallback": "invalid"},
+            {"fallback": 123},
+            {"min_status": "unknown"},
+            {"qa_gate": "strict"},
+        ):
+            _assert_validation_error(client.post(f"/api/p/{slug}/game/export", headers=AUTH, json=bad))
+            _assert_validation_error(client.post(f"/api/p/{slug}/build", headers=AUTH, json=bad))
+    finally:
+        jobs.cancel_and_wait(slug, timeout=5.0)
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_tm_import_runs_in_worker_thread_and_preserves_value_error_400(tmp_path: Path, monkeypatch):
+    import asyncio
+    import httpx
+    from localie.core import interchange
+
+    slug, _folder, _ = _seed_generic_project(tmp_path, monkeypatch, name="Threaded TM Import")
+
+    import_entered = threading.Event()
+    release_import = threading.Event()
+    import_thread_id: list[int] = []
+    loop_thread_id = threading.get_ident()
+
+    def slow_import(p, data, filename="", dry_run=True):
+        import_thread_id.append(threading.get_ident())
+        import_entered.set()
+        release_import.wait(timeout=5.0)
+        if b"BAD_TMX" in data:
+            raise ValueError("malformed TMX payload")
+        return {"ok": True, "imported": 0, "skipped": 0, "dry_run": dry_run}
+
+    monkeypatch.setattr(interchange, "import_workspace_tm_tmx", slow_import)
+
+    async def _run():
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as ac:
+            tmx_task = asyncio.create_task(
+                ac.post(
+                    f"/api/p/{slug}/tm/import",
+                    headers=AUTH,
+                    files={"file": ("sample.tmx", b"<tmx/>", "application/xml")},
+                    data={"dry_run": "true"},
+                )
+            )
+            # Wait until slow_import is running in the worker thread
+            deadline = time.monotonic() + 3.0
+            while not import_entered.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert import_entered.is_set(), "tm_import did not enter worker thread"
+
+            # While tm_import is blocked, the event loop must stay responsive to concurrent HTTP requests
+            health_resp = await ac.get(f"/api/p/{slug}/tm", headers=AUTH)
+            assert health_resp.status_code == 200, health_resp.text
+
+            release_import.set()
+            tmx_resp = await tmx_task
+            assert tmx_resp.status_code == 200, tmx_resp.text
+            assert tmx_resp.json()["pretranslated"] == 0
+
+            # ValueError from interchange.import_workspace_tm_tmx still maps to HTTP 400
+            bad_resp = await ac.post(
+                f"/api/p/{slug}/tm/import",
+                headers=AUTH,
+                files={"file": ("bad.tmx", b"BAD_TMX", "application/xml")},
+                data={"dry_run": "true"},
+            )
+            assert bad_resp.status_code == 400, bad_resp.text
+            assert "malformed TMX payload" in bad_resp.text
+
+    try:
+        asyncio.run(_run())
+        assert import_thread_id and import_thread_id[0] != loop_thread_id
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+

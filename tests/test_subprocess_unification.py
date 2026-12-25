@@ -393,25 +393,33 @@ def test_jobs_coalesce_concurrent_get_observes_consistent_state():
     assert snapshots, "Expected at least one concurrent snapshot"
 
 
-def test_jobs_coalesce_error_and_cancel_lock_invariants():
-    # Error path sets status, error, trace, and finished_at atomically under _LOCK
+def test_jobs_coalesce_error_and_cancel_lock_invariants(caplog):
+    # Error path sets status, redacted error, and finished_at atomically under _LOCK without exposing trace
     def failing(batch, progress):
         progress("about to fail")
         raise RuntimeError("boom in coalesce")
 
-    err_id = jobs.coalesce("test-coalesce-err", "qa", [1], failing)
-    deadline = time.monotonic() + 5.0
-    snap = None
-    while time.monotonic() < deadline:
-        snap = jobs.get(err_id)
-        if snap and snap["finished_at"] is not None:
-            break
-        time.sleep(0.01)
+    with caplog.at_level("ERROR", logger="localie.server.jobs"):
+        err_id = jobs.coalesce("test-coalesce-err", "qa", [1], failing, project="coalesce-slug")
+        deadline = time.monotonic() + 5.0
+        snap = None
+        while time.monotonic() < deadline:
+            snap = jobs.get(err_id)
+            if snap and snap["finished_at"] is not None:
+                break
+            time.sleep(0.01)
     assert snap is not None
     assert snap["status"] == "error"
-    assert snap["error"] == "boom in coalesce"
-    assert "RuntimeError: boom in coalesce" in snap["trace"]
+    assert snap["error"] == "Internal server error"
+    assert "trace" not in snap
     assert snap["finished_at"] is not None
+    assert any(
+        err_id in rec.getMessage()
+        and "qa" in rec.getMessage()
+        and "coalesce-slug" in rec.getMessage()
+        and rec.exc_info is not None
+        for rec in caplog.records
+    )
 
     # Cancel path appends "Stopped." and caps messages at MAX_MESSAGES
     started = threading.Event()

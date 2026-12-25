@@ -75,7 +75,7 @@ def test_finished_jobs_are_forgotten_on_get(monkeypatch):
     assert jobs.get(old) is None
 
 
-def test_concurrent_get_during_progress_and_error_trace_has_no_dict_race():
+def test_concurrent_get_during_progress_and_error_trace_has_no_dict_race(caplog):
     errors: list[Exception] = []
     done = threading.Event()
 
@@ -84,31 +84,78 @@ def test_concurrent_get_during_progress_and_error_trace_has_no_dict_race():
             progress(f"step {i}")
         raise RuntimeError("boom")
 
-    job_id = jobs.start("qa", work, project=None)
+    with caplog.at_level("ERROR", logger="localie.server.jobs"):
+        job_id = jobs.start("qa", work, project="demo-slug")
 
-    def poller():
-        while not done.is_set():
-            try:
-                snap = jobs.get(job_id)
-                if snap is not None:
-                    # Iterating messages snapshot must never race with runner mutations
-                    _ = list(snap["messages"])
-                    if snap["status"] == "error":
-                        assert "trace" in snap
-                        done.set()
-            except Exception as exc:
-                errors.append(exc)
-                done.set()
+        def poller():
+            while not done.is_set():
+                try:
+                    snap = jobs.get(job_id)
+                    if snap is not None:
+                        # Iterating messages snapshot must never race with runner mutations
+                        _ = list(snap["messages"])
+                        if snap["status"] == "error":
+                            assert "trace" not in snap
+                            done.set()
+                except Exception as exc:
+                    errors.append(exc)
+                    done.set()
 
-    threads = [threading.Thread(target=poller) for _ in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=5.0)
+        threads = [threading.Thread(target=poller) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
 
-    assert not errors
-    final = wait(job_id)
-    assert final["status"] == "error" and final["error"] == "boom" and "RuntimeError: boom" in final["trace"]
+        assert not errors
+        final = wait(job_id)
+
+    assert final["status"] == "error"
+    assert final["error"] == "Internal server error"
+    assert "trace" not in final
+    assert any(
+        job_id in rec.getMessage()
+        and "qa" in rec.getMessage()
+        and "demo-slug" in rec.getMessage()
+        and rec.exc_info is not None
+        and "RuntimeError: boom" in (rec.exc_text or "") or "RuntimeError" in str(rec.exc_info)
+        for rec in caplog.records
+    )
+
+
+def test_user_error_message_is_preserved_without_trace_and_http_endpoint_omits_trace(caplog):
+    from fastapi.testclient import TestClient
+    from localie.server import app as server
+
+    with caplog.at_level("ERROR", logger="localie.server.jobs"):
+        user_job = jobs.start("qa", lambda progress: (_ for _ in ()).throw(ValueError("bad input value")), project="proj-u")
+        user_final = wait(user_job)
+
+        internal_job = jobs.start("build", lambda progress: (_ for _ in ()).throw(RuntimeError("/secret/local/path")), project="proj-i")
+        internal_final = wait(internal_job)
+
+    assert user_final["status"] == "error"
+    assert user_final["error"] == "bad input value"
+    assert "trace" not in user_final
+
+    assert internal_final["status"] == "error"
+    assert internal_final["error"] == "Internal server error"
+    assert "trace" not in internal_final
+
+    client = TestClient(server.app, base_url="http://127.0.0.1:8765", raise_server_exceptions=False)
+    auth = {"Host": "127.0.0.1:8765", "X-Localie-Token": server.API_TOKEN}
+    resp = client.get(f"/api/jobs/{internal_job}", headers=auth)
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["status"] == "error"
+    assert payload["error"] == "Internal server error"
+    assert "trace" not in payload
+    assert "/secret/local/path" not in resp.text
+
+    assert any(
+        internal_job in rec.getMessage() and "build" in rec.getMessage() and "proj-i" in rec.getMessage()
+        for rec in caplog.records
+    )
 
 
 def test_read_only_and_idempotent_jobs_are_cancellable_while_import_is_not():

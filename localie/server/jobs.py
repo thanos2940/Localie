@@ -1,14 +1,35 @@
 """Background jobs (import, glossary bootstrap, QA, build) with progress messages."""
 from __future__ import annotations
 
+import logging
 import threading
 import time
-import traceback
 import uuid
 from pathlib import Path
 from typing import Callable, Iterable
 
-from ..core import db, glossary
+from ..core import build as builder, db, gamefiles, glossary, tasks
+from ..formats.base import FormatError
+
+log = logging.getLogger(__name__)
+_USER_ERRORS = (
+    ValueError,
+    LookupError,
+    FileNotFoundError,
+    FileExistsError,
+    tasks.TaskError,
+    db.SchemaError,
+    FormatError,
+    gamefiles.GameBusy,
+    gamefiles.GameLocked,
+    builder.ExportBlockedError,
+)
+
+
+def _safe_error_message(exc: Exception) -> str:
+    if isinstance(exc, _USER_ERRORS) and not isinstance(exc, KeyError):
+        return str(exc) or exc.__class__.__name__
+    return "Internal server error"
 
 _JOBS: dict[str, dict] = {}
 _COALESCED: dict[str, dict] = {}
@@ -88,11 +109,11 @@ def start(
                 job["messages"].append("Stopped.")
                 del job["messages"][:-MAX_MESSAGES]
         except Exception as exc:  # reported to the GUI
-            trace = traceback.format_exc()[-3000:]
+            log.exception("Background job %s (label=%s, project=%s) failed", job_id, label, project)
+            err = _safe_error_message(exc)
             with _LOCK:
                 job["status"] = "error"
-                job["error"] = str(exc)
-                job["trace"] = trace
+                job["error"] = err
         finally:
             finished_at = db.now()
             done_mono = time.monotonic()
@@ -256,11 +277,11 @@ def coalesce(
                     job["messages"].append("Stopped.")
                     del job["messages"][:-MAX_MESSAGES]
             except Exception as exc:
-                trace = traceback.format_exc()[-3000:]
+                log.exception("Background job %s (label=%s, project=%s) failed", job_id, label, project)
+                err = _safe_error_message(exc)
                 with _LOCK:
                     job["status"] = "error"
-                    job["error"] = str(exc)
-                    job["trace"] = trace
+                    job["error"] = err
             finally:
                 finished_at = db.now()
                 done_mono = time.monotonic()
