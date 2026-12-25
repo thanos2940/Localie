@@ -71,6 +71,7 @@
   ],
   "punctuation_checks": [],
   "cased": false,
+  "uses_sentence_periods": false,
   "expansion": 0.9,
   "plural_categories": [
     "other"

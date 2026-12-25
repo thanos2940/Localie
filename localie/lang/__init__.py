@@ -74,6 +74,8 @@ class Language:
     plural_categories: tuple[str, ...] = DEFAULT_PLURAL_CATEGORIES
     plural_examples: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_PLURAL_EXAMPLES))
     plural_forms_header: str = DEFAULT_PLURAL_FORMS_HEADER
+    uses_sentence_periods: bool = True
+    capitalizes_nouns: bool = False
 
     @property
     def primary_plural_category(self) -> str:
@@ -134,6 +136,8 @@ def _load_profile(path: Path) -> Language:
         plural_categories=plural_categories,
         plural_examples=plural_examples,
         plural_forms_header=plural_forms_header,
+        uses_sentence_periods=bool(raw.get("uses_sentence_periods", True)),
+        capitalizes_nouns=bool(raw.get("capitalizes_nouns", False)),
     )
 
 

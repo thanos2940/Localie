@@ -264,7 +264,10 @@ def train(batches) -> Model:
 
 
 _default: Model | None = None
-_default_adapted: dict[tuple[str, bool, float, str, bool, float], Model] = {}
+_default_adapted: dict[
+    tuple[str, bool, bool, bool, float, str, bool, bool, bool, float],
+    Model,
+] = {}
 
 
 def default_model(source_lang: langs.Language | None = None,
@@ -280,12 +283,21 @@ def default_model(source_lang: langs.Language | None = None,
     tgt_exp = tgt.expansion if tgt.expansion > 0 else 1.0
     if (src.code, tgt.code) == ("en", "el"):      # what the shipped model was trained on
         return _default
-    key = (src.code, src.cased, src_exp, tgt.code, tgt.cased, tgt_exp)
+    key = (
+        src.code, src.cased, src.uses_sentence_periods, src.capitalizes_nouns, src_exp,
+        tgt.code, tgt.cased, tgt.uses_sentence_periods, tgt.capitalizes_nouns, tgt_exp,
+    )
     m = _default_adapted.get(key)
     if m is None:
         table = {f: dict(vals) for f, vals in _default.table.items()}
-        if not src.cased or not tgt.cased:
+        if not src.cased or not tgt.cased or src.capitalizes_nouns != tgt.capitalizes_nouns:
             table["caps"] = {k: 0.0 for k in table.get("caps", {})}
+        if not src.uses_sentence_periods or not tgt.uses_sentence_periods:
+            table["sent"] = {k: 0.0 for k in table.get("sent", {})}
+            table["end"] = {
+                k: (0.0 if "." in str(k) else v)
+                for k, v in table.get("end", {}).items()
+            }
         m = Model(table, _default.trained_on, math.log(tgt_exp / src_exp))
         _default_adapted[key] = m
     return m
