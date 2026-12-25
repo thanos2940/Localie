@@ -211,10 +211,13 @@ LEGACY_ANTIGRAVITY_MODELS = ("gemini-3.8-flash-low", "gemini-hydrogen-low")
 
 
 def clear_caches(folder: Path, *, include_vocab: bool = False) -> None:
-    """Drop in-memory stats cache (and optionally vocab cache) for a project folder."""
+    """Drop in-memory stats and section caches (and optionally vocab cache) for a project folder."""
+    from . import sections
+
     key = str(Path(folder))
     with _STATS_LOCK:
         _STATS.pop(key, None)
+    sections.clear_cache(folder)
     if include_vocab:
         with _VOCAB_LOCK:
             for k in [k for k in _VOCAB if k[0] == key]:
@@ -1012,6 +1015,7 @@ class Project:
                         pass
                     since_checkpoint = 0
                 progress(f"Updating changed strings… {min(i + len(change_chunk), len(changes)):,} / {len(changes):,}")
+        clear_caches(self.folder)
         added, changed = len(inserts), len(changes)
         updates: dict = {"imported_at": db.now()}
         if path:

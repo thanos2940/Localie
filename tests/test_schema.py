@@ -409,3 +409,55 @@ def test_unit_stats_migration_idempotency_and_triggers(tmp_path):
         conn.close()
 
 
+def test_section_covering_index_migration_and_query_plan(tmp_path):
+    from localie.core.project import SKIP_KINDS
+
+    conn = db.connect(tmp_path / "sec_idx.db")
+    try:
+        conn.executescript(db.SCHEMA)
+        pre_ver = len(db.MIGRATIONS) - 1
+        for step in db.MIGRATIONS[:pre_ver]:
+            step(conn)
+        db.set_meta(conn, "schema_version", pre_ver)
+        assert "ix_units_section_cov" not in {
+            r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        }
+
+        db.init(conn)
+        db.init(conn)  # idempotent
+        assert db.schema_version(conn) == db.SCHEMA_VERSION
+        indexes = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        assert "ix_units_section_cov" in indexes
+
+        skip_ph = ",".join("?" * len(SKIP_KINDS))
+        count_plan = " ".join(
+            r["detail"]
+            for r in conn.execute(
+                f"EXPLAIN QUERY PLAN SELECT ({db.SECTION_KEY_EXPR}) AS section, "
+                f"COUNT(*) AS total, "
+                f"SUM(CASE WHEN status = 'skip' THEN 1 ELSE 0 END) AS skipped, "
+                f"SUM(CASE WHEN status IN ('new', 'claimed') THEN 1 ELSE 0 END) AS todo "
+                f"FROM units "
+                f"WHERE status != 'obsolete' AND kind NOT IN ({skip_ph}) "
+                f"GROUP BY ({db.SECTION_KEY_EXPR}) "
+                f"HAVING COUNT(*) >= ? ORDER BY total DESC, section ASC LIMIT ?",
+                (*SKIP_KINDS, 5, 400),
+            )
+        )
+        assert "COVERING INDEX ix_units_section_cov" in count_plan
+
+        skip_plan = " ".join(
+            r["detail"]
+            for r in conn.execute(
+                f"EXPLAIN QUERY PLAN SELECT id FROM units "
+                f"WHERE status != 'obsolete' "
+                f"AND ({db.SECTION_KEY_EXPR}) IN (?, ?) "
+                f"AND status = ? AND kind NOT IN ({skip_ph}) AND task_id IS NULL",
+                ("grp_a", "file:r01", "new", *SKIP_KINDS),
+            )
+        )
+        assert "COVERING INDEX ix_units_section_cov" in skip_plan
+    finally:
+        conn.close()
+
+
