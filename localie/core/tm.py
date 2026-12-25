@@ -501,6 +501,7 @@ def _validate_tm_candidate(
             vocab=vocab,
             strict_breaks=not (free and free(uid)),
             uid=uid,
+            source_lang=project.source_lang,
         )
     else:
         issues = markup.validate(
@@ -512,6 +513,7 @@ def _validate_tm_candidate(
             strict_breaks=not (free and free(uid)),
             ctx=val_ctx,
             uid=uid,
+            source_lang=project.source_lang,
         )
     tgt_stripped = target.strip()
     if tgt_stripped and tgt_stripped != source.strip():
@@ -615,7 +617,8 @@ def pretranslate_units(
                 usable = glossary.usable_rows(conn, project=project)
                 vocab = project.vocab()
                 val_ctx = markup.context(project.adapter, project.lang, vocab=vocab,
-                                         allow_latin={g["term"] for g in usable if g["keep_original"]})
+                                         allow_latin={g["term"] for g in usable if g["keep_original"]},
+                                         source_lang=project.source_lang)
                 matcher = glossary.Matcher(usable, vocab)
             matched += 1
             issues = _validate_tm_candidate(project, r["uid"], r["source"], new_target, r["kind"],

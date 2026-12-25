@@ -30,7 +30,7 @@ WAL_CHECKPOINT_ROWS = 10000
 _VOCAB: dict[tuple, set[str]] = {}
 _VOCAB_LOCK = threading.Lock()
 _VOCAB_LOCKS: dict[str, threading.Lock] = {}
-_VOCAB_META_KEY = "source_vocab"
+_VOCAB_META_KEY = "source_vocab_v2"
 _STATS: dict[str, tuple[float, object, dict]] = {}   # project folder -> (when counted, db version, the counts)
 _STATS_LOCK = threading.Lock()
 _STATS_LOCKS: dict[str, threading.Lock] = {}
@@ -449,6 +449,27 @@ def classify_project_error(folder: Path, exc: Exception, config: dict | None = N
     )
 
 
+def resolve_source_lang(raw: str | None) -> langs.Language:
+    """Resolve a project's configured source language to its canonical Language profile, defaulting to English."""
+    if not raw or not isinstance(raw, str) or not raw.strip():
+        return langs.get("en")
+    profiles = langs.all_profiles()
+    raw_s = raw.strip()
+    prof = langs.get(raw_s)
+    if prof.code in profiles:
+        return prof
+    from . import tm
+    code = tm.normalize_source_lang(raw_s)
+    prof = langs.get(code)
+    if prof.code in profiles:
+        return prof
+    raw_low = raw_s.lower()
+    for p in profiles.values():
+        if p.name.lower() == raw_low:
+            return p
+    return langs.get("en")
+
+
 class Project:
     def __init__(self, folder: Path):
         self.folder = Path(folder)
@@ -470,6 +491,10 @@ class Project:
     @property
     def name(self) -> str:
         return self.config["name"]
+
+    @property
+    def source_lang(self) -> langs.Language:
+        return resolve_source_lang(self.config.get("source_lang"))
 
     @property
     def game_title(self) -> str:
@@ -711,13 +736,65 @@ class Project:
     # ---- import -------------------------------------------------------------
     def check_source_language(self, entries) -> None:
         """Refuse a 'source' file that is already in the target language."""
-        if self.lang.script is None:
+        tgt_lang = self.lang
+        if tgt_lang.script is None:
+            return
+        src_lang = self.source_lang
+        if src_lang.code == tgt_lang.code:
             return
         sample = [e.text for e in entries[:: max(1, len(entries) // 2000)] if e.text.strip()]
-        in_target = sum(1 for t in sample if self.lang.script.search(t))
-        if sample and in_target / len(sample) > 0.2:
+        if not sample:
+            return
+        if not langs.scripts_overlap(src_lang, tgt_lang):
+            in_target = sum(1 for t in sample if tgt_lang.script.search(t))
+            if in_target / len(sample) > 0.2:
+                raise ValueError(
+                    f"{in_target}/{len(sample)} sampled strings are already in {tgt_lang.name}. "
+                    f"This file looks like a translation, not the {self.config.get('source_lang', 'English')} source. "
+                    f"Use it as the reference file instead.")
+            return
+
+        src_only = src_lang.stopwords - tgt_lang.stopwords
+        tgt_only = tgt_lang.stopwords - src_lang.stopwords
+        src_only_script = langs.exclusive_script_pattern(src_lang, tgt_lang)
+        tgt_only_script = langs.exclusive_script_pattern(tgt_lang, src_lang)
+        src_chars = langs.unique_script_chars(src_lang, tgt_lang)
+        tgt_chars = langs.unique_script_chars(tgt_lang, src_lang)
+        in_target = 0
+        in_source = 0
+        for t in sample:
+            if not tgt_lang.script.search(t) and not (src_only_script and src_only_script.search(t)):
+                continue
+            src_score = 0
+            tgt_score = 0
+            if src_only_script and src_only_script.search(t):
+                src_score += 2
+            if tgt_only_script and tgt_only_script.search(t):
+                tgt_score += 2
+            if src_chars or tgt_chars:
+                tl = t.lower()
+                if src_chars and any(c in tl for c in src_chars):
+                    src_score += 1
+                if tgt_chars and any(c in tl for c in tgt_chars):
+                    tgt_score += 1
+            if langs.has_unsegmented_script(t):
+                if src_only:
+                    src_score += sum(1 for w in src_only if w in t)
+                if tgt_only:
+                    tgt_score += sum(1 for w in tgt_only if w in t)
+            else:
+                ws = [w.lower() for w in langs.words(t)]
+                if src_only:
+                    src_score += sum(1 for w in ws if w in src_only)
+                if tgt_only:
+                    tgt_score += sum(1 for w in ws if w in tgt_only)
+            if tgt_score > src_score:
+                in_target += 1
+            elif src_score > tgt_score:
+                in_source += 1
+        if in_target / len(sample) > 0.2 and in_target > in_source:
             raise ValueError(
-                f"{in_target}/{len(sample)} sampled strings are already in {self.lang.name}. "
+                f"{in_target}/{len(sample)} sampled strings are already in {tgt_lang.name}. "
                 f"This file looks like a translation, not the {self.config.get('source_lang', 'English')} source. "
                 f"Use it as the reference file instead.")
 
@@ -1109,7 +1186,7 @@ class Project:
         counts: Counter = Counter()
         total = 0
         for (src,) in self.conn.execute("SELECT source FROM units WHERE kind NOT IN ('dev','empty')"):
-            ws = re.findall(r"\b[a-z][a-z']+\b", src)
+            ws = [w for w in langs.words(src) if len(w) >= 2 and w == w.lower() and not w.isupper()]
             counts.update(ws)
             total += len(ws)
         floor = max(5, total // 200_000)

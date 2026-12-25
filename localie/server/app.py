@@ -2126,14 +2126,14 @@ def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid
     strict_breaks = not (uid and free and free(uid))
     if val_ctx is not None:
         issues = markup.validate(source, target, p.adapter, p.lang, kind,
-                                 strict_breaks=strict_breaks, ctx=val_ctx, uid=uid)
+                                 strict_breaks=strict_breaks, ctx=val_ctx, uid=uid, source_lang=p.source_lang)
     else:
         if keep is None:
             keep = {g["term"] for g in glossary.usable_rows(p.conn, project=p) if g["keep_original"]}
         if vocab is None:
             vocab = p.vocab()
         issues = markup.validate(source, target, p.adapter, p.lang, kind, allow_latin=keep, vocab=vocab,
-                                 strict_breaks=strict_breaks, uid=uid)
+                                 strict_breaks=strict_breaks, uid=uid, source_lang=p.source_lang)
     if check_stored:
         stored_as = getattr(p.adapter, "stored_as", None)
         if uid and stored_as and target.strip() and target.strip() != source.strip():
@@ -2176,7 +2176,8 @@ def validate_unit(slug: str, uid: int, body: dict = Body(...)):
         raw_issues = _validate_unit_text(p, r, target, cleaned_pf)
         if body.get("target_f"):
             raw_issues += [dict(i, msg="feminine: " + i["msg"]) for i in
-                           markup.validate(r["source"], body["target_f"], p.adapter, p.lang, r["kind"], uid=r["uid"]) if i["level"] == "error"]
+                           markup.validate(r["source"], body["target_f"], p.adapter, p.lang, r["kind"],
+                                           uid=r["uid"], source_lang=p.source_lang) if i["level"] == "error"]
         issues, dismissed_issues = _partition_unit_issues(p.conn, uid, target, raw_issues)
         return {"issues": issues, "dismissed_issues": dismissed_issues}
 
@@ -2325,7 +2326,7 @@ def _suggest_from_tm(p: Project, r, matches: list[dict]) -> dict | None:
         if cand_f:
             issues += [
                 dict(i, msg="feminine: " + i["msg"])
-                for i in markup.validate(source, cand_f, p.adapter, p.lang, kind, uid=unit_uid)
+                for i in markup.validate(source, cand_f, p.adapter, p.lang, kind, uid=unit_uid, source_lang=p.source_lang)
                 if i["level"] == "error"
             ]
         out = {"suggestion": cand, "model": "tm", "issues": issues}
@@ -2399,7 +2400,7 @@ def suggest_unit(slug: str, uid: int):
         if suggestion_f:
             issues += [
                 dict(i, msg="feminine: " + i["msg"])
-                for i in markup.validate(source, suggestion_f, p.adapter, p.lang, kind, uid=unit["uid"])
+                for i in markup.validate(source, suggestion_f, p.adapter, p.lang, kind, uid=unit["uid"], source_lang=p.source_lang)
                 if i["level"] == "error"
             ]
     out = {"suggestion": suggestion, "model": model or "default", "issues": issues}
@@ -3122,7 +3123,7 @@ def units_bulk(slug: str, body: schemas.UnitsBulkRequest):
             pages = _select_bulk_units(p, selector, action="replace", dry_run=dry_run)
             vocab = p.vocab()
             keep = {g["term"] for g in glossary.usable_rows(p.conn, project=p) if g["keep_original"]}
-            val_ctx = markup.context(p.adapter, p.lang, allow_latin=keep, vocab=vocab)
+            val_ctx = markup.context(p.adapter, p.lang, allow_latin=keep, vocab=vocab, source_lang=p.source_lang)
             matcher = glossary.matcher(p.conn, vocab, project=p)
             stored_as = getattr(p.adapter, "stored_as", None)
 
@@ -3410,7 +3411,7 @@ def units_bulk(slug: str, body: schemas.UnitsBulkRequest):
                 target_codes_r = [raw_code]
             vocab = p.vocab()
             keep = {g["term"] for g in glossary.usable_rows(p.conn, project=p) if g["keep_original"]}
-            val_ctx = markup.context(p.adapter, p.lang, allow_latin=keep, vocab=vocab)
+            val_ctx = markup.context(p.adapter, p.lang, allow_latin=keep, vocab=vocab, source_lang=p.source_lang)
             matcher = glossary.matcher(p.conn, vocab, project=p)
             stored_as = getattr(p.adapter, "stored_as", None)
             updated_total_r = 0

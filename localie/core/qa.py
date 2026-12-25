@@ -144,6 +144,7 @@ def _validate_unit(
         strict_breaks=not (free and free(r["uid"])),
         ctx=val_ctx,
         uid=r["uid"],
+        source_lang=project.source_lang,
     )
     src_stripped = src.strip()
     tgt_stripped = tgt.strip()
@@ -170,7 +171,8 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
     vocab = project.vocab()
     m = glossary.matcher(conn, vocab, project=project)
     keep = {r["term"] for r in glossary.usable_rows(conn, project=project) if r["keep_original"]}
-    val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep, vocab=vocab)
+    val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep, vocab=vocab,
+                             source_lang=project.source_lang)
     free = getattr(project.adapter, "free_line_breaks", None)
     stored_as = getattr(project.adapter, "stored_as", None)
     retranslated = {

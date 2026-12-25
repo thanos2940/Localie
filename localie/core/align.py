@@ -495,24 +495,12 @@ def _greek_q(project) -> bool:
 
 
 def _source_lang(project) -> langs.Language:
-    """Resolve the project's source Language profile from config['source_lang'], falling back to English."""
-    raw = (getattr(project, "config", None) or {}).get("source_lang")
-    if not raw or not isinstance(raw, str) or not raw.strip():
-        return langs.get("en")
-    profiles = langs.all_profiles()
-    raw_s = raw.strip()
-    prof = langs.get(raw_s)
-    if prof.code in profiles:
-        return prof
-    code = tm.normalize_source_lang(raw_s)
-    prof = langs.get(code)
-    if prof.code in profiles:
-        return prof
-    raw_low = raw_s.lower()
-    for p in profiles.values():
-        if p.name.lower() == raw_low:
-            return p
-    return langs.get("en")
+    """Resolve the project's source Language profile from project.source_lang or config['source_lang']."""
+    src = getattr(project, "source_lang", None)
+    if isinstance(src, langs.Language):
+        return src
+    from .project import resolve_source_lang
+    return resolve_source_lang((getattr(project, "config", None) or {}).get("source_lang"))
 
 
 def _model_key(project, src_lang: langs.Language | None = None) -> tuple[str, str, str]:

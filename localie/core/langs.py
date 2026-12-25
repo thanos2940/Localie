@@ -359,6 +359,17 @@ def english_known_set(vocab: set[str] | frozenset[str] | None = None) -> frozens
     return _ENGLISH_COMMON | vocab if vocab else _ENGLISH_COMMON
 
 
+def source_known_set(
+    source_lang: Language | None = None,
+    vocab: set[str] | frozenset[str] | None = None,
+) -> frozenset[str]:
+    """Precompute the combined known-word set for repeated looks_like_source_prose() calls."""
+    if source_lang is None or source_lang.code == "en":
+        return english_known_set(vocab)
+    base = source_lang.stopwords
+    return base | vocab if vocab else base
+
+
 def looks_like_english(
     text: str,
     vocab: set[str] | frozenset[str] | None = None,
@@ -386,9 +397,191 @@ def looks_like_english(
     return sum(w.lower() in known_set for w in considered) >= 0.6 * len(considered)
 
 
+def looks_like_source_prose(
+    text: str,
+    source_lang: Language | None = None,
+    vocab: set[str] | frozenset[str] | None = None,
+    *,
+    known_set: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """True for prose in ``source_lang``; False for key names, codes, and keep-as-is items."""
+    if source_lang is None or source_lang.code == "en":
+        return looks_like_english(text, vocab, known_set=known_set)
+    if not text:
+        return False
+    if source_lang.script is not None:
+        if not source_lang.script.search(text):
+            return False
+        if is_prose(text):
+            return True
+        return any(source_lang.script.search(w) for w in words(text))
+    raw = words(text)
+    if not raw:
+        return False
+    stop = source_lang.stopwords
+    if known_set is None:
+        known_set = source_known_set(source_lang, vocab)
+    if not known_set:
+        return is_prose(text)
+    if len(raw) <= 2 and all(w[:1].isupper() for w in raw):
+        return any(w.lower() in stop for w in raw) or all(w.lower() in known_set for w in raw)
+    if not vocab:
+        return any(w.lower() in stop for w in raw)
+    considered = [w for w in raw if not (w[:1].isupper() and w.lower() not in known_set)]
+    if not considered:
+        return False
+    return sum(w.lower() in known_set for w in considered) >= 0.6 * len(considered)
+
+
 def is_english_word(word: str, vocab: set[str] | frozenset[str] | None = None) -> bool:
     w = word.lower()
     return w in _ENGLISH_COMMON or (vocab is None) or w in vocab
+
+
+def is_source_word(
+    word: str,
+    source_lang: Language | None = None,
+    vocab: set[str] | frozenset[str] | None = None,
+    *,
+    known_set: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """True when ``word`` looks like an ordinary word in ``source_lang``."""
+    if source_lang is None or source_lang.code == "en":
+        return is_english_word(word, vocab)
+    w = word.lower()
+    if vocab is None:
+        return True
+    if known_set is not None:
+        return w in known_set
+    return w in source_lang.stopwords or w in vocab
+
+
+def is_substantial_phrase(text: str) -> bool:
+    """True when ``text`` is long enough to merit a 'kept' review warning (segmented or unsegmented)."""
+    if not text:
+        return False
+    if len(text.split()) >= 3:
+        return True
+    if has_unsegmented_script(text):
+        return is_prose(text) or len(_UNSEGMENTED_CHAR.findall(text)) >= 4
+    return False
+
+
+@lru_cache(maxsize=64)
+def _parse_char_ranges(pattern: str) -> tuple[tuple[int, int], ...]:
+    """Extract sorted (lo, hi) inclusive codepoint ranges from a simple ``[...]`` script pattern."""
+    body = pattern.strip()
+    if body.startswith("[") and body.endswith("]"):
+        body = body[1:-1]
+    tokens: list[int] = []
+    i = 0
+    n = len(body)
+    ranges: list[tuple[int, int]] = []
+    while i < n:
+        if body[i] == "\\" and i + 1 < n:
+            nxt = body[i + 1]
+            if nxt == "u" and i + 6 <= n:
+                ch = int(body[i + 2 : i + 6], 16)
+                i += 6
+            elif nxt == "U" and i + 10 <= n:
+                ch = int(body[i + 2 : i + 10], 16)
+                i += 10
+            elif nxt == "x" and i + 4 <= n:
+                ch = int(body[i + 2 : i + 4], 16)
+                i += 4
+            else:
+                ch = ord(nxt)
+                i += 2
+        else:
+            ch = ord(body[i])
+            i += 1
+        if tokens and tokens[-1] == -1:
+            tokens.pop()
+            lo = tokens.pop()
+            ranges.append((lo, ch))
+        elif i < n and body[i] == "-" and i + 1 < n:
+            tokens.append(ch)
+            tokens.append(-1)
+            i += 1
+        else:
+            ranges.append((ch, ch))
+    return tuple(sorted(ranges))
+
+
+@lru_cache(maxsize=128)
+def _ranges_overlap(pat_a: str, pat_b: str) -> bool:
+    if pat_a == pat_b:
+        return True
+    ra = _parse_char_ranges(pat_a)
+    rb = _parse_char_ranges(pat_b)
+    for a0, a1 in ra:
+        for b0, b1 in rb:
+            if a0 <= b1 and b0 <= a1:
+                return True
+    return False
+
+
+def scripts_overlap(src_lang: Language, tgt_lang: Language) -> bool:
+    """True when ``src_lang`` and ``tgt_lang`` share the same or overlapping script."""
+    if src_lang.script is None and tgt_lang.script is None:
+        return True
+    if src_lang.script is None or tgt_lang.script is None:
+        return False
+    return _ranges_overlap(src_lang.script.pattern, tgt_lang.script.pattern)
+
+
+@lru_cache(maxsize=128)
+def _exclusive_script_pattern(pat_a: str, pat_b: str) -> re.Pattern | None:
+    """Regex matching codepoints in ``pat_a`` that are absent from ``pat_b``, or None if empty."""
+    ra = list(_parse_char_ranges(pat_a))
+    rb = _parse_char_ranges(pat_b)
+    rem: list[tuple[int, int]] = []
+    for a0, a1 in ra:
+        segs = [(a0, a1)]
+        for b0, b1 in rb:
+            nxt: list[tuple[int, int]] = []
+            for s0, s1 in segs:
+                if b1 < s0 or b0 > s1:
+                    nxt.append((s0, s1))
+                else:
+                    if s0 < b0:
+                        nxt.append((s0, b0 - 1))
+                    if b1 < s1:
+                        nxt.append((b1 + 1, s1))
+            segs = nxt
+        rem.extend(segs)
+    if not rem:
+        return None
+    parts = [
+        f"\\u{lo:04x}" if lo == hi else f"\\u{lo:04x}-\\u{hi:04x}"
+        for lo, hi in rem
+    ]
+    return re.compile("[" + "".join(parts) + "]")
+
+
+def exclusive_script_pattern(lang: Language, other: Language) -> re.Pattern | None:
+    """Regex matching script characters of ``lang`` not present in ``other.script``."""
+    if lang.script is None:
+        return None
+    if other.script is None:
+        return lang.script
+    return _exclusive_script_pattern(lang.script.pattern, other.script.pattern)
+
+
+_SAME_SCRIPT_MARKERS: dict[str, str] = {
+    "uk": "іїєґ",
+    "ru": "ыэъё",
+    "bg": "ъ",
+    "sr": "ђјљњћџ",
+}
+
+
+def unique_script_chars(lang: Language, other: Language) -> frozenset[str]:
+    """Lowercase letters distinctive to ``lang`` relative to a same-script ``other`` language."""
+    own = set(_SAME_SCRIPT_MARKERS.get(lang.code, ""))
+    if not own:
+        return frozenset()
+    return frozenset(own - set(_SAME_SCRIPT_MARKERS.get(other.code, "")))
 
 
 _LATIN = "A-Za-zÀ-ÖØ-öø-ÿ"
