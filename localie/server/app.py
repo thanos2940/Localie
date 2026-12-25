@@ -4576,10 +4576,11 @@ def workspace_glossary_export(source_lang: str = "", target_code: str = "", form
 @app.put("/api/workspace/glossary/{entry_id}")
 def workspace_glossary_edit(entry_id: int, body: schemas.WorkspaceGlossaryEditRequest):
     before = workspace_glossary.get_entry(entry_id, projects_dir=PROJECTS_DIR)
+    payload = body.model_dump(exclude_unset=True)
     try:
         updated = workspace_glossary.update_entry(
             entry_id,
-            body.model_dump(exclude_unset=True),
+            payload,
             projects_dir=PROJECTS_DIR,
         )
     except ValueError as exc:
@@ -4588,7 +4589,7 @@ def workspace_glossary_edit(entry_id: int, body: schemas.WorkspaceGlossaryEditRe
         raise HTTPException(409, "a workspace glossary entry for that term already exists in this language pair") from None
     if updated is None:
         raise HTTPException(404, f"workspace glossary entry {entry_id} not found")
-    if before is not None and any(before.get(k) != updated.get(k) for k in _PROPAGATE_FIELDS if k in body):
+    if before is not None and any(before.get(k) != updated.get(k) for k in _PROPAGATE_FIELDS if k in payload):
         jobs_map = _fanout_workspace_glossary_propagation(
             updated["source_lang"],
             updated["target_code"],

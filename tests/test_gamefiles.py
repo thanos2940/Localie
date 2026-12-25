@@ -269,17 +269,20 @@ def test_context_apply_parity_idempotent_remine_and_stale_removal(setup):
             for l in dialogs[0].lines
         ],
     )
-    stmts.clear()
-    conn.set_trace_callback(stmts.append)
+    unit_update_ids: list[int] = []
+    conn.create_function("_audit_ctx_upd", 1, lambda uid: (unit_update_ids.append(uid), 0)[1])
+    conn.execute(
+        "CREATE TEMP TRIGGER _audit_ctx_units_upd AFTER UPDATE ON units "
+        "BEGIN SELECT _audit_ctx_upd(new.id); END"
+    )
     try:
         summary3 = context.apply(p, [updated_first], names, players)
     finally:
-        conn.set_trace_callback(None)
+        conn.execute("DROP TRIGGER IF EXISTS temp._audit_ctx_units_upd")
 
     assert summary3["dialogs"] == 1 and summary3["lines"] == 4
     # Only the 3 stale rows were cleared and only the 1 changed row (h0001) was updated.
-    unit_updates = [s for s in stmts if s.strip().upper().startswith("UPDATE UNITS")]
-    assert len(unit_updates) == 4
+    assert len(unit_update_ids) == 4
     stale_rows = {
         r["uid"]: dict(r)
         for r in conn.execute(
@@ -327,19 +330,13 @@ def test_context_apply_chunked_commits_and_concurrent_writer_interleaving(setup,
     )
 
     # First verify chunked transactions and passive checkpoints outside transactions.
-    stmts: list[str] = []
-    conn.set_trace_callback(stmts.append)
-    try:
-        summary = context.apply(p, [dialog], {"char-shadowheart": "Shadowheart"}, set())
-    finally:
-        conn.set_trace_callback(None)
-
-    assert summary["dialogs"] == 1 and summary["lines"] == n_rows
     tx_update_counts: list[int] = []
     in_tx = False
     cur_updates = 0
     checkpoints_outside_tx = 0
-    for s in stmts:
+
+    def _on_trace(s: str) -> None:
+        nonlocal in_tx, cur_updates, checkpoints_outside_tx
         up = s.strip().upper()
         if up == "BEGIN IMMEDIATE":
             in_tx = True
@@ -348,11 +345,29 @@ def test_context_apply_chunked_commits_and_concurrent_writer_interleaving(setup,
             if in_tx:
                 tx_update_counts.append(cur_updates)
             in_tx = False
-        elif in_tx and up.startswith("UPDATE UNITS"):
-            cur_updates += 1
         elif "WAL_CHECKPOINT(PASSIVE)" in up:
             assert not in_tx, "passive WAL checkpoint must run outside any open transaction"
             checkpoints_outside_tx += 1
+
+    def _on_unit_update(_uid: int) -> int:
+        nonlocal cur_updates
+        if in_tx:
+            cur_updates += 1
+        return 0
+
+    conn.create_function("_audit_chunk_upd", 1, _on_unit_update)
+    conn.execute(
+        "CREATE TEMP TRIGGER _audit_chunk_units_upd AFTER UPDATE ON units "
+        "BEGIN SELECT _audit_chunk_upd(new.id); END"
+    )
+    conn.set_trace_callback(_on_trace)
+    try:
+        summary = context.apply(p, [dialog], {"char-shadowheart": "Shadowheart"}, set())
+    finally:
+        conn.set_trace_callback(None)
+        conn.execute("DROP TRIGGER IF EXISTS temp._audit_chunk_units_upd")
+
+    assert summary["dialogs"] == 1 and summary["lines"] == n_rows
 
     expected_chunks = (n_rows + chunk_size - 1) // chunk_size  # 120 / 25 => 5 chunks
     assert len(tx_update_counts) == expected_chunks + 1

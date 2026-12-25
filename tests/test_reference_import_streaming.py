@@ -168,8 +168,8 @@ def test_single_update_and_single_fts_trigger_per_row(tmp_path, isolated_project
         # Exactly 4 matched rows -> exactly 1 UPDATE units per matched row (3 editable + 1 ref-only)
         assert len(update_rows) == 4
         assert len({r[0] for r in update_rows}) == 4
-        # units_au invokes fold() 3 times per firing -> 4 * 3 == 12 calls (would be 21 if fired twice on editable rows)
-        assert fold_calls == 12
+        # units_au invokes fold() 4 times per firing (source, source_plural, target, ref) -> 4 * 4 == 16 calls
+        assert fold_calls == 16
 
         # Verify risk scores were still persisted accurately without a second UPDATE pass
         r1 = p.conn.execute("SELECT risk, target, ref FROM units WHERE uid='u1'").fetchone()
