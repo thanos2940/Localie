@@ -742,7 +742,7 @@ export async function providersPage() {
   }
 }
 
-export function createProvidersSummaryCard() {
+export function createProvidersSummaryCard(onLoaded = null) {
   const statusHost = h('div', { class: 'provider-summary-grid' },
     h('span', { class: 'small muted' }, 'Loading provider status…'));
 
@@ -768,6 +768,9 @@ export function createProvidersSummaryCard() {
   };
 
   const renderSummary = (data) => {
+    if (typeof onLoaded === 'function') {
+      try { onLoaded(data); } catch { /* ignore */ }
+    }
     if (!card.isConnected) return;
     const apiItems = (data.api || []).map((p) => {
       const st = compactApiStatus(p);

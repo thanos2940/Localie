@@ -264,7 +264,9 @@ def test_project_settings_shows_readonly_summary_and_saves_only_project_settings
     assert page.locator('[data-provider]').count() == 0
 
     # Header Save updates project settings and leaves global provider credentials untouched
-    page.locator('input[placeholder*="api:<provider>:<model>"]').fill("api:gemini:gemini-2.5-flash")
+    page.locator('select[data-purpose="api-fallback-provider"]').select_option("gemini")
+    page.locator('select[data-purpose="api-fallback-model"]').select_option("gemini-2.5-flash")
+    page.locator('button[data-purpose="api-fallback-add"]').click()
     page.locator('.page-head button.primary:has-text("Save")').click()
     page.wait_for_selector('.toast.ok')
 

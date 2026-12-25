@@ -1736,5 +1736,102 @@ input.is-keep-original:focus {
   outline-offset: -2px;
 }
 
+/* Structured API fallback picker (Settings -> Models & Agents) */
+.api-fallback-picker { gap: 10px; }
+.api-fallback-label { font-size: 12.5px; font-weight: 600; color: var(--text); }
+.api-fallback-list {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  overflow: hidden;
+}
+.api-fallback-empty { padding: 10px 12px; }
+.api-fallback-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  transition: background-color .14s ease;
+}
+.api-fallback-row + .api-fallback-row { border-top: 1px solid var(--border); }
+.api-fallback-row:hover { background: color-mix(in srgb, var(--panel-2) 65%, var(--panel)); }
+.api-fallback-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.api-fallback-idx {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  min-width: 18px;
+}
+.pill.api-provider-badge {
+  background: var(--accent-2);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-weight: 600;
+}
+.api-fallback-model {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pill.api-key-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid color-mix(in srgb, var(--warn) 30%, transparent);
+  padding: 2px 8px;
+}
+.pill.api-key-warn a {
+  color: inherit;
+  text-decoration: underline;
+  font-weight: 700;
+}
+.api-fallback-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.api-fallback-icon-btn {
+  padding: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 6px;
+  line-height: 0;
+}
+.api-fallback-icon-btn svg { width: 14px; height: 14px; display: block; }
+.api-fallback-icon-btn:hover:not(:disabled) {
+  background: var(--panel-2);
+  border-color: var(--border);
+  color: var(--text);
+}
+.api-fallback-icon-btn.remove:hover:not(:disabled) {
+  background: var(--err-bg);
+  border-color: color-mix(in srgb, var(--err) 35%, transparent);
+  color: var(--err);
+}
+.api-fallback-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.api-fallback-bar select[data-purpose="api-fallback-provider"] { flex: 0 1 250px; min-width: 200px; }
+.api-fallback-bar select[data-purpose="api-fallback-model"] { flex: 1 1 220px; min-width: 180px; }
+.api-fallback-bar .api-fallback-custom { flex: 1 1 200px; min-width: 160px; }
+.api-provider-warn-banner { display: block; margin-top: 0; }
+.api-provider-warn-banner a { color: inherit; font-weight: 650; text-decoration: underline; }
+
 
 

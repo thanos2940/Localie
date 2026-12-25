@@ -1,5 +1,5 @@
 import {
-  antigravityModelSelect, api, clearDirtyGuard, confirmDialog, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, registerDirtyGuard, runJob, state, toast,
+  antigravityModelSelect, api, clearDirtyGuard, confirmDialog, fail, field, fill, fmt, h, head, main, mb, openDeleteProjectModal, openRescanModal, registerDirtyGuard, runJob, select, state, toast,
 } from './core.js';
 import { createProvidersSummaryCard } from './providers.js';
 
@@ -32,7 +32,7 @@ export async function settings(params = {}) {
     claude_model: h('input', { value: s.claude_model || '', placeholder: 'e.g. opus, sonnet' }),
     antigravity_fallbacks: h('input', { value: s.antigravity_fallbacks || '', placeholder: 'optional, comma-separated model IDs' }),
     gemini_model: h('input', { value: s.gemini_model || '', placeholder: 'empty = the CLI default' }),
-    api_fallbacks: h('input', { value: s.api_fallbacks || '', placeholder: 'e.g. api:<provider>:<model>' }),
+    api_fallbacks: h('input', { type: 'hidden', value: s.api_fallbacks || '' }),
     cli_only: h('input', { type: 'checkbox', checked: !!s.cli_only }),
     budget_tokens_day: h('input', { type: 'number', min: 0, step: 1000, value: s.budget_tokens_day ?? 0 }),
     budget_tokens_project: h('input', { type: 'number', min: 0, step: 1000, value: s.budget_tokens_project ?? 0 }),
@@ -146,7 +146,7 @@ export async function settings(params = {}) {
               ? h('b', {}, usd(m.cost_usd))
               : h('span', { class: `pill${costCapActive ? ' warning' : ''}` }, costCapActive ? 'blocked by USD cap' : 'unknown'))))))
       : h('div', { class: 'muted', style: { marginTop: '6px' } },
-          'Add an api:<provider>:<model> fallback above to preview USD cost estimates.');
+          'Add an API fallback model above to preview USD cost estimates.');
     fill(estimateEl,
       tiles,
       modelTable,
@@ -156,6 +156,7 @@ export async function settings(params = {}) {
   };
   let estTimer = null;
   const refreshEstimate = () => {
+    clearTimeout(estTimer);
     const q = encodeURIComponent(inputs.api_fallbacks.value || '');
     api(`/p/${slug}/estimate?api_fallbacks=${q}`).then(renderEstimate).catch(() => fill(estimateEl, 'Could not estimate cost.'));
   };
@@ -168,6 +169,283 @@ export async function settings(params = {}) {
     else renderBudgetWarning();
   });
   refreshEstimate();
+
+  // Structured API fallback picker (synced with /api/providers and prices.json via /api/meta)
+  const API_PROVIDER_DEFAULTS = [
+    { id: 'gemini', name: 'Gemini API' },
+    { id: 'anthropic', name: 'Anthropic API' },
+    { id: 'openai', name: 'OpenAI-compatible API' },
+  ];
+  const API_PROVIDER_LABELS = Object.fromEntries(API_PROVIDER_DEFAULTS.map((p) => [p.id, p.name]));
+  const CUSTOM_MODEL_VALUE = '__custom__';
+
+  const makePickerIcon = (pathD) => {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', pathD);
+    path.setAttribute('stroke-linecap', 'round');
+    path.setAttribute('stroke-linejoin', 'round');
+    svg.append(path);
+    return svg;
+  };
+
+  const parseApiFallbacks = (rawStr) => String(rawStr || '')
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean)
+    .map((token) => {
+      const m = token.match(/^api:(gemini|anthropic|openai):(.+)$/i);
+      if (m && m[2].trim()) {
+        const provider = m[1].toLowerCase();
+        const model = m[2].trim();
+        return { kind: 'api', provider, model, raw: `api:${provider}:${model}` };
+      }
+      return { kind: 'raw', provider: '', model: token, raw: token };
+    });
+
+  let apiEntries = parseApiFallbacks(inputs.api_fallbacks.value);
+  let providerInfoById = new Map();
+  let providersLoaded = false;
+  let apiModelsByProvider = { ...(state.meta?.models?.api || {}) };
+
+  const providerStatusLabel = (p) => {
+    if (!p) return null;
+    if (p.last_test?.status === 'ok') return 'Connected';
+    if (p.last_test?.status === 'auth_error') return 'Auth error';
+    if (p.last_test?.status === 'unreachable') return 'Unreachable';
+    if (p.source === 'env') return 'Env var';
+    if (p.configured) return 'Configured';
+    return 'Not configured';
+  };
+
+  const listHost = h('div', { class: 'api-fallback-list', 'data-purpose': 'api-fallback-list' });
+  const providerSel = select(
+    API_PROVIDER_DEFAULTS.map((p) => [p.id, p.name]),
+    API_PROVIDER_DEFAULTS[0].id,
+    { 'aria-label': 'API provider', 'data-purpose': 'api-fallback-provider' },
+  );
+  const modelSel = h('select', { 'aria-label': 'API model', 'data-purpose': 'api-fallback-model' });
+  const customModelInput = h('input', {
+    type: 'text',
+    class: 'api-fallback-custom',
+    placeholder: 'Enter custom model ID',
+    'aria-label': 'Custom API model ID',
+    'data-purpose': 'api-fallback-custom-model',
+    autocomplete: 'off',
+    spellcheck: 'false',
+    style: { display: 'none' },
+    hidden: true,
+  });
+  const providerWarnHost = h('div', { 'data-purpose': 'api-fallback-provider-warning' });
+
+  const commitApiFallbacks = () => {
+    inputs.api_fallbacks.value = apiEntries.map((e) => e.raw).join(', ');
+    renderFallbackList();
+    syncDirtyUI();
+    refreshEstimate();
+  };
+
+  const renderProviderOptions = () => {
+    const current = providerSel.value || API_PROVIDER_DEFAULTS[0].id;
+    const opts = API_PROVIDER_DEFAULTS.map((def) => {
+      const info = providerInfoById.get(def.id);
+      const name = info?.name || def.name;
+      const st = providerStatusLabel(info);
+      const label = st ? `${name} (${st})` : name;
+      return h('option', { value: def.id, selected: def.id === current }, label);
+    });
+    fill(providerSel, opts);
+    providerSel.value = current;
+  };
+
+  const syncCustomModelVisibility = () => {
+    const isCustom = modelSel.value === CUSTOM_MODEL_VALUE;
+    customModelInput.hidden = !isCustom;
+    customModelInput.style.display = isCustom ? '' : 'none';
+  };
+
+  const renderModelOptions = () => {
+    const prov = providerSel.value || API_PROVIDER_DEFAULTS[0].id;
+    const prev = modelSel.value;
+    const models = apiModelsByProvider[prov] || [];
+    const opts = [
+      ...models.map((m) => h('option', { value: m }, m)),
+      h('option', { value: CUSTOM_MODEL_VALUE }, 'Custom model…'),
+    ];
+    fill(modelSel, opts);
+    if (prev && (models.includes(prev) || prev === CUSTOM_MODEL_VALUE)) {
+      modelSel.value = prev;
+    } else {
+      modelSel.value = models[0] || CUSTOM_MODEL_VALUE;
+    }
+    syncCustomModelVisibility();
+  };
+
+  const renderSelectedProviderWarning = () => {
+    const prov = providerSel.value || API_PROVIDER_DEFAULTS[0].id;
+    const info = providerInfoById.get(prov);
+    if (providersLoaded && info && !info.configured) {
+      fill(providerWarnHost, h('div', { class: 'issue warning api-provider-warn-banner' },
+        `${info.name || API_PROVIDER_LABELS[prov] || prov} key is not configured. Configure it in `,
+        h('a', { href: '#/providers' }, 'Providers & Keys'),
+        ' before running.'));
+    } else {
+      fill(providerWarnHost);
+    }
+  };
+
+  const renderFallbackList = () => {
+    if (!apiEntries.length) {
+      fill(listHost, h('div', { class: 'api-fallback-empty small muted' },
+        'No API fallbacks configured. Select a provider and model below to add one.'));
+      return;
+    }
+    fill(listHost, apiEntries.map((entry, idx) => {
+      const info = entry.kind === 'api' ? providerInfoById.get(entry.provider) : null;
+      const badgeLabel = entry.kind === 'api'
+        ? (info?.name || API_PROVIDER_LABELS[entry.provider] || entry.provider)
+        : 'Custom';
+      const showKeyWarn = entry.kind === 'api' && providersLoaded && info && !info.configured;
+
+      const upBtn = h('button', {
+        type: 'button',
+        class: 'api-fallback-icon-btn',
+        'aria-label': `Move ${entry.model} up`,
+        title: 'Move up',
+        disabled: idx === 0,
+        onclick: () => {
+          if (idx === 0) return;
+          const next = [...apiEntries];
+          [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+          apiEntries = next;
+          commitApiFallbacks();
+        },
+      }, makePickerIcon('M5 15l7-7 7 7'));
+
+      const downBtn = h('button', {
+        type: 'button',
+        class: 'api-fallback-icon-btn',
+        'aria-label': `Move ${entry.model} down`,
+        title: 'Move down',
+        disabled: idx === apiEntries.length - 1,
+        onclick: () => {
+          if (idx >= apiEntries.length - 1) return;
+          const next = [...apiEntries];
+          [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+          apiEntries = next;
+          commitApiFallbacks();
+        },
+      }, makePickerIcon('M19 9l-7 7-7-7'));
+
+      const removeBtn = h('button', {
+        type: 'button',
+        class: 'api-fallback-icon-btn remove',
+        'aria-label': `Remove ${entry.model}`,
+        title: 'Remove',
+        onclick: () => {
+          apiEntries = apiEntries.filter((_, i) => i !== idx);
+          commitApiFallbacks();
+        },
+      }, makePickerIcon('M6 18L18 6M6 6l12 12'));
+
+      return h('div', { class: 'api-fallback-row', 'data-fallback': entry.raw },
+        h('div', { class: 'api-fallback-info' },
+          h('span', { class: 'api-fallback-idx' }, `${idx + 1}.`),
+          h('span', { class: 'pill api-provider-badge' }, badgeLabel),
+          h('span', { class: 'api-fallback-model mono' }, entry.model),
+          showKeyWarn
+            ? h('span', { class: 'pill warning api-key-warn' },
+                'Key not configured ',
+                h('a', { href: '#/providers' }, 'Set key'))
+            : null),
+        h('div', { class: 'api-fallback-actions' }, upBtn, downBtn, removeBtn));
+    }));
+  };
+
+  const addSelectedFallback = () => {
+    const prov = providerSel.value || API_PROVIDER_DEFAULTS[0].id;
+    const isCustom = modelSel.value === CUSTOM_MODEL_VALUE;
+    const model = (isCustom ? customModelInput.value : modelSel.value).trim();
+    if (!model) {
+      if (isCustom) customModelInput.focus();
+      toast('Enter a model ID before adding a custom fallback.', 'warn');
+      return;
+    }
+    if (model.includes(',')) {
+      customModelInput.focus();
+      toast('Model IDs cannot contain commas.', 'warn');
+      return;
+    }
+    const raw = `api:${prov}:${model}`;
+    if (apiEntries.some((e) => e.raw.toLowerCase() === raw.toLowerCase())) {
+      toast(`${model} is already in the API fallback list.`, 'warn');
+      return;
+    }
+    apiEntries = [...apiEntries, { kind: 'api', provider: prov, model, raw }];
+    if (isCustom) customModelInput.value = '';
+    commitApiFallbacks();
+  };
+
+  const addFallbackBtn = h('button', {
+    type: 'button',
+    'data-purpose': 'api-fallback-add',
+    onclick: addSelectedFallback,
+  }, 'Add fallback');
+
+  providerSel.addEventListener('change', () => {
+    renderModelOptions();
+    renderSelectedProviderWarning();
+  });
+  modelSel.addEventListener('change', () => {
+    syncCustomModelVisibility();
+    if (modelSel.value === CUSTOM_MODEL_VALUE) customModelInput.focus();
+  });
+  customModelInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addSelectedFallback();
+    }
+  });
+
+  renderProviderOptions();
+  renderModelOptions();
+  renderFallbackList();
+  renderSelectedProviderWarning();
+
+  const onProvidersLoaded = (data) => {
+    providersLoaded = true;
+    providerInfoById = new Map((data?.api || []).map((p) => [p.id, p]));
+    const updatedModels = { ...apiModelsByProvider };
+    for (const p of data?.api || []) {
+      if (Array.isArray(p.models) && p.models.length) {
+        updatedModels[p.id] = p.models;
+      }
+    }
+    apiModelsByProvider = updatedModels;
+    renderProviderOptions();
+    renderModelOptions();
+    renderFallbackList();
+    renderSelectedProviderWarning();
+  };
+
+  const apiFallbackPickerEl = h('div', { class: 'api-fallback-picker stack', 'data-purpose': 'api-fallback-picker' },
+    h('div', { class: 'stack', style: { gap: '2px' } },
+      h('span', { class: 'api-fallback-label' }, 'API fallback models'),
+      h('span', { class: 'small muted' }, 'Used in order only when CLI agents cannot run (quota exhausted or safety refusal).')),
+    inputs.api_fallbacks,
+    listHost,
+    h('div', { class: 'api-fallback-bar', 'data-purpose': 'add-fallback-bar' },
+      providerSel,
+      modelSel,
+      customModelInput,
+      addFallbackBtn),
+    providerWarnHost);
 
   const budgetKeys = new Set(['budget_tokens_day', 'budget_tokens_project', 'budget_cost_project']);
   const tabKeys = {
@@ -341,7 +619,7 @@ export async function settings(params = {}) {
   }, 'Clean up now');
 
   const t = state.meta.tools;
-  const providersSummary = createProvidersSummaryCard();
+  const providersSummary = createProvidersSummaryCard(onProvidersLoaded);
 
   // Tab panels (all stay mounted so Save preserves edits across tabs)
   const panels = {
@@ -364,7 +642,7 @@ export async function settings(params = {}) {
       providersSummary,
       h('div', { class: 'provider-section' },
         h('h3', { style: { margin: 0 } }, 'API models & fallback options'),
-        field('API fallback models', inputs.api_fallbacks, 'Used only when CLI agents cannot work (quota exhausted or safety filter refusal). Format: api:<gemini|anthropic|openai>:<model>, comma-separated. Configure provider keys in Providers & Keys or via environment variables.'),
+        apiFallbackPickerEl,
         h('label', { class: 'check' }, inputs.cli_only, 'CLI only: never call an API model, even if one is listed'),
         h('h3', {}, 'API spend budgets'),
         h('div', { class: 'grid g3' },
