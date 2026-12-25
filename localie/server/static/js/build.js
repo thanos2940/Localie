@@ -1,5 +1,5 @@
 import {
-  INSTALL_LABEL, api, apiDownload, confirmDialog, fail, field, fill, fmt, h, head, langName, main, mb, pathInput, runJob, select, state, tableWrap, toast,
+  INSTALL_LABEL, api, apiDownload, confirmDialog, fail, field, fill, fmt, h, head, langName, main, mb, modal, pathInput, registerDirtyGuard, runJob, select, state, tableWrap, toast,
 } from './core.js';
 import { runGroupSyncPatch, runPatchFlow } from './patch.js';
 
@@ -36,39 +36,175 @@ function formatLastExportCounts(c) {
   return parts.join(', ');
 }
 
-function renderQaWarningBanner(slot, slug, qaHardErrors, minStatusVal, qaGateVal, exportBtn) {
-  const info = qaErrorInfo(qaHardErrors, minStatusVal);
-  const total = info.total || 0;
-  if (exportBtn) {
+export function createQaGateController({
+  slug,
+  getQaHardErrors,
+  getMinStatus,
+  getQaGate,
+  bannerSlot = null,
+  exportBtn = null,
+  canExport = () => true,
+  exportDisabledTitle = '',
+  isExportBusy = () => false,
+}) {
+  let buildBtn = null;
+  let buildBlockedSlot = null;
+  let isBuildBusy = () => false;
+
+  function compute() {
+    const minStatusVal = getMinStatus();
+    const qaGateVal = getQaGate();
+    const info = qaErrorInfo(getQaHardErrors(), minStatusVal);
+    const total = info.total || 0;
     const blocked = qaGateVal === 'block' && total > 0;
-    exportBtn.disabled = blocked;
-    exportBtn.title = blocked ? `Resolve ${fmt(total)} hard QA error${total === 1 ? '' : 's'} to enable export` : '';
+    const noun = total === 1 ? 'hard QA error' : 'hard QA errors';
+    return { info, total, blocked, noun, minStatusVal, qaGateVal };
   }
-  if (total <= 0) {
-    fill(slot);
-    return;
+
+  function sync() {
+    const { info, total, blocked, noun, minStatusVal, qaGateVal } = compute();
+    if (exportBtn) {
+      const allowed = Boolean(canExport());
+      const busy = Boolean(isExportBusy());
+      exportBtn.disabled = busy || !allowed || blocked;
+      if (!allowed) {
+        exportBtn.title = exportDisabledTitle || '';
+      } else if (blocked) {
+        exportBtn.title = `Resolve ${fmt(total)} ${noun} to enable export`;
+      } else {
+        exportBtn.title = '';
+      }
+    }
+    if (buildBtn) {
+      const busy = Boolean(isBuildBusy());
+      buildBtn.disabled = busy || blocked;
+      buildBtn.title = blocked ? `Resolve ${fmt(total)} ${noun} to enable standalone builds` : '';
+    }
+    if (buildBlockedSlot) {
+      if (blocked) {
+        fill(buildBlockedSlot,
+          `Blocked by ${fmt(total)} ${noun} · `,
+          h('a', { class: 'export-qa-link', href: `#/p/${slug}/qa` }, 'Open Quality checks'));
+      } else {
+        fill(buildBlockedSlot);
+      }
+    }
+    if (bannerSlot) {
+      if (total <= 0) {
+        fill(bannerSlot);
+      } else {
+        const entries = Object.entries(info.by_code || {}).filter(([, n]) => n > 0);
+        const breakdown = entries.length ? ` (${entries.map(([code, n]) => `${fmt(n)} ${code}`).join(', ')})` : '';
+        const scopeText = minStatusVal === 'reviewed'
+          ? 'reviewed strings'
+          : minStatusVal === 'checked'
+            ? 'checked & reviewed strings'
+            : 'translated strings';
+        const actionText = qaGateVal === 'block'
+          ? 'Export and standalone builds are blocked until resolved.'
+          : qaGateVal === 'skip'
+            ? 'Flagged strings will fall back to the reference/original on export.'
+            : 'These strings will be exported unless you change Hard QA errors.';
+        fill(bannerSlot,
+          h('div', { class: 'issue warning export-qa-banner', role: 'status' },
+            h('div', { class: 'issue-main' },
+              h('span', { class: 'issue-icon', 'aria-hidden': 'true' }, '⚠'),
+              h('span', { class: 'issue-msg' },
+                h('strong', {}, fmt(total)),
+                ` ${noun} in ${scopeText}${breakdown}. ${actionText} `,
+                h('a', { class: 'export-qa-link', href: `#/p/${slug}/qa` }, 'Open Quality checks')))));
+      }
+    }
+    return { total, blocked };
   }
-  const entries = Object.entries(info.by_code || {}).filter(([, n]) => n > 0);
-  const breakdown = entries.length ? ` (${entries.map(([code, n]) => `${fmt(n)} ${code}`).join(', ')})` : '';
-  const noun = total === 1 ? 'hard QA error' : 'hard QA errors';
-  const scopeText = minStatusVal === 'reviewed'
-    ? 'reviewed strings'
-    : minStatusVal === 'checked'
-      ? 'checked & reviewed strings'
-      : 'translated strings';
-  const actionText = qaGateVal === 'block'
-    ? 'Export is blocked until resolved.'
-    : qaGateVal === 'skip'
-      ? 'Flagged strings will fall back to the reference/original on export.'
-      : 'These strings will be exported unless you change Hard QA errors.';
-  fill(slot,
-    h('div', { class: 'issue warning export-qa-banner', role: 'status' },
-      h('div', { class: 'issue-main' },
-        h('span', { class: 'issue-icon', 'aria-hidden': 'true' }, '⚠'),
-        h('span', { class: 'issue-msg' },
-          h('strong', {}, fmt(total)),
-          ` ${noun} in ${scopeText}${breakdown}. ${actionText} `,
-          h('a', { class: 'export-qa-link', href: `#/p/${slug}/qa` }, 'Open Quality checks')))));
+
+  return {
+    compute,
+    sync,
+    attachBuildControls(btn, blockedSlot, busyFn = () => false) {
+      buildBtn = btn;
+      buildBlockedSlot = blockedSlot;
+      isBuildBusy = busyFn;
+      sync();
+    },
+  };
+}
+
+function makeUnsavedIndicator() {
+  return h('span', { class: 'unsaved-indicator hidden', role: 'status' }, 'Unsaved changes');
+}
+
+function setIndicatorDirty(el, dirty) {
+  if (!el) return;
+  const cls = new Set((el.className || '').split(/\s+/).filter(Boolean));
+  if (dirty) cls.delete('hidden');
+  else cls.add('hidden');
+  el.className = [...cls].join(' ');
+}
+
+function cardHeader(title, unsavedEl) {
+  return h('div', { class: 'card-head-row' }, h('h2', {}, title), unsavedEl);
+}
+
+function confirmExportDialog({ title, details, hasUnsavedExport }) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let closeFn = () => {};
+    const finish = (choice) => {
+      if (settled) return;
+      settled = true;
+      resolve(choice);
+    };
+
+    const cancelBtn = h('button', {
+      type: 'button',
+      onclick: () => {
+        finish('cancel');
+        closeFn();
+      },
+    }, 'Cancel');
+
+    const exportBtn = h('button', {
+      type: 'button',
+      class: hasUnsavedExport ? '' : 'primary',
+      onclick: () => {
+        finish('export');
+        closeFn();
+      },
+    }, 'Export to game');
+
+    const saveAndExportBtn = hasUnsavedExport
+      ? h('button', {
+          type: 'button',
+          class: 'primary',
+          onclick: () => {
+            finish('save-and-export');
+            closeFn();
+          },
+        }, 'Save settings & export')
+      : null;
+
+    const body = h('div', { class: 'stack' },
+      details,
+      hasUnsavedExport
+        ? h('div', { class: 'issue warning small' }, 'You have unsaved export settings. Save them before exporting, or export now while keeping your draft edits.')
+        : null,
+      h('p', { class: 'modal-hint' }, 'Press Esc to cancel'));
+
+    const footer = hasUnsavedExport ? [cancelBtn, exportBtn, saveAndExportBtn] : [cancelBtn, exportBtn];
+    closeFn = modal(title, body, [], {
+      narrow: true,
+      footer,
+      initialFocus: hasUnsavedExport ? saveAndExportBtn : exportBtn,
+      onClose: () => finish('cancel'),
+    });
+  });
+}
+
+function renderLastExportProblems(last) {
+  if (!last?.problems?.length) return null;
+  return h('div', { class: 'stack', style: { marginTop: '8px' } },
+    last.problems.map((p) => h('div', { class: `issue ${last.status === 'failed' ? 'error' : 'warning'}` }, p)));
 }
 
 function formatBuildDate(iso) {
@@ -86,32 +222,35 @@ function skippedNote(r) {
   return parts.length ? `, ${parts.join(', ')}` : '';
 }
 
-export function summarizeGenericExport(r) {
+export function summarizeGameExport(r) {
   const translated = fmt(r?.counts?.translated || 0);
   const skipped = skippedNote(r);
   const problems = Array.isArray(r?.problems) ? r.problems.filter(Boolean) : [];
   const fnote = r?.fonts_applied ? ` (+ ${r.fonts_applied} font replacement${r.fonts_applied > 1 ? 's' : ''})` : '';
+  const updatedNote = r?.game_updated ? ' The game had been updated: source re-imported.' : '';
   const wrote = (r?.written_files || []).length > 0 || Boolean(r?.fonts_applied);
   if (r?.status === 'failed' || (!r?.status && problems.length > 0 && r?.written_files && !wrote)) {
     return {
       kind: 'error',
       problems,
-      toastMessage: `Export failed: no files were written${problems.length ? ` (${fmt(problems.length)} problem${problems.length === 1 ? '' : 's'}). Review details in Export into the game` : ''}.`,
+      toastMessage: `Export failed: no files were written${problems.length ? ` (${fmt(problems.length)} problem${problems.length === 1 ? '' : 's'}). Review details in Export into the game` : ''}.${updatedNote}`,
     };
   }
   if (problems.length > 0) {
     return {
       kind: 'warn',
       problems,
-      toastMessage: `Exported ${translated} translated strings${fnote}${skipped} with ${fmt(problems.length)} warning${problems.length === 1 ? '' : 's'}. Review details in Export into the game.`,
+      toastMessage: `Exported ${translated} translated strings${fnote}${skipped} with ${fmt(problems.length)} warning${problems.length === 1 ? '' : 's'}. Review details in Export into the game.${updatedNote}`,
     };
   }
   return {
     kind: 'ok',
     problems: [],
-    toastMessage: `Exported ${translated} translated strings${fnote}${skipped} into the game.`,
+    toastMessage: `Exported ${translated} translated strings${fnote}${skipped} into the game.${updatedNote}`,
   };
 }
+
+export const summarizeGenericExport = summarizeGameExport;
 
 export function summarizeStandaloneBuild(r) {
   const translated = fmt(r?.counts?.translated || 0);
@@ -159,13 +298,15 @@ export function summarizeStandaloneBuild(r) {
   };
 }
 
-function standaloneBuildsCard(slug, getExportOpts, buildState = { lastReport: null }) {
+function standaloneBuildsCard(slug, getExportOpts, buildState = { lastReport: null }, qaGateCtrl = null) {
   const buildsBody = h('tbody', {}, h('tr', {}, h('td', { colspan: '3', class: 'small muted' }, 'Loading builds…')));
   const buildsFooter = h('div', { class: 'builds-footer small muted' });
   const buildDiagnostics = h('div', { class: 'stack' });
   const buildStatus = h('span', { class: 'progress-msgs' });
+  const blockedSlot = h('div', { class: 'standalone-qa-blocked', role: 'status' });
   let buildsList = [];
   let showAllBuilds = false;
+  let isBuilding = false;
 
   function renderBuildDiagnostics() {
     const report = buildState?.lastReport;
@@ -242,6 +383,8 @@ function standaloneBuildsCard(slug, getExportOpts, buildState = { lastReport: nu
   const createBuildBtn = h('button', {
     type: 'button',
     onclick: async () => {
+      if (qaGateCtrl && qaGateCtrl.compute().blocked) return;
+      isBuilding = true;
       createBuildBtn.disabled = true;
       try {
         const opts = typeof getExportOpts === 'function' ? getExportOpts() : {};
@@ -260,10 +403,16 @@ function standaloneBuildsCard(slug, getExportOpts, buildState = { lastReport: nu
         fail(e);
         buildStatus.textContent = '';
       } finally {
-        createBuildBtn.disabled = false;
+        isBuilding = false;
+        if (qaGateCtrl) qaGateCtrl.sync();
+        else createBuildBtn.disabled = false;
       }
     },
   }, 'Create standalone build');
+
+  if (qaGateCtrl) {
+    qaGateCtrl.attachBuildControls(createBuildBtn, blockedSlot, () => isBuilding);
+  }
 
   return h('div', { class: 'card' },
     h('h2', {}, 'Standalone builds'),
@@ -274,7 +423,7 @@ function standaloneBuildsCard(slug, getExportOpts, buildState = { lastReport: nu
         buildsBody)),
     buildsFooter,
     buildDiagnostics,
-    h('div', { class: 'row' }, createBuildBtn, buildStatus));
+    h('div', { class: 'row' }, createBuildBtn, blockedSlot, buildStatus));
 }
 
 export async function buildPage() {
@@ -289,6 +438,20 @@ export async function buildPage() {
   if (g.generic) return genericGamePage(g, body);
 
   const buildState = { lastReport: null };
+  let folderDraft = null;
+  let exportDraft = null;
+  let currentFolderChecker = () => false;
+  let currentExportChecker = () => false;
+  let captureCurrentDrafts = () => {};
+
+  const isAnyDirty = () => currentFolderChecker() || currentExportChecker();
+  registerDirtyGuard({
+    isDirty: isAnyDirty,
+    title: 'Discard unsaved changes?',
+    message: 'You have unsaved changes on Game files & export. Leaving this page will discard them.',
+    confirmLabel: 'Discard changes',
+    cancelLabel: 'Stay on page',
+  });
 
   const langPill = (l) => ({
     source: h('span', { class: 'pill approved' }, `original ${state.info?.source_lang || ''}`),
@@ -296,37 +459,76 @@ export async function buildPage() {
     other: h('span', { class: 'pill' }, 'unknown content'),
   }[l] || h('span', { class: 'pill error' }, 'missing'));
 
-  async function runAction(btn, fn) {
+  async function runAction(btn, fn, onFinally) {
     btn.disabled = true;
-    try { await fn(); } catch (e) { fail(e); } finally { btn.disabled = false; }
+    try { await fn(); } catch (e) { fail(e); } finally { btn.disabled = false; onFinally?.(); }
   }
 
   function render() {
     const info = state.info || {};
     const settings = info.settings || {};
-    const dir = pathInput(g.game_dir, 'e.g. S:\\Games\\Baldurs Gate 3', { folder: true });
-    const srcOverride = h('input', { value: settings.game_source_file || '', placeholder: g.source?.path || 'default: from the game folder' });
-    const ctxOverride = h('input', { value: settings.game_context_files || '', placeholder: (g.context_files || []).map((c) => c.path).join(';') || 'default: Gustav.pak;Shared.pak' });
-    const workDir = h('input', { value: settings.work_dir || '', placeholder: g.work_dir || 'default: next to the game folder' });
+    const savedFolder = {
+      game_dir: g.game_dir || '',
+      game_source_file: settings.game_source_file || '',
+      game_context_files: settings.game_context_files || '',
+      work_dir: settings.work_dir || '',
+    };
+    const initialFolder = folderDraft || savedFolder;
+    const dir = pathInput(initialFolder.game_dir, 'e.g. S:\\Games\\Baldurs Gate 3', { folder: true });
+    const srcOverride = h('input', { value: initialFolder.game_source_file, placeholder: g.source?.path || 'default: from the game folder' });
+    const ctxOverride = h('input', { value: initialFolder.game_context_files, placeholder: (g.context_files || []).map((c) => c.path).join(';') || 'default: Gustav.pak;Shared.pak' });
+    const workDir = h('input', { value: initialFolder.work_dir, placeholder: g.work_dir || 'default: next to the game folder' });
+    const folderUnsaved = makeUnsavedIndicator();
+    const isFolderDirty = () => (
+      dir.input.value !== savedFolder.game_dir
+      || srcOverride.value !== savedFolder.game_source_file
+      || ctxOverride.value !== savedFolder.game_context_files
+      || workDir.value !== savedFolder.work_dir
+    );
+    const syncFolderDirty = () => {
+      const dirty = isFolderDirty();
+      setIndicatorDirty(folderUnsaved, dirty);
+      if (!dirty) folderDraft = null;
+    };
+    for (const el of [dir.input, srcOverride, ctxOverride, workDir]) {
+      el.addEventListener('input', syncFolderDirty);
+      el.addEventListener('change', syncFolderDirty);
+    }
+    syncFolderDirty();
+    currentFolderChecker = isFolderDirty;
+
+    const snapshotFolderDraft = () => {
+      folderDraft = isFolderDirty()
+        ? {
+            game_dir: dir.input.value,
+            game_source_file: srcOverride.value,
+            game_context_files: ctxOverride.value,
+            work_dir: workDir.value,
+          }
+        : null;
+    };
+
     const saveDir = h('button', {
       class: 'primary',
       onclick: (e) => runAction(e.target, async () => {
+        captureCurrentDrafts();
         g = await api(`/p/${slug}/game`, {
           method: 'PUT',
           body: { game_dir: dir.input.value, game_source_file: srcOverride.value, game_context_files: ctxOverride.value, work_dir: workDir.value },
         });
         state.info = await api(`/p/${slug}`);
+        folderDraft = null;
         toast('Saved.', 'ok');
         render();
       }),
     }, 'Save');
     const detected = (g.detected || []).filter((d) => d.toLowerCase() !== (g.game_dir || '').toLowerCase());
     const folderCard = h('div', { class: 'card' },
-      h('h2', {}, 'Game folder'),
+      cardHeader('Game folder', folderUnsaved),
       g.problem ? h('div', { class: 'issue error' }, g.problem) : null,
       field('Where the game is installed', dir.el),
       detected.length ? h('div', { class: 'row small', style: { marginTop: '6px' } }, h('span', { class: 'muted' }, 'Found:'),
-        detected.map((d) => h('button', { class: 'small', onclick: () => { dir.input.value = d; } }, d))) : null,
+        detected.map((d) => h('button', { class: 'small', onclick: () => { dir.input.value = d; syncFolderDirty(); } }, d))) : null,
       h('details', { open: Boolean(g.problem), style: { marginTop: '8px' } },
         h('summary', { class: 'small muted', style: { cursor: 'pointer' } }, 'Other files and work folder'),
         h('div', { class: 'stack', style: { marginTop: '8px' } },
@@ -336,11 +538,24 @@ export async function buildPage() {
       h('div', { class: 'row', style: { marginTop: '10px' } }, saveDir));
 
     if (!g.configured) {
-      fill(body, folderCard, standaloneBuildsCard(slug, () => ({
+      currentExportChecker = () => false;
+      captureCurrentDrafts = () => { snapshotFolderDraft(); };
+      const unconfiguredMinStatus = g.export_min_status || settings.export_min_status || 'translated';
+      const unconfiguredQaGate = g.export_qa_gate || settings.export_qa_gate || 'off';
+      const qaBannerSlot = h('div', { class: 'export-qa-banner-slot', style: { marginTop: 0 } });
+      const qaGateCtrl = createQaGateController({
+        slug,
+        getQaHardErrors: () => g.qa_hard_errors,
+        getMinStatus: () => unconfiguredMinStatus,
+        getQaGate: () => unconfiguredQaGate,
+        bannerSlot: qaBannerSlot,
+      });
+      qaGateCtrl.sync();
+      fill(body, folderCard, qaBannerSlot, standaloneBuildsCard(slug, () => ({
         fallback: settings.build_fallback || 'reference',
-        min_status: g.export_min_status || settings.export_min_status || 'translated',
-        qa_gate: g.export_qa_gate || settings.export_qa_gate || 'off',
-      }), buildState));
+        min_status: unconfiguredMinStatus,
+        qa_gate: unconfiguredQaGate,
+      }), buildState, qaGateCtrl));
       return;
     }
 
@@ -366,6 +581,7 @@ export async function buildPage() {
               title: state.info.game_title || state.info.game_name || state.info.name,
               statusEl: bg3SyncStatus,
               onDone: async () => {
+                captureCurrentDrafts();
                 state.info = await api(`/p/${slug}`);
                 g = await api(`/p/${slug}/game`);
                 render();
@@ -390,6 +606,7 @@ export async function buildPage() {
         needOriginal || !g.using_backup ? h('button', {
           class: needOriginal ? 'primary' : '',
           onclick: (e) => runAction(e.target, async () => {
+            captureCurrentDrafts();
             const r = await api(`/p/${slug}/game/original`, { method: 'POST', body: { candidate: candidate.input.value } });
             g = r.status;
             toast(r.copied_from ? `Original backed up from ${r.copied_from}.` : 'The project now reads its source from the backup.', 'ok');
@@ -409,6 +626,7 @@ export async function buildPage() {
               danger: true,
             }))) return;
             runAction(btn, async () => {
+              captureCurrentDrafts();
               const r = await api(`/p/${slug}/game/restore`, { method: 'POST' });
               toast(`Restored ${r.restored}.`, 'ok');
               g = await api(`/p/${slug}/game`);
@@ -418,53 +636,138 @@ export async function buildPage() {
         }, 'Put the original back') : null),
       h('p', { class: 'small muted', style: { marginTop: '8px' } }, `Project source: ${g.project_source || '—'}. After a game patch, the next export notices the new original, refreshes the backup and re-imports the text (translations of unchanged lines are kept).`));
 
-    const mode = select([['manual', 'Only when I click Export'], ['batch', 'After translation batches'], ['interval', 'Every few minutes while translating']], g.export_mode || 'manual');
-    const gap = h('input', { type: 'number', min: 1, value: g.export_min_gap || 3, style: { width: '80px' } });
-    const interval = h('input', { type: 'number', min: 1, value: g.export_interval || 15, style: { width: '80px' } });
-    const fallback = select([['reference', 'the reference translation, then the original'], ['source', 'the original text']], settings.build_fallback || 'reference');
-    const minStatus = select(MIN_STATUS_OPTS, g.export_min_status || settings.export_min_status || 'translated');
-    const qaGate = select(QA_GATE_OPTS, g.export_qa_gate || settings.export_qa_gate || 'off');
+    const savedExport = {
+      mode: g.export_mode || 'manual',
+      gap: String(g.export_min_gap || 3),
+      interval: String(g.export_interval || 15),
+      fallback: settings.build_fallback || 'reference',
+      minStatus: g.export_min_status || settings.export_min_status || 'translated',
+      qaGate: g.export_qa_gate || settings.export_qa_gate || 'off',
+    };
+    const initialExport = exportDraft || savedExport;
+    const mode = select([['manual', 'Only when I click Export'], ['batch', 'After translation batches'], ['interval', 'Every few minutes while translating']], initialExport.mode);
+    const gap = h('input', { type: 'number', min: 1, value: initialExport.gap, style: { width: '80px' } });
+    const interval = h('input', { type: 'number', min: 1, value: initialExport.interval, style: { width: '80px' } });
+    const fallback = select([['reference', 'the reference translation, then the original'], ['source', 'the original text']], initialExport.fallback);
+    const minStatus = select(MIN_STATUS_OPTS, initialExport.minStatus);
+    const qaGate = select(QA_GATE_OPTS, initialExport.qaGate);
+    const exportUnsaved = makeUnsavedIndicator();
+    const isExportDirty = () => (
+      mode.value !== savedExport.mode
+      || String(gap.value) !== savedExport.gap
+      || String(interval.value) !== savedExport.interval
+      || fallback.value !== savedExport.fallback
+      || minStatus.value !== savedExport.minStatus
+      || qaGate.value !== savedExport.qaGate
+    );
+    const syncExportDirty = () => {
+      const dirty = isExportDirty();
+      setIndicatorDirty(exportUnsaved, dirty);
+      if (!dirty) exportDraft = null;
+    };
+    for (const el of [mode, gap, interval, fallback, minStatus, qaGate]) {
+      el.addEventListener('input', syncExportDirty);
+      el.addEventListener('change', syncExportDirty);
+    }
+    syncExportDirty();
+    currentExportChecker = isExportDirty;
+
+    const snapshotExportDraft = () => {
+      exportDraft = isExportDirty()
+        ? {
+            mode: mode.value,
+            gap: String(gap.value),
+            interval: String(interval.value),
+            fallback: fallback.value,
+            minStatus: minStatus.value,
+            qaGate: qaGate.value,
+          }
+        : null;
+    };
+    captureCurrentDrafts = () => {
+      snapshotFolderDraft();
+      snapshotExportDraft();
+    };
+
+    const saveExportSettings = async () => {
+      g = await api(`/p/${slug}/game`, {
+        method: 'PUT',
+        body: {
+          export_mode: mode.value,
+          export_min_gap: Number(gap.value) || 3,
+          export_interval: Number(interval.value) || 15,
+          build_fallback: fallback.value,
+          export_min_status: minStatus.value,
+          export_qa_gate: qaGate.value,
+        },
+      });
+      state.info = await api(`/p/${slug}`);
+      exportDraft = null;
+    };
+
     const qaBannerSlot = h('div', { class: 'export-qa-banner-slot' });
     const exportStatus = h('span', { class: 'progress-msgs' });
     const last = g.last_export;
+    let isExporting = false;
+    let qaGateCtrl = null;
     const exportNowBtn = h('button', {
       type: 'button',
       class: 'primary',
       onclick: async (e) => {
         const btn = e.currentTarget;
+        if (qaGateCtrl && qaGateCtrl.compute().blocked) return;
         const targetPath = g.source?.path || g.game_dir || '—';
-        const ok = await confirmDialog({
+        const choice = await confirmExportDialog({
           title: 'Export to the game?',
-          message: h('div', { class: 'stack', style: { gap: '6px' } },
+          details: h('div', { class: 'stack', style: { gap: '6px' } },
             h('p', { style: { margin: 0 } }, 'Write the translated localization file into your game folder?'),
             h('div', { class: 'small' }, h('b', {}, 'Target path: '), h('span', { class: 'mono' }, targetPath)),
             h('div', { class: 'small' }, h('b', {}, 'Files: '), '1 file'),
             h('div', { class: 'small' }, h('b', {}, 'Install mode: '), `replace — ${INSTALL_LABEL.replace}`),
             h('div', { class: 'small' }, h('b', {}, 'Include translations: '), MIN_STATUS_LABEL[minStatus.value] || minStatus.value),
             h('div', { class: 'small' }, h('b', {}, 'Hard QA errors: '), QA_GATE_LABEL[qaGate.value] || qaGate.value)),
-          confirmLabel: 'Export to game',
+          hasUnsavedExport: isExportDirty(),
         });
-        if (!ok) return;
+        if (choice === 'cancel') return;
+        isExporting = true;
         runAction(btn, async () => {
+          snapshotFolderDraft();
+          if (choice === 'save-and-export') {
+            await saveExportSettings();
+          } else {
+            snapshotExportDraft();
+          }
           const j = await api(`/p/${slug}/game/export`, {
             method: 'POST',
             body: { fallback: fallback.value, min_status: minStatus.value, qa_gate: qaGate.value },
           });
           const r = await runJob(j.job, exportStatus);
-          toast(`Exported ${fmt(r.counts.translated)} translated strings into the game.${r.game_updated ? ' The game had been updated: source re-imported.' : ''}`, 'ok');
           exportStatus.textContent = '';
+          const summary = summarizeGameExport(r);
+          toast(summary.toastMessage, summary.kind);
           g = await api(`/p/${slug}/game`);
           render();
+        }, () => {
+          isExporting = false;
+          qaGateCtrl?.sync();
         });
       },
     }, 'Export to the game now');
-    const syncQaBanner = () => renderQaWarningBanner(qaBannerSlot, slug, g.qa_hard_errors, minStatus.value, qaGate.value, exportNowBtn);
-    minStatus.addEventListener('change', syncQaBanner);
-    qaGate.addEventListener('change', syncQaBanner);
-    syncQaBanner();
+    qaGateCtrl = createQaGateController({
+      slug,
+      getQaHardErrors: () => g.qa_hard_errors,
+      getMinStatus: () => minStatus.value,
+      getQaGate: () => qaGate.value,
+      bannerSlot: qaBannerSlot,
+      exportBtn: exportNowBtn,
+      isExportBusy: () => isExporting,
+    });
+    minStatus.addEventListener('change', () => qaGateCtrl.sync());
+    qaGate.addEventListener('change', () => qaGateCtrl.sync());
+    qaGateCtrl.sync();
 
     const exportCard = h('div', { class: 'card' },
-      h('h2', {}, 'Export into the game'),
+      cardHeader('Export into the game', exportUnsaved),
       h('div', { class: 'stack', style: { gap: '10px' } },
         field('Export automatically', mode),
         field('Untranslated strings use', fallback),
@@ -475,24 +778,15 @@ export async function buildPage() {
       h('div', { class: 'row', style: { marginTop: '10px' } },
         h('button', {
           onclick: (e) => runAction(e.target, async () => {
-            g = await api(`/p/${slug}/game`, {
-              method: 'PUT',
-              body: {
-                export_mode: mode.value,
-                export_min_gap: Number(gap.value) || 3,
-                export_interval: Number(interval.value) || 15,
-                build_fallback: fallback.value,
-                export_min_status: minStatus.value,
-                export_qa_gate: qaGate.value,
-              },
-            });
-            state.info = await api(`/p/${slug}`);
+            snapshotFolderDraft();
+            await saveExportSettings();
             toast('Export settings saved.', 'ok');
             render();
           }),
         }, 'Save settings'),
         exportNowBtn,
         exportStatus),
+      renderLastExportProblems(last),
       h('p', { class: 'small muted', style: { marginTop: '8px' } }, last
         ? `Last export: ${last.at.replace('T', ' ').slice(0, 19)} — ${formatLastExportCounts(last.counts)} (${last.reason}).`
         : 'Not exported yet.'),
@@ -509,6 +803,7 @@ export async function buildPage() {
         h('button', {
           class: c ? '' : 'primary',
           onclick: (e) => runAction(e.target, async () => {
+            captureCurrentDrafts();
             const j = await api(`/p/${slug}/game/context`, { method: 'POST' });
             const r = await runJob(j.job, ctxStatus);
             toast(`Linked ${fmt(r.lines)} strings to ${fmt(r.dialogs)} conversations.`, 'ok');
@@ -524,7 +819,7 @@ export async function buildPage() {
       fallback: fallback.value,
       min_status: minStatus.value,
       qa_gate: qaGate.value,
-    }), buildState), ctxCard);
+    }), buildState, qaGateCtrl), ctxCard);
   }
   render();
 }
@@ -532,18 +827,57 @@ export async function buildPage() {
 function genericGamePage(g, body) {
   const slug = state.slug;
   const buildState = { lastReport: null };
-  async function runAction(btn, fn) {
+  let folderDraft = null;
+  let exportDraft = null;
+  let fontsDraft = null;
+  let fontsLoadSeq = 0;
+  let currentFolderChecker = () => false;
+  let currentExportChecker = () => false;
+  let currentFontsChecker = () => false;
+  let captureCurrentDrafts = () => {};
+
+  const isAnyDirty = () => currentFolderChecker() || currentExportChecker() || currentFontsChecker();
+  registerDirtyGuard({
+    isDirty: isAnyDirty,
+    title: 'Discard unsaved changes?',
+    message: 'You have unsaved changes on Game files & export. Leaving this page will discard them.',
+    confirmLabel: 'Discard changes',
+    cancelLabel: 'Stay on page',
+  });
+
+  async function runAction(btn, fn, onFinally) {
     btn.disabled = true;
-    try { await fn(); } catch (e) { fail(e); } finally { btn.disabled = false; }
+    try { await fn(); } catch (e) { fail(e); } finally { btn.disabled = false; onFinally?.(); }
   }
-  const reload = async () => { g = await api(`/p/${slug}/game`); render(); };
+  const reload = async ({ preserveDrafts = true } = {}) => {
+    if (preserveDrafts) captureCurrentDrafts();
+    g = await api(`/p/${slug}/game`);
+    render();
+  };
 
   function render() {
     const settings = state.info?.settings || {};
     const status = h('span', { class: 'progress-msgs' });
     const engine = g.engine || {};
     const folderExists = Boolean(g.game_exists);
-    const dir = pathInput(g.game_dir || '', 'e.g. D:\\Games\\MyGame', { folder: true });
+    const savedDir = g.game_dir || '';
+    const dir = pathInput(folderDraft !== null ? folderDraft : savedDir, 'e.g. D:\\Games\\MyGame', { folder: true });
+    const folderUnsaved = makeUnsavedIndicator();
+    const isFolderDirty = () => dir.input.value !== savedDir;
+    const syncFolderDirty = () => {
+      const dirty = isFolderDirty();
+      setIndicatorDirty(folderUnsaved, dirty);
+      if (!dirty) folderDraft = null;
+    };
+    dir.input.addEventListener('input', syncFolderDirty);
+    dir.input.addEventListener('change', syncFolderDirty);
+    syncFolderDirty();
+    currentFolderChecker = isFolderDirty;
+
+    const snapshotFolderDraft = () => {
+      folderDraft = isFolderDirty() ? dir.input.value : null;
+    };
+
     const saveFolderBtn = h('button', {
       type: 'button',
       class: 'primary',
@@ -554,13 +888,16 @@ function genericGamePage(g, body) {
           dir.input.focus();
           return;
         }
+        snapshotExportDraft();
         await api(`/p/${slug}/game`, {
           method: 'PUT',
           body: { game_dir: nextDir },
         });
         state.info = await api(`/p/${slug}`);
+        folderDraft = null;
+        fontsDraft = null;
         toast('Game folder saved.', 'ok');
-        await reload();
+        await reload({ preserveDrafts: false });
       }),
     }, 'Save folder');
     const rereadBtn = h('button', {
@@ -600,7 +937,7 @@ function genericGamePage(g, body) {
       : null;
 
     const folderCard = h('div', { class: 'card' },
-      h('h2', {}, 'Game folder'),
+      cardHeader('Game folder', folderUnsaved),
       field('Where the game is installed', dir.el),
       h('div', { class: 'small muted', style: { marginTop: '4px' } }, engine.name || 'Unknown engine'),
       !folderExists ? h('div', { class: 'issue warning', style: { marginTop: '10px' } },
@@ -630,15 +967,83 @@ function genericGamePage(g, body) {
         h('thead', {}, h('tr', {}, h('th', {}, 'In the game'), h('th', { class: 'num' }, 'Strings'), h('th', {}, 'Written back as'), h('th', {}, 'Now'))),
         h('tbody', {}, rows)), { label: 'Files' }));
 
-    const mode = select([['manual', 'Only when I click Export'], ['batch', 'After translation batches'], ['interval', 'Every few minutes while translating']], g.export_mode || 'manual');
-    const gap = h('input', { type: 'number', min: 1, value: g.export_min_gap || 3, style: { width: '80px' } });
-    const interval = h('input', { type: 'number', min: 1, value: g.export_interval || 15, style: { width: '80px' } });
-    const fallback = select([['reference', 'the reference translation, then the original'], ['source', 'the original text']], settings.build_fallback || 'reference');
-    const minStatus = select(MIN_STATUS_OPTS, g.export_min_status || settings.export_min_status || 'translated');
-    const qaGate = select(QA_GATE_OPTS, g.export_qa_gate || settings.export_qa_gate || 'off');
+    const savedExport = {
+      mode: g.export_mode || 'manual',
+      gap: String(g.export_min_gap || 3),
+      interval: String(g.export_interval || 15),
+      fallback: settings.build_fallback || 'reference',
+      minStatus: g.export_min_status || settings.export_min_status || 'translated',
+      qaGate: g.export_qa_gate || settings.export_qa_gate || 'off',
+    };
+    const initialExport = exportDraft || savedExport;
+    const mode = select([['manual', 'Only when I click Export'], ['batch', 'After translation batches'], ['interval', 'Every few minutes while translating']], initialExport.mode);
+    const gap = h('input', { type: 'number', min: 1, value: initialExport.gap, style: { width: '80px' } });
+    const interval = h('input', { type: 'number', min: 1, value: initialExport.interval, style: { width: '80px' } });
+    const fallback = select([['reference', 'the reference translation, then the original'], ['source', 'the original text']], initialExport.fallback);
+    const minStatus = select(MIN_STATUS_OPTS, initialExport.minStatus);
+    const qaGate = select(QA_GATE_OPTS, initialExport.qaGate);
+    const exportUnsaved = makeUnsavedIndicator();
+    const isExportDirty = () => (
+      mode.value !== savedExport.mode
+      || String(gap.value) !== savedExport.gap
+      || String(interval.value) !== savedExport.interval
+      || fallback.value !== savedExport.fallback
+      || minStatus.value !== savedExport.minStatus
+      || qaGate.value !== savedExport.qaGate
+    );
+    const syncExportDirty = () => {
+      const dirty = isExportDirty();
+      setIndicatorDirty(exportUnsaved, dirty);
+      if (!dirty) exportDraft = null;
+    };
+    for (const el of [mode, gap, interval, fallback, minStatus, qaGate]) {
+      el.addEventListener('input', syncExportDirty);
+      el.addEventListener('change', syncExportDirty);
+    }
+    syncExportDirty();
+    currentExportChecker = isExportDirty;
+
+    const snapshotExportDraft = () => {
+      exportDraft = isExportDirty()
+        ? {
+            mode: mode.value,
+            gap: String(gap.value),
+            interval: String(interval.value),
+            fallback: fallback.value,
+            minStatus: minStatus.value,
+            qaGate: qaGate.value,
+          }
+        : null;
+    };
+
+    let snapshotFontsDraft = () => {};
+    captureCurrentDrafts = () => {
+      snapshotFolderDraft();
+      snapshotExportDraft();
+      snapshotFontsDraft();
+    };
+
+    const saveExportSettings = async () => {
+      await api(`/p/${slug}/game`, {
+        method: 'PUT',
+        body: {
+          export_mode: mode.value,
+          export_min_gap: Number(gap.value) || 3,
+          export_interval: Number(interval.value) || 15,
+          build_fallback: fallback.value,
+          export_min_status: minStatus.value,
+          export_qa_gate: qaGate.value,
+        },
+      });
+      state.info = await api(`/p/${slug}`);
+      exportDraft = null;
+    };
+
     const qaBannerSlot = h('div', { class: 'export-qa-banner-slot' });
     const exportStatus = h('span', { class: 'progress-msgs' });
     const last = g.last_export;
+    let isExporting = false;
+    let qaGateCtrl = null;
     const exportNowBtn = h('button', {
       type: 'button',
       class: 'primary',
@@ -646,44 +1051,65 @@ function genericGamePage(g, body) {
       title: !folderExists ? 'Save a valid game folder first' : null,
       onclick: async (e) => {
         const btn = e.currentTarget;
+        if (!folderExists || (qaGateCtrl && qaGateCtrl.compute().blocked)) return;
         const fileCount = (g.files || []).length;
         const modes = [...new Set((g.files || []).map((f) => f.install).filter(Boolean))];
         const modeText = modes.length
           ? modes.map((m) => (INSTALL_LABEL[m] ? `${m} — ${INSTALL_LABEL[m]}` : m)).join('; ')
           : 'default';
-        const ok = await confirmDialog({
+        const choice = await confirmExportDialog({
           title: 'Export to the game?',
-          message: h('div', { class: 'stack', style: { gap: '6px' } },
+          details: h('div', { class: 'stack', style: { gap: '6px' } },
             h('p', { style: { margin: 0 } }, 'Write translated files into your game folder?'),
             h('div', { class: 'small' }, h('b', {}, 'Target game folder: '), h('span', { class: 'mono' }, g.game_dir || '—')),
             h('div', { class: 'small' }, h('b', {}, 'Files: '), `${fmt(fileCount)} file${fileCount === 1 ? '' : 's'}`),
             h('div', { class: 'small' }, h('b', {}, 'Install mode: '), modeText),
             h('div', { class: 'small' }, h('b', {}, 'Include translations: '), MIN_STATUS_LABEL[minStatus.value] || minStatus.value),
             h('div', { class: 'small' }, h('b', {}, 'Hard QA errors: '), QA_GATE_LABEL[qaGate.value] || qaGate.value)),
-          confirmLabel: 'Export to game',
+          hasUnsavedExport: isExportDirty(),
         });
-        if (!ok) return;
+        if (choice === 'cancel') return;
+        isExporting = true;
         runAction(btn, async () => {
+          snapshotFolderDraft();
+          snapshotFontsDraft();
+          if (choice === 'save-and-export') {
+            await saveExportSettings();
+          } else {
+            snapshotExportDraft();
+          }
           const j = await api(`/p/${slug}/game/export`, {
             method: 'POST',
             body: { fallback: fallback.value, min_status: minStatus.value, qa_gate: qaGate.value },
           });
           const r = await runJob(j.job, exportStatus);
           exportStatus.textContent = '';
-          const summary = summarizeGenericExport(r);
+          const summary = summarizeGameExport(r);
           toast(summary.toastMessage, summary.kind);
-          await reload();
+          await reload({ preserveDrafts: false });
+        }, () => {
+          isExporting = false;
+          qaGateCtrl?.sync();
         });
       },
     }, 'Export to the game now');
-    const syncQaBanner = () => renderQaWarningBanner(qaBannerSlot, slug, g.qa_hard_errors, minStatus.value, qaGate.value,
-      folderExists ? exportNowBtn : null);   // without a folder the button stays off whatever the QA gate says
-    minStatus.addEventListener('change', syncQaBanner);
-    qaGate.addEventListener('change', syncQaBanner);
-    syncQaBanner();
+    qaGateCtrl = createQaGateController({
+      slug,
+      getQaHardErrors: () => g.qa_hard_errors,
+      getMinStatus: () => minStatus.value,
+      getQaGate: () => qaGate.value,
+      bannerSlot: qaBannerSlot,
+      exportBtn: exportNowBtn,
+      canExport: () => folderExists,
+      exportDisabledTitle: 'Save a valid game folder first',
+      isExportBusy: () => isExporting,
+    });
+    minStatus.addEventListener('change', () => qaGateCtrl.sync());
+    qaGate.addEventListener('change', () => qaGateCtrl.sync());
+    qaGateCtrl.sync();
 
     const exportCard = h('div', { class: 'card' },
-      h('h2', {}, 'Export into the game'),
+      cardHeader('Export into the game', exportUnsaved),
       h('div', { class: 'stack', style: { gap: '10px' } },
         field('Export automatically', mode),
         field('Untranslated strings use', fallback),
@@ -695,20 +1121,11 @@ function genericGamePage(g, body) {
         h('button', {
           type: 'button',
           onclick: (e) => runAction(e.currentTarget, async () => {
-            await api(`/p/${slug}/game`, {
-              method: 'PUT',
-              body: {
-                export_mode: mode.value,
-                export_min_gap: Number(gap.value) || 3,
-                export_interval: Number(interval.value) || 15,
-                build_fallback: fallback.value,
-                export_min_status: minStatus.value,
-                export_qa_gate: qaGate.value,
-              },
-            });
-            state.info = await api(`/p/${slug}`);
+            snapshotFolderDraft();
+            snapshotFontsDraft();
+            await saveExportSettings();
             toast('Export settings saved.', 'ok');
-            await reload();
+            await reload({ preserveDrafts: false });
           }),
         }, 'Save settings'),
         exportNowBtn,
@@ -730,7 +1147,7 @@ function genericGamePage(g, body) {
           },
         }, 'Put the originals back'),
         exportStatus),
-      last?.problems?.length ? h('div', { class: 'stack', style: { marginTop: '8px' } }, last.problems.map((p) => h('div', { class: `issue ${last.status === 'failed' ? 'error' : 'warning'}` }, p))) : null,
+      renderLastExportProblems(last),
       h('p', { class: 'small muted', style: { marginTop: '8px' } }, last
         ? `Last export: ${last.at.replace('T', ' ').slice(0, 19)} — ${formatLastExportCounts(last.counts)} (${last.reason})${last.fonts_applied ? ` · ${last.fonts_applied} font(s) patched` : ''}.`
         : 'Not exported yet.'),
@@ -738,9 +1155,12 @@ function genericGamePage(g, body) {
 
     const targetLabel = state.info?.target_lang || langName(state.info?.target_code) || 'target language';
     const fontsCard = h('div', { class: 'card' }, h('h2', {}, `Fonts & ${targetLabel} glyph repair`), h('div', { class: 'small muted' }, 'Checking game fonts…'));
+    currentFontsChecker = () => Boolean(fontsDraft && Object.keys(fontsDraft).length > 0);
     const loadFonts = async () => {
+      const seq = ++fontsLoadSeq;
       try {
         const fd = await api(`/p/${slug}/fonts`);
+        if (seq !== fontsLoadSeq) return;
         const missing = fd.fonts || [];
         const diagnostics = fd.diagnostics || [];
         const scanStatus = fd.scan_status || (diagnostics.length ? (missing.length ? 'partial' : 'failed') : 'complete');
@@ -755,6 +1175,9 @@ function genericGamePage(g, body) {
               }))
           : null;
         if (!missing.length) {
+          fontsDraft = null;
+          currentFontsChecker = () => false;
+          snapshotFontsDraft = () => {};
           if (diagnostics.length) {
             fill(fontsCard,
               h('h2', {}, 'Fonts & glyph compatibility'),
@@ -771,13 +1194,16 @@ function genericGamePage(g, body) {
           return;
         }
         const selects = new Map();
+        const fontsUnsaved = makeUnsavedIndicator();
         const libOpts = [['', 'Keep original (do not replace)'], ...lib.map((c) => [c.id, `${c.name} (${c.style}${c.weight === 'bold' ? ', bold' : ''})`])];
         const multiOpts = [['__keep_multi_atlas__', 'Keep original font — enable TMP multi-atlas'], ['', 'Do not patch']];
         const frows = missing.map((f) => {
           const cur = reps[f.key] || {};
+          const savedVal = cur.font_id || '';
+          const initialVal = fontsDraft && Object.prototype.hasOwnProperty.call(fontsDraft, f.key) ? fontsDraft[f.key] : savedVal;
           const isMulti = f.action === 'tmp_multi_atlas';
-          const sel = select(isMulti ? multiOpts : libOpts, cur.font_id || '');
-          selects.set(f.key, { sel, f, reason: cur.reason || '' });
+          const sel = select(isMulti ? multiOpts : libOpts, initialVal);
+          selects.set(f.key, { sel, f, reason: cur.reason || '', savedVal });
           const covPct = Math.round((f.coverage || 0) * 100);
           const badge = isMulti
             ? h('span', { class: 'pill proposed', title: `Original font supports ${targetLabel}; single-page TMP atlas is full` }, 'atlas full')
@@ -789,6 +1215,34 @@ function genericGamePage(g, body) {
             h('td', {}, badge),
             h('td', {}, sel, cur.reason ? h('div', { class: 'small muted', style: { marginTop: '3px' } }, cur.reason) : null));
         });
+        const isFontsDirty = () => {
+          for (const { sel, savedVal } of selects.values()) {
+            if (sel.value !== savedVal) return true;
+          }
+          return false;
+        };
+        const syncFontsDirty = () => {
+          const dirty = isFontsDirty();
+          setIndicatorDirty(fontsUnsaved, dirty);
+          if (!dirty) fontsDraft = null;
+        };
+        for (const { sel } of selects.values()) {
+          sel.addEventListener('change', syncFontsDirty);
+        }
+        syncFontsDirty();
+        currentFontsChecker = isFontsDirty;
+        snapshotFontsDraft = () => {
+          if (!isFontsDirty()) {
+            fontsDraft = null;
+            return;
+          }
+          const next = {};
+          for (const [k, { sel, savedVal }] of selects.entries()) {
+            if (sel.value !== savedVal) next[k] = sel.value;
+          }
+          fontsDraft = next;
+        };
+
         const saveFonts = async () => {
           const payload = {};
           for (const [k, { sel, f, reason }] of selects.entries()) {
@@ -805,6 +1259,7 @@ function genericGamePage(g, body) {
             }
           }
           await api(`/p/${slug}/fonts`, { method: 'PUT', body: { replacements: payload } });
+          fontsDraft = null;
           toast(`Saved ${Object.keys(payload).length} font repair(s). Click "Export to the game now" to apply them.`, 'ok');
           await loadFonts();
         };
@@ -812,6 +1267,7 @@ function genericGamePage(g, body) {
           const j = await api(`/p/${slug}/fonts/match`, { method: 'POST' });
           const r = await runJob(j.job, fontStatus);
           fontStatus.textContent = '';
+          fontsDraft = null;
           toast(r.used_ai
             ? `AI matched ${r.count} font(s) by style (${r.model || 'default'}). Click "Export to the game now" to apply.`
             : `Matched ${r.count} font(s) by style. Click "Export to the game now" to apply.`, 'ok');
@@ -820,7 +1276,9 @@ function genericGamePage(g, body) {
         fill(fontsCard,
           h('div', { class: 'row between', style: { marginBottom: '8px' } },
             h('div', {},
-              h('h2', { style: { marginBottom: '2px' } }, `Fonts needing ${fd.script} repair (${missing.length})`),
+              h('div', { class: 'row', style: { gap: '8px', marginBottom: '2px' } },
+                h('h2', { style: { margin: 0 } }, `Fonts needing ${fd.script} repair (${missing.length})`),
+                fontsUnsaved),
               h('div', { class: 'small muted' }, 'Replacements are applied automatically into patch paks, rebuilt Unity assets, or backed-up loose fonts when you click Export.')),
             h('div', { class: 'row' },
               h('button', { class: 'primary', onclick: autoMatch }, 'Auto-match with AI'),
@@ -831,6 +1289,8 @@ function genericGamePage(g, body) {
             h('thead', {}, h('tr', {}, h('th', {}, 'Game font'), h('th', { style: { width: '110px' } }, 'Coverage'), h('th', {}, 'Replacement font'))),
             h('tbody', {}, frows)));
       } catch (e) {
+        if (seq !== fontsLoadSeq) return;
+        currentFontsChecker = () => false;
         fill(fontsCard, h('h2', {}, 'Fonts'), h('div', { class: 'small muted' }, `Could not inspect fonts: ${e.message}`));
       }
     };
@@ -840,7 +1300,7 @@ function genericGamePage(g, body) {
       fallback: fallback.value,
       min_status: minStatus.value,
       qa_gate: qaGate.value,
-    }), buildState), fontsCard, filesCard);
+    }), buildState, qaGateCtrl), fontsCard, filesCard);
   }
   render();
 }
