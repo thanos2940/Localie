@@ -774,40 +774,43 @@ def list_projects():
 
 
 @app.post("/api/projects")
-def create_project(body: dict = Body(...)):
-    name = (body.get("name") or "").strip()
-    if not name:
-        raise ValueError("give the project a name")
-    code = (body.get("target_code") or "").strip().lower()
-    lang = body.get("target_lang") or dict(TARGET_LANGUAGES).get(code) or code
-    source = (body.get("source_path") or "").strip().strip('"')
-    reference = (body.get("reference_path") or "").strip().strip('"')
-    if not source or not Path(source).is_file():
-        raise FileNotFoundError(f"source file not found: {source or '(empty)'}")
-    if reference and not Path(reference).is_file():
-        raise FileNotFoundError(f"reference file not found: {reference}")
-    adapter = adapters.get(body.get("game") or "bg3")
-    # Check the source before creating anything, so a wrong file leaves no half-made project behind.
-    entries = adapter.extract(source)
-    target = langs.get(code, lang)
-    if target.script is not None:
-        sample = [e.text for e in entries[:: max(1, len(entries) // 2000)] if e.text.strip()]
-        hits = sum(1 for t in sample if target.script.search(t))
-        if sample and hits / len(sample) > 0.2:
-            raise ValueError(f"{hits}/{len(sample)} sampled strings in {Path(source).name} are already in {target.name}: "
-                             f"this is a translation, not the original. Use it as the reference file and pick the "
-                             f"original-language file as the source.")
-    p = Project.create(name, adapter.GAME_ID, lang, code, source_path=source, reference_path=reference)
+def create_project(body: schemas.ProjectCreateRequest):
+    name = body.name
+    code = body.target_code
+    lang = (body.target_lang or "").strip() or dict(TARGET_LANGUAGES).get(code) or code
+    source = body.source_path
+    reference = body.reference_path or ""
+    game_dir = body.game_dir or ""
+    try:
+        if not source or "\x00" in source or not Path(source).is_file():
+            raise FileNotFoundError(f"source file not found: {source or '(empty)'}")
+        if reference and ("\x00" in reference or not Path(reference).is_file()):
+            raise FileNotFoundError(f"reference file not found: {reference}")
+        if game_dir and ("\x00" in game_dir or not Path(game_dir).is_dir()):
+            raise ValueError(f"folder not found: {game_dir}")
+        adapter = adapters.get((body.game or "").strip() or "bg3")
+        # Check the source before creating anything, so a wrong file leaves no half-made project behind.
+        entries = adapter.extract(source)
+        target = langs.get(code, lang)
+        if target.script is not None:
+            sample = [e.text for e in entries[:: max(1, len(entries) // 2000)] if e.text.strip()]
+            hits = sum(1 for t in sample if target.script.search(t))
+            if sample and hits / len(sample) > 0.2:
+                raise ValueError(f"{hits}/{len(sample)} sampled strings in {Path(source).name} are already in {target.name}: "
+                                 f"this is a translation, not the original. Use it as the reference file and pick the "
+                                 f"original-language file as the source.")
+        p = Project.create(name, adapter.GAME_ID, lang, code, source_path=source, reference_path=reference)
+    except (ValueError, LookupError, FileNotFoundError, FileExistsError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
     slug = p.slug
     p.close()
 
-    as_editable = bool(body.get("import_reference_as_editable"))
-    start = bool(body.get("start"))
-    game_dir = (body.get("game_dir") or "").strip().strip('"')
+    as_editable = body.import_reference_as_editable
+    start = body.start
 
     def work(progress):
         with opened(slug) as pp:
-            if game_dir and Path(game_dir).is_dir():
+            if game_dir:
                 pp.update_settings({"game_dir": game_dir})
             res = pp.import_source(progress=progress)
             if reference:
@@ -891,16 +894,12 @@ def create_from_scan(body: dict = Body(...)):
 
 
 @app.post("/api/p/{slug}/add-language")
-def add_target_language(slug: str, body: dict = Body(...)):
+def add_target_language(slug: str, body: schemas.AddTargetLanguageRequest):
     """Create a sibling project for another target language by cloning source data from ``slug``."""
     _require_project_dir(slug)
-    code = (body.get("target_code") or "").strip().lower()
-    if not code:
-        raise HTTPException(400, "choose a target language")
-    lang = (body.get("target_lang") or "").strip() or dict(TARGET_LANGUAGES).get(code) or code
-    name = (body.get("name") or "").strip() or None
-    copy_context_guide = bool(body.get("copy_context_guide", True))
-    copy_glossary = bool(body.get("copy_glossary", True))
+    code = body.target_code
+    lang = (body.target_lang or "").strip() or dict(TARGET_LANGUAGES).get(code) or code
+    name = (body.name or "").strip() or None
     with opened(slug) as p:
         try:
             return clone_project_language(
@@ -908,13 +907,13 @@ def add_target_language(slug: str, body: dict = Body(...)):
                 lang,
                 code,
                 name=name,
-                copy_context_guide=copy_context_guide,
-                copy_glossary=copy_glossary,
+                copy_context_guide=body.copy_context_guide,
+                copy_glossary=body.copy_glossary,
             )
         except FileExistsError as exc:
             raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
 
 @app.post("/api/game-groups/{group_id}/rescan")
@@ -1215,12 +1214,13 @@ def project_info(slug: str):
 
 
 @app.put("/api/p/{slug}/settings")
-def save_settings(slug: str, body: dict = Body(...)):
+def save_settings(slug: str, body: schemas.ProjectSettingsUpdateRequest):
+    changes = body.model_dump(exclude_unset=True)
     with opened(slug) as p:
         try:
-            updated = p.update_settings(body)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
+            updated = p.update_settings(changes)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
     r = runner._RUNNERS.get(slug)
     if r is not None:
         r.refresh_budget()
@@ -4696,19 +4696,13 @@ def game_status(slug: str):
 
 
 @app.put("/api/p/{slug}/game")
-def game_settings(slug: str, body: dict = Body(...)):
-    changes = {k: (v.strip().strip('"') if isinstance(v, str) else v) for k, v in body.items() if k in GAME_SETTINGS}
-    if changes.get("game_dir") and not Path(changes["game_dir"]).is_dir():
-        raise FileNotFoundError(f"folder not found: {changes['game_dir']}")
-    if changes.get("export_mode") not in (None, "manual", "batch", "interval"):
-        raise ValueError("export mode must be manual, batch or interval")
-    if changes.get("export_min_status") not in (None, *EXPORT_MIN_STATUSES):
-        raise ValueError(f"export_min_status must be one of {', '.join(EXPORT_MIN_STATUSES)}")
-    if changes.get("export_qa_gate") not in (None, *EXPORT_QA_GATES):
-        raise ValueError(f"export_qa_gate must be one of {', '.join(EXPORT_QA_GATES)}")
+def game_settings(slug: str, body: schemas.ProjectSettingsUpdateRequest):
+    changes = {k: v for k, v in body.model_dump(exclude_unset=True).items() if k in GAME_SETTINGS}
     with opened(slug) as p:
-        gamefiles.validate_settings(p, {**p.settings, **changes})
-        p.update_settings(changes)
+        try:
+            p.update_settings(changes)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         return gamefiles.status(p)
 
 
@@ -5106,31 +5100,33 @@ def build_run(slug: str, body: dict = Body(default={})):
 
 
 @app.post("/api/p/{slug}/install")
-def install(slug: str, body: dict = Body(...)):
+def install(slug: str, body: schemas.InstallRequest):
     with opened(slug) as p:
-        game_dir = body.get("game_dir") or p.settings.get("game_dir")
-        if not game_dir:
-            raise HTTPException(400, "set the game folder first")
-        if body.get("game_dir"):
-            p.update_settings({"game_dir": game_dir})
-        if body.get("restore"):
-            try:
-                return builder.restore(p, game_dir, Path(p.config["source_path"]).name)
-            except (ValueError, FileNotFoundError) as exc:
-                raise HTTPException(400, str(exc)) from exc
-        build_name = (body.get("build_name") or "").strip()
         try:
-            if build_name:
-                artifact, _, _ = builder.resolve_build_artifact(p, build_name)
-                built = str(artifact)
-            else:
-                raw_path = body.get("path")
-                built = raw_path.strip() if isinstance(raw_path, str) else ""
-                if not built and not callable(getattr(p.adapter, "install", None)):
-                    raise HTTPException(400, "missing required field: path")
+            supplied_game_dir = body.game_dir or ""
+            saved_game_dir = (p.settings.get("game_dir") or "").strip().strip('"').strip()
+            game_dir = supplied_game_dir or saved_game_dir
+            if not game_dir:
+                raise ValueError("set the game folder first")
+            if "\x00" in game_dir or not Path(game_dir).is_dir():
+                raise ValueError(f"folder not found: {game_dir}")
+            built = ""
+            if not body.restore:
+                build_name = (body.build_name or "").strip()
+                if build_name:
+                    artifact, _, _ = builder.resolve_build_artifact(p, build_name)
+                    built = str(artifact)
+                else:
+                    built = (body.path or "").strip()
+                    if not built and not callable(getattr(p.adapter, "install", None)):
+                        raise ValueError("missing required field: path")
+            if supplied_game_dir:
+                p.update_settings({"game_dir": supplied_game_dir})
+            if body.restore:
+                return builder.restore(p, game_dir, Path(p.config["source_path"]).name)
             return builder.install(p, built, game_dir)
         except (ValueError, FileNotFoundError) as exc:
-            raise HTTPException(400, str(exc)) from exc
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
 
 # ---- run --------------------------------------------------------------------------------------

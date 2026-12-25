@@ -21,7 +21,7 @@ from typing import Callable, Iterable
 
 from .. import adapters
 from ..paths import DEFAULTS_DIR, PROJECTS_DIR
-from . import db, langs, plurals
+from . import db, langs, pathguard, plurals
 from .atomic import atomic_write_text
 
 STUCK_AFTER = db.STUCK_AFTER  # failed batches after which the runner leaves a string to a person
@@ -204,8 +204,11 @@ DEFAULT_SETTINGS = {
     "gemini_model": "",
 }
 TRANSLATED = ("translated", "checked", "reviewed")
+EXPORT_MODES = ("manual", "batch", "interval")
+BUILD_FALLBACKS = ("reference", "source")
 EXPORT_MIN_STATUSES = ("translated", "checked", "reviewed")
 EXPORT_QA_GATES = ("off", "skip", "block")
+GAME_PATH_SETTINGS = ("game_dir", "game_source_file", "game_context_files", "work_dir")
 SKIP_KINDS = ("dev", "empty")
 LEGACY_ANTIGRAVITY_MODELS = ("gemini-3.8-flash-low", "gemini-hydrogen-low")
 
@@ -607,32 +610,68 @@ class Project:
         self._sync_config(merged)
 
     def update_settings(self, changes: dict) -> dict:
+        if not isinstance(changes, dict):
+            raise ValueError("settings payload must be an object")
         validated: dict = {}
         for k, v in changes.items():
             if k not in DEFAULT_SETTINGS:
                 continue
             default = DEFAULT_SETTINGS[k]
             if isinstance(default, bool):
-                v = v if isinstance(v, bool) else str(v).lower() in ("1", "true", "yes", "on")
-            elif isinstance(default, int):
                 if isinstance(v, bool):
+                    pass
+                elif isinstance(v, str) and v.strip().lower() in ("1", "true", "yes", "on", "0", "false", "no", "off"):
+                    v = v.strip().lower() in ("1", "true", "yes", "on")
+                else:
+                    raise ValueError(f"{k} must be a boolean")
+            elif isinstance(default, int):
+                if isinstance(v, bool) or not isinstance(v, (int, str)):
                     raise ValueError(f"{k} must be a non-negative integer")
-                v = int(v)
+                if isinstance(v, str):
+                    raw = v.strip()
+                    if not raw:
+                        raise ValueError(f"{k} must be a non-negative integer")
+                    try:
+                        v = int(raw)
+                    except ValueError:
+                        raise ValueError(f"{k} must be a non-negative integer") from None
                 if v < 0:
                     raise ValueError(f"{k} must be non-negative")
             elif isinstance(default, float):
-                if isinstance(v, bool):
+                if isinstance(v, bool) or not isinstance(v, (int, float, str)):
                     raise ValueError(f"{k} must be a non-negative number")
-                v = float(v)
+                if isinstance(v, str):
+                    raw = v.strip()
+                    if not raw:
+                        raise ValueError(f"{k} must be a non-negative number")
+                    try:
+                        v = float(raw)
+                    except ValueError:
+                        raise ValueError(f"{k} must be a non-negative number") from None
+                else:
+                    v = float(v)
                 if not math.isfinite(v) or v < 0:
                     raise ValueError(f"{k} must be a non-negative number")
             else:
-                v = str(v)
+                if not isinstance(v, str):
+                    raise ValueError(f"{k} must be a string")
+                if k in GAME_PATH_SETTINGS:
+                    v = v.strip().strip('"').strip()
+                if k == "export_mode" and v not in EXPORT_MODES:
+                    raise ValueError(f"export_mode must be one of {', '.join(EXPORT_MODES)}")
+                if k == "build_fallback" and v not in BUILD_FALLBACKS:
+                    raise ValueError(f"build_fallback must be one of {', '.join(BUILD_FALLBACKS)}")
                 if k == "export_min_status" and v not in EXPORT_MIN_STATUSES:
                     raise ValueError(f"export_min_status must be one of {', '.join(EXPORT_MIN_STATUSES)}")
                 if k == "export_qa_gate" and v not in EXPORT_QA_GATES:
                     raise ValueError(f"export_qa_gate must be one of {', '.join(EXPORT_QA_GATES)}")
             validated[k] = v
+        if any(k in validated for k in GAME_PATH_SETTINGS):
+            game_dir = validated.get("game_dir")
+            if game_dir and ("\x00" in game_dir or not Path(game_dir).is_dir()):
+                raise ValueError(f"folder not found: {game_dir}")
+            from . import gamefiles
+            gamefiles.validate_settings(self, {**self.settings, **validated})
         self.update_config(settings=validated)
         return self.settings
 
@@ -669,6 +708,9 @@ class Project:
     def create(cls, name: str, game: str, target_lang: str, target_code: str,
                source_path: str = "", reference_path: str = "", source_lang: str = "English",
                extra_config: dict | None = None) -> "Project":
+        if not isinstance(target_code, str):
+            raise ValueError(f"invalid target language code: {target_code!r}")
+        target_code = pathguard.validate_target_code(target_code.strip().lower())
         adapter_cls = adapters.get(game)
         folder = PROJECTS_DIR / slugify(name)
         if folder.exists():
@@ -1409,9 +1451,12 @@ def clone_project_language(
     and optional untranslated ``glossary`` source terms. Never copies translations, ``history``,
     ``tasks``, ``usage``, or ``style_rules.md``.
     """
-    code = (target_code or "").strip().lower()
+    if not isinstance(target_code, str):
+        raise ValueError(f"invalid target language code: {target_code!r}")
+    code = target_code.strip().lower()
     if not code:
         raise ValueError("choose a target language")
+    code = pathguard.validate_target_code(code)
     lang_label = (target_lang or "").strip() or code
     group_id = src.game_group
 
