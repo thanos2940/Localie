@@ -2630,6 +2630,7 @@ def save_unit(slug: str, uid: int, body: dict = Body(...)):
                     "target": target,
                     "status": "reviewed",
                     "origin": "human",
+                    "flags": issues,
                     "updated_at": stamp,
                 }])
             except Exception:
@@ -2829,7 +2830,7 @@ def _parse_bulk_filter(flt) -> dict:
 BULK_PAGE_SIZE = 2000
 BULK_WRITE_CHUNK = 500
 _BULK_COLUMNS = {
-    "approve": ("id", "task_id", "target", "source", "source_hash", "origin", "source_plural"),
+    "approve": ("id", "task_id", "target", "source", "source_hash", "origin", "source_plural", "flags"),
     "reset": ("id", "task_id", "target"),
     "skip": ("id", "task_id"),
     "unskip": ("id", "task_id"),
@@ -3575,6 +3576,7 @@ def units_bulk(slug: str, body: schemas.UnitsBulkRequest):
                                         "target": r["target"],
                                         "status": "reviewed",
                                         "origin": r["origin"] or "human",
+                                        "flags": r["flags"],
                                         "updated_at": stamp,
                                     }
                                     for r in synced_chunk
