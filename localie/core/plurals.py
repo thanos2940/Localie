@@ -88,21 +88,44 @@ def source_forms(unit, lang) -> dict[str, str]:
     return {c: unit["source"] if c == "one" else _plural_of(unit) for c in lang.plural_categories}
 
 
-def check_forms(unit, forms: dict[str, str], validate) -> list[dict]:
+def check_forms(
+    unit,
+    forms: dict[str, str],
+    validate,
+    *,
+    required: tuple[str, ...] | list[str] | None = None,
+) -> list[dict]:
     """The issues of every form. ``validate(source, text)`` checks one text; a form is compared with the
     source text that has the same number of things, and accepted if it fits the other one (Russian "one"
-    also covers 21, so it may need the number that the English singular leaves out)."""
+    also covers 21, so it may need the number that the English singular leaves out).
+
+    When ``required`` (e.g. ``lang.plural_categories``) is given, any missing or blank category is
+    reported as a blocking ``plural`` error.
+    """
     out: list[dict] = []
+    req_cats = tuple(required) if required is not None else ()
+    if req_cats:
+        missing = [c for c in req_cats if not (forms.get(c) or "").strip()]
+        if missing:
+            out.append({
+                "level": "error",
+                "code": "plural",
+                "msg": f"missing plural form(s): {', '.join(missing)}",
+            })
+    src_one = unit["source"]
+    src_pl = _plural_of(unit) or src_one
+    multi = len(forms) > 1 or len(req_cats) > 1
     seen: set[tuple] = set()
     for cat, text in forms.items():
-        pair = (unit["source"], _plural_of(unit)) if cat == "one" else (_plural_of(unit), unit["source"])
+        pair = (src_one, src_pl) if cat == "one" else (src_pl, src_one)
         found = validate(pair[0], text)
         if any(i["level"] == "error" for i in found):
             other = validate(pair[1], text)
             if not any(i["level"] == "error" for i in other):
                 found = other
         for i in found:
-            if (i["code"], i["msg"]) not in seen:
-                seen.add((i["code"], i["msg"]))
-                out.append(dict(i, msg=f"{cat}: {i['msg']}") if len(forms) > 1 else i)
+            key = (cat, i["code"], i["msg"])
+            if key not in seen:
+                seen.add(key)
+                out.append(dict(i, msg=f"{cat}: {i['msg']}") if multi else i)
     return out

@@ -385,21 +385,64 @@ def _evict_expired_locked(key: str, now_mono: float) -> list[sqlite3.Connection]
     return expired
 
 
-def target_hash(text: str | None) -> str:
-    """Stable SHA-256 hash of trimmed translation text, used to bind warning dismissals to a specific translation."""
+def _canonical_plural_forms(plural_forms: str | dict[str, str] | None) -> list[list[str]]:
+    if not plural_forms:
+        return []
+    if isinstance(plural_forms, str):
+        import json
+        try:
+            parsed = json.loads(plural_forms)
+        except ValueError:
+            return []
+        if not isinstance(parsed, dict):
+            return []
+        items = parsed.items()
+    elif isinstance(plural_forms, dict):
+        items = plural_forms.items()
+    else:
+        return []
+    cleaned = sorted(
+        (str(k), str(v).strip())
+        for k, v in items
+        if v is not None and str(v).strip()
+    )
+    return [[k, v] for k, v in cleaned]
+
+
+def target_hash(
+    text: str | None,
+    plural_forms: str | dict[str, str] | None = None,
+    target_f: str | None = None,
+) -> str:
+    """Stable SHA-256 hash of trimmed translation payload, used to bind warning dismissals to a translation.
+
+    Non-plural, non-feminine translations keep the legacy single-target SHA-256 hash for backward compatibility.
+    Plural or feminine translations hash a canonicalized ``(target, plural_forms, target_f)`` payload.
+    """
     if not text:
         return ""
-    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+    norm_forms = _canonical_plural_forms(plural_forms)
+    norm_f = (target_f or "").strip()
+    if not norm_forms and not norm_f:
+        return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+    import json
+    payload = "\x00v2:" + json.dumps([text.strip(), norm_forms, norm_f], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def active_dismissed_codes_batch(
     conn: sqlite3.Connection,
-    unit_targets: Iterable[tuple[int, str | None]],
+    unit_targets: Iterable[tuple[int, str | None] | tuple[int, str | None, str | dict[str, str] | None, str | None]],
 ) -> dict[int, set[str]]:
-    """Return active dismissed warning codes per unit_id matching each unit's target hash."""
+    """Return active dismissed warning codes per unit_id matching each unit's translation hash."""
     want: dict[int, str] = {}
-    for unit_id, target in unit_targets:
-        th = target_hash(target)
+    for entry in unit_targets:
+        if len(entry) == 2:
+            unit_id, target = entry
+            th = target_hash(target)
+        else:
+            unit_id, target, plural_forms, target_f = entry
+            th = target_hash(target, plural_forms, target_f)
         if th:
             want[int(unit_id)] = th
     if not want:
@@ -426,6 +469,7 @@ def connect(path: str | Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.create_function("fold", 1, lambda s: fold(s) if s else "", deterministic=True)
     conn.create_function("target_hash", 1, target_hash, deterministic=True)
+    conn.create_function("target_hash", 3, target_hash, deterministic=True)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=30000")
@@ -585,7 +629,36 @@ def fts_query(q: str, columns: tuple[str, ...]) -> str | None:
     return "{" + " ".join(columns) + "} : (" + expr + ")"
 
 
+def _units_fts_has_plural(conn: sqlite3.Connection) -> bool:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(units_fts)")}
+    return "source_plural" in cols
+
+
 def create_units_fts_triggers(conn: sqlite3.Connection) -> None:
+    if _units_fts_has_plural(conn):
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS units_ai AFTER INSERT ON units BEGIN
+                INSERT INTO units_fts(rowid, source, source_plural, target, ref)
+                VALUES (new.id, fold(new.source), fold(coalesce(new.source_plural, '')),
+                        fold(coalesce(new.target, '')), fold(coalesce(new.ref, '')));
+            END
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS units_ad AFTER DELETE ON units BEGIN
+                DELETE FROM units_fts WHERE rowid = old.id;
+            END
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS units_au AFTER UPDATE OF source, source_plural, target, ref ON units
+            WHEN old.source IS NOT new.source OR old.target IS NOT new.target
+                 OR old.ref IS NOT new.ref OR old.source_plural IS NOT new.source_plural BEGIN
+                DELETE FROM units_fts WHERE rowid = old.id;
+                INSERT INTO units_fts(rowid, source, source_plural, target, ref)
+                VALUES (new.id, fold(new.source), fold(coalesce(new.source_plural, '')),
+                        fold(coalesce(new.target, '')), fold(coalesce(new.ref, '')));
+            END
+        """)
+        return
     conn.execute("""
         CREATE TRIGGER IF NOT EXISTS units_ai AFTER INSERT ON units BEGIN
             INSERT INTO units_fts(rowid, source, target, ref)
@@ -609,10 +682,16 @@ def create_units_fts_triggers(conn: sqlite3.Connection) -> None:
 
 def rebuild_units_fts(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM units_fts")
-    conn.execute(
-        "INSERT INTO units_fts(rowid, source, target, ref) "
-        "SELECT id, fold(source), fold(coalesce(target, '')), fold(coalesce(ref, '')) FROM units"
-    )
+    if _units_fts_has_plural(conn):
+        conn.execute(
+            "INSERT INTO units_fts(rowid, source, source_plural, target, ref) "
+            "SELECT id, fold(source), fold(coalesce(source_plural, '')), fold(coalesce(target, '')), fold(coalesce(ref, '')) FROM units"
+        )
+    else:
+        conn.execute(
+            "INSERT INTO units_fts(rowid, source, target, ref) "
+            "SELECT id, fold(source), fold(coalesce(target, '')), fold(coalesce(ref, '')) FROM units"
+        )
 
 
 def create_glossary_fts_triggers(conn: sqlite3.Connection) -> None:
@@ -984,6 +1063,50 @@ def rebuild_unit_stats(conn: sqlite3.Connection) -> None:
             _apply()
 
 
+def _plural_fts_and_dismissals(conn: sqlite3.Connection) -> None:
+    """Index ``source_plural`` in ``units_fts`` and bind ``dismissed_flags`` triggers and hashes
+    to ``(target, plural_forms, target_f)``."""
+    def _apply() -> None:
+        conn.execute("DROP TRIGGER IF EXISTS units_ai")
+        conn.execute("DROP TRIGGER IF EXISTS units_ad")
+        conn.execute("DROP TRIGGER IF EXISTS units_au")
+        conn.execute("DROP TABLE IF EXISTS units_fts")
+        conn.execute(
+            "CREATE VIRTUAL TABLE units_fts USING fts5("
+            "source, source_plural, target, ref, tokenize='unicode61 remove_diacritics 2')"
+        )
+        create_units_fts_triggers(conn)
+        rebuild_units_fts(conn)
+
+        conn.execute("DROP TRIGGER IF EXISTS dismissed_flags_au_clear")
+        conn.execute(
+            "CREATE TRIGGER dismissed_flags_au_clear "
+            "AFTER UPDATE OF status, target, plural_forms, target_f, source_hash ON units "
+            "WHEN new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL "
+            "OR old.target IS NOT new.target OR old.plural_forms IS NOT new.plural_forms "
+            "OR old.target_f IS NOT new.target_f OR new.source_hash IS NOT old.source_hash "
+            "BEGIN "
+            "DELETE FROM dismissed_flags "
+            "WHERE unit_id = new.id "
+            "AND (new.status IN ('new', 'skip', 'obsolete') OR new.target IS NULL "
+            "OR new.source_hash IS NOT old.source_hash "
+            "OR target_hash != target_hash(new.target, new.plural_forms, new.target_f)); "
+            "END"
+        )
+        conn.execute(
+            "DELETE FROM dismissed_flags WHERE NOT EXISTS ("
+            "SELECT 1 FROM units u WHERE u.id = dismissed_flags.unit_id "
+            "AND u.status IN ('translated','checked','reviewed') AND u.target IS NOT NULL "
+            "AND dismissed_flags.target_hash = target_hash(u.target, u.plural_forms, u.target_f))"
+        )
+
+    if conn.in_transaction:
+        _apply()
+    else:
+        with Tx(conn):
+            _apply()
+
+
 def _unit_stats(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE TABLE IF NOT EXISTS unit_stats ("
@@ -1081,6 +1204,7 @@ MIGRATIONS = [
     _unit_stats,
     _section_covering_index,
     _facet_and_sort_indexes,
+    _plural_fts_and_dismissals,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

@@ -512,16 +512,15 @@ def _validate_tm_candidate(
     check_stored: bool = True,
 ) -> list[dict]:
     return qa.validate_unit(
+        {"uid": uid, "source": source, "kind": kind},
         project,
-        uid,
-        source,
-        target,
-        kind,
+        target=target,
         val_ctx=val_ctx,
         matcher=matcher,
-        keep_original=keep_original,
+        keep=keep_original,
         vocab=vocab,
         include_glossary=True,
+        include_kept=True,
         check_stored=check_stored,
     )
 

@@ -5,8 +5,10 @@ import json
 from collections import Counter, defaultdict
 from typing import Callable
 
-from . import align, db, glossary, langs, markup, risk
+from . import align, db, glossary, langs, markup, plurals, risk
 from .project import Project
+
+_UNSET = object()
 
 CODES = {
     "shifted": "Translation belongs to another line (the reply slipped)",
@@ -28,7 +30,7 @@ CODES = {
     "emphasis": "Emphasis (italics/bold) differs",
 }
 # problems a new translation fixes; strings flagged with them can be sent back to the queue
-RETRANSLATE = ("shifted", "markup", "script", "bidi", "newlines", "untranslated", "empty", "format")
+RETRANSLATE = ("shifted", "markup", "script", "bidi", "newlines", "untranslated", "empty", "format", "plural")
 # issue codes that are always hard errors and can never be dismissed
 ERROR_CODES = frozenset({"empty", "markup", "format", "script", "bidi", "untranslated", "shifted"})
 
@@ -43,9 +45,15 @@ def _dump_flags(issues: list[dict]) -> str | None:
     return json.dumps(issues, ensure_ascii=False) if issues else None
 
 
-def active_dismissed_codes(conn, unit_id: int, target: str | None) -> set[str]:
-    """Return warning codes currently dismissed for ``unit_id`` matching ``target``'s hash."""
-    th = db.target_hash(target)
+def active_dismissed_codes(
+    conn,
+    unit_id: int,
+    target: str | None,
+    plural_forms: str | dict[str, str] | None = None,
+    target_f: str | None = None,
+) -> set[str]:
+    """Return warning codes currently dismissed for ``unit_id`` matching its translation payload hash."""
+    th = db.target_hash(target, plural_forms, target_f)
     if not th:
         return set()
     return {
@@ -80,7 +88,7 @@ def dismissed_counts(conn) -> dict[str, int]:
         f"SELECT df.code, count(DISTINCT df.unit_id) "
         f"FROM dismissed_flags df JOIN units u ON u.id = df.unit_id "
         f"WHERE u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL "
-        f"AND df.target_hash = target_hash(u.target) "
+        f"AND df.target_hash = target_hash(u.target, u.plural_forms, u.target_f) "
         f"GROUP BY df.code"
     ).fetchall()
     return {r[0]: int(r[1]) for r in rows}
@@ -92,9 +100,19 @@ def prune_stale_dismissals(conn) -> int:
         f"DELETE FROM dismissed_flags WHERE NOT EXISTS ("
         f"SELECT 1 FROM units u WHERE u.id = dismissed_flags.unit_id "
         f"AND u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL "
-        f"AND dismissed_flags.target_hash = target_hash(u.target))"
+        f"AND dismissed_flags.target_hash = target_hash(u.target, u.plural_forms, u.target_f))"
     )
     return cur.rowcount
+
+
+def _normalized_translation_key(
+    target: str, plural_forms: str | None, target_f: str | None
+) -> tuple[str, tuple[tuple[str, str], ...], str]:
+    t_fold = langs.fold(target.strip())
+    pf = plurals.parse(plural_forms)
+    pf_key = tuple(sorted((k, langs.fold(v.strip())) for k, v in pf.items())) if pf else ()
+    tf_key = langs.fold(target_f.strip()) if target_f and target_f.strip() else ""
+    return (t_fold, pf_key, tf_key)
 
 
 def _inconsistent_counts(conn) -> tuple[int, dict[str, int]]:
@@ -102,116 +120,32 @@ def _inconsistent_counts(conn) -> tuple[int, dict[str, int]]:
     total = conn.execute(
         f"SELECT count(*) FROM units WHERE status IN {_TRANSLATED_SQL} AND target IS NOT NULL"
     ).fetchone()[0]
-    seen: dict[str, str | set[str]] = {}
+    seen: dict[str, tuple | set[tuple]] = {}
     for r in conn.execute(
-        f"SELECT DISTINCT u.source_hash, u.target "
+        f"SELECT DISTINCT u.source_hash, u.target, u.plural_forms, u.target_f "
         f"FROM units u "
         f"JOIN ("
         f"    SELECT source_hash FROM units "
         f"    WHERE status IN {_TRANSLATED_SQL} AND target IS NOT NULL "
         f"    GROUP BY source_hash "
-        f"    HAVING min(target) != max(target)"
+        f"    HAVING min(target) != max(target) "
+        f"        OR min(coalesce(plural_forms, '')) != max(coalesce(plural_forms, '')) "
+        f"        OR min(coalesce(target_f, '')) != max(coalesce(target_f, ''))"
         f") dup ON u.source_hash = dup.source_hash "
         f"WHERE u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL"
     ):
         sh = r["source_hash"]
-        folded = langs.fold(r["target"].strip())
+        key = _normalized_translation_key(r["target"], r["plural_forms"], r["target_f"])
         prev = seen.get(sh)
         if prev is None:
-            seen[sh] = folded
-        elif isinstance(prev, str):
-            if prev != folded:
-                seen[sh] = {prev, folded}
+            seen[sh] = key
+        elif isinstance(prev, tuple):
+            if prev != key:
+                seen[sh] = {prev, key}
         else:
-            prev.add(folded)
+            prev.add(key)
     inconsistent = {h: len(v) for h, v in seen.items() if isinstance(v, set)}
     return total, inconsistent
-
-
-_UNSET = object()
-
-
-def validate_unit(
-    project: Project,
-    uid: str,
-    source: str,
-    target: str,
-    kind: str,
-    *,
-    val_ctx: markup.ValidationContext | None = None,
-    matcher: glossary.Matcher | None = None,
-    free: Callable[[str], bool] | None | object = _UNSET,
-    keep_original: set[str] | None = None,
-    vocab: set[str] | None = None,
-    include_glossary: bool = True,
-    check_stored: bool = False,
-    stored_value: str | None = None,
-    inconsistent_count: int = 0,
-) -> list[dict]:
-    """Validate one translated unit with markup, kept-original downgrade, format, and glossary checks."""
-    free_fn = getattr(project.adapter, "free_line_breaks", None) if free is _UNSET else free
-    strict_breaks = not (free_fn and free_fn(uid))
-    if val_ctx is not None:
-        issues = markup.validate(
-            source,
-            target,
-            project.adapter,
-            project.lang,
-            kind,
-            strict_breaks=strict_breaks,
-            ctx=val_ctx,
-            uid=uid,
-            source_lang=project.source_lang,
-        )
-    else:
-        issues = markup.validate(
-            source,
-            target,
-            project.adapter,
-            project.lang,
-            kind,
-            allow_latin=keep_original,
-            vocab=vocab,
-            strict_breaks=strict_breaks,
-            uid=uid,
-            source_lang=project.source_lang,
-        )
-    src_stripped = source.strip()
-    tgt_stripped = target.strip()
-    if tgt_stripped and tgt_stripped == src_stripped and any(i["code"] == "untranslated" for i in issues):
-        # saved unchanged on purpose (a translator's "keep as is": incantations, voice cues, key names)
-        issues = [i for i in issues if i["code"] not in ("untranslated", "kept")]
-        issues.append(
-            markup.issue(
-                markup.WARNING,
-                "kept",
-                "left unchanged — check that it should stay in the original language",
-            )
-        )
-    if tgt_stripped and tgt_stripped != src_stripped:
-        if stored_value is not None:
-            issues.append(markup.format_issue(stored_value))
-        elif check_stored:
-            stored_as = getattr(project.adapter, "stored_as", None)
-            if stored_as and uid:
-                issues += [markup.format_issue(stored) for stored in stored_as({uid: target}).values()]
-        if include_glossary:
-            active_matcher = matcher
-            if active_matcher is None:
-                active_vocab = vocab if vocab is not None else (val_ctx.vocab if val_ctx is not None else project.vocab())
-                active_matcher = glossary.matcher(project.conn, active_vocab, project=project)
-            hits = active_matcher.find(source)
-            if hits:
-                issues += glossary.check_terms(target, hits, project.lang)
-    if inconsistent_count:
-        issues.append(
-            markup.issue(
-                markup.WARNING,
-                "inconsistent",
-                f"this text has {inconsistent_count} different translations",
-            )
-        )
-    return issues
 
 
 def check_stored_batch(project: Project, texts_by_uid: dict[str, str | dict[str, str]]) -> dict[str, dict]:
@@ -225,6 +159,182 @@ def check_stored_batch(project: Project, texts_by_uid: dict[str, str | dict[str,
     return {uid: markup.format_issue(stored) for uid, stored in differ.items()}
 
 
+def _parse_forms_arg(raw_pf, tgt: str | None, lang) -> dict[str, str]:
+    if isinstance(raw_pf, str):
+        forms = plurals.parse(raw_pf)
+    elif isinstance(raw_pf, dict):
+        forms = {str(k): str(v) for k, v in raw_pf.items() if v}
+    else:
+        forms = {}
+    if not forms and tgt and tgt.strip():
+        forms = {lang.primary_plural_category: tgt}
+    return forms
+
+
+def _is_kept_unit(
+    src: str,
+    src_pl: str | None,
+    tgt: str,
+    forms: dict[str, str],
+    lang,
+) -> bool:
+    if not src_pl:
+        return tgt.strip() == src.strip()
+    if not forms:
+        return tgt.strip() == src.strip()
+    src_forms = plurals.source_forms({"source": src, "source_plural": src_pl}, lang)
+    return all((forms.get(c) or "").strip() == (src_forms.get(c) or "").strip() for c in lang.plural_categories)
+
+
+def stored_payload(
+    unit,
+    lang,
+    *,
+    target: str | None = None,
+    plural_forms: dict[str, str] | str | None | object = _UNSET,
+    source: str | None = None,
+    source_plural: str | None | object = _UNSET,
+) -> str | dict[str, str] | None:
+    """Build the payload to pass to ``adapter.stored_as`` for ``unit``, or ``None`` if empty or kept unchanged."""
+    keys = unit.keys()
+    src = (unit["source"] if "source" in keys else "") if source is None else source
+    src_pl = (unit["source_plural"] if "source_plural" in keys else None) if source_plural is _UNSET else source_plural
+    tgt = (unit["target"] if "target" in keys else "") if target is None else target
+    tgt_str = tgt or ""
+    raw_pf = (unit["plural_forms"] if "plural_forms" in keys else None) if plural_forms is _UNSET else plural_forms
+    if src_pl:
+        forms = _parse_forms_arg(raw_pf, tgt_str, lang)
+        if not forms:
+            return None
+        if _is_kept_unit(src, src_pl, tgt_str, forms, lang):
+            return None
+        return plurals.complete(forms, lang)
+    if not tgt_str.strip() or tgt_str.strip() == (src or "").strip():
+        return None
+    return tgt_str
+
+
+def validate_unit(
+    unit,
+    project: Project,
+    *,
+    target: str | None = None,
+    plural_forms: dict[str, str] | str | None | object = _UNSET,
+    target_f: str | None | object = _UNSET,
+    kind: str | None = None,
+    source: str | None = None,
+    source_plural: str | None | object = _UNSET,
+    uid: str | None = None,
+    val_ctx: markup.ValidationContext | None = None,
+    matcher=None,
+    free=None,
+    keep: set[str] | None = None,
+    vocab: set[str] | None = None,
+    include_glossary: bool = True,
+    include_kept: bool = True,
+    check_stored: bool = False,
+    stored_as=None,
+    matches: list[dict] | None = None,
+    inconsistent: dict[str, int] | None = None,
+) -> list[dict]:
+    """Shared multi-form QA validator for singular, plural, and feminine translations."""
+    keys = unit.keys()
+    src = (unit["source"] if "source" in keys else "") if source is None else source
+    src_pl = (unit["source_plural"] if "source_plural" in keys else None) if source_plural is _UNSET else source_plural
+    tgt = (unit["target"] if "target" in keys else None) if target is None else target
+    tgt_str = tgt or ""
+    raw_pf = (unit["plural_forms"] if "plural_forms" in keys else None) if plural_forms is _UNSET else plural_forms
+    tgt_f = (unit["target_f"] if "target_f" in keys else None) if target_f is _UNSET else target_f
+    u_kind = (unit["kind"] if "kind" in keys else "ui") if kind is None else kind
+    u_uid = (unit["uid"] if "uid" in keys else None) if uid is None else uid
+
+    if free is None:
+        free = getattr(project.adapter, "free_line_breaks", None)
+    strict_breaks = not (u_uid and free and free(u_uid))
+
+    if val_ctx is None:
+        if keep is None:
+            keep = {r["term"] for r in glossary.usable_rows(project.conn, project=project) if r["keep_original"]}
+        if vocab is None:
+            vocab = project.vocab()
+        val_ctx = markup.context(
+            project.adapter, project.lang, allow_latin=keep, vocab=vocab,
+            source_lang=project.source_lang,
+        )
+
+    def _validate_one(s: str, t: str) -> list[dict]:
+        return markup.validate(
+            s, t, project.adapter, project.lang, u_kind,
+            strict_breaks=strict_breaks,
+            ctx=val_ctx,
+            uid=u_uid,
+            source_lang=project.source_lang,
+        )
+
+    is_plural = bool(src_pl)
+    unit_dict = {"source": src, "source_plural": src_pl}
+    forms = _parse_forms_arg(raw_pf, tgt_str, project.lang) if is_plural else {}
+
+    if is_plural:
+        issues = plurals.check_forms(
+            unit_dict, forms, _validate_one,
+            required=project.lang.plural_categories,
+        )
+    else:
+        issues = _validate_one(src, tgt_str)
+
+    is_kept = _is_kept_unit(src, src_pl, tgt_str, forms, project.lang)
+    if include_kept and is_kept and any(i["code"] == "untranslated" for i in issues):
+        # saved unchanged on purpose (a translator's "keep as is": incantations, voice cues, key names)
+        issues = [i for i in issues if i["code"] not in ("untranslated", "kept")]
+        issues.append(markup.issue(
+            markup.WARNING, "kept",
+            "left unchanged — check that it should stay in the original language",
+        ))
+
+    tgt_f_str = tgt_f if isinstance(tgt_f, str) else ""
+    if tgt_f_str.strip():
+        f_issues = [i for i in _validate_one(src, tgt_f_str) if i["level"] == markup.ERROR]
+        issues += [dict(i, msg=f"feminine: {i['msg']}") for i in f_issues]
+
+    if check_stored:
+        fn_stored = stored_as if stored_as is not None else getattr(project.adapter, "stored_as", None)
+        if fn_stored is not None and u_uid:
+            payload = stored_payload(
+                unit_dict, project.lang,
+                target=tgt_str, plural_forms=forms if is_plural else None,
+            )
+            if payload is not None:
+                issues += [markup.format_issue(s) for s in fn_stored({u_uid: payload}).values()]
+            if tgt_f_str.strip() and tgt_f_str.strip() != (src or "").strip():
+                for s in fn_stored({u_uid: tgt_f_str}).values():
+                    fi = markup.format_issue(s)
+                    issues.append(dict(fi, msg=f"feminine: {fi['msg']}"))
+
+    if include_glossary and not is_kept:
+        if matches is None:
+            m = matcher if matcher is not None else glossary.matcher(project.conn, val_ctx.vocab, project=project)
+            hits = m.find(plurals.source_line(unit_dict))
+        else:
+            hits = matches
+        if hits:
+            issues += glossary.check_unit_terms(
+                unit_dict, hits, project.lang,
+                target=tgt_str,
+                plural_forms=forms if is_plural else None,
+                target_f=tgt_f_str or None,
+            )
+
+    if inconsistent is not None and "source_hash" in keys:
+        n_diff = inconsistent.get(unit["source_hash"])
+        if n_diff:
+            issues.append(markup.issue(
+                markup.WARNING, "inconsistent",
+                f"this text has {n_diff} different translations",
+            ))
+    return issues
+
+
 def _validate_unit(
     r,
     project: Project,
@@ -235,17 +345,15 @@ def _validate_unit(
 ) -> list[dict]:
     """Compute base QA issues for one translated unit row."""
     return validate_unit(
+        r,
         project,
-        r["uid"],
-        r["source"],
-        r["target"],
-        r["kind"],
         val_ctx=val_ctx,
         matcher=matcher,
         free=free,
         include_glossary=True,
+        include_kept=True,
         check_stored=False,
-        inconsistent_count=inconsistent.get(r["source_hash"], 0),
+        inconsistent=inconsistent,
     )
 
 
@@ -276,7 +384,7 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
         f"SELECT df.unit_id, df.code "
         f"FROM dismissed_flags df JOIN units u ON u.id = df.unit_id "
         f"WHERE u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL "
-        f"AND df.target_hash = target_hash(u.target)"
+        f"AND df.target_hash = target_hash(u.target, u.plural_forms, u.target_f)"
     ):
         dismissed_map[r[0]].add(r[1])
 
@@ -288,16 +396,19 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
     ignored_counts: Counter[str] = Counter()
     bands = {"high": 0, "medium": 0, "low": 0, "none": 0}
     error_ids: set[int] = set()
-    # unit_id -> (flags_json, new_risk, expected_target, expected_status)
-    pending: dict[int, tuple[str | None, int, str, str]] = {}
+    # unit_id -> (flags_json, new_risk, expected_target, expected_plural_forms, expected_target_f, expected_status)
+    pending: dict[int, tuple[str | None, int, str, str | None, str | None, str]] = {}
     null_target_risk_updates: list[tuple[int, int, str]] = []
     by_uid: dict[str, int] = {}
-    stored_texts: dict[str, str] = {}
+    stored_texts: dict[str, str | dict[str, str]] = {}
+    by_uid_f: dict[str, int] = {}
+    stored_f_texts: dict[str, str] = {}
 
     last_id = 0
     while True:
         page = conn.execute(
-            f"SELECT id, uid, source, source_hash, target, kind, status, origin, attempts, flags, risk "
+            f"SELECT id, uid, source, source_plural, source_hash, target, target_f, plural_forms, "
+            f"kind, status, origin, attempts, flags, risk "
             f"FROM units WHERE id > ? AND status IN {_TRANSLATED_SQL} "
             f"ORDER BY id LIMIT ?",
             (last_id, PAGE_SIZE),
@@ -351,11 +462,17 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
 
             flags_json = _dump_flags(issues)
             if flags_json != r["flags"] or new_risk != r["risk"]:
-                pending[uid_id] = (flags_json, new_risk, tgt, r["status"])
+                pending[uid_id] = (flags_json, new_risk, tgt, r["plural_forms"], r["target_f"], r["status"])
 
-            if stored_as is not None and tgt.strip() != r["source"].strip():
-                by_uid[r["uid"]] = uid_id
-                stored_texts[r["uid"]] = tgt
+            if stored_as is not None:
+                payload = stored_payload(r, project.lang)
+                if payload is not None:
+                    by_uid[r["uid"]] = uid_id
+                    stored_texts[r["uid"]] = payload
+                tgt_f = r["target_f"]
+                if tgt_f and tgt_f.strip() and tgt_f.strip() != r["source"].strip():
+                    by_uid_f[r["uid"]] = uid_id
+                    stored_f_texts[r["uid"]] = tgt_f
         last_id = page[-1]["id"]
 
     extra_issues: dict[int, list[dict]] = defaultdict(list)
@@ -365,8 +482,17 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
             unit_id = by_uid[uid]
             extra_issues[unit_id].append(fmt_issue)
             error_ids.add(unit_id)
+        if stored_f_texts:
+            differ_f = stored_as(stored_f_texts)
+            for uid, stored in differ_f.items():
+                unit_id = by_uid_f[uid]
+                fi = markup.format_issue(stored)
+                extra_issues[unit_id].append(dict(fi, msg=f"feminine: {fi['msg']}"))
+                error_ids.add(unit_id)
         by_uid.clear()
         stored_texts.clear()
+        by_uid_f.clear()
+        stored_f_texts.clear()
 
     for unit_id, issue in alignment(project, None, progress, error_ids=error_ids).items():
         extra_issues[unit_id].append(issue)
@@ -377,7 +503,8 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
             chunk = extra_ids[i:i + 500]
             placeholders = ",".join("?" * len(chunk))
             for r in conn.execute(
-                f"SELECT id, uid, source, source_hash, target, kind, status, origin, attempts, flags, risk "
+                f"SELECT id, uid, source, source_plural, source_hash, target, target_f, plural_forms, "
+                f"kind, status, origin, attempts, flags, risk "
                 f"FROM units WHERE id IN ({placeholders}) AND status IN {_TRANSLATED_SQL} AND target IS NOT NULL",
                 chunk,
             ):
@@ -417,7 +544,7 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
 
                 flags_json = _dump_flags(merged_issues)
                 if flags_json != r["flags"] or new_risk != r["risk"]:
-                    pending[unit_id] = (flags_json, new_risk, r["target"], r["status"])
+                    pending[unit_id] = (flags_json, new_risk, r["target"], r["plural_forms"], r["target_f"], r["status"])
                 else:
                     pending.pop(unit_id, None)
 
@@ -425,14 +552,15 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
         progress("Saving quality check results…")
         if pending:
             items = [
-                (flags_json, new_risk, unit_id, expected_target, expected_status)
-                for unit_id, (flags_json, new_risk, expected_target, expected_status) in pending.items()
+                (flags_json, new_risk, unit_id, expected_target, expected_pf, expected_tf, expected_status)
+                for unit_id, (flags_json, new_risk, expected_target, expected_pf, expected_tf, expected_status) in pending.items()
             ]
             for i in range(0, len(items), WRITE_CHUNK):
                 chunk = items[i:i + WRITE_CHUNK]
                 with db.Tx(conn):
                     conn.executemany(
-                        "UPDATE units SET flags=?, risk=? WHERE id=? AND target IS ? AND status=?",
+                        "UPDATE units SET flags=?, risk=? "
+                        "WHERE id=? AND target IS ? AND plural_forms IS ? AND target_f IS ? AND status=?",
                         chunk,
                     )
         if null_target_risk_updates:
@@ -552,7 +680,7 @@ def _live_summary(conn, *, at: str | None = None) -> dict:
         f"SELECT count(DISTINCT df.unit_id) "
         f"FROM dismissed_flags df JOIN units u ON u.id = df.unit_id "
         f"WHERE u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL "
-        f"AND df.target_hash = target_hash(u.target)"
+        f"AND df.target_hash = target_hash(u.target, u.plural_forms, u.target_f)"
     ).fetchone()[0]
     return {
         "checked": int(checked),
@@ -595,13 +723,18 @@ def requeue(conn, ids: list[int]) -> int:
     for i in range(0, len(ids), 500):
         chunk = ids[i:i + 500]
         rows += conn.execute(
-            f"SELECT id, target, origin FROM units WHERE id IN ({','.join('?' * len(chunk))}) AND task_id IS NULL "
+            f"SELECT id, target, target_f, plural_forms, status, origin FROM units WHERE id IN ({','.join('?' * len(chunk))}) AND task_id IS NULL "
             "AND status IN ('translated','checked') AND coalesce(origin, '') != 'human'", chunk).fetchall()
     stamp = db.now()
-    conn.executemany("INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
-                     [(r["id"], r["target"], r["origin"], stamp) for r in rows])
-    conn.executemany("UPDATE units SET status='new', target=NULL, target_f=NULL, origin=NULL, flags=NULL, "
-                     "attempts=0, risk=0, updated_at=? WHERE id=?", [(stamp, r["id"]) for r in rows])
+    conn.executemany(
+        "INSERT INTO history(unit_id, target, target_f, plural_forms, status, origin, at) VALUES (?,?,?,?,?,?,?)",
+        [(r["id"], r["target"], r["target_f"], r["plural_forms"], r["status"], r["origin"], stamp) for r in rows],
+    )
+    conn.executemany(
+        "UPDATE units SET status='new', target=NULL, target_f=NULL, plural_forms=NULL, origin=NULL, flags=NULL, "
+        "attempts=0, risk=0, updated_at=? WHERE id=?",
+        [(stamp, r["id"]) for r in rows],
+    )
     return len(rows)
 
 

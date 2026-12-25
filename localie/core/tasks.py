@@ -229,7 +229,9 @@ def similar_examples(project: Project, units: list, limit: int, max_chars: int |
         rows = []
         seen_row_ids: set[int] = set()
         if len(fts_words) >= 2:
-            conj_query = langs.fts_conjunctive_query(fts_words, max_terms=_TM_CONJUNCTIVE_TERMS)
+            conj_query = langs.fts_conjunctive_query(
+                fts_words, max_terms=_TM_CONJUNCTIVE_TERMS, column="{source source_plural}",
+            )
             if conj_query:
                 queries_run += 1
                 try:
@@ -246,7 +248,9 @@ def similar_examples(project: Project, units: list, limit: int, max_chars: int |
                     rows.append(r)
                     seen_row_ids.add(r["id"])
         if len(rows) < fallback_threshold and fts_words and queries_run < _TM_MAX_QUERIES:
-            fb_query = langs.fts_fallback_query(fts_words, max_terms=_TM_FALLBACK_TERMS)
+            fb_query = langs.fts_fallback_query(
+                fts_words, max_terms=_TM_FALLBACK_TERMS, column="{source source_plural}",
+            )
             if fb_query:
                 queries_run += 1
                 try:
@@ -1601,19 +1605,24 @@ def check(project: Project, task_id: str | None = None) -> dict:
     vocab = project.vocab()
     m = glossary.matcher(conn, vocab, project=project)
     keep = {r["term"] for r in glossary.usable_rows(conn, project=project) if r["keep_original"]}
+    val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep, vocab=vocab)
     before = {int(k): v for k, v in manifest.get("before", {}).items()}
     free = getattr(project.adapter, "free_line_breaks", None)
-    unit_targets: list[tuple[int, str | None]] = []
+    unit_targets: list[tuple[int, str | None, dict[str, str] | None, str | None]] = []
     for n, uid in items.items():
         u = units.get(uid)
         e = entries.get(n)
         if u is None or not e or "text" not in e:
             continue
         text = e["text"]
+        if text.strip() == "=":
+            kept_forms = plurals.source_forms(u, project.lang) if u["source_plural"] else None
+            primary = langs.primary_plural_text(kept_forms, project.lang.plural_categories) if kept_forms else u["source"]
+            unit_targets.append((uid, primary, kept_forms, None))
+            continue
         forms = plurals.split(text, project.lang) if u["source_plural"] else None
-        if forms:
-            text = langs.primary_plural_text(forms, project.lang.plural_categories)
-        unit_targets.append((uid, u["source"] if text.strip() == "=" else text))
+        primary = langs.primary_plural_text(forms, project.lang.plural_categories) if forms else text
+        unit_targets.append((uid, primary, forms, e.get("f")))
     dismissed_by_unit = db.active_dismissed_codes_batch(conn, unit_targets)
     dismissed_warnings: dict[int, list[dict]] = {}
     for n, uid in items.items():
@@ -1647,25 +1656,26 @@ def check(project: Project, task_id: str | None = None) -> dict:
         if kind == "translate" and text.strip() == plurals.source_line(u).strip() and u["kind"] not in ("empty",):
             report["remaining"].append(n)
             continue
-        strict = not (free and free(u["uid"]))
         forms = plurals.split(text, project.lang) if u["source_plural"] else None
         if u["source_plural"] and forms is None:
             report["errors"][n] = [markup.issue(markup.ERROR, "plural", plurals.note(u, project.lang))]
             report["lines"][n] = {"text": text, "f": None, "changed": text != before.get(n, None)}
             continue
 
-        def _validate(source: str, translation: str, kind_: str = u["kind"], strict_: bool = strict,
-                      uid_: str = u["uid"]) -> list[dict]:
-            return markup.validate(source, translation, project.adapter, project.lang, kind_,
-                                   allow_latin=keep, vocab=vocab, strict_breaks=strict_,
-                                   uid=uid_, source_lang=project.source_lang)
-
-        issues = plurals.check_forms(u, forms, _validate) if forms else _validate(u["source"], text)
-        if e.get("f"):
-            issues += [dict(i, msg="feminine variant: " + i["msg"]) for i in
-                       _validate(u["source"], e["f"])
-                       if i["level"] == markup.ERROR]
-        issues += glossary.check_terms(text, m.find(plurals.source_line(u)), project.lang)
+        primary_text = langs.primary_plural_text(forms, project.lang.plural_categories) if forms else text
+        issues = qa.validate_unit(
+            u,
+            project,
+            target=primary_text,
+            plural_forms=forms,
+            target_f=e.get("f"),
+            val_ctx=val_ctx,
+            matcher=m,
+            free=free,
+            include_glossary=True,
+            include_kept=False,
+            check_stored=False,
+        )
         errs = [i for i in issues if i["level"] == markup.ERROR]
         raw_warns = [i for i in issues if i["level"] != markup.ERROR]
         warns, dropped_warns = qa.partition_issues(raw_warns, dismissed_by_unit.get(uid))
@@ -1679,19 +1689,34 @@ def check(project: Project, task_id: str | None = None) -> dict:
             report["done"] += 1
         report["lines"][n] = {"text": text, "f": e.get("f"), "changed": text != before.get(n, None)}
         if forms:
-            report["lines"][n].update(
-                text=langs.primary_plural_text(forms, project.lang.plural_categories), forms=forms)
+            report["lines"][n].update(text=primary_text, forms=forms)
     if dismissed_warnings:
         report["dismissed_warnings"] = dismissed_warnings
     stored_as = getattr(project.adapter, "stored_as", None)
     if stored_as:
         pending = {units[items[n]]["uid"]: n for n, line in report["lines"].items()
                    if n not in report["errors"] and not line.get("kept") and items[n] in units}
-        texts = {uid: report["lines"][n].get("forms") or report["lines"][n]["text"] for uid, n in pending.items()}
+        texts = {uid: (plurals.complete(report["lines"][n]["forms"], project.lang)
+                       if report["lines"][n].get("forms") else report["lines"][n]["text"])
+                 for uid, n in pending.items()}
         for uid, stored in (stored_as(texts) if texts else {}).items():
             n = pending[uid]
             report["errors"][n] = [markup.format_issue(stored)]
             report["done"] -= 1
+        f_texts = {
+            uid: report["lines"][n]["f"]
+            for uid, n in pending.items()
+            if report["lines"][n].get("f")
+            and report["lines"][n]["f"].strip()
+            and report["lines"][n]["f"].strip() != units[items[n]]["source"].strip()
+        }
+        for uid, stored in (stored_as(f_texts) if f_texts else {}).items():
+            n = pending[uid]
+            fi = markup.format_issue(stored)
+            was_ok = n not in report["errors"]
+            report["errors"].setdefault(n, []).append(dict(fi, msg=f"feminine: {fi['msg']}"))
+            if was_ok:
+                report["done"] -= 1
     _check_alignment(project, report, items, units)
     return report
 
@@ -1881,11 +1906,11 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                     placeholders = ",".join("?" * len(chunk))
                     for r in conn.execute(f"SELECT id, flags FROM units WHERE id IN ({placeholders})", chunk):
                         existing_flags[r["id"]] = r["flags"]
-            ok_targets: list[tuple[int, str | None]] = []
+            ok_targets: list[tuple[int, str | None, dict[str, str] | None, str | None]] = []
             for n, uid in items.items():
                 line = report["lines"].get(n)
                 if (n not in blocked_set) and line is not None and n not in report["errors"]:
-                    ok_targets.append((uid, line["text"]))
+                    ok_targets.append((uid, line["text"], line.get("forms"), line.get("f")))
             dismissed_by_unit = db.active_dismissed_codes_batch(conn, ok_targets)
             dismissed_warnings_map = report.get("dismissed_warnings") or {}
             for n, uid in items.items():
@@ -1996,7 +2021,11 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                         matched_twins.append((r["id"], sh, r["origin"] if keeps_origin else "propagated"))
                 if matched_twins:
                     twin_dismissed = db.active_dismissed_codes_batch(
-                        conn, [(tid, twin_by_hash[sh][0][1]) for tid, sh, _origin in matched_twins]
+                        conn,
+                        [
+                            (tid, twin_by_hash[sh][0][1], twin_by_hash[sh][0][3], twin_by_hash[sh][0][2])
+                            for tid, sh, _origin in matched_twins
+                        ],
                     )
                     twin_updates: list[tuple] = []
                     for tid, sh, twin_origin in matched_twins:

@@ -858,17 +858,20 @@ class Project:
         history_counts: dict[int, int] | None = None
         markup_mod = None
         glossary_mod = None
-        risk_mod = None
         qa_mod = None
+        risk_mod = None
 
         def _ensure_qa(need_glossary: bool = True) -> None:
-            nonlocal qa_ready, val_ctx, matcher, free, markup_mod, glossary_mod, risk_mod, qa_mod
+            nonlocal qa_ready, val_ctx, matcher, free, markup_mod, glossary_mod, qa_mod, risk_mod
             if not qa_ready:
                 from . import glossary as _glossary, markup as _markup, qa as _qa, risk as _risk
-                markup_mod, glossary_mod, risk_mod, qa_mod = _markup, _glossary, _risk, _qa
+                markup_mod, glossary_mod, qa_mod, risk_mod = _markup, _glossary, _qa, _risk
                 vocab = self.vocab()
                 keep_orig = {r["term"] for r in glossary_mod.usable_rows(conn, project=self) if r["keep_original"]}
-                val_ctx = markup_mod.context(self.adapter, self.lang, allow_latin=keep_orig, vocab=vocab)
+                val_ctx = markup_mod.context(
+                    self.adapter, self.lang, allow_latin=keep_orig, vocab=vocab,
+                    source_lang=self.source_lang,
+                )
                 free = getattr(self.adapter, "free_line_breaks", None)
                 qa_ready = True
             if need_glossary and matcher is None:
@@ -886,39 +889,28 @@ class Project:
         def _validate_changed(src_text: str, src_plural: str | None, tgt_text: str, row, kind_val: str, *,
                               include_glossary: bool = True) -> tuple[list[dict], str | dict[str, str] | None]:
             _ensure_qa(need_glossary=include_glossary)
-            forms = plurals.parse(row["plural_forms"]) if src_plural else {}
-            if forms:
-                issues = plurals.check_forms(
-                    {"source": src_text, "source_plural": src_plural},
-                    forms,
-                    lambda source, text: qa_mod.validate_unit(
-                        self,
-                        row["uid"],
-                        source,
-                        text,
-                        kind_val,
-                        val_ctx=val_ctx,
-                        matcher=matcher,
-                        free=free,
-                        include_glossary=include_glossary,
-                        check_stored=False,
-                    ),
-                )
-                return issues, plurals.complete(forms, self.lang)
             issues = qa_mod.validate_unit(
+                row,
                 self,
-                row["uid"],
-                src_text,
-                tgt_text,
-                kind_val,
+                source=src_text,
+                source_plural=src_plural,
+                target=tgt_text,
+                kind=kind_val,
                 val_ctx=val_ctx,
                 matcher=matcher,
                 free=free,
                 include_glossary=include_glossary,
+                include_kept=True,
                 check_stored=False,
             )
-            stored_payload = tgt_text if tgt_text.strip() != src_text.strip() else None
-            return issues, stored_payload
+            payload = qa_mod.stored_payload(
+                row,
+                self.lang,
+                source=src_text,
+                source_plural=src_plural,
+                target=tgt_text,
+            )
+            return issues, payload
 
         for e in entries:
             seen.add(e.uid)

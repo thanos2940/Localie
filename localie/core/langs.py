@@ -200,7 +200,7 @@ def fts_query_terms(
     return folded
 
 
-def fts_conjunctive_query(terms: list[str], *, max_terms: int = 4) -> str | None:
+def fts_conjunctive_query(terms: list[str], *, max_terms: int = 4, column: str = "source") -> str | None:
     """Build a selective FTS5 query intersecting pairs of the most informative terms."""
     core = terms[:max_terms]
     if len(core) < 2:
@@ -210,17 +210,17 @@ def fts_conjunctive_query(terms: list[str], *, max_terms: int = 4) -> str | None
         for i in range(len(core))
         for j in range(i + 1, len(core))
     ]
-    return "source : (" + " OR ".join(pairs) + ")"
+    return f"{column} : (" + " OR ".join(pairs) + ")"
 
 
-def fts_fallback_query(terms: list[str], *, max_terms: int = 2) -> str | None:
+def fts_fallback_query(terms: list[str], *, max_terms: int = 2, column: str = "source") -> str | None:
     """Build a small bounded FTS5 probe over the most informative terms."""
     core = terms[:max_terms]
     if not core:
         return None
     if len(core) == 1:
-        return f'source : "{core[0]}"'
-    return "source : (" + " OR ".join(f'"{w}"' for w in core) + ")"
+        return f'{column} : "{core[0]}"'
+    return f"{column} : (" + " OR ".join(f'"{w}"' for w in core) + ")"
 
 GREEK_SUFFIXES = get("el").suffixes
 

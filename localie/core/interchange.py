@@ -16,7 +16,7 @@ from xml.sax.saxutils import quoteattr as xml_quoteattr
 from .. import formats
 from ..formats import csvtable, gettext as po_fmt, language
 from ..formats.base import decode
-from . import db, glossary, langs, markup, plurals, risk, tm
+from . import db, glossary, langs, markup, plurals, qa, risk, tm
 from .project import Project, clear_caches, slugify, unit_hash
 
 STRING_EXPORT_FORMATS = ("csv", "xliff", "po", "tmx")
@@ -1229,42 +1229,66 @@ class BulkImportValidator:
             self._asked.update(texts)
             self._stored.update(self.stored_as(texts))
 
-    def _format_issues(self, uid: str, target: str | dict[str, str]) -> list[dict]:
+    def _format_issues(self, uid: str, payload: str | dict[str, str]) -> list[dict]:
         if not self.stored_as:
             return []
-        if self._asked.get(uid) == target:
+        if self._asked.get(uid) == payload:
             return [markup.format_issue(self._stored[uid])] if uid in self._stored else []
-        return [markup.format_issue(stored) for stored in self.stored_as({uid: target}).values()]
+        return [markup.format_issue(stored) for stored in self.stored_as({uid: payload}).values()]
 
     def format_issues(self, uid: str, target: str | dict[str, str]) -> list[dict]:
         """Check whether ``target`` (a string or completed plural dict) can be stored cleanly."""
         return self._format_issues(uid, target)
 
     def validate(self, uid: str, source: str, target: str, kind: str, stored: bool = True) -> list[dict]:
-        issues = markup.validate(
-            source,
-            target,
-            self.project.adapter,
-            self.project.lang,
-            kind,
-            strict_breaks=not (self.free and self.free(uid)),
-            ctx=self.val_ctx,
-            uid=uid,
-            source_lang=self.project.source_lang,
+        unit_dict = {"uid": uid, "source": source, "kind": kind}
+        issues = qa.validate_unit(
+            unit_dict,
+            self.project,
+            target=target,
+            val_ctx=self.val_ctx,
+            matcher=self.matcher,
+            free=self.free,
+            include_glossary=True,
+            include_kept=True,
+            check_stored=False,
         )
-        src_stripped = source.strip()
         tgt_stripped = target.strip()
-        if tgt_stripped and tgt_stripped == src_stripped and any(i["code"] == "untranslated" for i in issues):
-            issues = [i for i in issues if i["code"] not in ("untranslated", "kept")]
-            issues.append(markup.issue(
-                markup.WARNING,
-                "kept",
-                "left unchanged — check that it should stay in the original language",
-            ))
-        if tgt_stripped and tgt_stripped != src_stripped:
-            if stored:
-                issues += self._format_issues(uid, target)
-            issues += glossary.check_terms(target, self.matcher.find(source), self.project.lang)
+        if stored and tgt_stripped and tgt_stripped != source.strip():
+            issues += self._format_issues(uid, target)
+        return issues
+
+    def validate_unit(
+        self,
+        unit,
+        target: str,
+        *,
+        plural_forms: dict[str, str] | str | None = None,
+        target_f: str | None = None,
+        stored: bool = True,
+    ) -> list[dict]:
+        pf_arg = plural_forms if plural_forms is not None else (unit["plural_forms"] if "plural_forms" in unit.keys() else None)
+        tf_arg = target_f if target_f is not None else (unit["target_f"] if "target_f" in unit.keys() else None)
+        issues = qa.validate_unit(
+            unit,
+            self.project,
+            target=target,
+            plural_forms=pf_arg,
+            target_f=tf_arg,
+            val_ctx=self.val_ctx,
+            matcher=self.matcher,
+            free=self.free,
+            include_glossary=True,
+            include_kept=True,
+            check_stored=False,
+        )
+        if stored:
+            payload = qa.stored_payload(unit, self.project.lang, target=target, plural_forms=pf_arg)
+            if payload is not None:
+                issues += self._format_issues(unit["uid"], payload)
+            if isinstance(tf_arg, str) and tf_arg.strip() and tf_arg.strip() != (unit["source"] or "").strip():
+                for fi in self._format_issues(unit["uid"], tf_arg):
+                    issues.append(dict(fi, msg=f"feminine: {fi['msg']}"))
         return issues
 
 
@@ -1603,7 +1627,7 @@ def import_strings(
         chunk = uids[i : i + WRITE_CHUNK]
         placeholders = ",".join("?" * len(chunk))
         for r in conn.execute(
-            f"SELECT id, uid, source, source_plural, target, plural_forms, status, kind, task_id, note "
+            f"SELECT id, uid, source, source_plural, target, target_f, plural_forms, status, kind, task_id, note "
             f"FROM units WHERE status != 'obsolete' AND uid IN ({placeholders})",
             chunk,
         ):
@@ -1626,7 +1650,7 @@ def import_strings(
             chunk = hashes[i : i + WRITE_CHUNK]
             placeholders = ",".join("?" * len(chunk))
             for r in conn.execute(
-                f"SELECT id, uid, source, source_plural, target, plural_forms, status, kind, task_id, note "
+                f"SELECT id, uid, source, source_plural, target, target_f, plural_forms, status, kind, task_id, note "
                 f"FROM units WHERE status != 'obsolete' AND source_hash IN ({placeholders})",
                 chunk,
             ):
@@ -1661,15 +1685,17 @@ def import_strings(
     for rec in records:
         unit = by_uid.get(rec["uid"]) if rec["uid"] else None
         for u in [unit] if unit is not None else by_source.get(rec.get("source") or "", []):
-            new_pf = rec.get("plural_forms")
-            if isinstance(new_pf, dict) and u["source_plural"]:
-                cleaned_pf = {str(k): str(v).replace("\r\n", "\n") for k, v in new_pf.items() if str(v).strip()}
-                if cleaned_pf and cleaned_pf != plurals.parse(u["plural_forms"]):
-                    new_texts.setdefault(u["uid"], plurals.complete(cleaned_pf, project.lang))
-            else:
-                text = _incoming(rec)
-                if text.strip() and text.strip() != u["source"].strip() and text != (u["target"] or ""):
-                    new_texts.setdefault(u["uid"], text)
+            raw_pf = rec.get("plural_forms")
+            if isinstance(raw_pf, dict) and u["source_plural"]:
+                cleaned = {str(k): str(v).replace("\r\n", "\n") for k, v in raw_pf.items() if str(v).strip()}
+                if cleaned:
+                    payload = qa.stored_payload(u, project.lang, plural_forms=cleaned)
+                    if payload is not None:
+                        new_texts.setdefault(u["uid"], payload)
+                    continue
+            text = _incoming(rec)
+            if text.strip() and text.strip() != u["source"].strip() and text != (u["target"] or ""):
+                new_texts.setdefault(u["uid"], text)
     validator.look_up(new_texts)
 
     for rec in records:
@@ -1824,12 +1850,12 @@ def import_strings(
                     })
                     continue
 
-            if cleaned_pf:
-                issues = plurals.check_forms(unit, cleaned_pf, lambda source, text: validator.validate(
-                    unit["uid"], source, text, unit["kind"], stored=False))
-                issues += validator.format_issues(unit["uid"], plurals.complete(cleaned_pf, project.lang))
-            else:
-                issues = validator.validate(uid, unit["source"], new_target, unit["kind"])
+            issues = validator.validate_unit(
+                unit,
+                new_target,
+                plural_forms=cleaned_pf if cleaned_pf else new_pf_json,
+                stored=True,
+            )
             err_msgs = [i["msg"] for i in issues if i["level"] == markup.ERROR]
             if err_msgs:
                 invalid += 1
