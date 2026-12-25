@@ -2533,3 +2533,171 @@ def test_call_single_and_call_propagate_truncated_and_finish_reason(project, mon
         assert rep.cached_tokens == 20
 
 
+def test_unpriced_select_candidates_and_reserve_avoid_save_thrash_and_duplicate_warnings(project, monkeypatch):
+    unpriced = "api:openai:custom-unpriced"
+    priced = "api:openai:gpt-5-mini"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": f"{unpriced}, {priced}",
+        "budget_cost_project": 5.0,
+    })
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=unpriced, fallback_models=[])
+
+    save_calls = 0
+    orig_save = r._save
+
+    def counting_save():
+        nonlocal save_calls
+        save_calls += 1
+        orig_save()
+
+    monkeypatch.setattr(r, "_save", counting_save)
+
+    warnings: list[str] = []
+    orig_log = r.log
+
+    def capture_log(text: str, level: str = "info"):
+        if level == "warn" and "Blocked unpriced API model" in text:
+            warnings.append(text)
+        orig_log(text, level)
+
+    monkeypatch.setattr(r, "log", capture_log)
+
+    settings = r._settings()
+    for _ in range(5):
+        sel = r._select_candidates("translate", settings, live_models=[])
+        assert sel["selected"] is not None
+        assert sel["selected"][0] == priced
+        assert sel["unpriced_skipped"] is True
+
+    assert save_calls == 0
+    assert len(warnings) == 1
+    assert r._budget_paused == set()
+    assert r._budget_logged is None
+
+    # Reserving a priced fallback while an unpriced model is configured triggers zero _save calls
+    res_id, reason, saturated = r._reserve_api_budget(priced, "1| Hello", settings=settings)
+    assert res_id is not None and reason == "" and saturated is False
+    assert save_calls == 0
+    r._release_api_reservation(res_id)
+
+    # Direct _prepare_api_call and call_single on an unpriced model do not mutate _budget_paused
+    prep_id, prep_rep = r._prepare_api_call(unpriced, "1| Hello", settings)
+    assert prep_id is None and prep_rep is not None and prep_rep.failure == "budget"
+    assert r._budget_paused == set()
+
+    only_unpriced = {**settings, "api_fallbacks": unpriced}
+    single_rep, _ = r.call_single("1| Hello", settings=only_unpriced)
+    assert single_rep.failure == "budget"
+    assert r._budget_paused == set()
+
+    # refresh_budget() and resume_now() clear _unpriced_logged so the warning logs once again
+    before_refresh = len(warnings)
+    r.refresh_budget()
+    assert r._unpriced_logged == {}
+    r._select_candidates("translate", r._settings(), live_models=[])
+    assert len(warnings) == before_refresh + 1
+
+    r.resume_now()
+    assert r._unpriced_logged == {}
+    r._select_candidates("translate", r._settings(), live_models=[])
+    assert len(warnings) == before_refresh + 2
+
+
+def test_failed_and_stopped_zero_token_unpriced_calls_do_not_block_priced_fallbacks(project, monkeypatch):
+    from localie.core import db
+
+    unpriced = "api:openai:custom-unpriced"
+    priced = "api:openai:gpt-5-mini"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": f"{unpriced}, {priced}",
+        "budget_cost_project": 5.0,
+    })
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model=unpriced, fallback_models=[])
+
+    # 1. Failed zero-token call (calls=1, failures=1, tokens=0) does not set has_unknown_cost
+    r._record_call_usage(
+        "api",
+        unpriced,
+        runner_mod.Reply(failure="error", message="connection reset", cost_unknown=True),
+    )
+    spend = runner_mod.api_spend(project.conn)
+    assert spend["has_unknown_cost"] is False
+    assert spend["today_has_unknown_cost"] is False
+    status = runner_mod.budget_status(project.conn, project.settings)
+    assert status["blocked"] is False
+    assert status["has_unknown_cost"] is False
+
+    # Priced fallback remains selectable under budget_cost_project
+    sel = r._select_candidates("translate", r._settings(), live_models=[])
+    assert sel["selected"] is not None
+    assert sel["selected"][0] == priced
+
+    # 2. Stopped zero-token call does not increment calls and leaves has_unknown_cost False
+    calls_before = r.session["calls"]
+    r._record_call_usage(
+        "api",
+        unpriced,
+        runner_mod.Reply(failure="stopped", message="cancelled", cost_unknown=True),
+    )
+    assert r.session["calls"] == calls_before
+    row = project.conn.execute(
+        "SELECT calls, failures FROM usage WHERE engine='api' AND model=?",
+        (unpriced,),
+    ).fetchone()
+    assert int(row["calls"]) == 1
+    assert int(row["failures"]) == 1
+    assert runner_mod.api_spend(project.conn)["has_unknown_cost"] is False
+    assert runner_mod.budget_status(project.conn, project.settings)["blocked"] is False
+
+    # 3. Successful zero-token call (calls > failures) sets has_unknown_cost=True and fails closed
+    r._record_call_usage(
+        "api",
+        unpriced,
+        runner_mod.Reply(text="1| Γειά", cost_unknown=True),
+    )
+    spend_after = runner_mod.api_spend(project.conn)
+    assert spend_after["has_unknown_cost"] is True
+    assert spend_after["today_has_unknown_cost"] is True
+    status_after = runner_mod.budget_status(project.conn, project.settings)
+    assert status_after["blocked"] is True
+    assert status_after["has_unknown_cost"] is True
+
+
+def test_unpriced_failed_or_stopped_call_with_nonzero_tokens_still_fails_closed(project):
+    unpriced = "api:openai:custom-unpriced"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": unpriced,
+        "budget_cost_project": 5.0,
+    })
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r._record_call_usage(
+        "api",
+        unpriced,
+        runner_mod.Reply(
+            failure="stopped",
+            message="cancelled mid-stream",
+            tokens_in=40,
+            tokens_out=10,
+            cost_unknown=True,
+        ),
+    )
+    assert r.session["calls"] == 1
+    spend = runner_mod.api_spend(project.conn)
+    assert spend["has_unknown_cost"] is True
+    assert spend["today_has_unknown_cost"] is True
+    assert spend["project_unpriced_tokens"] == 50
+    status = runner_mod.budget_status(project.conn, project.settings)
+    assert status["blocked"] is True
+    assert status["has_unknown_cost"] is True
+
+

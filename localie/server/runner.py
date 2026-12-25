@@ -960,7 +960,9 @@ def api_spend(conn) -> dict:
         "COALESCE(SUM(cost_usd), 0.0), "
         "COALESCE(SUM(unpriced_tokens), 0), "
         "COALESCE(SUM(CASE WHEN day=date('now','localtime') THEN calls ELSE 0 END), 0), "
-        "COALESCE(SUM(calls), 0) "
+        "COALESCE(SUM(calls), 0), "
+        "COALESCE(SUM(CASE WHEN day=date('now','localtime') THEN failures ELSE 0 END), 0), "
+        "COALESCE(SUM(failures), 0) "
         "FROM usage WHERE engine='api' GROUP BY model"
     ).fetchall()
     today_tokens = 0
@@ -981,6 +983,8 @@ def api_spend(conn) -> dict:
         p_unp = int(row[6] or 0)
         t_calls = int(row[7] or 0)
         p_calls = int(row[8] or 0)
+        t_failures = int(row[9] or 0)
+        p_failures = int(row[10] or 0)
         today_tokens += t_tok
         today_cost += t_cost
         project_tokens += p_tok
@@ -990,9 +994,9 @@ def api_spend(conn) -> dict:
         eff_t_unp = max(t_unp, t_tok) if model_unpriced else t_unp
         project_unpriced += eff_p_unp
         today_unpriced += eff_t_unp
-        if eff_p_unp > 0 or (model_unpriced and (p_tok > 0 or p_calls > 0)):
+        if eff_p_unp > 0 or (model_unpriced and (p_tok > 0 or p_calls > p_failures)):
             has_unknown_cost = True
-        if eff_t_unp > 0 or (model_unpriced and (t_tok > 0 or t_calls > 0)):
+        if eff_t_unp > 0 or (model_unpriced and (t_tok > 0 or t_calls > t_failures)):
             today_has_unknown_cost = True
     return {
         "today_tokens": today_tokens,
@@ -1351,6 +1355,7 @@ class Runner:
         self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "tokens_out": 0,
                         "cached_in": 0, "cost_usd": 0.0, "calls": 0, "quota_hits": 0}
         self._budget_logged: str | None = None
+        self._unpriced_logged: dict[str, str] = {}
         self._api_reservations: dict[int, dict] = {}
         self._api_reservation_seq: int = 0
         self._api_recent_out: deque[int] = deque(maxlen=16)
@@ -1485,6 +1490,7 @@ class Runner:
                 if was_running:
                     self.config = candidate
                     self._model_warnings.clear()
+                    self._unpriced_logged.clear()
                     self._settings_cache = None
                     live_updated = True
                 else:
@@ -1492,6 +1498,7 @@ class Runner:
             else:
                 self.config = candidate
                 self._model_warnings.clear()
+                self._unpriced_logged.clear()
                 cfg = self.config
                 self._settings_cache = None         # settings saved just before Start apply at once
                 phase_models = {p: self._models(p, live_models=live_models) for p in cfg["phases"]}
@@ -1513,6 +1520,7 @@ class Runner:
                     self.session = {"batches": 0, "saved": 0, "tokens_in": 0, "tokens_out": 0,
                                     "cached_in": 0, "cost_usd": 0.0, "calls": 0, "quota_hits": 0}
                     self._budget_logged = None
+                    self._unpriced_logged.clear()
                     self._api_reservations.clear()
                     self._api_reservation_seq = 0
                     self._api_recent_out.clear()
@@ -1604,6 +1612,7 @@ class Runner:
             self.pauses.clear()
             self.recovering.clear()
             self._budget_paused.clear()
+            self._unpriced_logged.clear()
         self._wake()
         self._save()
         self.log("Pauses cleared by you; trying again now.", "warn")
@@ -1676,6 +1685,7 @@ class Runner:
                 if cached is not None:
                     with self.lock:
                         self._model_warnings.clear()
+                        self._unpriced_logged.clear()
                 cached = self._settings_cache = (stamp, data)
         except (OSError, ValueError):
             return cached[1] if cached else {}
@@ -2008,7 +2018,9 @@ class Runner:
 
     def refresh_budget(self) -> dict:
         """Reload settings from disk and re-evaluate budget caps immediately."""
-        self._settings_cache = None
+        with self.lock:
+            self._settings_cache = None
+            self._unpriced_logged.clear()
         status = self._check_budget()
         self._wake()
         return status
@@ -2074,7 +2086,7 @@ class Runner:
                 if api_engine.is_api(m) and m not in api_avail:
                     api_avail[m] = bool(api_engine.available(m))
         now = time.time()
-        unpriced_log = ""
+        unpriced_logs: list[str] = []
         unpriced_skipped = False
         unpriced_reason = ""
         blocked_reason = ""
@@ -2097,13 +2109,12 @@ class Runner:
                         continue
                     if lim_proj_cost > 0 and not _is_priced_api_model(m):
                         unpriced_skipped = True
-                        self._budget_paused.add(m)
                         msg = _unpriced_cap_message(m, lim_proj_cost)
                         if not unpriced_reason:
                             unpriced_reason = msg
-                        if self._budget_logged != msg:
-                            self._budget_logged = msg
-                            unpriced_log = msg
+                        if self._unpriced_logged.get(m) != msg:
+                            self._unpriced_logged[m] = msg
+                            unpriced_logs.append(msg)
                         continue
                     if self._is_reservation_saturated(budget, model=m):
                         reservation_saturated = True
@@ -2133,8 +2144,8 @@ class Runner:
                 selected = (m, call_engine, call_exe)
                 break
 
-        if unpriced_log:
-            self.log(f"{unpriced_log}.", "warn")
+        for msg in unpriced_logs:
+            self.log(f"{msg}.", "warn")
         return {
             "selected": selected,
             "models": models,
@@ -2708,8 +2719,6 @@ class Runner:
         lim_proj_cost = max(0.0, float(settings.get("budget_cost_project") or 0.0))
         if lim_proj_cost > 0 and not _is_priced_api_model(model):
             msg = _unpriced_cap_message(model, lim_proj_cost)
-            with self.lock:
-                self._budget_paused.add(model)
             self.log(f"{log_prefix}: {msg}." if log_prefix else f"{msg}.", "warn")
             return None, Reply(failure="budget", message=msg)
         reservation_id, reason, _saturated = self._reserve_api_budget(
@@ -2723,9 +2732,11 @@ class Runner:
         """Update in-memory session totals and persist per-day usage counts to SQLite."""
         cost = float(reply.cost_usd or 0.0)
         cached_val = reply.cached_in or reply.cached_tokens
-        unpriced = (reply.tokens_in + reply.tokens_out + cached_val) if (engine == "api" and reply.cost_unknown) else 0
+        total_tokens = reply.tokens_in + reply.tokens_out + cached_val
+        unpriced = total_tokens if (engine == "api" and reply.cost_unknown) else 0
+        call_count = 0 if (reply.failure == "stopped" and total_tokens == 0) else 1
         with self.lock:
-            self.session["calls"] += 1
+            self.session["calls"] += call_count
             self.session["tokens_in"] += reply.tokens_in
             self.session["cached_in"] += cached_val
             self.session["tokens_out"] += reply.tokens_out
@@ -2735,7 +2746,7 @@ class Runner:
         self._usage(
             engine,
             model,
-            calls=1,
+            calls=call_count,
             tokens_in=reply.tokens_in,
             tokens_out=reply.tokens_out,
             cached_in=cached_val,
@@ -2880,8 +2891,6 @@ class Runner:
                     ), model
                 if lim_proj_cost > 0 and not _is_priced_api_model(model):
                     msg = _unpriced_cap_message(model, lim_proj_cost)
-                    with self.lock:
-                        self._budget_paused.add(model)
                     self.log(f"{msg}.", "warn")
                     return Reply(failure="budget", message=msg), model
                 reservation_id, reason, _saturated = self._reserve_api_budget(

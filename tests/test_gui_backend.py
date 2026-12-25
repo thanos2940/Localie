@@ -1798,3 +1798,63 @@ def test_unit_suggest_enforces_usage_logging_unpriced_cap_reservations_and_pause
     finally:
         runner.drop(slug)
 
+
+def test_runner_endpoint_ignores_failed_zero_token_unpriced_usage(tmp_path: Path, monkeypatch):
+    from localie.core import db
+
+    slug, folder, _, _ = _make_generic_project(tmp_path, monkeypatch, name="Unpriced Zero Token Game")
+    try:
+        status, _ = _call(
+            "PUT",
+            f"/api/p/{slug}/settings",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps({
+                "api_fallbacks": "api:openai:custom-unlisted, api:openai:gpt-5-mini",
+                "budget_cost_project": 5.0,
+            }).encode("utf-8"),
+        )
+        assert status == 200
+
+        # A failed zero-token call on an unpriced model must not block priced fallbacks
+        with db.pooled(folder / "localie.db") as conn:
+            db.add_usage(
+                conn,
+                "api",
+                "api:openai:custom-unlisted",
+                calls=1,
+                failures=1,
+                tokens_in=0,
+                tokens_out=0,
+                cost_usd=0.0,
+            )
+        status, body = _call("GET", f"/api/p/{slug}/runner", headers=AUTH)
+        assert status == 200
+        info = json.loads(body)
+        assert info["budget"]["blocked"] is False
+        assert info["budget"]["has_unknown_cost"] is False
+        assert info["usage"]["api"]["has_unknown_cost"] is False
+        assert info["usage"]["api"]["today_has_unknown_cost"] is False
+
+        # A subsequent successful zero-token call on the unpriced model fails closed
+        with db.pooled(folder / "localie.db") as conn:
+            db.add_usage(
+                conn,
+                "api",
+                "api:openai:custom-unlisted",
+                calls=1,
+                failures=0,
+                tokens_in=0,
+                tokens_out=0,
+                cost_usd=0.0,
+            )
+        status, body = _call("GET", f"/api/p/{slug}/runner", headers=AUTH)
+        assert status == 200
+        info_blocked = json.loads(body)
+        assert info_blocked["budget"]["blocked"] is True
+        assert info_blocked["budget"]["has_unknown_cost"] is True
+        assert info_blocked["usage"]["api"]["has_unknown_cost"] is True
+        assert info_blocked["usage"]["api"]["today_has_unknown_cost"] is True
+    finally:
+        runner.drop(slug)
+
+
