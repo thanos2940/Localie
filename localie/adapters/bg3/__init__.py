@@ -5,10 +5,11 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from ...core.atomic import atomic_write_bytes
 from .game import (BACKUP_SUFFIX, character_names, default_work_dir, detect_game_dirs, game_paths,  # noqa: F401
                    iter_dialogs, player_ids)
-from .loca import LocaEntry, read_loca, to_xml, write_loca
-from .pak import PakReader, write_pak
+from .loca import LocaEntry, LocaError, read_loca, to_xml, write_loca
+from .pak import PakEntry, PakReader, RawPakEntry, write_pak
 
 GAME_ID = "bg3"
 GAME_NAME = "Baldur's Gate 3"
@@ -106,11 +107,15 @@ _DEV_SHORT = re.compile(r"\b[A-Z][a-z]+[A-Z][a-z]+\w*\b|\b[A-Za-z]+\d+\b")
 _FIRST_SECOND_PERSON = re.compile(r"\b(I|I'm|I'll|I've|I'd|me|my|mine|we|we're|us|our|you|you're|your|yours)\b", re.I)
 
 
-def main_loca_name(reader: PakReader) -> str:
+def _main_loca_entry(reader: PakReader) -> PakEntry:
     candidates = [e for e in reader.entries if _MAIN_LOCA.match(e.name) and "_to_" not in e.name.lower()]
     if not candidates:
         raise ValueError(f"{reader.path.name} has no Localization/<Language>/<language>.loca")
-    return max(candidates, key=lambda e: e.size).name
+    return max(candidates, key=lambda e: e.size)
+
+
+def main_loca_name(reader: PakReader) -> str:
+    return _main_loca_entry(reader).name
 
 
 def _source_kind(path: Path) -> str:
@@ -126,9 +131,27 @@ def _source_kind(path: Path) -> str:
 
 
 def _read_xml(path: Path) -> list[LocaEntry]:
-    root = ET.parse(path).getroot()
-    return [LocaEntry(c.get("contentuid"), int(c.get("version") or 1), c.text or "")
-            for c in root.iter("content")]
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError as exc:
+        raise LocaError(f"{path.name}: malformed XML: {exc}") from exc
+    entries: list[LocaEntry] = []
+    for i, c in enumerate(root.iter("content")):
+        uid = c.get("contentuid")
+        if not uid or not uid.strip():
+            raise LocaError(f"{path.name}: <content> element at index {i} is missing a valid contentuid")
+        raw_version = c.get("version")
+        if raw_version is None or raw_version == "":
+            version = 1
+        else:
+            try:
+                version = int(raw_version)
+            except ValueError as exc:
+                raise LocaError(f"{path.name}: invalid version {raw_version!r} for {uid}") from exc
+            if not (0 <= version <= 0xFFFF):
+                raise LocaError(f"{path.name}: version out of range for {uid}: {version}")
+        entries.append(LocaEntry(uid, version, c.text or ""))
+    return entries
 
 
 def _apply_texts(entries: list[LocaEntry], texts: dict[str, str]) -> int:
@@ -142,14 +165,7 @@ def _apply_texts(entries: list[LocaEntry], texts: dict[str, str]) -> int:
 
 
 def _write_atomic(out_path: Path, data: bytes) -> None:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_name(out_path.name + ".tmp")
-    try:
-        tmp.write_bytes(data)
-        tmp.replace(out_path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    atomic_write_bytes(out_path, data)
 
 
 def extract(path: str | Path) -> list[LocaEntry]:
@@ -158,7 +174,7 @@ def extract(path: str | Path) -> list[LocaEntry]:
     kind = _source_kind(path)
     if kind == "pak":
         reader = PakReader(path)
-        return read_loca(reader.read(main_loca_name(reader)))
+        return read_loca(reader.read_entry(_main_loca_entry(reader)))
     if kind == "loca":
         return read_loca(path.read_bytes())
     return _read_xml(path)
@@ -176,12 +192,18 @@ def build(source_path: str | Path, out_path: str | Path, texts: dict[str, str], 
     kind = _source_kind(source_path)
     if kind == "pak":
         reader = PakReader(source_path)
-        main = main_loca_name(reader)
-        entries = read_loca(reader.read(main))
+        main_entry = _main_loca_entry(reader)
+        entries = read_loca(reader.read_entry(main_entry))
         replaced = _apply_texts(entries, texts)
-        files = [(name, write_loca(entries) if name == main else reader.read(name)) for name in reader.names()]
+        rebuilt_loca = write_loca(entries)
+        files: list[tuple[str, bytes] | RawPakEntry] = [
+            (main_entry.name, rebuilt_loca)
+            if e is main_entry
+            else RawPakEntry(name=e.name, data=reader.read_raw(e), flags=e.flags, size=e.size)
+            for e in reader.entries
+        ]
         write_pak(out_path, files, priority=reader.priority, fast=fast, flags=reader.flags)
-        return {"entries": len(entries), "replaced": replaced, "main": main, "files": len(files)}
+        return {"entries": len(entries), "replaced": replaced, "main": main_entry.name, "files": len(files)}
     if kind == "loca":
         entries = read_loca(source_path.read_bytes())
         replaced = _apply_texts(entries, texts)

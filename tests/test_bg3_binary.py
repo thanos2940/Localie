@@ -1,6 +1,7 @@
 """Regression tests for BG3 binary readers/writers (.loca, .pak) and LSLib checks."""
 from __future__ import annotations
 
+import os
 import struct
 import subprocess
 import zlib
@@ -25,8 +26,10 @@ from localie.adapters.bg3.pak import (
     VERSION as PAK_VERSION,
     PakError,
     PakReader,
+    RawPakEntry,
     write_pak,
 )
+from localie.archives.base import DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_INDEX_BYTES
 
 
 def _pack_custom_pak(
@@ -232,13 +235,13 @@ def test_pak_read_validates_payload_sizes_and_decompression(tmp_path: Path):
     )
     assert PakReader(valid_none).read("plain.txt") == b"hello world"
 
-    # METHOD_NONE short read (disk size larger than remaining file)
+    # METHOD_NONE out-of-bounds disk size is rejected at load time in PakReader.__init__
     short_read = _pack_custom_pak(
         tmp_path / "short_read.pak",
         [("plain.txt", b"hello", METHOD_NONE, 5000, 5000)],
     )
-    with pytest.raises(PakError, match="short read"):
-        PakReader(short_read).read("plain.txt")
+    with pytest.raises(PakError, match="out of bounds"):
+        PakReader(short_read)
 
     # METHOD_NONE size_on_disk != size
     mismatch_none = _pack_custom_pak(
@@ -324,22 +327,23 @@ def test_write_pak_and_bg3_build_preserve_flags_and_clean_tmp(tmp_path: Path, mo
     bad_target = tmp_path / "fail_write.pak"
     with pytest.raises(PakError, match="path too long"):
         write_pak(bad_target, [("x" * 260, b"data")])
-    assert not bad_target.with_suffix(".pak.tmp").exists()
+    assert not list(tmp_path.glob(f".{bad_target.name}.*.tmp"))
     assert not bad_target.exists()
 
     # .tmp cleanup on replace failure
     replace_target = tmp_path / "fail_replace.pak"
-    orig_replace = Path.replace
+    orig_replace = os.replace
 
-    def failing_replace(self: Path, target: Path):
-        if self == replace_target.with_suffix(".pak.tmp"):
+    def failing_replace(src, target, *a, **kw):
+        if Path(target) == replace_target:
             raise PermissionError("locked")
-        return orig_replace(self, target)
+        return orig_replace(src, target, *a, **kw)
 
-    monkeypatch.setattr(Path, "replace", failing_replace)
+    monkeypatch.setattr(os, "replace", failing_replace)
     with pytest.raises(PermissionError):
         write_pak(replace_target, [("a.txt", b"ok")])
-    assert not replace_target.with_suffix(".pak.tmp").exists()
+    assert not replace_target.exists()
+    assert not list(tmp_path.glob(f".{replace_target.name}.*.tmp"))
 
 
 def test_write_pak_rejects_embedded_nul_and_cleans_tmp(tmp_path: Path):
@@ -347,7 +351,7 @@ def test_write_pak_rejects_embedded_nul_and_cleans_tmp(tmp_path: Path):
     with pytest.raises(PakError, match="NUL"):
         write_pak(target, [("a\x00b.txt", b"payload")])
     assert not target.exists()
-    assert not target.with_suffix(".pak.tmp").exists()
+    assert not list(tmp_path.glob(f".{target.name}.*.tmp"))
 
 
 def test_bg3_build_supports_loca_xml_backups_and_cleans_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -393,23 +397,23 @@ def test_bg3_build_supports_loca_xml_backups_and_cleans_tmp(tmp_path: Path, monk
     # Atomic .tmp cleanup on replace failure for .loca and .xml
     fail_loca = tmp_path / "locked.loca"
     fail_xml = tmp_path / "locked.xml"
-    orig_replace = Path.replace
+    orig_replace = os.replace
 
-    def failing_replace(self: Path, target: Path):
-        if target in (fail_loca, fail_xml):
+    def failing_replace(src, target, *a, **kw):
+        if Path(target) in (fail_loca, fail_xml):
             raise PermissionError("locked")
-        return orig_replace(self, target)
+        return orig_replace(src, target, *a, **kw)
 
-    monkeypatch.setattr(Path, "replace", failing_replace)
+    monkeypatch.setattr(os, "replace", failing_replace)
     with pytest.raises(PermissionError):
         bg3.build(src_loca, fail_loca, {"h1": "Γεια"})
     assert not fail_loca.exists()
-    assert not fail_loca.with_name(fail_loca.name + ".tmp").exists()
+    assert not list(tmp_path.glob(f".{fail_loca.name}.*.tmp"))
 
     with pytest.raises(PermissionError):
         bg3.build(src_xml, fail_xml, {"h1": "Γεια"})
     assert not fail_xml.exists()
-    assert not fail_xml.with_name(fail_xml.name + ".tmp").exists()
+    assert not list(tmp_path.glob(f".{fail_xml.name}.*.tmp"))
 
 
 def test_bg3_verify_build_skips_lslib_for_non_pak_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -470,3 +474,235 @@ def test_character_names_returns_empty_without_lslib_or_files_and_cleans_work(
     monkeypatch.setattr(bg3_game, "LSLIB_DIVINE", tmp_path / "missing-divine.exe")
     assert bg3_game.character_names([char_pak], work_dir, lambda _: None) == {}
     assert not (work_dir / "characters").exists()
+
+
+# ---- Hardening regression tests ------------------------------------------------------------------
+
+def test_pak_reader_enforces_index_size_and_entry_bounds_at_load_time(tmp_path: Path):
+    # 1. Oversized file list count * ENTRY.size > DEFAULT_MAX_INDEX_BYTES
+    over_count = (DEFAULT_MAX_INDEX_BYTES // PAK_ENTRY.size) + 1
+    oversized_index = _pack_custom_pak(
+        tmp_path / "oversized_index.pak",
+        [],
+        raw_table_override=b"\x00",
+        count_override=over_count,
+    )
+    with pytest.raises(PakError, match="exceeds maximum allowed size"):
+        PakReader(oversized_index)
+
+    # 2. Entry with part != 0 rejected at load time
+    bad_part_entry = PAK_ENTRY.pack(
+        b"a.txt".ljust(256, b"\0"), PAK_HEADER.size, 0, 99, METHOD_NONE, 4, 4
+    )
+    bad_part_pak = _pack_custom_pak(
+        tmp_path / "bad_part.pak",
+        [("dummy", b"1234", METHOD_NONE, 4, 4)],
+        raw_table_override=lz4.block.compress(bad_part_entry, store_size=False),
+        count_override=1,
+    )
+    with pytest.raises(PakError, match="multi-part entry"):
+        PakReader(bad_part_pak)
+
+    # 3. Entry with offset < HEADER.size rejected at load time
+    low_off_entry = PAK_ENTRY.pack(
+        b"a.txt".ljust(256, b"\0"), 4, 0, 0, METHOD_NONE, 4, 4
+    )
+    low_off_pak = _pack_custom_pak(
+        tmp_path / "low_off.pak",
+        [("dummy", b"1234", METHOD_NONE, 4, 4)],
+        raw_table_override=lz4.block.compress(low_off_entry, store_size=False),
+        count_override=1,
+    )
+    with pytest.raises(PakError, match="out of bounds"):
+        PakReader(low_off_pak)
+
+    # 4. Entry with huge offset past file_size rejected at load time
+    huge_off_entry = PAK_ENTRY.pack(
+        b"a.txt".ljust(256, b"\0"), 0x7FFFFFFF, 0, 0, METHOD_NONE, 4, 4
+    )
+    huge_off_pak = _pack_custom_pak(
+        tmp_path / "huge_off.pak",
+        [("dummy", b"1234", METHOD_NONE, 4, 4)],
+        raw_table_override=lz4.block.compress(huge_off_entry, store_size=False),
+        count_override=1,
+    )
+    with pytest.raises(PakError, match="out of bounds"):
+        PakReader(huge_off_pak)
+
+    # 5. Entry overlapping file list (offset + size_on_disk > list_offset) rejected at load time
+    overlap_entry = PAK_ENTRY.pack(
+        b"a.txt".ljust(256, b"\0"), PAK_HEADER.size, 0, 0, METHOD_NONE, 10, 10
+    )
+    overlap_pak = _pack_custom_pak(
+        tmp_path / "overlap.pak",
+        [("dummy", b"1234", METHOD_NONE, 4, 4)],
+        raw_table_override=lz4.block.compress(overlap_entry, store_size=False),
+        count_override=1,
+    )
+    with pytest.raises(PakError, match="out of bounds"):
+        PakReader(overlap_pak)
+
+
+def test_pak_reader_blocks_zlib_bomb_and_oversized_lz4_declaration(tmp_path: Path):
+    # 50 MiB zlib bomb declaring e.size = 16 must fail without expanding past 16 bytes
+    bomb_payload = zlib.compress(b"\x00" * (50 * 1024 * 1024), level=9)
+    bomb_pak = _pack_custom_pak(
+        tmp_path / "zlib_bomb.pak",
+        [("bomb.bin", bomb_payload, METHOD_ZLIB, len(bomb_payload), 16)],
+    )
+    with pytest.raises(PakError, match="exceeded maximum output size"):
+        PakReader(bomb_pak).read("bomb.bin")
+
+    # LZ4 member declaring uncompressed size > DEFAULT_MAX_DECOMPRESSED_BYTES
+    tiny_lz4 = lz4.block.compress(b"tiny", store_size=False)
+    oversized_lz4 = _pack_custom_pak(
+        tmp_path / "oversized_lz4.pak",
+        [("big.bin", tiny_lz4, METHOD_LZ4 | LEVEL_DEFAULT, len(tiny_lz4), DEFAULT_MAX_DECOMPRESSED_BYTES + 1)],
+    )
+    with pytest.raises(PakError, match="exceeds maximum output size"):
+        PakReader(oversized_lz4).read("big.bin")
+
+
+def test_bg3_build_raw_passthrough_preserves_zstd_and_duplicate_entries(tmp_path: Path):
+    loca_small = write_loca([LocaEntry("h0", 1, "Small")])
+    loca_main = write_loca([LocaEntry("h1", 1, "Hello"), LocaEntry("h2", 2, "World")])
+    loca_main_lz4 = lz4.block.compress(loca_main, store_size=False)
+    loca_small_lz4 = lz4.block.compress(loca_small, store_size=False)
+    zstd_raw = b"\x28\xb5\x2f\xfdFAKE_ZSTD_PAYLOAD_BYTES"
+    zlib_raw = zlib.compress(b"zlib auxiliary data")
+    plain_raw = b"plain auxiliary data"
+    dup_one = b"duplicate-payload-1"
+    dup_two = b"duplicate-payload-2-longer"
+
+    src = _pack_custom_pak(
+        tmp_path / "Mod.pak",
+        [
+            ("Localization/English/english.loca", loca_small_lz4, METHOD_LZ4 | LEVEL_DEFAULT, len(loca_small_lz4), len(loca_small)),
+            ("Localization/English/english.loca", loca_main_lz4, METHOD_LZ4 | LEVEL_DEFAULT, len(loca_main_lz4), len(loca_main)),
+            ("Mods/MyMod/meta.lsx", zstd_raw, METHOD_ZSTD | LEVEL_DEFAULT, len(zstd_raw), 1234),
+            ("Mods/MyMod/data.bin", zlib_raw, METHOD_ZLIB, len(zlib_raw), len(b"zlib auxiliary data")),
+            ("Mods/MyMod/readme.txt", plain_raw, METHOD_NONE, len(plain_raw), len(plain_raw)),
+            ("Mods/MyMod/dup.bin", dup_one, METHOD_NONE, len(dup_one), len(dup_one)),
+            ("Mods/MyMod/dup.bin", dup_two, METHOD_ZSTD, len(dup_two), 999),
+        ],
+        priority=7,
+        flags=0x05,
+    )
+
+    out = tmp_path / "nested" / "dir" / "Mod_Built.pak"
+    report = bg3.build(src, out, {"h1": "Γεια"})
+    assert report == {
+        "entries": 2,
+        "replaced": 1,
+        "main": "Localization/English/english.loca",
+        "files": 7,
+    }
+
+    built = PakReader(out)
+    assert built.priority == 7
+    assert built.flags == 0x05
+    assert len(built.entries) == 7
+
+    # Duplicate smaller .loca entry was preserved raw; larger main .loca was updated
+    assert built.read_entry(built.entries[0]) == loca_small
+    assert bg3.extract(out) == [LocaEntry("h1", 1, "Γεια"), LocaEntry("h2", 2, "World")]
+
+    # ZSTD auxiliary entry kept verbatim bytes, flags, size_on_disk, and declared size
+    zstd_entry = built.entries[2]
+    assert zstd_entry.name == "Mods/MyMod/meta.lsx"
+    assert zstd_entry.flags == (METHOD_ZSTD | LEVEL_DEFAULT)
+    assert zstd_entry.size_on_disk == len(zstd_raw)
+    assert zstd_entry.size == 1234
+    assert built.read_raw(zstd_entry) == zstd_raw
+
+    # Zlib and plain auxiliary entries kept verbatim
+    assert built.entries[3].flags == METHOD_ZLIB
+    assert built.read_entry(built.entries[3]) == b"zlib auxiliary data"
+    assert built.entries[4].flags == METHOD_NONE
+    assert built.read_entry(built.entries[4]) == plain_raw
+
+    # Duplicate entries preserved independently with original payloads and flags
+    assert built.entries[5].name == "Mods/MyMod/dup.bin"
+    assert built.entries[5].flags == METHOD_NONE
+    assert built.read_raw(built.entries[5]) == dup_one
+    assert built.entries[6].name == "Mods/MyMod/dup.bin"
+    assert built.entries[6].flags == METHOD_ZSTD
+    assert built.entries[6].size == 999
+    assert built.read_raw(built.entries[6]) == dup_two
+
+    # Direct write_pak with RawPakEntry also works cleanly
+    raw_out = tmp_path / "direct_raw" / "out.pak"
+    write_pak(raw_out, [RawPakEntry("z.bin", zstd_raw, METHOD_ZSTD, 42)])
+    raw_reader = PakReader(raw_out)
+    assert raw_reader.entries[0].flags == METHOD_ZSTD
+    assert raw_reader.entries[0].size == 42
+    assert raw_reader.read_raw(raw_reader.entries[0]) == zstd_raw
+
+
+def test_write_pak_and_bg3_build_create_parents_and_reject_symlinks(tmp_path: Path):
+    # Creates missing nested parent directories
+    nested_pak = tmp_path / "a" / "b" / "c" / "out.pak"
+    write_pak(nested_pak, [("hello.txt", b"world")])
+    assert PakReader(nested_pak).read("hello.txt") == b"world"
+
+    # Rejects symlink destination for write_pak and _write_atomic/bg3.build
+    real_target = tmp_path / "real.pak"
+    real_target.write_bytes(b"original-sentinel")
+    link_pak = tmp_path / "link.pak"
+    try:
+        link_pak.symlink_to(real_target)
+    except OSError:
+        pytest.skip("symlinks not permitted in this environment")
+
+    with pytest.raises(ValueError, match="symlink"):
+        write_pak(link_pak, [("a.txt", b"overwrite")])
+    assert real_target.read_bytes() == b"original-sentinel"
+
+    src_loca = tmp_path / "src.loca"
+    src_loca.write_bytes(write_loca([LocaEntry("h1", 1, "Hi")]))
+    link_loca = tmp_path / "link.loca"
+    link_loca.symlink_to(real_target)
+    with pytest.raises(ValueError, match="symlink"):
+        bg3.build(src_loca, link_loca, {"h1": "Γεια"})
+    assert real_target.read_bytes() == b"original-sentinel"
+
+
+def test_read_xml_rejects_malformed_missing_uid_and_bad_version(tmp_path: Path):
+    # Malformed XML
+    malformed = tmp_path / "malformed.xml"
+    malformed.write_text('<?xml version="1.0"?><contentList><content contentuid="h1">unclosed', encoding="utf-8")
+    with pytest.raises(LocaError, match="malformed XML"):
+        bg3.extract(malformed)
+    with pytest.raises(LocaError, match="malformed XML"):
+        bg3.build(malformed, tmp_path / "out1.xml", {})
+
+    # Missing contentuid attribute
+    missing_uid = tmp_path / "missing_uid.xml"
+    missing_uid.write_text('<?xml version="1.0"?><contentList><content version="1">Hello</content></contentList>', encoding="utf-8")
+    with pytest.raises(LocaError, match="contentuid"):
+        bg3.extract(missing_uid)
+    with pytest.raises(LocaError, match="contentuid"):
+        bg3.build(missing_uid, tmp_path / "out2.xml", {})
+
+    # Empty / whitespace contentuid attribute
+    empty_uid = tmp_path / "empty_uid.xml"
+    empty_uid.write_text('<?xml version="1.0"?><contentList><content contentuid="   " version="1">Hello</content></contentList>', encoding="utf-8")
+    with pytest.raises(LocaError, match="contentuid"):
+        bg3.extract(empty_uid)
+
+    # Non-integer version
+    bad_ver = tmp_path / "bad_ver.xml"
+    bad_ver.write_text('<?xml version="1.0"?><contentList><content contentuid="h1" version="abc">Hello</content></contentList>', encoding="utf-8")
+    with pytest.raises(LocaError, match="invalid version"):
+        bg3.extract(bad_ver)
+
+    # Out-of-range version (negative and > 0xFFFF)
+    neg_ver = tmp_path / "neg_ver.xml"
+    neg_ver.write_text('<?xml version="1.0"?><contentList><content contentuid="h1" version="-1">Hello</content></contentList>', encoding="utf-8")
+    with pytest.raises(LocaError, match="version out of range"):
+        bg3.extract(neg_ver)
+
+    high_ver = tmp_path / "high_ver.xml"
+    high_ver.write_text('<?xml version="1.0"?><contentList><content contentuid="h1" version="70000">Hello</content></contentList>', encoding="utf-8")
+    with pytest.raises(LocaError, match="version out of range"):
+        bg3.extract(high_ver)

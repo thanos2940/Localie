@@ -8,11 +8,20 @@ from __future__ import annotations
 
 import os
 import struct
-import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import lz4.block
+
+from ...archives.base import (
+    ArchiveError,
+    DEFAULT_MAX_DECOMPRESSED_BYTES,
+    DEFAULT_MAX_INDEX_BYTES,
+    inflate,
+    lz4_block_decompress,
+)
+from ...core.atomic import staged_file
 
 MAGIC = b"LSPK"
 VERSION = 18
@@ -42,6 +51,16 @@ class PakEntry:
         return self.flags & METHOD_MASK
 
 
+@dataclass(frozen=True)
+class RawPakEntry:
+    """Pre-compressed (or raw) payload to copy verbatim into a pak without recompressing."""
+
+    name: str
+    data: bytes
+    flags: int
+    size: int
+
+
 class PakReader:
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -66,13 +85,22 @@ class PakReader:
             count, compressed = struct.unpack("<II", list_head)
             if list_offset + 8 + compressed > file_size:
                 raise PakError(f"{self.path.name}: truncated file list")
+            expected_size = count * ENTRY.size
+            if expected_size > DEFAULT_MAX_INDEX_BYTES:
+                raise PakError(
+                    f"{self.path.name}: file list size {expected_size} exceeds maximum allowed size "
+                    f"({DEFAULT_MAX_INDEX_BYTES} bytes)"
+                )
             comp_table = f.read(compressed)
             if len(comp_table) < compressed:
                 raise PakError(f"{self.path.name}: truncated file list")
-            expected_size = count * ENTRY.size
             try:
-                raw = lz4.block.decompress(comp_table, uncompressed_size=expected_size)
-            except (lz4.block.LZ4BlockError, ValueError, OverflowError, MemoryError) as exc:
+                raw = lz4_block_decompress(
+                    comp_table,
+                    uncompressed_size=expected_size,
+                    max_size=DEFAULT_MAX_INDEX_BYTES,
+                )
+            except ArchiveError as exc:
                 raise PakError(f"{self.path.name}: corrupt file list: {exc}") from exc
             if len(raw) != expected_size:
                 raise PakError(
@@ -87,9 +115,17 @@ class PakReader:
                 entry_name = name.split(b"\0", 1)[0].decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise PakError(f"{self.path.name}: invalid UTF-8 entry name at index {i}") from exc
+            offset = off1 | (off2 << 32)
+            if part != 0:
+                raise PakError(f"{self.path.name}: {entry_name}: multi-part entry (part {part}) is not supported")
+            if offset < HEADER.size or offset + disk > list_offset or offset + disk > file_size:
+                raise PakError(
+                    f"{self.path.name}: {entry_name}: entry payload out of bounds "
+                    f"(offset {offset}, size_on_disk {disk}, list_offset {list_offset}, file_size {file_size})"
+                )
             self.entries.append(PakEntry(
                 name=entry_name,
-                offset=off1 | (off2 << 32), part=part, flags=eflags,
+                offset=offset, part=part, flags=eflags,
                 size_on_disk=disk, size=size,
             ))
 
@@ -102,41 +138,59 @@ class PakReader:
                 return e
         raise KeyError(name)
 
-    def read(self, name: str) -> bytes:
-        e = self.entry(name)
+    def read_raw(self, entry: PakEntry | str) -> bytes:
+        e = entry if isinstance(entry, PakEntry) else self.entry(entry)
         with open(self.path, "rb") as f:
             f.seek(e.offset)
             data = f.read(e.size_on_disk)
         if len(data) != e.size_on_disk:
-            raise PakError(f"{name}: short read (got {len(data)} bytes, expected {e.size_on_disk})")
+            raise PakError(f"{e.name}: short read (got {len(data)} bytes, expected {e.size_on_disk})")
+        return data
+
+    def read_entry(self, entry: PakEntry) -> bytes:
+        e = entry
+        if e.method == METHOD_ZSTD:
+            raise PakError(f"{e.name}: compression method {e.method} (zstd) is not supported here; extract it with LSLib")
+        if e.method not in (METHOD_NONE, METHOD_LZ4, METHOD_ZLIB):
+            raise PakError(f"{e.name}: unsupported compression method {e.method}")
         if e.method == METHOD_NONE:
-            if len(data) != e.size:
-                raise PakError(f"{name}: uncompressed size mismatch (got {len(data)}, expected {e.size})")
-            return data
+            if e.size_on_disk != e.size:
+                raise PakError(f"{e.name}: uncompressed size mismatch (got {e.size_on_disk}, expected {e.size})")
+            if e.size > DEFAULT_MAX_DECOMPRESSED_BYTES:
+                raise PakError(
+                    f"{e.name}: uncompressed size {e.size} exceeds maximum allowed size "
+                    f"({DEFAULT_MAX_DECOMPRESSED_BYTES} bytes)"
+                )
+            return self.read_raw(e)
+        data = self.read_raw(e)
         if e.method == METHOD_LZ4:
             try:
-                out = lz4.block.decompress(data, uncompressed_size=e.size)
-            except (lz4.block.LZ4BlockError, ValueError, OverflowError, MemoryError) as exc:
-                raise PakError(f"{name}: LZ4 decompression failed: {exc}") from exc
-            if len(out) != e.size:
-                raise PakError(f"{name}: decompressed size mismatch (got {len(out)}, expected {e.size})")
-            return out
-        if e.method == METHOD_ZLIB:
-            try:
-                out = zlib.decompress(data)
-            except zlib.error as exc:
-                raise PakError(f"{name}: zlib decompression failed: {exc}") from exc
-            if len(out) != e.size:
-                raise PakError(f"{name}: decompressed size mismatch (got {len(out)}, expected {e.size})")
-            return out
-        if e.method == METHOD_ZSTD:
-            raise PakError(f"{name}: compression method {e.method} (zstd) is not supported here; extract it with LSLib")
-        raise PakError(f"{name}: unsupported compression method {e.method}")
+                return lz4_block_decompress(
+                    data,
+                    uncompressed_size=e.size,
+                    expected_size=e.size,
+                    max_size=DEFAULT_MAX_DECOMPRESSED_BYTES,
+                )
+            except ArchiveError as exc:
+                msg = str(exc).replace("decompression size mismatch", "decompressed size mismatch")
+                raise PakError(f"{e.name}: {msg}") from exc
+        try:
+            return inflate(
+                data,
+                expected_size=e.size,
+                max_size=DEFAULT_MAX_DECOMPRESSED_BYTES,
+            )
+        except ArchiveError as exc:
+            msg = str(exc).replace("decompression size mismatch", "decompressed size mismatch")
+            raise PakError(f"{e.name}: {msg}") from exc
+
+    def read(self, name: str) -> bytes:
+        return self.read_entry(self.entry(name))
 
 
 def write_pak(
     path: str | Path,
-    files: list[tuple[str, bytes]],
+    files: Sequence[tuple[str, bytes] | RawPakEntry],
     priority: int = 0,
     fast: bool = False,
     flags: int = 0,
@@ -147,23 +201,39 @@ def write_pak(
         raise PakError(f"invalid pak header flags: {flags}")
     if not isinstance(priority, int) or isinstance(priority, bool) or not (0 <= priority <= 0xFF):
         raise PakError(f"invalid pak header priority: {priority}")
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    entries = []
-    try:
+    entries: list[bytes] = []
+    with staged_file(path, replace=True) as tmp:
         with open(tmp, "wb") as f:
             f.write(b"\0" * HEADER.size)
-            for name, data in files:
+            for item in files:
+                if isinstance(item, RawPakEntry):
+                    name = item.name
+                    if not isinstance(item.flags, int) or isinstance(item.flags, bool) or not (0 <= item.flags <= 0xFF):
+                        raise PakError(f"invalid pak entry flags for {name}: {item.flags}")
+                    if not isinstance(item.size, int) or isinstance(item.size, bool) or not (0 <= item.size <= 0xFFFFFFFF):
+                        raise PakError(f"invalid pak entry size for {name}: {item.size}")
+                    payload = item.data
+                    if len(payload) > 0xFFFFFFFF:
+                        raise PakError(f"pak entry payload too large for {name}: {len(payload)}")
+                    eflags = item.flags
+                    uncompressed_size = item.size
+                else:
+                    name, data = item
+                    payload = lz4.block.compress(
+                        data, mode="default" if fast else "high_compression", store_size=False
+                    )
+                    eflags = METHOD_LZ4 | LEVEL_DEFAULT
+                    uncompressed_size = len(data)
                 if "\0" in name:
                     raise PakError(f"path contains NUL byte: {name!r}")
                 encoded = name.encode("utf-8")
                 if len(encoded) >= 256:
                     raise PakError(f"path too long for a pak entry: {name}")
-                payload = lz4.block.compress(data, mode="default" if fast else "high_compression", store_size=False)
                 offset = f.tell()
                 f.write(payload)
                 entries.append(ENTRY.pack(
                     encoded.ljust(256, b"\0"), offset & 0xFFFFFFFF, offset >> 32, 0,
-                    METHOD_LZ4 | LEVEL_DEFAULT, len(payload), len(data),
+                    eflags, len(payload), uncompressed_size,
                 ))
             list_offset = f.tell()
             table = lz4.block.compress(b"".join(entries), store_size=False)
@@ -172,7 +242,8 @@ def write_pak(
             list_size = f.tell() - list_offset
             f.seek(0)
             f.write(HEADER.pack(MAGIC, VERSION, list_offset, list_size, flags, priority, b"\0" * 16, 1))
-        tmp.replace(path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
