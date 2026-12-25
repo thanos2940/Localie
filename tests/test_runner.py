@@ -3547,4 +3547,201 @@ def test_antigravity_error_result_keeps_reply_text_empty_and_preserves_usage(tmp
     assert salvage_reply.tokens_in == 15 and salvage_reply.tokens_out == 6
 
 
+def test_antigravity_quota_parses_resilient_stdout_formats(monkeypatch):
+    import subprocess
+
+    sample_groups = [{
+        "name": "Gemini Models",
+        "description": "Models within this group: Gemini Flash, Gemini Pro",
+        "buckets": [{"window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-12-25T00:00:00Z"}],
+    }]
+    valid_payload = {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": sample_groups}}}
+    valid_line = json.dumps(valid_payload)
+
+    cases = [
+        # Trailing JSON status event without command.data.groups
+        f"{valid_line}\n{json.dumps({'event': 'done', 'status': 'ok'})}\n",
+        # Trailing JSON with empty groups list
+        f"{valid_line}\n{json.dumps({'command': {'data': {'groups': []}}})}\n",
+        # Malformed trailing JSON line
+        f"{valid_line}\n{{not valid json\n",
+        # Indented JSON line with leading and trailing whitespace
+        f"log prefix\n   {valid_line}   \n",
+        # Multi-line pretty-printed JSON payload
+        "\n" + json.dumps(valid_payload, indent=2) + "\n",
+    ]
+    for stdout in cases:
+        monkeypatch.setattr(
+            runner_mod.subprocess_supervisor,
+            "run_captured",
+            lambda _cmd, timeout=60, _out=stdout: subprocess.CompletedProcess(
+                args=["agy"], returncode=0, stdout=_out, stderr=""
+            ),
+        )
+        assert runner_mod.antigravity_quota(["agy"]) == sample_groups
+
+    # Empty stdout and non-zero exit code return None
+    for rc, stdout in [(0, ""), (0, "   \n  "), (1, valid_line)]:
+        monkeypatch.setattr(
+            runner_mod.subprocess_supervisor,
+            "run_captured",
+            lambda _cmd, timeout=60, _rc=rc, _out=stdout: subprocess.CompletedProcess(
+                args=["agy"], returncode=_rc, stdout=_out, stderr=""
+            ),
+        )
+        assert runner_mod.antigravity_quota(["agy"]) is None
+
+    # OSError and SubprocessError return None
+    for exc in (OSError("missing"), subprocess.TimeoutExpired(["agy"], 60), subprocess.SubprocessError("boom")):
+        def _raise(_cmd, timeout=60, _exc=exc):
+            raise _exc
+
+        monkeypatch.setattr(runner_mod.subprocess_supervisor, "run_captured", _raise)
+        assert runner_mod.antigravity_quota(["agy"]) is None
+
+
+def test_quota_status_preserves_stale_groups_and_retries_after_short_ttl(project, monkeypatch):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low")
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+
+    mono = [1000.0]
+    wall = [1700000000.0]
+    monkeypatch.setattr(runner_mod.time, "monotonic", lambda: mono[0])
+    monkeypatch.setattr(runner_mod.time, "time", lambda: wall[0])
+
+    groups_v1 = [{"name": "Gemini Models", "buckets": [{"window": "5h", "remaining_fraction": 0.6, "reset_time": "2026-12-25T00:00:00Z"}]}]
+    groups_v2 = [{"name": "Gemini Models", "buckets": [{"window": "5h", "remaining_fraction": 0.9, "reset_time": "2026-12-25T05:00:00Z"}]}]
+    responses = [groups_v1, None, groups_v2]
+    calls = 0
+
+    def fake_quota(_exe):
+        nonlocal calls
+        calls += 1
+        return responses.pop(0)
+
+    monkeypatch.setattr(runner_mod, "antigravity_quota", fake_quota)
+
+    # 1. Initial successful probe caches for QUOTA_CACHE_SECONDS (120s)
+    res1 = r.quota_status()
+    assert calls == 1
+    assert res1 is not None and res1["groups"] == groups_v1
+    initial_fetched = res1["fetched"]
+    assert initial_fetched == 1700000000.0
+    initial_iso = datetime.fromtimestamp(initial_fetched).isoformat(timespec="seconds")
+
+    # Within 120s, cached value is reused without re-probing
+    mono[0] += runner_mod.QUOTA_CACHE_SECONDS - 1
+    wall[0] += runner_mod.QUOTA_CACHE_SECONDS - 1
+    assert r.quota_status()["groups"] == groups_v1
+    assert calls == 1
+
+    # 2. After 120s, transient probe failure keeps prior groups and original fetched timestamp
+    mono[0] += 2
+    wall[0] += 2
+    res2 = r.quota_status()
+    assert calls == 2
+    assert res2 is not None
+    assert res2["groups"] == groups_v1
+    assert res2["fetched"] == initial_fetched
+    info = r.info()
+    assert info["quota"] is not None and info["quota"][0]["name"] == "Gemini Models"
+    assert info["quota_fetched"] == initial_iso
+
+    # Within QUOTA_FAIL_TTL (20s), failure cache avoids hammering the CLI
+    mono[0] += runner_mod.QUOTA_FAIL_TTL - 1
+    wall[0] += runner_mod.QUOTA_FAIL_TTL - 1
+    res3 = r.quota_status()
+    assert calls == 2
+    assert res3 is not None and res3["groups"] == groups_v1
+    assert res3["fetched"] == initial_fetched
+
+    # 3. After 20s (well before 120s), runner retries and updates groups + fetched timestamp
+    mono[0] += 2
+    wall[0] += 2
+    res4 = r.quota_status()
+    assert calls == 3
+    assert res4 is not None and res4["groups"] == groups_v2
+    assert res4["fetched"] == wall[0]
+    info2 = r.info()
+    assert info2["quota"][0]["buckets"][0]["remaining"] == 0.9
+    assert info2["quota_fetched"] == datetime.fromtimestamp(wall[0]).isoformat(timespec="seconds")
+
+
+def test_quota_status_cold_failure_caches_for_short_ttl(project, monkeypatch):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low")
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+
+    mono = [2000.0]
+    wall = [1700001000.0]
+    monkeypatch.setattr(runner_mod.time, "monotonic", lambda: mono[0])
+    monkeypatch.setattr(runner_mod.time, "time", lambda: wall[0])
+
+    groups = [{"name": "Gemini Models", "buckets": [{"window": "5h", "remaining_fraction": 0.5, "reset_time": "2026-12-25T00:00:00Z"}]}]
+    responses = [None, groups]
+    calls = 0
+
+    def fake_quota(_exe):
+        nonlocal calls
+        calls += 1
+        return responses.pop(0)
+
+    monkeypatch.setattr(runner_mod, "antigravity_quota", fake_quota)
+
+    # Cold failure returns None and leaves info quota/quota_fetched as None
+    assert r.quota_status() is None
+    assert calls == 1
+    info = r.info()
+    assert info["quota"] is None
+    assert info["quota_fetched"] is None
+
+    # Within QUOTA_FAIL_TTL (20s), cached failure returns None without re-probing
+    mono[0] += runner_mod.QUOTA_FAIL_TTL - 1
+    wall[0] += runner_mod.QUOTA_FAIL_TTL - 1
+    assert r.quota_status() is None
+    assert calls == 1
+
+    # After 20s (not 120s), retries and recovers
+    mono[0] += 2
+    wall[0] += 2
+    res = r.quota_status()
+    assert calls == 2
+    assert res is not None and res["groups"] == groups
+    assert res["fetched"] == wall[0]
+
+
+def test_quota_status_force_bypasses_failure_ttl(project, monkeypatch):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-3.7-flash-low")
+
+    mono = [3000.0]
+    wall = [1700002000.0]
+    monkeypatch.setattr(runner_mod.time, "monotonic", lambda: mono[0])
+    monkeypatch.setattr(runner_mod.time, "time", lambda: wall[0])
+
+    groups = [{"name": "Gemini Models", "buckets": [{"window": "5h", "remaining_fraction": 0.2, "reset_time": "2026-12-25T00:00:00Z"}]}]
+    responses = [None, groups]
+    calls = 0
+
+    def fake_quota(_exe):
+        nonlocal calls
+        calls += 1
+        return responses.pop(0)
+
+    monkeypatch.setattr(runner_mod, "antigravity_quota", fake_quota)
+
+    # Cold failure enters 20s failure TTL
+    assert r.quota_status() is None
+    assert calls == 1
+
+    # Forced refresh 1s later bypasses the 20s failure TTL immediately
+    mono[0] += 1
+    wall[0] += 1
+    res = r.quota_status(force=True)
+    assert calls == 2
+    assert res is not None and res["groups"] == groups
+    assert res["fetched"] == wall[0]
+
+
 

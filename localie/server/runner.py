@@ -580,7 +580,23 @@ def parse_wait(text: str, now: datetime | None = None) -> float | None:
 
 # ---- provider quota ---------------------------------------------------------------------------------
 QUOTA_CACHE_SECONDS = 120
+QUOTA_FAIL_TTL = 20
 _FAMILIES = ("gemini", "claude", "gpt")
+
+
+def _extract_quota_groups(data: object) -> list[dict] | None:
+    if not isinstance(data, dict):
+        return None
+    command = data.get("command")
+    if not isinstance(command, dict):
+        return None
+    inner = command.get("data")
+    if not isinstance(inner, dict):
+        return None
+    groups = inner.get("groups")
+    if isinstance(groups, list) and groups:
+        return groups
+    return None
 
 
 def antigravity_quota(exe: list[str]) -> list[dict] | None:
@@ -588,16 +604,29 @@ def antigravity_quota(exe: list[str]) -> list[dict] | None:
     Each group: {name, description, buckets: [{window, remaining_fraction, reset_time}]}."""
     try:
         proc = subprocess_supervisor.run_captured([*exe, "-p", "/quota", "--output-format", "json"], timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.SubprocessError):
         return None
-    for line in reversed(proc.stdout.splitlines()):
-        if line.startswith("{"):
-            try:
-                data = json.loads(line)
-                return ((data.get("command") or {}).get("data") or {}).get("groups") or None
-            except json.JSONDecodeError:
-                return None
-    return None
+    if proc.returncode != 0:
+        return None
+    stdout = (proc.stdout or "").strip()
+    if not stdout:
+        return None
+    for raw_line in reversed(stdout.splitlines()):
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        groups = _extract_quota_groups(data)
+        if groups:
+            return groups
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    return _extract_quota_groups(data)
 
 
 def group_of(model: str, groups: list[dict]) -> dict | None:
@@ -2110,14 +2139,34 @@ class Runner:
             return None
         if not self.quota_lock.acquire(blocking=force):
             q = self.quota
-            return q if q and q["groups"] else None
+            return q if q and q.get("groups") else None
         try:
-            fresh = self.quota and time.time() - self.quota["fetched"] < QUOTA_CACHE_SECONDS
+            q = self.quota
+            now_mono = time.monotonic()
+            if q is None:
+                fresh = False
+            elif "expires" in q:
+                fresh = now_mono < q["expires"]
+            else:
+                fetched = q.get("fetched")
+                fresh = fetched is not None and (time.time() - fetched) < QUOTA_CACHE_SECONDS
             if force or not fresh:
                 exe = self.exe_override.get("antigravity") or engine_command("antigravity")
                 groups = antigravity_quota(exe) if exe else None
-                self.quota = {"groups": groups or [], "fetched": time.time()}  # failures are cached too
-            return self.quota if self.quota and self.quota["groups"] else None
+                now_mono = time.monotonic()
+                if groups:
+                    self.quota = {"groups": groups, "fetched": time.time(), "expires": now_mono + QUOTA_CACHE_SECONDS}
+                else:
+                    prev = self.quota
+                    if prev and prev.get("groups"):
+                        self.quota = {
+                            "groups": prev["groups"],
+                            "fetched": prev.get("fetched"),
+                            "expires": now_mono + QUOTA_FAIL_TTL,
+                        }
+                    else:
+                        self.quota = {"groups": [], "fetched": None, "expires": now_mono + QUOTA_FAIL_TTL}
+            return self.quota if self.quota and self.quota.get("groups") else None
         finally:
             self.quota_lock.release()
 
@@ -3454,6 +3503,8 @@ class Runner:
         models = self._models("translate", live_models=live_models)
         now = time.time()
         quota = self.quota
+        quota_groups = (quota or {}).get("groups") or []
+        quota_fetched = quota.get("fetched") if quota and quota_groups else None
         with self.lock:
             pauses = {m: datetime.fromtimestamp(t).isoformat(timespec="seconds") for m, t in self.pauses.items() if t > now}
             out = {"enabled": self.enabled, "running": self.running(), "status": self.status, "message": self.message,
@@ -3463,8 +3514,8 @@ class Runner:
                    "quota": [{"name": g.get("name"), "buckets": [
                        {"window": b.get("window"), "name": b.get("name"), "remaining": b.get("remaining_fraction"),
                         "reset": b.get("reset_time")} for b in g.get("buckets") or []]}
-                       for g in (quota or {}).get("groups", [])] if quota else None,
-                   "quota_fetched": datetime.fromtimestamp(quota["fetched"]).isoformat(timespec="seconds") if quota else None,
+                       for g in quota_groups] if quota_groups else None,
+                   "quota_fetched": datetime.fromtimestamp(quota_fetched).isoformat(timespec="seconds") if quota_fetched is not None else None,
                    "exporting": bool(self.export_thread and self.export_thread.is_alive()),
                    "log": [] if log_since >= self.seq else [e for e in self.log_lines if e["seq"] > log_since]}
         return out
