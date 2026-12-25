@@ -197,6 +197,8 @@ state.onSidebarRefresh = () => {
   return renderSidebar(active).catch(() => {});
 };
 
+state.onRouteRefresh = () => route();
+
 function renderTools() {
   renderEnvironmentPill($('#tools'));
 }

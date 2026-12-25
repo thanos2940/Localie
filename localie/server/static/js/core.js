@@ -15,6 +15,7 @@ export const state = {
   onStateChange: null,
   onDoctorRefresh: null,
   onSidebarDoctorRefresh: null,
+  onRouteRefresh: null,
 };
 
 // ---- Shared dirty-state guard registry -------------------------------------------------------
@@ -595,6 +596,7 @@ export function modal(title, body, actions = [], opts = {}) {
   const titleId = `localie-modal-title-${++modalSeq}`;
   let backdropDown = false;
   let closed = false;
+  let closing = false;
 
   const getFocusable = () => [...dlg.querySelectorAll(FOCUSABLE_SELECTOR)]
     .filter((el) => el instanceof HTMLElement && !el.hasAttribute('disabled') && (el.offsetParent !== null || el === document.activeElement));
@@ -618,6 +620,23 @@ export function modal(title, body, actions = [], opts = {}) {
     }
   };
 
+  const requestClose = async (reason = 'user') => {
+    if (closed || closing) return;
+    if (typeof opts.onBeforeClose === 'function') {
+      closing = true;
+      let allow = true;
+      try {
+        allow = (await opts.onBeforeClose(reason)) !== false;
+      } catch {
+        allow = false;
+      } finally {
+        closing = false;
+      }
+      if (!allow || closed) return;
+    }
+    close();
+  };
+
   const dlg = h('dialog', {
     class: `modal${opts.narrow ? ' narrow' : ''}`,
     role: 'dialog',
@@ -629,12 +648,12 @@ export function modal(title, body, actions = [], opts = {}) {
       if (e.target !== dlg) return;
       const r = dlg.getBoundingClientRect();
       const outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      if (backdropDown || outside) close();
+      if (backdropDown || outside) requestClose('backdrop');
     },
     onkeydown: (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        close();
+        requestClose('escape');
         return;
       }
       if (e.key === 'Tab') {
@@ -662,13 +681,13 @@ export function modal(title, body, actions = [], opts = {}) {
     h('h2', { id: titleId, style: { margin: 0 } }, title),
     h('div', { class: 'spacer' }),
     actions,
-    h('button', { type: 'button', class: 'ghost small', 'aria-label': 'Close modal', onclick: close }, opts.closeLabel || 'Close')),
+    h('button', { type: 'button', class: 'ghost small', 'aria-label': 'Close modal', onclick: () => requestClose('close-button') }, opts.closeLabel || 'Close')),
   h('div', { class: 'body' }, body),
   opts.footer ? h('footer', {}, opts.footer) : null);
 
   dlg.addEventListener('cancel', (e) => {
     e.preventDefault();
-    close();
+    requestClose('cancel');
   });
 
   dlg.addEventListener('close', () => {

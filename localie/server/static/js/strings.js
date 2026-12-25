@@ -730,7 +730,7 @@ export async function strings(params = {}) {
         closeFn();
         clearSelection();
         await Promise.all([loadFacets(true), load(true)]);
-        if (selected) refreshOpenEditor().catch(() => {});
+if (selected) refreshOpenEditor().catch(() => {});
       } catch (e) {
         fail(e);
         submitBtn.disabled = false;
@@ -980,7 +980,11 @@ export async function strings(params = {}) {
               closeFn();
               clearSelection();
               await load();
+<<<<<<< HEAD
               if (selected) refreshOpenEditor().catch(() => {});
+=======
+              await refreshOpenEditor();
+>>>>>>> origin/stitch/guarded-refresh-and-modal-close-hooks-jm1-0ee41919-8fd8-4ad7-8ee9-6f64a1900b5a
               state.onSidebarRefresh?.();
             } catch (e) {
               fail(e);
@@ -2256,6 +2260,7 @@ export async function strings(params = {}) {
     const isTargetDirty = () => (isPlural
       ? ta.value !== (JSON.parse(origPlurals)[pluralCats.findIndex((c) => c.category === activeCat)] || '')
       : ta.value !== origTarget);
+    const isAnyTargetDirty = () => (isPlural ? pluralState() !== origPlurals : ta.value !== origTarget) || taF.value !== origTargetF;
 
     function afterTextChange() {
       if (isPlural) {
@@ -2279,21 +2284,26 @@ export async function strings(params = {}) {
       afterTextChange();
     }
 
+    async function confirmReplaceTarget({ title, message, confirmLabel = 'Replace' }) {
+      return confirmDialog({
+        title,
+        message,
+        confirmLabel,
+        danger: true,
+      });
+    }
+
     async function replaceTarget(newText, { title, message, confirmLabel = 'Replace' }) {
-      if (isLocked) return;
+      if (isLocked) return false;
       const next = String(newText ?? '');
       if (ta.value !== next && isTargetDirty()) {
-        const ok = await confirmDialog({
-          title,
-          message,
-          confirmLabel,
-          danger: true,
-        });
-        if (!ok) return;
+        const ok = await confirmReplaceTarget({ title, message, confirmLabel });
+        if (!ok) return false;
       }
       ta.value = next;
       ta.focus();
       afterTextChange();
+      return true;
     }
 
     const sourceBlock = h('div', { class: isPlural ? 'plural-source-card' : 'text-block' });
@@ -2396,10 +2406,10 @@ export async function strings(params = {}) {
                 const nextForms = { ...draftForms, [activeCat]: ta.value, ...incomingForms };
                 const nextState = JSON.stringify(pluralCats.map((c) => nextForms[c.category] || ''));
                 differs = nextState !== currentState;
-                dirty = currentState !== origPlurals;
+                dirty = currentState !== origPlurals || isAnyTargetDirty();
               } else {
                 differs = ta.value !== nextText;
-                dirty = isTargetDirty();
+                dirty = isAnyTargetDirty();
               }
               if (differs && dirty) {
                 const ok = await confirmDialog({
