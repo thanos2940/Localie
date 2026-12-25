@@ -11,6 +11,7 @@ Task kinds
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -20,6 +21,17 @@ from pathlib import Path
 
 from . import align, db, glossary, langs, markup, plurals, qa, retention, risk
 from .project import STUCK_AFTER, Project, text_hash
+
+log = logging.getLogger(__name__)
+_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/][^\s'\":,;]+|(?<![\w.])/(?:[^\s'\":,;]+/)+[^\s'\":,;]+)")
+
+
+def _safe_sync_error(exc: Exception) -> str:
+    if isinstance(exc, OSError) and getattr(exc, "strerror", None):
+        msg = str(exc.strerror).strip()
+    else:
+        msg = (str(exc) or exc.__class__.__name__).splitlines()[0].strip()
+    return _PATH_RE.sub("<path>", msg) or exc.__class__.__name__
 
 _BLOCKED_FLAG = {
     "level": "warning",
@@ -2091,8 +2103,21 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
 
         try:
             tm.sync_unit_ids(project, saved_ids)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning(
+                "Shared tm sync_unit_ids failed for project '%s' (task=%s): %s",
+                project.slug,
+                task["id"],
+                exc,
+                exc_info=True,
+            )
+            msg = f"Shared TM sync failed: {_safe_sync_error(exc)}"
+            report["problems"].append(msg)
+            report["sync_warning"] = {
+                "target": "tm",
+                "operation": "sync_unit_ids",
+                "message": msg,
+            }
     retention.trim_task(project.path("work", task["id"]))   # the brief and the context are not read again
     report.update(ok=True, saved=saved, released=released, saved_lines=saved_line_nums, terms=terms_result)
     if defer_propagation:

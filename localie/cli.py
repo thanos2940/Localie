@@ -115,6 +115,10 @@ def cmd_submit(args):
           f"{t.get('added', 0)} new glossary terms, {t.get('conflicts', 0)} glossary conflicts noted.")
     if r["warnings"]:
         print(f"  {len(r['warnings'])} lines have warnings kept for review in the GUI (QA).")
+    sync_warning = r.get("sync_warning")
+    if sync_warning:
+        warn_msg = sync_warning.get("message") if isinstance(sync_warning, dict) else str(sync_warning)
+        print(f"  Warning: {warn_msg}")
 
 
 def cmd_release(args):

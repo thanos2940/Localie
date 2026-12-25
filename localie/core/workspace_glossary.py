@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from pathlib import Path
 from typing import Iterable
 
 from . import db, langs, tm
 from . import project as project_mod
+
+log = logging.getLogger(__name__)
 
 GLOSSARY_SCHEMA_VERSION = 1
 
@@ -352,6 +355,7 @@ def workspace_stats(project: project_mod.Project) -> dict:
 
     total_terms = 0
     projects_list: list[dict] = []
+    error: str | None = None
     if path.is_file():
         try:
             with db.pooled(path, initialize=False) as conn:
@@ -373,10 +377,18 @@ def workspace_stats(project: project_mod.Project) -> dict:
                         "count": cnt,
                         "is_current": slug == project.slug,
                     })
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            log.warning(
+                "Shared glossary workspace_stats failed for project '%s': %s",
+                project.slug,
+                exc,
+                exc_info=True,
+            )
+            error = str(exc) or exc.__class__.__name__
 
     return {
+        "ok": error is None,
+        "error": error,
         "source_lang": project.config.get("source_lang", "English"),
         "source_code": src_lang,
         "target_lang": project.config.get("target_lang", ""),
