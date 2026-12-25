@@ -15,7 +15,10 @@ _LOCK = threading.Lock()
 KEEP_SECONDS = 600        # a finished job's result stays this long
 MAX_MESSAGES = 200        # progress lines kept per job (the newest)
 # jobs that leave nothing half-written when they stop between two progress messages
-CANCELLABLE = {"scan", "qa", "build", "clean", "context", "fonts", "rescan", "glossary", "glossary-propagate"}
+CANCELLABLE = {
+    "scan", "qa", "build", "clean", "context", "fonts", "rescan",
+    "group-rescan", "glossary", "glossary-propagate",
+}
 
 
 class Cancelled(Exception):
@@ -38,11 +41,29 @@ def _forget_old() -> None:
         _forget_old_locked()
 
 
-def start(label: str, fn: Callable[[Callable[[str], None]], object], *, project: str | None) -> str:
+def _project_set(project: str | None, projects: Iterable[str] | None) -> set[str]:
+    tracked: set[str] = set()
+    if project:
+        tracked.add(project)
+    if projects:
+        for slug in projects:
+            if slug:
+                tracked.add(slug)
+    return tracked
+
+
+def start(
+    label: str,
+    fn: Callable[[Callable[[str], None]], object],
+    *,
+    project: str | None,
+    projects: Iterable[str] | None = None,
+) -> str:
     job_id = uuid.uuid4().hex[:10]
+    tracked_projects = _project_set(project, projects)
     job = {"id": job_id, "label": label, "status": "running", "messages": [], "result": None, "error": None,
            "started_at": db.now(), "finished_at": None, "can_cancel": label in CANCELLABLE,
-           "_stop": False, "_done": 0.0, "_project": project, "_thread": None}
+           "_stop": False, "_done": 0.0, "_project": project, "_projects": tracked_projects, "_thread": None}
     with _LOCK:
         _forget_old_locked()
         _JOBS[job_id] = job
@@ -120,10 +141,12 @@ def cancel_and_wait(slug: str, timeout: float = 5.0) -> bool:
     threads: list[threading.Thread] = []
     with _LOCK:
         for slot in _COALESCED.values():
-            if slot.get("project") == slug:
+            slot_projects = slot.get("projects") or set()
+            if slot.get("project") == slug or slug in slot_projects:
                 slot["pending"].clear()
         for job in _JOBS.values():
-            if job.get("_project") != slug:
+            job_projects = job.get("_projects") or set()
+            if job.get("_project") != slug and slug not in job_projects:
                 continue
             if job["status"] == "running" and job["can_cancel"]:
                 job["_stop"] = True
@@ -160,6 +183,7 @@ def coalesce(
     items: Iterable,
     fn: Callable[[list, Callable[[str], None]], object],
     project: str | None = None,
+    projects: Iterable[str] | None = None,
 ) -> str:
     """Queue ``items`` onto a single background worker per ``key``.
 
@@ -167,18 +191,28 @@ def coalesce(
     running job's ID is returned without starting a second concurrent thread. The worker drains
     queued items in batches until empty so overlapping requests never contend on SQLite writes."""
     batch_items = [x for x in items if x is not None]
+    tracked_projects = _project_set(project, projects)
     with _LOCK:
         _forget_old_locked()
-        slot = _COALESCED.setdefault(key, {"running": False, "pending": set(), "job_id": None, "project": project})
+        slot = _COALESCED.setdefault(
+            key,
+            {"running": False, "pending": set(), "job_id": None, "project": project, "projects": set()},
+        )
         if project is not None:
             slot["project"] = project
+        slot_projects = slot.setdefault("projects", set())
+        if tracked_projects:
+            slot_projects.update(tracked_projects)
         slot["pending"].update(batch_items)
         if slot["running"] and slot["job_id"]:
+            running_job = _JOBS.get(slot["job_id"])
+            if running_job is not None and tracked_projects:
+                running_job.setdefault("_projects", set()).update(tracked_projects)
             return slot["job_id"]
         job_id = uuid.uuid4().hex[:10]
         job = {"id": job_id, "label": label, "status": "running", "messages": [], "result": None, "error": None,
                "started_at": db.now(), "finished_at": None, "can_cancel": label in CANCELLABLE,
-               "_stop": False, "_done": 0.0, "_project": project, "_thread": None}
+               "_stop": False, "_done": 0.0, "_project": project, "_projects": set(slot_projects), "_thread": None}
 
         def progress(msg: str) -> None:
             with _LOCK:

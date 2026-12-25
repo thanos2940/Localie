@@ -384,3 +384,216 @@ def test_group_rescan_reads_game_dir_once_and_propagates_to_all_siblings(tmp_pat
             assert by_key["added_me"]["source"] == "A new boon awaits."
             assert by_key["added_me"]["status"] == "new"
             assert by_key["remove_me"]["status"] == "obsolete"
+
+
+def test_single_project_refresh_preserves_backup_after_sibling_export(tmp_path, monkeypatch):
+    from localie.core import gamefiles
+
+    el_slug, projects_dir, game_dir, loc_file = _create_sample_game(tmp_path, monkeypatch)
+    orig_bytes = loc_file.read_bytes()
+
+    st, b = _call(
+        "POST",
+        f"/api/p/{el_slug}/add-language",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=json.dumps({"target_code": "fr", "target_lang": "French"}).encode(),
+    )
+    assert st == 200, b.decode()
+    fr_slug = json.loads(b)["slug"]
+
+    # Translate Greek sibling and export to shared game_dir
+    with server.opened(el_slug) as p_el:
+        with db.Tx(p_el.conn):
+            p_el.conn.execute(
+                "UPDATE units SET target='Καλώς ήρθες στον Κάτω Κόσμο.', status='translated' WHERE uid LIKE '%:keep_me'"
+            )
+            p_el.conn.execute(
+                "UPDATE units SET target='Νίκησε τον Κρόνο.', status='translated' WHERE uid LIKE '%:change_me'"
+            )
+        gamefiles.export_to_game(p_el)
+
+    backup_file = game_dir / ("strings.json" + gamefolder.BACKUP)
+    assert backup_file.is_file()
+    assert backup_file.read_bytes() == orig_bytes
+    assert "Καλώς ήρθες" in loc_file.read_text(encoding="utf-8")
+
+    # Running single-project refresh on French sibling must recognize Greek's export hash,
+    # preserve .localie-original backup, and import zero Greek translations as source text.
+    with server.opened(fr_slug) as p_fr:
+        res = gamefolder.refresh(p_fr)
+        assert res["changed"] == []
+        sources = {r["source"] for r in p_fr.conn.execute("SELECT source FROM units")}
+        assert "Welcome to the Underworld." in sources
+        assert "Defeat Chronos." in sources
+        assert not any("Καλώς ήρθες" in s or "Νίκησε" in s for s in sources)
+
+    assert backup_file.read_bytes() == orig_bytes
+
+
+def test_single_project_refresh_with_unreadable_sibling_db_preserves_backup(tmp_path, monkeypatch):
+    from localie.core import gamefiles
+
+    el_slug, projects_dir, game_dir, loc_file = _create_sample_game(tmp_path, monkeypatch)
+    orig_bytes = loc_file.read_bytes()
+
+    st, b = _call(
+        "POST",
+        f"/api/p/{el_slug}/add-language",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=json.dumps({"target_code": "fr", "target_lang": "French"}).encode(),
+    )
+    assert st == 200, b.decode()
+    fr_slug = json.loads(b)["slug"]
+
+    # Export Greek sibling so .localie-original exists and live file has Greek text
+    with server.opened(el_slug) as p_el:
+        with db.Tx(p_el.conn):
+            p_el.conn.execute(
+                "UPDATE units SET target='Καλώς ήρθες στον Κάτω Κόσμο.', status='translated' WHERE uid LIKE '%:keep_me'"
+            )
+        gamefiles.export_to_game(p_el)
+
+    backup_file = game_dir / ("strings.json" + gamefolder.BACKUP)
+    assert backup_file.read_bytes() == orig_bytes
+
+    # Corrupt Greek sibling's SQLite DB so its export hashes cannot be inspected
+    db.close_all_pools()
+    (projects_dir / el_slug / "localie.db").write_bytes(b"not a valid sqlite database")
+
+    # Single-project refresh on French sibling must be conservative and NOT overwrite backup
+    with server.opened(fr_slug) as p_fr:
+        res = gamefolder.refresh(p_fr)
+        assert res["changed"] == []
+        sources = {r["source"] for r in p_fr.conn.execute("SELECT source FROM units")}
+        assert "Welcome to the Underworld." in sources
+        assert not any("Καλώς ήρθες" in s for s in sources)
+
+    assert backup_file.read_bytes() == orig_bytes
+
+
+def test_group_rescan_validates_body_and_reports_corrupt_sibling_errors(tmp_path, monkeypatch):
+    el_slug, projects_dir, _game_dir, _loc_file = _create_sample_game(tmp_path, monkeypatch)
+    st, b = _call(
+        "POST",
+        f"/api/p/{el_slug}/add-language",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=json.dumps({"target_code": "fr", "target_lang": "French"}).encode(),
+    )
+    assert st == 200, b.decode()
+    fr_slug = json.loads(b)["slug"]
+
+    status, body = _call("GET", "/api/projects", headers=AUTH)
+    assert status == 200
+    group_id = json.loads(body)[0]["game_group"]
+
+    # Unknown fields and non-boolean flags must be rejected by GroupRescanRequest
+    for bad_payload in (
+        {"unknown_key": True},
+        {"keep_all": "true"},
+        {"keep_all": 1},
+        {"keep_approvals": "yes"},
+        {"keep_uids": "not-a-list"},
+        {"exclude_uids": [123]},
+    ):
+        bad_status, bad_body = _call(
+            "POST",
+            f"/api/game-groups/{group_id}/rescan",
+            headers={**AUTH, "Content-Type": "application/json"},
+            body=json.dumps(bad_payload).encode(),
+        )
+        assert bad_status in (400, 422), (bad_payload, bad_status, bad_body.decode())
+        assert json.loads(bad_body).get("error")
+
+    # Corrupt French sibling's database and verify it is recorded in result["errors"]
+    db.close_all_pools()
+    (projects_dir / fr_slug / "localie.db").write_bytes(b"corrupt sqlite bytes")
+
+    res_status, res_body = _call(
+        "POST",
+        f"/api/game-groups/{group_id}/rescan",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=b"{}",
+    )
+    assert res_status == 200, res_body.decode()
+    job_info = json.loads(res_body)
+    done = _poll_job(job_info["job"])
+    assert done["status"] == "done", done
+    result = done["result"]
+    assert [p["slug"] for p in result["projects"]] == [el_slug]
+    assert len(result["errors"]) == 1
+    assert result["errors"][0]["slug"] == fr_slug
+    assert result["errors"][0]["error"]
+
+
+def test_delete_project_cancels_and_waits_for_active_group_rescan(tmp_path, monkeypatch):
+    import threading
+
+    el_slug, projects_dir, _game_dir, _loc_file = _create_sample_game(tmp_path, monkeypatch)
+    st, b = _call(
+        "POST",
+        f"/api/p/{el_slug}/add-language",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=json.dumps({"target_code": "fr", "target_lang": "French"}).encode(),
+    )
+    assert st == 200, b.decode()
+    fr_slug = json.loads(b)["slug"]
+
+    status, body = _call("GET", "/api/projects", headers=AUTH)
+    assert status == 200
+    group_id = json.loads(body)[0]["game_group"]
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_refresh_group = gamefolder.refresh_group
+    order: list[str] = []
+
+    def slow_refresh_group(projects, progress=lambda m: None, **kwargs):
+        entered.set()
+        release.wait(timeout=5.0)
+        progress("resuming after wait")
+        return real_refresh_group(projects, progress=progress, **kwargs)
+
+    real_delete_project = server.delete_project
+
+    def tracked_delete_project(folder):
+        order.append("delete_project")
+        return real_delete_project(folder)
+
+    monkeypatch.setattr(gamefolder, "refresh_group", slow_refresh_group)
+    monkeypatch.setattr(server, "delete_project", tracked_delete_project)
+
+    res_status, res_body = _call(
+        "POST",
+        f"/api/game-groups/{group_id}/rescan",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=b"{}",
+    )
+    assert res_status == 200, res_body.decode()
+    job_id = json.loads(res_body)["job"]
+    assert jobs.get(job_id)["can_cancel"] is True
+    assert entered.wait(timeout=5.0)
+
+    def release_after_cancel_signal():
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            with jobs._LOCK:
+                if jobs._JOBS[job_id]["_stop"]:
+                    order.append("cancel_signalled")
+                    release.set()
+                    return
+            time.sleep(0.01)
+        release.set()
+
+    watcher = threading.Thread(target=release_after_cancel_signal)
+    watcher.start()
+    try:
+        del_status, del_body = _call("DELETE", f"/api/p/{fr_slug}", headers=AUTH)
+    finally:
+        watcher.join(timeout=5.0)
+
+    assert del_status == 200, del_body.decode()
+    assert order == ["cancel_signalled", "delete_project"]
+    assert jobs.get(job_id)["status"] == "cancelled"
+    assert not (projects_dir / fr_slug).exists()
+    assert (projects_dir / el_slug).is_dir()
+
