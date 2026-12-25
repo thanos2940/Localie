@@ -1,5 +1,5 @@
 import {
-  api, apiDownload, apiUpload, confirmDialog, fail, field, fill, fmt, h, head, main, modal, pill, registerDirtyGuard, rich, runJob, select, sleep, state, toast,
+  api, apiDownload, apiUpload, confirmDialog, fail, field, fill, fmt, h, head, main, modal, pill, registerDirtyGuard, rich, runJob, select, sleep, state, tableWrap, toast,
 } from './core.js';
 
 const DEFAULT_GLOSSARY_TYPES = [
@@ -695,8 +695,8 @@ export async function glossaryPage(params = {}) {
       h('td', {}, cb),
       h('td', { title: (t.examples || []).join('\n\n') }, h('b', {}, t.term), t.examples?.length ? h('div', { class: 'small muted cell-text' }, t.examples[0]) : null),
       h('td', { style: { minWidth: '180px' } }, tr),
-      h('td', {}, ty),
-      h('td', {}, ge),
+      h('td', { class: 'glossary-type-col' }, ty),
+      h('td', { class: 'glossary-gender-col' }, ge),
       h('td', { class: 'num' }, fmt(t.freq)),
       h('td', {},
         pill(t.status),
@@ -710,7 +710,7 @@ export async function glossaryPage(params = {}) {
           : null),
       h('td', { style: { minWidth: '140px' } }, sense),
       h('td', { style: { minWidth: '140px' } }, note),
-      h('td', {}, h('div', { class: 'row', style: { flexWrap: 'nowrap' } },
+      h('td', { class: 'glossary-actions-col' }, h('div', { class: 'row', style: { flexWrap: 'nowrap' } },
         t.status !== 'approved' ? h('button', { class: 'small', title: 'Approve', onclick: () => setStatus('approved') }, '✓') : null,
         t.status !== 'rejected' ? h('button', { class: 'small', title: 'Reject (not a term)', onclick: () => setStatus('rejected') }, '✕') : null,
         stale > 0
@@ -1091,8 +1091,7 @@ export async function glossaryPage(params = {}) {
           h('div', { class: 'row', style: { flex: '1 1 420px', minWidth: '0' } }, q, typeSel, originSel, sortSel, wsSortSel),
           bulkBar),
         info,
-        h('div', { style: { overflowX: 'auto' } },
-          h('table', {}, thead, tbody)),
+        tableWrap(h('table', { class: 'glossary-table' }, thead, tbody), { label: 'Glossary terms' }),
         pager))));
   await load();
 }

@@ -113,6 +113,48 @@ export function fill(el, ...kids) {
   return el;
 }
 
+export function tableWrap(table, opts = {}) {
+  const scrollerAttrs = {
+    class: 'table-wrap-scroll',
+    tabindex: '0',
+  };
+  if (opts.label) {
+    scrollerAttrs.role = 'region';
+    scrollerAttrs['aria-label'] = opts.label;
+  }
+  const scroller = h('div', scrollerAttrs, table);
+  const wrapClass = opts.class ? `table-wrap ${opts.class}` : 'table-wrap';
+  const wrap = h('div', { class: wrapClass }, scroller);
+
+  const sync = () => {
+    if (!wrap.classList) return;
+    const maxScroll = (scroller.scrollWidth || 0) - (scroller.clientWidth || 0);
+    const hasOverflow = maxScroll > 1;
+    wrap.classList.toggle('can-scroll-left', hasOverflow && (scroller.scrollLeft || 0) > 1);
+    wrap.classList.toggle('can-scroll-right', hasOverflow && (scroller.scrollLeft || 0) < maxScroll - 1);
+  };
+
+  scroller.addEventListener('scroll', sync, { passive: true });
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(sync);
+    ro.observe(scroller);
+    if (typeof Element !== 'undefined' && table instanceof Element) ro.observe(table);
+  } else if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', sync, { passive: true });
+  }
+  if (typeof MutationObserver === 'function' && typeof Node !== 'undefined' && table instanceof Node) {
+    const mo = new MutationObserver(sync);
+    mo.observe(table, { childList: true, subtree: true });
+  }
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(sync);
+  } else {
+    sync();
+  }
+  wrap.updateScrollCues = sync;
+  return wrap;
+}
+
 export const API_TOKEN = document.querySelector('meta[name="localie-token"]')?.content || '';
 
 function makeWarningIcon() {

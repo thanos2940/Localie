@@ -1,5 +1,5 @@
 import {
-  antigravityModelSelect, api, bar, confirmDialog, every, fail, field, fill, fmt, h, head, main, modal, pill, select, state, toast,
+  antigravityModelSelect, api, bar, confirmDialog, every, fail, field, fill, fmt, h, head, main, modal, pill, select, state, tableWrap, toast,
 } from './core.js';
 import { ensureDoctor, renderMissingEngineCallout } from './doctor.js';
 
@@ -633,9 +633,9 @@ export async function agentsPage() {
             manualKind,
             h('button', { onclick: manualTask, title: 'Claim a batch without the runner — do it yourself or with a chat agent' }, 'Claim manually'),
             h('button', { class: 'small', onclick: refreshTasks }, 'Refresh'))),
-        h('table', {},
+        tableWrap(h('table', {},
           h('thead', {}, h('tr', {}, h('th', {}, 'Task'), h('th', {}, 'Type'), h('th', {}, 'Agent'), h('th', {}, 'Status'), h('th', {}, 'Progress'), h('th', {}, 'Created'), h('th', {}, ''))),
-          tasksBody)),
+          tasksBody), { label: 'Tasks' })),
       h('div', { class: 'card' },
         h('h2', {}, 'Chat agents (Antigravity, Claude Code)'),
         h('p', { class: 'small' }, 'Open the Localie folder in Antigravity or Claude Code and type ', h('code', {}, '/localie-translate'), '. Without the GUI, the same continuous runner is available from a terminal:'),

@@ -1,5 +1,5 @@
 import {
-  INSTALL_LABEL, api, apiDownload, confirmDialog, fail, field, fill, fmt, h, head, langName, main, mb, pathInput, runJob, select, state, toast,
+  INSTALL_LABEL, api, apiDownload, confirmDialog, fail, field, fill, fmt, h, head, langName, main, mb, pathInput, runJob, select, state, tableWrap, toast,
 } from './core.js';
 import { runGroupSyncPatch, runPatchFlow } from './patch.js';
 
@@ -348,12 +348,12 @@ export async function buildPage() {
     const src = g.source || {};
     const bak = g.backup || {};
     const fileRow = (label, f, extra) => h('tr', {},
-      h('td', {}, label),
-      h('td', { class: 'small mono' }, f?.path || '—'),
-      h('td', {}, f?.exists ? (f.language === undefined ? h('span', { class: 'pill approved' }, 'found') : langPill(f.language)) : langPill(null)),
-      h('td', { class: 'num small' }, f?.exists ? mb(f.size) : ''),
-      h('td', { class: 'small muted' }, f?.modified ? f.modified.replace('T', ' ') : ''),
-      h('td', {}, extra || ''));
+      h('td', { class: 'file-label' }, label),
+      h('td', { class: 'small mono file-path' }, f?.path || '—'),
+      h('td', { class: 'file-nowrap' }, f?.exists ? (f.language === undefined ? h('span', { class: 'pill approved' }, 'found') : langPill(f.language)) : langPill(null)),
+      h('td', { class: 'num small file-nowrap' }, f?.exists ? mb(f.size) : ''),
+      h('td', { class: 'small muted file-nowrap' }, f?.modified ? f.modified.replace('T', ' ') : ''),
+      h('td', { class: 'file-nowrap' }, extra || ''));
     const needOriginal = !(bak.exists && bak.language === 'source');
     const bg3Siblings = (state.projects || []).filter((p) => p && !p.error && p.game_group && p.game_group === state.info?.game_group);
     const bg3SyncStatus = h('span', { class: 'progress-msgs' });
@@ -377,10 +377,10 @@ export async function buildPage() {
 
     const filesCard = h('div', { class: 'card' },
       h('h2', {}, 'Files'),
-      h('table', {}, h('tbody', {},
+      tableWrap(h('table', { class: 'files-table' }, h('tbody', {},
         fileRow("Game's localization file", src),
         fileRow('Original (backup)', bak, g.using_backup ? h('span', { class: 'pill checked' }, 'project source') : null),
-        (g.context_files || []).map((c) => fileRow('Conversation data', c)))),
+        (g.context_files || []).map((c) => fileRow('Conversation data', c)))), { label: 'Files' }),
       needOriginal ? h('div', { class: 'issue warning', style: { margin: '10px 0' } },
         src.language === 'source'
           ? `The game's file is the original ${info.source_lang || ''}. Back it up next to it before the first export.`
@@ -626,9 +626,9 @@ function genericGamePage(g, body) {
 
     const filesCard = h('div', { class: 'card' },
       h('h2', {}, 'Files'),
-      h('table', {},
+      tableWrap(h('table', {},
         h('thead', {}, h('tr', {}, h('th', {}, 'In the game'), h('th', { class: 'num' }, 'Strings'), h('th', {}, 'Written back as'), h('th', {}, 'Now'))),
-        h('tbody', {}, rows)));
+        h('tbody', {}, rows)), { label: 'Files' }));
 
     const mode = select([['manual', 'Only when I click Export'], ['batch', 'After translation batches'], ['interval', 'Every few minutes while translating']], g.export_mode || 'manual');
     const gap = h('input', { type: 'number', min: 1, value: g.export_min_gap || 3, style: { width: '80px' } });
