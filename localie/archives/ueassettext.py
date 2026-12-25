@@ -185,7 +185,7 @@ def collect(bodies, culture: str = "en") -> bytes | None:
 
 
 def pak_bodies(read: Callable[[str], bytes], names: list[str], progress: Callable[[str], None] = lambda m: None,
-               over: Callable[[], bool] = lambda: False):
+               over: Callable[[], bool] = lambda: False, problems: list[str] | None = None):
     """Asset bodies of an ordinary pak: only those whose header names a text property are opened."""
     have = set(names)
     heads = [n for n in names if n.lower().endswith(_HEADER_EXTS) and not n.startswith("Engine/")]
@@ -216,10 +216,13 @@ def pak_bodies(read: Callable[[str], bytes], names: list[str], progress: Callabl
         if isinstance(first_error, ArchiveError):
             raise first_error
         raise ArchiveError(f"failed reading assets ({first_error})") from None
+    if 0 < failed < attempted and problems is not None and first_error is not None:
+        err = (str(first_error) or type(first_error).__name__)[:200]
+        problems.append(f"could not read {failed:,} of {attempted:,} asset(s) ({err})")
 
 
 def container_bodies(utoc, game_dir=None, progress: Callable[[str], None] = lambda m: None,
-                     over: Callable[[], bool] = lambda: False):
+                     over: Callable[[], bool] = lambda: False, problems: list[str] | None = None):
     """Package data of a UE5 container (``.utoc``/``.ucas``). Every package is read: their headers do not
     say whether they hold text."""
     from . import iostore
@@ -249,9 +252,13 @@ def container_bodies(utoc, game_dir=None, progress: Callable[[str], None] = lamb
             if isinstance(first_error, ArchiveError):
                 raise first_error
             raise ArchiveError(f"{io.path.name}: failed reading container packages ({first_error})") from None
+        if 0 < failed < attempted and problems is not None and first_error is not None:
+            err = (str(first_error) or type(first_error).__name__)[:200]
+            problems.append(f"could not read {failed:,} of {attempted:,} container package(s) ({err})")
 
 
 def extract(read: Callable[[str], bytes], names: list[str], culture: str = "en",
-            progress: Callable[[str], None] = lambda m: None, over: Callable[[], bool] = lambda: False) -> bytes | None:
+            progress: Callable[[str], None] = lambda m: None, over: Callable[[], bool] = lambda: False,
+            problems: list[str] | None = None) -> bytes | None:
     """The document with every source-language text of an ordinary pak's assets, or ``None``."""
-    return collect(pak_bodies(read, names, progress, over), culture)
+    return collect(pak_bodies(read, names, progress, over, problems=problems), culture)

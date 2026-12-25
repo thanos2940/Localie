@@ -458,3 +458,217 @@ def test_ue5_iostore_and_asset_text_errors_surface_in_report_notes(tmp_path, mon
     scanner._asset_text(rep, FailingPak(), "Game/Content/Paks/Game-Windows.pak", [], "en", scanner._Budget(30), lambda m: None)
     assert any("bad AES key for pak" in n for n in rep.notes)
 
+
+def test_ueassettext_partial_failures_record_problems_for_pak_and_container(tmp_path, monkeypatch):
+    from localie.archives import iostore, ueassettext
+    from localie.archives.base import ArchiveCorruptError
+
+    from .test_gamefolder import asset_text
+
+    text_body = b"TextProperty" + b"\x05" * 20 + asset_text(7, "A" * 32, "Open the door and look inside.")
+    long_err = "corrupt block " + "x" * 250
+
+    # 1. pak_bodies / extract: 99 failures + 1 surviving text asset
+    names_100 = [f"MyGame/Content/Asset{i:03d}.uasset" for i in range(100)]
+
+    def partial_with_text(name: str) -> bytes:
+        if name.endswith("Asset099.uasset"):
+            return text_body
+        raise ArchiveCorruptError(f"{name}: {long_err}")
+
+    probs_text: list[str] = []
+    doc = ueassettext.extract(partial_with_text, names_100, problems=probs_text)
+    assert doc is not None
+    assert len(probs_text) == 1
+    assert "99 of 100" in probs_text[0]
+    assert "Asset000.uasset: corrupt block" in probs_text[0]
+    assert len(probs_text[0]) < 260
+
+    # 2. pak_bodies / extract: 99 failures + 1 surviving non-text asset
+    def partial_no_text(name: str) -> bytes:
+        if name.endswith("Asset099.uasset"):
+            return b"no text property here"
+        raise ArchiveCorruptError(f"{name}: corrupt block")
+
+    probs_empty: list[str] = []
+    assert ueassettext.extract(partial_no_text, names_100, problems=probs_empty) is None
+    assert len(probs_empty) == 1
+    assert "99 of 100" in probs_empty[0]
+    assert "Asset000.uasset: corrupt block" in probs_empty[0]
+
+    # 3. over() stopping early records actual attempted count rather than total entries
+    seen_calls = 0
+
+    def budget_over() -> bool:
+        return seen_calls >= 4
+
+    def partial_early_stop(name: str) -> bytes:
+        nonlocal seen_calls
+        seen_calls += 1
+        if seen_calls <= 2:
+            raise ArchiveCorruptError(f"{name}: bad chunk")
+        return b"no text property here"
+
+    probs_early: list[str] = []
+    assert ueassettext.extract(partial_early_stop, names_100[:10], over=budget_over, problems=probs_early) is None
+    assert len(probs_early) == 1
+    assert "2 of 4" in probs_early[0]
+    assert "of 10" not in probs_early[0]
+
+    # 4. container_bodies: partial failures with surviving text package and with surviving non-text package
+    utoc_path = tmp_path / "Game-Windows.utoc"
+    utoc_path.write_bytes(b"fake utoc")
+
+    def make_fake_iostore(good_payload: bytes):
+        class FakeIoStore:
+            def __init__(self, path, game_dir=None):
+                self.path = path
+                self.names = {0: "Bad0.uasset", 1: "Bad1.uasset", 2: "Good.uasset"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def packages(self):
+                return [0, 1, 2]
+
+            def read(self, chunk):
+                if chunk < 2:
+                    raise ArchiveCorruptError(f"chunk {chunk}: bad block")
+                return good_payload
+
+        return FakeIoStore
+
+    monkeypatch.setattr(iostore, "IoStore", make_fake_iostore(text_body))
+    c_probs_text: list[str] = []
+    c_doc = ueassettext.collect(ueassettext.container_bodies(utoc_path, problems=c_probs_text))
+    assert c_doc is not None
+    assert len(c_probs_text) == 1
+    assert "2 of 3" in c_probs_text[0]
+    assert "chunk 0: bad block" in c_probs_text[0]
+
+    monkeypatch.setattr(iostore, "IoStore", make_fake_iostore(b"no text here"))
+    c_probs_empty: list[str] = []
+    assert ueassettext.collect(ueassettext.container_bodies(utoc_path, problems=c_probs_empty)) is None
+    assert len(c_probs_empty) == 1
+    assert "2 of 3" in c_probs_empty[0]
+    assert "chunk 0: bad block" in c_probs_empty[0]
+
+
+def test_unrealpak_and_scanner_surface_partial_asset_text_failures(tmp_path, monkeypatch):
+    from localie.archives import iostore
+    from localie.archives.base import ArchiveCorruptError
+    from localie.archives.uepak import UnrealPak, write_patch_pak
+
+    from .test_gamefolder import asset_text
+
+    text_body = b"TextProperty" + b"\x05" * 20 + asset_text(7, "A" * 32, "Open the door and look inside.")
+
+    # 1. UnrealPak (ordinary .pak) with 1 surviving text asset + 1 failing asset
+    pak_text = tmp_path / "Text-Windows.pak"
+    write_patch_pak(pak_text, {
+        "MyGame/Content/Bad.uasset": b"bad",
+        "MyGame/Content/Good.uasset": text_body,
+    })
+    ar_text = UnrealPak(pak_text)
+    orig_read = ar_text.read
+
+    def flaky_read_text(name: str) -> bytes:
+        if name.endswith("Bad.uasset"):
+            raise ArchiveCorruptError("Bad.uasset: corrupt zlib block")
+        return orig_read(name)
+
+    monkeypatch.setattr(ar_text, "read", flaky_read_text)
+    found1 = ar_text.asset_text()
+    found2 = ar_text.asset_text()
+    assert found1 is not None and found2 == found1
+    assert len(ar_text.problems) == 1
+    assert "1 of 2" in ar_text.problems[0]
+
+    rep_text = scanner.Report(root=str(tmp_path))
+    res_text: list[Resource] = []
+    budget = scanner._Budget(30)
+    scanner._asset_text(rep_text, ar_text, "MyGame/Content/Paks/Text-Windows.pak", res_text, "en", budget, lambda m: None)
+    scanner._asset_text(rep_text, ar_text, "MyGame/Content/Paks/Text-Windows.pak", res_text, "en", budget, lambda m: None)
+    matching_notes = [n for n in rep_text.notes if "1 of 2" in n]
+    assert len(matching_notes) == 1
+    assert matching_notes[0].startswith("MyGame/Content/Paks/Text-Windows.pak:")
+    assert any(r.support == "archive" and r.format == "uetext" for r in res_text)
+    assert not any(r.support == "detected" and not r.member for r in res_text)
+
+    # 2. UnrealPak (ordinary .pak) with 1 surviving non-text asset + 1 failing asset
+    pak_empty = tmp_path / "Empty-Windows.pak"
+    write_patch_pak(pak_empty, {
+        "MyGame/Content/Bad.uasset": b"bad",
+        "MyGame/Content/Plain.uasset": b"plain header without text",
+    })
+    ar_empty = UnrealPak(pak_empty)
+    orig_read_empty = ar_empty.read
+
+    def flaky_read_empty(name: str) -> bytes:
+        if name.endswith("Bad.uasset"):
+            raise ArchiveCorruptError("Bad.uasset: corrupt zlib block")
+        return orig_read_empty(name)
+
+    monkeypatch.setattr(ar_empty, "read", flaky_read_empty)
+    assert ar_empty.asset_text() is None
+    assert ar_empty.asset_text() is None
+    assert len(ar_empty.problems) == 1
+
+    rep_empty = scanner.Report(root=str(tmp_path))
+    res_empty: list[Resource] = []
+    scanner._asset_text(rep_empty, ar_empty, "MyGame/Content/Paks/Empty-Windows.pak", res_empty, "en", budget, lambda m: None)
+    scanner._asset_text(rep_empty, ar_empty, "MyGame/Content/Paks/Empty-Windows.pak", res_empty, "en", budget, lambda m: None)
+    assert len([n for n in rep_empty.notes if "1 of 2" in n]) == 1
+    detected_empty = [r for r in res_empty if r.support == "detected" and not r.member]
+    assert len(detected_empty) == 1
+    assert detected_empty[0].container == "ue_pak"
+    assert "1 of 2" in detected_empty[0].why
+    why = scanner._why_nothing([("MyGame/Content/Paks/Empty-Windows.pak", 100)], res_empty, {"unreal4"}, chosen=False)
+    assert why.startswith("Could not read the game's archive:")
+    assert "1 of 2" in why
+    assert "cannot read text from Unreal assets yet" not in why
+
+    # 3. UnrealPak with companion .utoc container and 1 surviving non-text package + 1 failing package
+    pak_utoc = tmp_path / "Container-Windows.pak"
+    write_patch_pak(pak_utoc, {"MyGame/Config/DefaultGame.ini": b"[/Script/Engine]\n"})
+    utoc_file = pak_utoc.with_suffix(".utoc")
+    utoc_file.write_bytes(b"fake utoc")
+
+    class FakePartialIoStore:
+        def __init__(self, path, game_dir=None):
+            self.path = path
+            self.names = {0: "Bad.uasset", 1: "Plain.uasset"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def packages(self):
+            return [0, 1]
+
+        def read(self, chunk):
+            if chunk == 0:
+                raise ArchiveCorruptError("Container-Windows.utoc: corrupt chunk 0")
+            return b"plain package without text"
+
+    monkeypatch.setattr(iostore, "IoStore", FakePartialIoStore)
+    ar_utoc = UnrealPak(pak_utoc)
+    rep_utoc = scanner.Report(root=str(tmp_path))
+    res_utoc: list[Resource] = []
+    scanner._asset_text(rep_utoc, ar_utoc, "MyGame/Content/Paks/Container-Windows.pak", res_utoc, "en", budget, lambda m: None)
+    assert len(ar_utoc.problems) == 1
+    assert any(n.startswith("MyGame/Content/Paks/Container-Windows.utoc:") and "1 of 2" in n for n in rep_utoc.notes)
+    detected_utoc = [r for r in res_utoc if r.support == "detected" and not r.member]
+    assert len(detected_utoc) == 1
+    assert detected_utoc[0].path == "MyGame/Content/Paks/Container-Windows.utoc"
+    assert detected_utoc[0].container == "ue_iostore"
+    why_utoc = scanner._why_nothing([("MyGame/Content/Paks/Container-Windows.utoc", 100)], res_utoc, {"unreal5"}, chosen=False)
+    assert why_utoc.startswith("Could not read the game's archive:")
+    assert "1 of 2" in why_utoc
+
+
