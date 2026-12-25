@@ -243,6 +243,102 @@ def test_build_blocked_does_not_write_files(tmp_path, monkeypatch):
         p.close()
 
 
+# ---- hard_qa_error_counts unit tests ----------------------------------------------------------------
+
+def test_hard_qa_error_counts_edge_cases_and_multi_error_deduplication(tmp_path, monkeypatch):
+    p, _ = _make_generic_project(tmp_path, monkeypatch)
+    try:
+        # k_trans (translated): multiple hard errors (including duplicate code) + warning -> counts once in total
+        p.conn.execute(
+            "UPDATE units SET flags=? WHERE uid LIKE '%:k_trans'",
+            (
+                json.dumps(
+                    [
+                        {"code": "markup", "level": "error", "msg": "missing tag 1"},
+                        {"code": "markup", "level": "error", "msg": "missing tag 2"},
+                        {"code": "shifted", "level": "error", "msg": "shifted reply"},
+                        {"code": "glossary", "level": "warning", "msg": "glossary mismatch"},
+                    ]
+                ),
+            ),
+        )
+        # k_checked (checked): empty target with hard error -> excluded
+        p.conn.execute(
+            "UPDATE units SET target='', flags=? WHERE uid LIKE '%:k_checked'",
+            (json.dumps([{"code": "empty", "level": "error", "msg": "empty"}]),),
+        )
+        # k_reviewed (reviewed): non-array JSON flags -> ignored
+        p.conn.execute(
+            "UPDATE units SET flags=? WHERE uid LIKE '%:k_reviewed'",
+            (json.dumps({"code": "markup"}),),
+        )
+        # k_todo (todo): NULL target and non-translated status with hard error -> excluded
+        p.conn.execute(
+            "UPDATE units SET flags=? WHERE uid LIKE '%:k_todo'",
+            (json.dumps([{"code": "format", "level": "error", "msg": "bad format"}]),),
+        )
+        # Existing fixture rows still present:
+        # - k_markup_err (checked, target='Σπασμένο <tag>', flags=[markup])
+        # - k_script_err (reviewed, target='ΜικτόABC', flags=[script])
+        # - k_warn_only (reviewed, warning-only flags) -> ignored
+        # - k_bad_json (reviewed, malformed JSON flags) -> ignored
+
+        res = build.hard_qa_error_counts(p)
+        assert res["min_status"] == "translated"
+        assert res["total"] == 3
+        assert res["by_code"] == {"markup": 2, "script": 1, "shifted": 1}
+        assert list(res["by_code"].items()) == [("markup", 2), ("script", 1), ("shifted", 1)]
+        assert res["by_min_status"] == {
+            "translated": {
+                "total": 3,
+                "by_code": {"markup": 2, "script": 1, "shifted": 1},
+            },
+            "checked": {
+                "total": 2,
+                "by_code": {"markup": 1, "script": 1},
+            },
+            "reviewed": {
+                "total": 1,
+                "by_code": {"script": 1},
+            },
+        }
+
+        # Explicit min_status selects the matching bucket
+        res_checked = build.hard_qa_error_counts(p, min_status="checked")
+        assert res_checked["min_status"] == "checked"
+        assert res_checked["total"] == 2
+        assert res_checked["by_code"] == {"markup": 1, "script": 1}
+
+        # Invalid min_status falls back to 'translated'
+        res_invalid = build.hard_qa_error_counts(p, min_status="invalid_status")
+        assert res_invalid["min_status"] == "translated"
+        assert res_invalid["total"] == 3
+        assert res_invalid["by_code"] == {"markup": 2, "script": 1, "shifted": 1}
+    finally:
+        p.close()
+
+
+def test_hard_qa_error_counts_uses_unit_flags_autoindex(tmp_path, monkeypatch):
+    p, _ = _make_generic_project(tmp_path, monkeypatch)
+    try:
+        traced: list[str] = []
+        p.conn.set_trace_callback(traced.append)
+        try:
+            build.hard_qa_error_counts(p)
+        finally:
+            p.conn.set_trace_callback(None)
+
+        flag_queries = [sql for sql in traced if "unit_flags" in sql]
+        assert len(flag_queries) == 1
+        plan_lines = [r[3] for r in p.conn.execute("EXPLAIN QUERY PLAN " + flag_queries[0])]
+        joined = " | ".join(plan_lines)
+        assert "sqlite_autoindex_unit_flags_1" in joined, f"Expected unit_flags autoindex in plan: {joined}"
+        assert "SCAN units" not in joined, f"Unexpected full table scan on units: {joined}"
+        assert "ix_units_risk" not in joined, f"Unexpected ix_units_risk scan: {joined}"
+    finally:
+        p.close()
+
+
 # ---- API tests --------------------------------------------------------------------------------------
 
 def test_api_game_settings_and_hard_qa_counts(tmp_path, monkeypatch):

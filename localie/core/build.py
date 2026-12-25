@@ -75,21 +75,30 @@ def hard_qa_error_counts(project: Project, min_status: str | None = None) -> dic
         selected = "translated"
     totals: dict[str, int] = {ms: 0 for ms in EXPORT_MIN_STATUSES}
     by_code: dict[str, Counter[str]] = {ms: Counter() for ms in EXPORT_MIN_STATUSES}
-    rows = project.conn.execute(
-        "SELECT status, flags FROM units "
-        "WHERE status IN ('translated','checked','reviewed') "
-        "AND target IS NOT NULL AND target != '' "
-        "AND flags IS NOT NULL AND flags != ''"
-    )
-    for r in rows:
-        codes = _hard_error_codes(r["flags"])
-        if not codes:
-            continue
-        row_rank = _STATUS_RANK.get(r["status"], -1)
-        for ms, ms_rank in _STATUS_RANK.items():
-            if row_rank >= ms_rank:
-                totals[ms] += 1
-                for code in codes:
+    error_codes = tuple(sorted(qa.ERROR_CODES))
+    if error_codes:
+        placeholders = ",".join("?" * len(error_codes))
+        rows = project.conn.execute(
+            f"SELECT uf.unit_id, uf.code, u.status "
+            f"FROM unit_flags uf "
+            f"JOIN units u ON u.id = uf.unit_id "
+            f"WHERE uf.code IN ({placeholders}) "
+            f"AND u.status IN ('translated','checked','reviewed') "
+            f"AND u.target IS NOT NULL AND u.target != ''",
+            error_codes,
+        )
+        seen_units: set[int] = set()
+        for r in rows:
+            unit_id = r["unit_id"]
+            code = r["code"]
+            row_rank = _STATUS_RANK.get(r["status"], -1)
+            is_new_unit = unit_id not in seen_units
+            if is_new_unit:
+                seen_units.add(unit_id)
+            for ms, ms_rank in _STATUS_RANK.items():
+                if row_rank >= ms_rank:
+                    if is_new_unit:
+                        totals[ms] += 1
                     by_code[ms][code] += 1
     return {
         "total": totals[selected],
