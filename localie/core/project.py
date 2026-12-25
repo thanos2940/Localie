@@ -25,6 +25,8 @@ from . import db, langs, plurals
 from .atomic import atomic_write_text
 
 STUCK_AFTER = 3  # failed batches after which the runner leaves a string to a person
+SOURCE_CHANGE_CHUNK = 2000
+WAL_CHECKPOINT_ROWS = 10000
 _VOCAB: dict[tuple, set[str]] = {}
 _VOCAB_LOCK = threading.Lock()
 _VOCAB_LOCKS: dict[str, threading.Lock] = {}
@@ -946,35 +948,63 @@ class Project:
                 "qa_error_uids": qa_error_uids,
             }
         bulk = len(inserts) > 5000
-        with db.Tx(conn):
-            if bulk:  # indexing row by row is slow; rebuild the search index once instead
-                conn.execute("DROP TRIGGER IF EXISTS units_ai")
-            conn.executemany(
-                "INSERT INTO units(uid, version, source, source_hash, source_plural, target, plural_forms, "
-                "kind, status, origin, updated_at, context, grp, ord, speaker) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                inserts)
-            if bulk:
-                progress("Building the search index…")
-                db.rebuild_units_fts(conn)
-            conn.executemany(
-                "UPDATE units SET version=?, source=?, source_hash=?, source_plural=?, kind=?, status=?, flags=?, risk=?, task_id=NULL, "
-                "previous_source=?, source_changed_at=?, "
-                "note=trim(coalesce(note,'') || ' [source changed ' || ? || ']'), updated_at=? WHERE id=?", changes)
-            if changed_ids:
-                for i in range(0, len(changed_ids), 500):
-                    chunk = changed_ids[i:i + 500]
-                    placeholders = ",".join("?" * len(chunk))
-                    conn.execute(f"DELETE FROM dismissed_flags WHERE unit_id IN ({placeholders})", chunk)
-            conn.executemany("UPDATE units SET version=? WHERE id=?", versions)
-            conn.executemany("UPDATE units SET kind=?, status=? WHERE id=? AND task_id IS NULL", reclass)
-            conn.executemany("UPDATE units SET status='obsolete' WHERE id=?", [(i,) for i in gone])
-            if adopted:
-                conn.executemany("UPDATE units SET source_hash=?, source_plural=?, plural_forms=? WHERE id=?", adopted)
-            if extras:
-                conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=?, source_plural=? WHERE id=?", extras)
+        chunk_changes = len(changes) > SOURCE_CHANGE_CHUNK
+        has_base_writes = bool(inserts or versions or reclass or gone or adopted or extras or (changes and not chunk_changes))
+        if has_base_writes:
+            with db.Tx(conn):
+                if bulk:  # indexing row by row is slow; rebuild the search index once instead
+                    conn.execute("DROP TRIGGER IF EXISTS units_ai")
+                conn.executemany(
+                    "INSERT INTO units(uid, version, source, source_hash, source_plural, target, plural_forms, "
+                    "kind, status, origin, updated_at, context, grp, ord, speaker) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    inserts)
+                if bulk:
+                    progress("Building the search index…")
+                    db.rebuild_units_fts(conn)
+                if changes and not chunk_changes:
+                    conn.executemany(
+                        "UPDATE units SET version=?, source=?, source_hash=?, source_plural=?, kind=?, status=?, flags=?, risk=?, task_id=NULL, "
+                        "previous_source=?, source_changed_at=?, "
+                        "note=trim(coalesce(note,'') || ' [source changed ' || ? || ']'), updated_at=? WHERE id=?", changes)
+                    if changed_ids:
+                        for i in range(0, len(changed_ids), 500):
+                            chunk = changed_ids[i:i + 500]
+                            placeholders = ",".join("?" * len(chunk))
+                            conn.execute(f"DELETE FROM dismissed_flags WHERE unit_id IN ({placeholders})", chunk)
+                conn.executemany("UPDATE units SET version=? WHERE id=?", versions)
+                conn.executemany("UPDATE units SET kind=?, status=? WHERE id=? AND task_id IS NULL", reclass)
+                conn.executemany("UPDATE units SET status='obsolete' WHERE id=?", [(i,) for i in gone])
+                if adopted:
+                    conn.executemany("UPDATE units SET source_hash=?, source_plural=?, plural_forms=? WHERE id=?", adopted)
+                if extras:
+                    conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=?, source_plural=? WHERE id=?", extras)
         if bulk:
             db.create_units_fts_triggers(conn)  # restores the insert trigger
+        if chunk_changes:
+            since_checkpoint = 0
+            for i in range(0, len(changes), SOURCE_CHANGE_CHUNK):
+                change_chunk = changes[i:i + SOURCE_CHANGE_CHUNK]
+                chunk_ids = [c[-1] for c in change_chunk]
+                with db.Tx(conn):
+                    conn.executemany(
+                        "UPDATE units SET version=?, source=?, source_hash=?, source_plural=?, kind=?, status=?, flags=?, risk=?, task_id=NULL, "
+                        "previous_source=?, source_changed_at=?, "
+                        "note=trim(coalesce(note,'') || ' [source changed ' || ? || ']'), updated_at=? WHERE id=?",
+                        change_chunk,
+                    )
+                    for j in range(0, len(chunk_ids), 500):
+                        id_batch = chunk_ids[j:j + 500]
+                        placeholders = ",".join("?" * len(id_batch))
+                        conn.execute(f"DELETE FROM dismissed_flags WHERE unit_id IN ({placeholders})", id_batch)
+                since_checkpoint += len(change_chunk)
+                if since_checkpoint >= WAL_CHECKPOINT_ROWS:
+                    try:
+                        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    except sqlite3.Error:
+                        pass
+                    since_checkpoint = 0
+                progress(f"Updating changed strings… {min(i + len(change_chunk), len(changes)):,} / {len(changes):,}")
         added, changed = len(inserts), len(changes)
         updates: dict = {"imported_at": db.now()}
         if path:
@@ -1032,8 +1062,6 @@ class Project:
         out: dict[str, str] = {}
         for e in entries:
             out[e.key] = e.text
-            for r in resources:
-                out.setdefault(f"{r['id']}:{e.key}", e.text)
         return out
 
     def import_reference(self, path: str | None = None, progress: Callable[[str], None] = lambda m: None,
@@ -1045,13 +1073,17 @@ class Project:
             return {"matched": 0, "editable_imported": 0, "missing": str(path)}
         progress(f"Reading reference {Path(path).name}…")
         ref = self._extract_reference_texts(path)
+        resource_ids: list[str] | None = None
+        if self.config.get("game") == "generic" and Path(path).name != "manifest.json":
+            man = getattr(self.adapter, "manifest", None) or {}
+            resource_ids = [r["id"] for r in (man.get("resources") or []) if r.get("id")]
         from . import interchange
-        rows = {
-            r["uid"]: r
-            for r in self.conn.execute("SELECT id, uid, source, status, kind, target FROM units WHERE status != 'obsolete'")
-        }
         matched, editable_imported = interchange.apply_editable_reference(
-            self, ref, rows, as_editable=as_editable
+            self,
+            ref,
+            as_editable=as_editable,
+            resource_ids=resource_ids,
+            progress=progress,
         )
         self.update_config({"reference_path": str(path)})
         return {

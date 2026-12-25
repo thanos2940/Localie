@@ -1,12 +1,13 @@
 """Unified string and glossary interchange (CSV, XLIFF 1.2/2.0, PO, TSV, TBX)."""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Collection, Iterator
 import csv
 import io
 import json
 from pathlib import Path
 import re
+import sqlite3
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 from xml.sax.saxutils import escape as xml_escape
@@ -26,6 +27,8 @@ GLOSSARY_STATUSES = ("candidate", "proposed", "approved", "rejected")
 GLOSSARY_IMPORT_STATUSES = ("proposed", "approved")
 PAGE_SIZE = 2000
 WRITE_CHUNK = 500
+REF_IMPORT_CHUNK = 2000
+WAL_CHECKPOINT_ROWS = 10000
 GLOSSARY_CONFLICT_MODES = ("preserve_approved", "add_only", "overwrite_all")
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
@@ -1345,52 +1348,229 @@ def import_workspace_tm_tmx(
     )
 
 
+_MISSING = object()
+
+
+def _make_ref_resolver(
+    ref_texts: dict[str, str],
+    resource_ids: Collection[str] | None = None,
+) -> Callable[[str], object]:
+    """Resolve ``units.uid`` against ``ref_texts`` without duplicating keys per resource.
+
+    Checks exact ``uid`` first, then strips a valid ``<resource_id>:`` prefix when ``resource_ids``
+    is provided (for generic projects importing a standalone reference file).
+    """
+    res_ids = frozenset(r for r in (resource_ids or ()) if r)
+    if not res_ids:
+        return lambda uid: ref_texts.get(uid, _MISSING)
+    if not any(":" in rid for rid in res_ids):
+        def _resolve_fast(uid: str) -> object:
+            val = ref_texts.get(uid, _MISSING)
+            if val is not _MISSING:
+                return val
+            rid, sep, key = uid.partition(":")
+            if sep and rid in res_ids:
+                return ref_texts.get(key, _MISSING)
+            return _MISSING
+        return _resolve_fast
+    prefixes = tuple(f"{rid}:" for rid in res_ids)
+
+    def _resolve_colon(uid: str) -> object:
+        val = ref_texts.get(uid, _MISSING)
+        if val is not _MISSING:
+            return val
+        for prefix in prefixes:
+            if uid.startswith(prefix):
+                hit = ref_texts.get(uid[len(prefix):], _MISSING)
+                if hit is not _MISSING:
+                    return hit
+        return _MISSING
+
+    return _resolve_colon
+
+
+def _passive_wal_checkpoint(conn: sqlite3.Connection) -> None:
+    """Run a non-blocking passive WAL checkpoint between chunk transactions."""
+    try:
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    except sqlite3.Error:
+        pass
+
+
 def apply_editable_reference(
     project: Project,
     ref_texts: dict[str, str],
-    rows: dict[str, object],
+    rows: dict[str, object] | None = None,
     *,
     as_editable: bool = False,
+    resource_ids: Collection[str] | None = None,
+    chunk_size: int | None = None,
+    checkpoint_every: int | None = None,
+    progress: Callable[[str], None] = lambda m: None,
 ) -> tuple[int, int]:
-    """Store reference texts in ``units.ref`` and optionally import valid ones as editable translations."""
+    """Stream non-obsolete units in bounded chunks, storing ``units.ref`` and optionally
+    importing valid reference texts as editable translations in a single ``UPDATE units`` pass."""
+    if not ref_texts:
+        return 0, 0
     conn = project.conn
-    matched_pairs = [(text, rows[uid]["id"]) for uid, text in ref_texts.items() if uid in rows]
-    editable_updates: list[tuple[int, str, str | None]] = []
+    limit = max(1, int(REF_IMPORT_CHUNK if chunk_size is None else chunk_size))
+    ckpt_every = max(1, int(WAL_CHECKPOINT_ROWS if checkpoint_every is None else checkpoint_every))
+    resolve_ref = _make_ref_resolver(ref_texts, resource_ids)
+    validator = BulkImportValidator(project) if as_editable else None
+    expansion = project.lang.expansion
     stamp = db.now()
-    if as_editable:
-        validator = BulkImportValidator(project)
-        validator.look_up({
-            uid: text.replace("\r\n", "\n") for uid, text in ref_texts.items()
-            if text and text.strip() and uid in rows and rows[uid]["status"] not in ("skip", "reviewed")
-        })
-        seen_ids: set[int] = set()
-        for uid, text in ref_texts.items():
-            row = rows.get(uid)
-            if row is None or row["status"] in ("skip", "reviewed"):
-                continue
-            uid_id = row["id"]
-            if uid_id in seen_ids:
-                continue
-            val = (text or "").replace("\r\n", "\n")
-            if not val.strip():
-                continue
-            issues = validator.validate(row["uid"], row["source"], val, row["kind"])
-            if markup.has_errors(issues):
-                continue
-            warns = [i for i in issues if i["level"] != markup.ERROR]
-            flags_json = json.dumps(warns, ensure_ascii=False) if warns else None
-            seen_ids.add(uid_id)
-            editable_updates.append((uid_id, val, flags_json))
-    with db.Tx(conn):
-        conn.executemany("UPDATE units SET ref=? WHERE id=?", matched_pairs)
-        if editable_updates:
-            apply_imported_units(
-                conn, editable_updates, origin="import:reference", stamp=stamp,
-                with_note=False, expansion=project.lang.expansion,
-            )
-    if editable_updates:
+
+    def _iter_unit_chunks() -> Iterator[list]:
+        if rows is None:
+            last_id = 0
+            while True:
+                batch = conn.execute(
+                    "SELECT id, uid, source, status, kind, target, ref, origin, flags, risk, attempts "
+                    "FROM units WHERE id > ? AND status != 'obsolete' ORDER BY id LIMIT ?",
+                    (last_id, limit),
+                ).fetchall()
+                if not batch:
+                    break
+                last_id = batch[-1]["id"]
+                yield batch
+                if len(batch) < limit:
+                    break
+        else:
+            ordered = sorted(rows.values(), key=lambda r: r["id"])
+            for i in range(0, len(ordered), limit):
+                yield ordered[i : i + limit]
+
+    total_matched = 0
+    total_editable = 0
+    since_checkpoint = 0
+
+    for chunk_idx, chunk in enumerate(_iter_unit_chunks()):
+        matched_chunk: list[tuple[object, str]] = []
+        for row in chunk:
+            hit = resolve_ref(row["uid"])
+            if hit is not _MISSING:
+                matched_chunk.append((row, hit))
+        if not matched_chunk:
+            continue
+        total_matched += len(matched_chunk)
+
+        editable_candidates: list[tuple[object, str, str, list[dict], str | None]] = []
+        ref_only_updates: list[tuple[str, int]] = []
+
+        if as_editable and validator is not None:
+            chunk_candidates: dict[str, str] = {}
+            for row, ref_text in matched_chunk:
+                if row["status"] in ("skip", "reviewed"):
+                    continue
+                val = (ref_text or "").replace("\r\n", "\n")
+                if val.strip():
+                    chunk_candidates[row["uid"]] = val
+            if chunk_candidates:
+                validator.look_up(chunk_candidates)
+            try:
+                for row, ref_text in matched_chunk:
+                    uid = row["uid"]
+                    val = chunk_candidates.get(uid)
+                    if val is not None:
+                        issues = validator.validate(uid, row["source"], val, row["kind"])
+                        if not markup.has_errors(issues):
+                            warns = [i for i in issues if i["level"] != markup.ERROR]
+                            flags_json = json.dumps(warns, ensure_ascii=False) if warns else None
+                            editable_candidates.append((row, ref_text, val, warns, flags_json))
+                            continue
+                    row_keys = set(row.keys()) if hasattr(row, "keys") else set()
+                    if "ref" not in row_keys or row["ref"] != ref_text:
+                        ref_only_updates.append((ref_text, row["id"]))
+            finally:
+                validator._asked.clear()
+                validator._stored.clear()
+        else:
+            for row, ref_text in matched_chunk:
+                row_keys = set(row.keys()) if hasattr(row, "keys") else set()
+                if "ref" not in row_keys or row["ref"] != ref_text:
+                    ref_only_updates.append((ref_text, row["id"]))
+
+        total_editable += len(editable_candidates)
+        chunk_written = 0
+
+        if editable_candidates or ref_only_updates:
+            with db.Tx(conn):
+                if editable_candidates:
+                    hist_counts: dict[int, int] = {}
+                    ed_ids = [row["id"] for row, *_ in editable_candidates]
+                    for i in range(0, len(ed_ids), 500):
+                        id_batch = ed_ids[i : i + 500]
+                        placeholders = ",".join("?" * len(id_batch))
+                        for hr in conn.execute(
+                            f"SELECT unit_id, count(*) FROM history WHERE unit_id IN ({placeholders}) GROUP BY unit_id",
+                            id_batch,
+                        ):
+                            hist_counts[hr[0]] = hr[1]
+
+                    editable_sql_rows: list[tuple] = []
+                    hist_rows: list[tuple] = []
+                    for row, ref_text, val, warns, flags_json in editable_candidates:
+                        row_keys = set(row.keys()) if hasattr(row, "keys") else set()
+                        existing_target = row["target"] if "target" in row_keys else None
+                        existing_origin = row["origin"] if "origin" in row_keys else None
+                        same_ref_target = (existing_target == val and existing_origin == "import:reference")
+                        new_hist = hist_counts.get(row["id"], 0) + (0 if same_ref_target else 1)
+                        new_risk = risk.score(
+                            warns,
+                            row["source"],
+                            val,
+                            origin="import:reference",
+                            status="translated",
+                            attempts=0,
+                            history=new_hist,
+                            expansion=expansion,
+                        )
+                        unchanged_row = (
+                            "ref" in row_keys
+                            and "flags" in row_keys
+                            and "risk" in row_keys
+                            and "attempts" in row_keys
+                            and row["ref"] == ref_text
+                            and same_ref_target
+                            and row["status"] == "translated"
+                            and row["flags"] == flags_json
+                            and row["risk"] == new_risk
+                            and row["attempts"] == 0
+                        )
+                        if not unchanged_row:
+                            editable_sql_rows.append(
+                                (ref_text, val, "import:reference", flags_json, new_risk, stamp, row["id"])
+                            )
+                        if not same_ref_target:
+                            hist_rows.append((row["id"], val, "import:reference", stamp))
+
+                    if editable_sql_rows:
+                        conn.executemany(
+                            "UPDATE units SET ref=?, target=?, status='translated', origin=?, flags=?, risk=?, "
+                            "updated_at=?, attempts=0 WHERE id=?",
+                            editable_sql_rows,
+                        )
+                        chunk_written += len(editable_sql_rows)
+                    if hist_rows:
+                        conn.executemany(
+                            "INSERT INTO history(unit_id, target, origin, at) VALUES (?,?,?,?)",
+                            hist_rows,
+                        )
+                if ref_only_updates:
+                    conn.executemany("UPDATE units SET ref=? WHERE id=?", ref_only_updates)
+                    chunk_written += len(ref_only_updates)
+
+            since_checkpoint += chunk_written
+            if since_checkpoint >= ckpt_every:
+                _passive_wal_checkpoint(conn)
+                since_checkpoint = 0
+
+        if chunk_idx > 0 or len(chunk) == limit:
+            progress(f"Importing reference… {total_matched:,} matched")
+
+    if total_editable:
         clear_caches(project.folder)
-    return len(matched_pairs), len(editable_updates)
+    return total_matched, total_editable
 
 
 def import_strings(

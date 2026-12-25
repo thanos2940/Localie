@@ -98,7 +98,6 @@ def create_project(name: str, target_lang: str, target_code: str, game_dir: str,
 def import_reference_resources(p: Project, game_dir: str, refs: list[dict], progress=lambda m: None,
                                as_editable: bool = False) -> dict:
     """An existing translation found in the game (e.g. a fan translation mod): matched by resource set and key."""
-    from .project import clear_caches
     man = p.adapter.manifest
     by_set = {}
     for r in man["resources"]:
@@ -121,12 +120,8 @@ def import_reference_resources(p: Project, game_dir: str, refs: list[dict], prog
         except Exception as exc:
             progress(f"Reference {ref.get('member') or ref['path']} skipped: {exc}")
     from . import interchange
-    rows = {
-        r["uid"]: r
-        for r in p.conn.execute("SELECT id, uid, source, status, kind FROM units WHERE status != 'obsolete'")
-    }
     matched, editable_imported = interchange.apply_editable_reference(
-        p, texts, rows, as_editable=as_editable
+        p, texts, as_editable=as_editable, progress=progress
     )
     return {"matched": matched, "editable_imported": editable_imported}
 
