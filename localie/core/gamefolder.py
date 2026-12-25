@@ -1435,7 +1435,8 @@ def _refresh_group_locked(
     fetched: dict[tuple[str, str], tuple[bytes, str, dict | None, str]] = {}
     sources: dict[str, Path] = {}           # which file holds a path's original: the live one or its backup
     archive_facts: dict[str, dict] = {}
-    new_originals: set[str] = set()         # paths whose backup was replaced by the game's new file
+    new_originals: set[str] = set()         # paths whose backup will be replaced by the game's new file
+    backup_updates: dict[str, tuple[Path, Path]] = {}  # rel -> (backup, live)
     for rk, r in unique_resources.items():
         rel = r["path"]
         live = resolve_in_game_dir(game_dir, rel)
@@ -1451,7 +1452,7 @@ def _refresh_group_locked(
                 elif conservative and live_sha1 != orig_sha1:
                     source = backup                          # incomplete export or unreadable sibling: keep backup
                 else:
-                    atomic_copy(live, backup)
+                    backup_updates[rel] = (backup, live)
                     if not conservative:
                         new_originals.add(rel)
             sources[rel] = source
@@ -1480,6 +1481,7 @@ def _refresh_group_locked(
     seen_changed_files: set[str] = set()
     per_project: list[dict] = []
     errors: list[dict] = []
+    committed_paths: set[str] = set()
 
     for p in projects:
         progress(f"Checking {p.config['target_lang']} ({p.slug})…")
@@ -1554,6 +1556,8 @@ def _refresh_group_locked(
                 "total": imp.get("total", 0),
             })
             undo.__exit__(None, None, None)
+            for r in man.get("resources") or []:
+                committed_paths.add(r["path"])
         except BaseException as exc:
             # this project stays as it was and can be synced again; its files are no source for the others
             undo.__exit__(type(exc), exc, None)
@@ -1573,6 +1577,13 @@ def _refresh_group_locked(
                 "target_lang": p.config.get("target_lang", ""),
                 "error": str(exc),
             })
+
+    if per_project and backup_updates:
+        with _Undo() as backup_undo:
+            for rel, (backup_path, live_path) in backup_updates.items():
+                if rel in committed_paths:
+                    backup_undo.remember(backup_path)
+                    atomic_copy(live_path, backup_path)
 
     return {
         "group_id": group_id,
