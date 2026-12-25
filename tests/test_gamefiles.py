@@ -150,6 +150,272 @@ def test_conversations_are_read_in_place(setup):
     assert "(already translated) Player (choice): <i>Leave.</i> → Μετάφραση h0006" in work
 
 
+def test_context_mine_uses_indexed_source_lookup(setup, monkeypatch):
+    p, game, live = setup
+    seen_lookups: list[tuple[str, str | None]] = []
+
+    def fake_character_names(files, work_dir, text_of, progress=lambda m: None):
+        seen_lookups.append(("h0001", text_of("h0001")))
+        seen_lookups.append(("missing_uid", text_of("missing_uid")))
+        return {"char-shadowheart": "Shadowheart"}
+
+    monkeypatch.setattr(p.adapter, "character_names", fake_character_names)
+
+    stmts: list[str] = []
+    p.conn.set_trace_callback(stmts.append)
+    try:
+        summary = context.mine(p)
+    finally:
+        p.conn.set_trace_callback(None)
+
+    assert summary["dialogs"] == 1 and summary["lines"] == 4 and summary["characters"] == 1
+    assert seen_lookups[0][0] == "h0001" and seen_lookups[0][1].startswith("Shadowheart, wait!")
+    assert seen_lookups[1] == ("missing_uid", None)
+    assert not any("SELECT uid, source FROM units" in s for s in stmts)
+    assert any("SELECT source FROM units WHERE uid=" in s for s in stmts)
+    assert p.conn.execute("SELECT speaker FROM units WHERE uid='h0001'").fetchone()[0] == "Shadowheart"
+
+
+def test_context_apply_parity_idempotent_remine_and_stale_removal(setup):
+    from localie.adapters.bg3.game import Dialog, DialogLine
+
+    p, game, live = setup
+    conn = p.conn
+
+    # Add edge-case units:
+    # - u_nbsp_star: status='new', rewritable kind='name', Unicode NBSP before '*' -> narration
+    # - u_translated: status='translated', rewritable kind='name' -> kind must NOT be rewritten
+    # - u_rules: status='new', non-rewritable kind='rules' -> kind must NOT be rewritten
+    with db.Tx(conn):
+        conn.executemany(
+            "INSERT INTO units(uid, source, source_hash, kind, status, target) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("u_nbsp_star", "\u00a0*whispers softly*", "h_nbsp_star", "name", "new", None),
+                ("u_translated", "Already done.", "h_translated", "name", "translated", "Έτοιμο."),
+                ("u_rules", "*Rule asterisk*", "h_rules", "rules", "new", None),
+            ],
+        )
+
+    dialogs = list(bg3.iter_dialogs([game / "Data" / "Gustav.pak"]))
+    extra_dialog = Dialog(
+        group="Camp/CAMP_Extra",
+        path="Mods/Gustav/Story/Dialogs/Camp/CAMP_Extra.lsj",
+        synopsis="Extra conversation.",
+        trigger="Camp trigger",
+        category="Camp",
+        lines=[
+            DialogLine("u_nbsp_star", 0, "TagAnswer", 0, ["char-shadowheart"], "whispers"),
+            DialogLine("u_translated", 1, "TagAnswer", 0, [], ""),
+            DialogLine("u_rules", 2, "TagAnswer", 0, ["char-player"], "rule note"),
+        ],
+    )
+    all_dialogs = dialogs + [extra_dialog]
+    names = {"char-shadowheart": "Shadowheart"}
+    players = {"char-player"}
+
+    summary1 = context.apply(p, all_dialogs, names, players)
+    assert summary1["dialogs"] == 2
+    assert summary1["lines"] == 7
+    assert summary1["named"] == 6  # u_translated has no speaker; the other 6 are named
+    assert summary1["named_pct"] == round(100 * 6 / 7, 1)
+    assert summary1["characters"] == 1
+    assert db.get_meta(conn, "context_mined") == summary1
+
+    rows1 = {
+        r["uid"]: dict(r)
+        for r in conn.execute("SELECT uid, grp, ord, speaker, context, kind FROM units WHERE grp IS NOT NULL")
+    }
+    assert rows1["u_nbsp_star"]["kind"] == "narration"
+    assert rows1["u_nbsp_star"]["speaker"] == "Shadowheart"
+    assert rows1["u_translated"]["kind"] == "name"  # non-'new' status preserved
+    assert rows1["u_rules"]["kind"] == "rules"      # non-rewritable kind preserved
+    assert rows1["u_rules"]["speaker"] == "Player"
+    assert rows1["h0006"]["kind"] == "dialogue"
+
+    # Zero-write idempotent re-mine: identical inputs must issue zero unit/dialog writes.
+    stmts: list[str] = []
+    conn.set_trace_callback(stmts.append)
+    try:
+        summary2 = context.apply(p, all_dialogs, names, players)
+    finally:
+        conn.set_trace_callback(None)
+
+    assert {k: v for k, v in summary2.items() if k != "at"} == {k: v for k, v in summary1.items() if k != "at"}
+    assert [s for s in stmts if s.strip().upper().startswith("UPDATE UNITS")] == []
+    assert [
+        s for s in stmts
+        if s.strip().upper().startswith(("DELETE FROM DIALOGS", "INSERT OR REPLACE INTO DIALOGS", "INSERT INTO DIALOGS", "UPDATE DIALOGS"))
+    ] == []
+    assert [s for s in stmts if s.strip().upper() == "BEGIN IMMEDIATE"] == ["BEGIN IMMEDIATE"]
+    assert any("WAL_CHECKPOINT(PASSIVE)" in s.upper() for s in stmts)
+
+    # Stale group removal + selective diff update:
+    # Drop extra_dialog completely (its 3 units become stale) and change only h0001's note in dialog 0.
+    updated_first = Dialog(
+        group=dialogs[0].group,
+        path=dialogs[0].path,
+        synopsis=dialogs[0].synopsis,
+        trigger=dialogs[0].trigger,
+        category=dialogs[0].category,
+        lines=[
+            DialogLine(
+                l.handle,
+                l.order,
+                l.constructor,
+                l.speaker_index,
+                list(l.speaker_ids),
+                "Updated stage direction." if l.handle == "h0001" else l.note,
+            )
+            for l in dialogs[0].lines
+        ],
+    )
+    stmts.clear()
+    conn.set_trace_callback(stmts.append)
+    try:
+        summary3 = context.apply(p, [updated_first], names, players)
+    finally:
+        conn.set_trace_callback(None)
+
+    assert summary3["dialogs"] == 1 and summary3["lines"] == 4
+    # Only the 3 stale rows were cleared and only the 1 changed row (h0001) was updated.
+    unit_updates = [s for s in stmts if s.strip().upper().startswith("UPDATE UNITS")]
+    assert len(unit_updates) == 4
+    stale_rows = {
+        r["uid"]: dict(r)
+        for r in conn.execute(
+            "SELECT uid, grp, ord, speaker, context, kind FROM units WHERE uid IN ('u_nbsp_star','u_translated','u_rules')"
+        )
+    }
+    for uid, expected_kind in (("u_nbsp_star", "narration"), ("u_translated", "name"), ("u_rules", "rules")):
+        assert stale_rows[uid]["grp"] is None
+        assert stale_rows[uid]["ord"] is None
+        assert stale_rows[uid]["speaker"] is None
+        assert stale_rows[uid]["context"] is None
+        assert stale_rows[uid]["kind"] == expected_kind
+    assert conn.execute("SELECT context FROM units WHERE uid='h0001'").fetchone()[0] == "Updated stage direction."
+    dialog_grps = [r[0] for r in conn.execute("SELECT grp FROM dialogs ORDER BY grp")]
+    assert dialog_grps == [dialogs[0].group]
+
+
+def test_context_apply_chunked_commits_and_concurrent_writer_interleaving(setup, monkeypatch):
+    import threading
+    from localie.adapters.bg3.game import Dialog, DialogLine
+
+    p, game, live = setup
+    conn = p.conn
+
+    n_rows = 120
+    chunk_size = 25
+    monkeypatch.setattr(context, "WRITE_CHUNK", chunk_size)
+    monkeypatch.setattr(context, "CHECKPOINT_EVERY_CHUNKS", 2)
+
+    with db.Tx(conn):
+        conn.executemany(
+            "INSERT INTO units(uid, source, source_hash, kind, status) VALUES (?, ?, ?, 'name', 'new')",
+            [(f"chunk_{i:04d}", f"Line {i}", f"hc_{i:04d}") for i in range(n_rows)],
+        )
+        conn.execute(
+            "INSERT INTO units(uid, source, source_hash, kind, status) VALUES "
+            "('concurrent_target', 'Standalone line', 'hc_conc', 'dialogue', 'new')"
+        )
+
+    dialog = Dialog(
+        group="Camp/CAMP_Bulk",
+        path="Mods/Gustav/Story/Dialogs/Camp/CAMP_Bulk.lsj",
+        synopsis="Bulk conversation",
+        lines=[DialogLine(f"chunk_{i:04d}", i, "TagAnswer", 0, ["char-shadowheart"], "") for i in range(n_rows)],
+    )
+
+    # First verify chunked transactions and passive checkpoints outside transactions.
+    stmts: list[str] = []
+    conn.set_trace_callback(stmts.append)
+    try:
+        summary = context.apply(p, [dialog], {"char-shadowheart": "Shadowheart"}, set())
+    finally:
+        conn.set_trace_callback(None)
+
+    assert summary["dialogs"] == 1 and summary["lines"] == n_rows
+    tx_update_counts: list[int] = []
+    in_tx = False
+    cur_updates = 0
+    checkpoints_outside_tx = 0
+    for s in stmts:
+        up = s.strip().upper()
+        if up == "BEGIN IMMEDIATE":
+            in_tx = True
+            cur_updates = 0
+        elif up == "COMMIT":
+            if in_tx:
+                tx_update_counts.append(cur_updates)
+            in_tx = False
+        elif in_tx and up.startswith("UPDATE UNITS"):
+            cur_updates += 1
+        elif "WAL_CHECKPOINT(PASSIVE)" in up:
+            assert not in_tx, "passive WAL checkpoint must run outside any open transaction"
+            checkpoints_outside_tx += 1
+
+    expected_chunks = (n_rows + chunk_size - 1) // chunk_size  # 120 / 25 => 5 chunks
+    assert len(tx_update_counts) == expected_chunks + 1
+    assert sum(tx_update_counts) == n_rows
+    assert all(c <= chunk_size for c in tx_update_counts)
+    assert tx_update_counts[-1] == 0
+    assert checkpoints_outside_tx >= 2
+
+    # Now re-apply with changed notes so all 120 rows rewrite across 5 chunks, and interleave a
+    # concurrent writer on an independent connection mid-apply to verify it commits without stalling.
+    dialog_v2 = Dialog(
+        group="Camp/CAMP_Bulk",
+        path="Mods/Gustav/Story/Dialogs/Camp/CAMP_Bulk.lsj",
+        synopsis="Bulk conversation v2",
+        lines=[DialogLine(f"chunk_{i:04d}", i, "TagAnswer", 0, ["char-shadowheart"], f"note {i}") for i in range(n_rows)],
+    )
+
+    other = db.connect(p.folder / "localie.db")
+    writer_ready = threading.Event()
+    writer_done = threading.Event()
+    writer_errors: list[Exception] = []
+    interleaved_commits = 0
+    orig_checkpoint = context._passive_checkpoint
+
+    def concurrent_writer():
+        nonlocal interleaved_commits
+        try:
+            writer_ready.wait(timeout=10)
+            for k in range(3):
+                with db.Tx(other):
+                    other.execute(
+                        "UPDATE units SET target=?, status='translated' WHERE uid='concurrent_target'",
+                        (f"Concurrent edit {k}",),
+                    )
+                interleaved_commits += 1
+        except Exception as exc:  # pragma: no cover - asserted empty below
+            writer_errors.append(exc)
+        finally:
+            writer_done.set()
+
+    def hooked_checkpoint(c):
+        orig_checkpoint(c)
+        if not writer_ready.is_set():
+            writer_ready.set()
+            assert writer_done.wait(timeout=10), "concurrent writer did not complete between chunks"
+
+    monkeypatch.setattr(context, "_passive_checkpoint", hooked_checkpoint)
+    t = threading.Thread(target=concurrent_writer, daemon=True)
+    t.start()
+    try:
+        summary_v2 = context.apply(p, [dialog_v2], {"char-shadowheart": "Shadowheart"}, set())
+        t.join(timeout=10)
+    finally:
+        other.close()
+
+    assert summary_v2["lines"] == n_rows
+    assert writer_errors == []
+    assert interleaved_commits == 3
+    row = conn.execute("SELECT target, status FROM units WHERE uid='concurrent_target'").fetchone()
+    assert row["target"] == "Concurrent edit 2" and row["status"] == "translated"
+    assert conn.execute("SELECT context FROM units WHERE uid='chunk_0119'").fetchone()[0] == "note 119"
+
+
 def test_runner_exports_automatically(setup):
     p, game, live = setup
     p.update_settings({"export_mode": "batch", "export_min_gap": 1})
