@@ -327,6 +327,65 @@ def test_parse_wait_and_classify():
     assert classify_failure("segfault") == "error"
 
 
+def test_parse_wait_hardened_durations_iso_and_resets():
+    from datetime import timezone
+
+    assert parse_wait("Retry after 4h3m12s") == 14592.0
+    assert parse_wait("Please retry after 2 hours") == 7200.0
+    assert parse_wait("retry-after: 15m") == 900.0
+    assert parse_wait("Retry after 500ms") == 0.5
+    assert parse_wait("Retry after 1500 milliseconds") == 1.5
+    assert parse_wait("Retry after 2s 500ms") == 2.5
+
+    ref = datetime(2026, 12, 23, 23, 0, 0, tzinfo=timezone.utc)
+    assert parse_wait("Retry after 2026-12-23T23:30:00Z", now=ref) == 1800.0
+    # Past ISO after "Retry after" must not truncate to bare year 2026.0
+    assert parse_wait("Retry after 2020-01-01T00:00:00Z", now=ref) is None
+    # Unsupported units after "Retry after" must not truncate to bare seconds
+    assert parse_wait("Retry after 2 days") is None
+    assert parse_wait("Retry-After: 120.") == 120.0
+
+    now = datetime(2026, 10, 10, 14, 0)
+    assert parse_wait("Quota resets 5 times per day", now=now) is None
+    assert parse_wait("Quota resets at 12:99", now=now) is None
+    assert parse_wait("Quota resets at 25:00", now=now) is None
+    assert parse_wait("Quota resets at 13pm", now=now) is None
+    assert parse_wait("Quota resets at 14:30", now=now) == 1800.0
+
+
+def test_classify_failure_agy_multi_json_and_resource_exhausted():
+    # Multi-JSON Antigravity auth error with trailing tool step JSON
+    assert classify_failure(
+        'AGY_ERROR: {"status": "PERMISSION_DENIED", "error_code": 403} {"step_type": "tool", "state": "ERROR"}'
+    ) == "auth"
+    # Truncated / plain 403 / PERMISSION_DENIED still recognized as auth
+    assert classify_failure('AGY_ERROR: {"status": "PERMISSION_DENIED", "error_code": 403') == "auth"
+    assert classify_failure("HTTP status 403: PERMISSION_DENIED") == "auth"
+    # Non-dict JSON after AGY_ERROR does not crash
+    assert classify_failure('AGY_ERROR: [1, 2, 3] 429 Too Many Requests') == "rate"
+
+    # Transient RESOURCE_EXHAUSTED 429 rate limits classify as rate, not quota
+    assert classify_failure(
+        'AGY_ERROR: {"status": "RESOURCE_EXHAUSTED", "error_code": 429, "message": "Rate limit exceeded, try again in 10s"}'
+    ) == "rate"
+    assert classify_failure(
+        'AGY_ERROR: {"status": "RESOURCE_EXHAUSTED", "error_code": 429, "message": "Too many requests"}'
+    ) == "rate"
+    assert classify_failure(
+        'AGY_ERROR: {"status": "RESOURCE_EXHAUSTED", "error_code": 429, "message": "Too many requests"} {"step_type": "tool", "state": "ERROR"}'
+    ) == "rate"
+    assert classify_failure("RESOURCE_EXHAUSTED: Too many requests") == "rate"
+
+    # Real quota / credit exhaustion still classifies as quota
+    assert classify_failure("RESOURCE_EXHAUSTED: quota") == "quota"
+    assert classify_failure(
+        'AGY_ERROR: {"status": "RESOURCE_EXHAUSTED", "error_code": 429, "message": "Quota exceeded for this model"}'
+    ) == "quota"
+    assert classify_failure(
+        'AGY_ERROR: {"status": "RESOURCE_EXHAUSTED", "error_code": 429, "message": "Out of credits"}'
+    ) == "quota"
+
+
 def test_parse_reply_and_apply(tmp_path):
     reply = "```\n1| Πρώτο\n2| Δεύτερο\\nμε αλλαγή\n2.f| Δεύτερη\n9| άσχετο\n+ Shadowheart | Σάντοουχαρτ | character | feminine\n```"
     updates, terms = tasks.parse_reply(reply, allowed={1, 2, 3})
