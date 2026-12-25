@@ -1064,6 +1064,41 @@ def test_paradox_quoted_comments_and_bare_cr():
     assert back["NEIGHBOR"] == "Untouched"
 
 
+def test_paradox_odd_quote_trailing_comments_and_unterminated():
+    src = (
+        "\ufeffl_english:\r\n"
+        ' K_DROP:0 "Hello world" # don\'t forget "this\r\n'
+        ' K_ENDQ:0 "Keep me" # note "\r\n'
+        ' K_NOSPACE:0 "No space tag comment" #TODO\r\n'
+        ' K_UNTERM:0 "Missing closing quote\r\n'
+        ' NEIGHBOR:0 "Untouched"\r\n'
+    ).encode("utf-8")
+    fmt = formats.get("paradox_yml")
+    entries = {e.key: e.text for e in fmt.read(src)}
+    assert entries == {
+        "K_DROP": "Hello world",
+        "K_ENDQ": "Keep me",
+        "K_NOSPACE": "No space tag comment",
+        "NEIGHBOR": "Untouched",
+    }
+
+    out = fmt.write(src, {"K_DROP": "Γεια σου κόσμε", "K_ENDQ": "Κράτα με"})
+    assert out.startswith(codecs.BOM_UTF8)
+    decoded = out.decode("utf-8-sig")
+    assert ' K_DROP:0 "Γεια σου κόσμε" # don\'t forget "this\r\n' in decoded
+    assert ' K_ENDQ:0 "Κράτα με" # note "\r\n' in decoded
+    assert ' K_NOSPACE:0 "No space tag comment" #TODO\r\n' in decoded
+    assert ' K_UNTERM:0 "Missing closing quote\r\n' in decoded
+    assert ' NEIGHBOR:0 "Untouched"\r\n' in decoded
+    back = {e.key: e.text for e in fmt.read(out)}
+    assert back == {
+        "K_DROP": "Γεια σου κόσμε",
+        "K_ENDQ": "Κράτα με",
+        "K_NOSPACE": "No space tag comment",
+        "NEIGHBOR": "Untouched",
+    }
+
+
 def test_renpy_bare_cr_escaped():
     src = 'label start:\n    e "Hello."\n    e "Untouched neighbor."\n'.encode("utf-8")
     fmt = formats.get("renpy")
@@ -1404,6 +1439,47 @@ def test_paradox_inner_quotes_before_hash_formatting_tags():
     decoded = out.decode("utf-8-sig")
     assert ' TAG_AND_COMMENT:0 "Ελ He said "hello" #bold world#!" # trailing comment\n' in decoded
     assert ' TAG_AND_QUOTED_COMMENT:0 "Ελ He said "hello" #bold "quoted"#!" # note "ok"\n' in decoded
+
+
+def test_paradox_inner_quotes_hash_tags_even_and_odd_trailing_quotes():
+    src = (
+        "\ufeffl_english:\n"
+        ' K_FMT_E:0 "He said "hi" #E "again"#!"\n'
+        ' K_FMT_BOLD:0 "Say "yes" #bold "now"#! to proceed"\n'
+        ' K_CMT_ODD:0 "He said "hi" #bold world#!" # don\'t "break\n'
+        ' K_CMT_ODD_ENDQ:0 "He said "hi" #E "again"#!" # note "\n'
+        ' NEIGHBOR:0 "Untouched"\n'
+    ).encode("utf-8")
+    fmt = formats.get("paradox_yml")
+    by = {e.key: e.text for e in fmt.read(src)}
+    assert by == {
+        "K_FMT_E": 'He said "hi" #E "again"#!',
+        "K_FMT_BOLD": 'Say "yes" #bold "now"#! to proceed',
+        "K_CMT_ODD": 'He said "hi" #bold world#!',
+        "K_CMT_ODD_ENDQ": 'He said "hi" #E "again"#!',
+        "NEIGHBOR": "Untouched",
+    }
+
+    updates = {
+        "K_FMT_E": 'Είπε "γεια" #E "ξανά"#!',
+        "K_FMT_BOLD": 'Πες "ναι" #bold "τώρα"#! για συνέχεια',
+        "K_CMT_ODD": 'Είπε "γεια" #bold κόσμε#!',
+        "K_CMT_ODD_ENDQ": 'Είπε "γεια" #E "πάλι"#!',
+    }
+    out = fmt.write(src, updates)
+    assert out.startswith(codecs.BOM_UTF8)
+    decoded = out.decode("utf-8-sig")
+    expected = (
+        "l_english:\n"
+        ' K_FMT_E:0 "Είπε "γεια" #E "ξανά"#!"\n'
+        ' K_FMT_BOLD:0 "Πες "ναι" #bold "τώρα"#! για συνέχεια"\n'
+        ' K_CMT_ODD:0 "Είπε "γεια" #bold κόσμε#!" # don\'t "break\n'
+        ' K_CMT_ODD_ENDQ:0 "Είπε "γεια" #E "πάλι"#!" # note "\n'
+        ' NEIGHBOR:0 "Untouched"\n'
+    )
+    assert decoded == expected
+    back = {e.key: e.text for e in fmt.read(out)}
+    assert back == {**updates, "NEIGHBOR": "Untouched"}
 
 
 def test_bethesda_utf8_past_offset_200():
