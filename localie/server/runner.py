@@ -1434,44 +1434,65 @@ class Runner:
     def running(self) -> bool:
         return any(t.is_alive() for t in self.threads)
 
+    def _validate_config(self, base: dict, incoming: dict | None = None) -> dict:
+        """Merge ``incoming`` onto a copy of ``base``, validate engine/CLI, and normalize fields.
+
+        Must be called outside ``self.lock`` so ``engine_command`` never runs under the lock.
+        """
+        cfg = {**DEFAULT_CONFIG, **base}
+        if incoming:
+            cfg.update({k: v for k, v in incoming.items() if k in DEFAULT_CONFIG})
+        engine = cfg["engine"]
+        if engine not in ENGINES:
+            raise ValueError(f"unknown engine {engine}")
+        if not (self.exe_override.get(engine) or engine_command(engine)):
+            raise FileNotFoundError(f"{ENGINES[engine]} is not installed")
+        raw_phases = cfg.get("phases")
+        if isinstance(raw_phases, str):
+            raw_phases = [raw_phases]
+        elif not isinstance(raw_phases, (list, tuple, set)):
+            raw_phases = []
+        cfg["phases"] = [p for p in raw_phases if p in PHASES] or ["translate"]
+        cfg["lanes"] = max(1, min(6, int(cfg.get("lanes") or 1)))
+        raw_fallbacks = cfg.get("fallback_models")
+        if isinstance(raw_fallbacks, str):
+            cfg["fallback_models"] = [m.strip() for m in raw_fallbacks.split(",") if m.strip()]
+        elif isinstance(raw_fallbacks, (list, tuple)):
+            cfg["fallback_models"] = list(raw_fallbacks)
+        return cfg
+
     def start(self, config: dict | None = None, resumed: bool = False) -> dict:
         with self.lock:
-            if self.running():
-                updated = False
-                if config:
-                    self.config.update({k: v for k, v in config.items() if k in DEFAULT_CONFIG})
-                    self._model_warnings.clear()
-                    updated = True
-                already_running = not updated
-                target_engine = None
-            else:
-                updated = None
-                already_running = False
-                if config:
-                    target_engine = config.get("engine") if "engine" in config else DEFAULT_CONFIG["engine"]
+            was_running = self.running()
+            if was_running:
+                if not config:
+                    already_running = True
+                    base_cfg = None
                 else:
-                    target_engine = self.config.get("engine")
+                    already_running = False
+                    base_cfg = dict(self.config)
+            else:
+                already_running = False
+                base_cfg = dict(DEFAULT_CONFIG) if config else dict(self.config)
         if already_running:
             return self.info()
-        if updated:
-            self._save()
-            return self.info()
-        live_models = self._live_antigravity_models(engine=target_engine)
+        candidate = self._validate_config(base_cfg, config)
+        live_models = self._live_antigravity_models(engine=candidate["engine"])
+        live_updated = False
         no_models = False
         with self.lock:
             if self.running():
-                already_running = True
+                if was_running:
+                    self.config = candidate
+                    self._model_warnings.clear()
+                    self._settings_cache = None
+                    live_updated = True
+                else:
+                    already_running = True
             else:
-                if config:
-                    self.config = {**DEFAULT_CONFIG, **{k: v for k, v in config.items() if k in DEFAULT_CONFIG}}
+                self.config = candidate
                 self._model_warnings.clear()
                 cfg = self.config
-                if cfg["engine"] not in ENGINES:
-                    raise ValueError(f"unknown engine {cfg['engine']}")
-                if not (self.exe_override.get(cfg["engine"]) or engine_command(cfg["engine"])):
-                    raise FileNotFoundError(f"{ENGINES[cfg['engine']]} is not installed")
-                cfg["phases"] = [p for p in cfg["phases"] if p in PHASES] or ["translate"]
-                cfg["lanes"] = max(1, min(6, int(cfg["lanes"] or 1)))
                 self._settings_cache = None         # settings saved just before Start apply at once
                 phase_models = {p: self._models(p, live_models=live_models) for p in cfg["phases"]}
                 if not any(phase_models.values()):
@@ -1517,6 +1538,22 @@ class Runner:
                             self._active_lanes = max(0, self._active_lanes - 1)
                             raise
         if already_running:
+            return self.info()
+        if live_updated:
+            self._save()
+            self._wake()
+            shown = self._models("translate", live_models=live_models) or next(
+                (ms for p in candidate["phases"] if (ms := self._models(p, live_models=live_models))),
+                [],
+            )
+            models = ", ".join(m or "default" for m in shown) or "none"
+            limit = int(candidate.get("max_batches") or 0)
+            self.log(
+                f"Updated config: {ENGINES[candidate['engine']]} ({models}), "
+                f"{candidate['lanes']} lane(s), work: {', '.join(candidate['phases'])}"
+                f"{f', stop after {limit} batch(es)' if limit else ''}.",
+                "info",
+            )
             return self.info()
         if no_models:
             self._finish("error", self._no_models_message(), "error")

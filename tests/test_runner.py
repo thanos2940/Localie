@@ -3832,5 +3832,162 @@ def test_concurrent_lane_exit_runs_wrap_up_and_final_export_once(project, monkey
     assert final_export_calls == 1
 
 
+def test_live_update_rejects_invalid_engine_and_uninstalled_cli_atomically(project, monkeypatch):
+    import threading
+
+    entered = threading.Event()
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    monkeypatch.setattr(r, "_lane", lambda lane: (entered.set(), r.stop_event.wait(5.0)))
+    r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "lanes": 1})
+    assert entered.wait(timeout=2.0)
+    try:
+        stale_cache = (("stale", 0, 0), {"antigravity_model": "stale"})
+        r._settings_cache = stale_cache
+        config_before = dict(r.config)
+        db_before = dict(r._load()["config"])
+        seq_before = r._wake_seq
+
+        with pytest.raises(ValueError, match="unknown engine"):
+            r.start({"engine": "bogus_engine", "phases": ["invalid_phase"], "lanes": 99})
+
+        assert r.config == config_before
+        assert r._load()["config"] == db_before
+        assert r._wake_seq == seq_before
+        assert r._settings_cache == stale_cache
+
+        lock_held_during_probe: list[bool] = []
+
+        def fake_engine_command(engine: str):
+            acquired = r.lock.acquire(blocking=False)
+            if acquired:
+                r.lock.release()
+            lock_held_during_probe.append(not acquired)
+            return None
+
+        monkeypatch.setattr(runner_mod, "engine_command", fake_engine_command)
+        with pytest.raises(FileNotFoundError, match="not installed"):
+            r.start({"engine": "claude", "lanes": 4})
+
+        assert lock_held_during_probe == [False]
+        assert r.config == config_before
+        assert r._load()["config"] == db_before
+        assert r._wake_seq == seq_before
+        assert r._settings_cache == stale_cache
+    finally:
+        r.stop(now=True)
+        wait_done(r, timeout=5)
+
+
+def test_live_update_normalizes_phases_and_clamps_lanes_without_restarting_threads(project, monkeypatch):
+    import threading
+
+    entered = threading.Event()
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    monkeypatch.setattr(r, "_lane", lambda lane: (entered.set(), r.stop_event.wait(5.0)))
+    r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "lanes": 1})
+    assert entered.wait(timeout=2.0)
+    try:
+        initial_threads = list(r.threads)
+        r.pauses["fake-1"] = time.time() + 300
+        seq_before = r._wake_seq
+
+        r.start({"phases": ["invalid_phase"], "lanes": 99})
+
+        assert r.config["phases"] == ["translate"]
+        assert r.config["lanes"] == 6
+        saved_cfg = r._load()["config"]
+        assert saved_cfg["phases"] == ["translate"]
+        assert saved_cfg["lanes"] == 6
+        assert r.threads == initial_threads
+        assert "fake-1" in r.pauses
+        assert r._wake_seq == seq_before + 1
+        assert any(
+            "Updated config:" in e["text"]
+            and "Antigravity" in e["text"]
+            and "6 lane(s)" in e["text"]
+            and "translate" in e["text"]
+            for e in r.log_lines
+        )
+    finally:
+        r.stop(now=True)
+        wait_done(r, timeout=5)
+
+
+def test_live_update_clears_settings_cache_and_wakes_sleeping_lane_immediately(project):
+    project.update_settings({"antigravity_fallbacks": ""})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.pauses["fake-1"] = time.time() + 60
+    r.start({
+        "engine": "antigravity",
+        "model": "fake-1",
+        "phases": ["translate"],
+        "unit_kind": "narration",
+        "auto_guides": False,
+        "auto_fonts": False,
+    })
+    try:
+        deadline = time.monotonic() + 5.0
+        while r.status != "waiting" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert r.status == "waiting", f"expected runner to sleep on quota pause, got {r.status!r}"
+
+        r._settings_cache = (("stale", 0, 0), {"antigravity_fallbacks": "", "antigravity_model": "stale-model"})
+        r._model_warnings.add(("translate", "stale", "fake-1"))
+        project.update_settings({"antigravity_model": "fresh-default"})
+
+        seq_before = r._wake_seq
+        t0 = time.monotonic()
+        r.start({"fallback_models": ["fake-2"]})
+
+        assert r._wake_seq > seq_before
+        assert ("translate", "stale", "fake-1") not in r._model_warnings
+        assert r._settings()["antigravity_model"] == "fresh-default"
+        assert "fake-1" in r.pauses
+        assert any(
+            "Updated config:" in e["text"] and "fake-2" in e["text"] and "Antigravity" in e["text"]
+            for e in r.log_lines
+        )
+
+        wait_done(r, timeout=15)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 15.0, f"sleeping lane did not wake immediately (took {elapsed:.2f}s)"
+        assert r.status == "done", r.message
+        assert project.conn.execute("SELECT status FROM units WHERE kind='narration'").fetchone()[0] == "translated"
+    finally:
+        if r.running():
+            r.stop(now=True)
+            wait_done(r, timeout=5)
+
+
+def test_live_update_via_http_returns_400_on_invalid_config(project, monkeypatch):
+    import threading
+    from fastapi.testclient import TestClient
+    from localie.server import app as app_mod
+
+    monkeypatch.setattr(app_mod, "PROJECTS_DIR", project.folder.parent)
+    entered = threading.Event()
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    monkeypatch.setattr(r, "_lane", lambda lane: (entered.set(), r.stop_event.wait(5.0)))
+    monkeypatch.setitem(runner_mod._RUNNERS, project.folder.name, r)
+
+    r.start({"engine": "antigravity", "model": "fake-1", "phases": ["translate"], "lanes": 1})
+    assert entered.wait(timeout=2.0)
+    try:
+        config_before = dict(r.config)
+        client = TestClient(
+            app_mod.app,
+            base_url="http://127.0.0.1:8765",
+            headers={"X-Localie-Token": app_mod.API_TOKEN},
+            raise_server_exceptions=False,
+        )
+        resp = client.post(f"/api/p/{project.folder.name}/runner/start", json={"engine": "bogus_engine"})
+        assert resp.status_code == 400
+        assert "unknown engine" in resp.json().get("error", "")
+        assert r.config == config_before
+    finally:
+        r.stop(now=True)
+        wait_done(r, timeout=5)
+        runner_mod._RUNNERS.pop(project.folder.name, None)
+
 
 
