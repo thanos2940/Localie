@@ -197,3 +197,26 @@ def test_heuristic_estimate_single_request_has_no_cache_write_surcharge(project)
     assert sonnet["cache_write_in"] == 0
 
 
+def test_estimate_marks_unlisted_variant_suffixes_unknown_and_keeps_snapshots_known(project):
+    project.update_settings({
+        "api_fallbacks": (
+            "api:openai:gpt-5-pro, "
+            "api:gemini:gemini-2.5-pro-preview-tts, "
+            "api:openai:gpt-4o-mini-2024-07-18, "
+            "api:gemini:gemini-2.5-flash-001"
+        ),
+    })
+    est = estimate.estimate_project(project)
+    by_model = {m["model"]: m for m in est["models"]}
+
+    for unknown_model in ("api:openai:gpt-5-pro", "api:gemini:gemini-2.5-pro-preview-tts"):
+        assert by_model[unknown_model]["known"] is False
+        assert by_model[unknown_model]["cost_usd"] is None
+        assert by_model[unknown_model]["rates"] is None
+
+    for known_model in ("api:openai:gpt-4o-mini-2024-07-18", "api:gemini:gemini-2.5-flash-001"):
+        assert by_model[known_model]["known"] is True
+        assert by_model[known_model]["cost_usd"] is not None
+        assert by_model[known_model]["cost_usd"] > 0
+
+
