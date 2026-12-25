@@ -12,6 +12,7 @@ import json
 import re
 import struct
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 
@@ -411,10 +412,30 @@ def _parse_printf_slots(text: str, *, named_only: bool = False):
     return slots, toks, has_pos, has_unindexed, errors
 
 
-def validate_printf(source: str, target: str, *, named_only: bool = False) -> tuple[list[dict], set[str]]:
+@lru_cache(maxsize=64)
+def _compile_mask_pattern(patterns: tuple[str, ...]) -> re.Pattern:
+    return re.compile("|".join(f"(?:{p})" for p in patterns))
+
+
+def _mask_text(text: str, mask: re.Pattern | tuple[str, ...] | None) -> str:
+    if not text or not mask:
+        return text or ""
+    rx = mask if isinstance(mask, re.Pattern) else _compile_mask_pattern(tuple(mask))
+    return rx.sub(lambda m: " " * len(m.group(0)), text)
+
+
+def validate_printf(
+    source: str,
+    target: str,
+    *,
+    named_only: bool = False,
+    mask: re.Pattern | tuple[str, ...] | None = None,
+) -> tuple[list[dict], set[str]]:
     """Validate printf placeholders by slot identity and conversion type."""
-    src_slots, src_toks, _, _, _ = _parse_printf_slots(source, named_only=named_only)
-    tgt_slots, tgt_toks, tgt_pos, tgt_unindexed, tgt_errors = _parse_printf_slots(target, named_only=named_only)
+    src_scan = _mask_text(source, mask)
+    tgt_scan = _mask_text(target, mask)
+    src_slots, src_toks, _, _, _ = _parse_printf_slots(src_scan, named_only=named_only)
+    tgt_slots, tgt_toks, tgt_pos, tgt_unindexed, tgt_errors = _parse_printf_slots(tgt_scan, named_only=named_only)
     handled = src_toks | tgt_toks
     if not src_slots and not tgt_slots and not tgt_errors:
         return [], handled
@@ -531,7 +552,9 @@ class Format:
         core's default literal token checks.
         """
         if PH_PRINTF in self.placeholders:
-            return validate_printf(source, target)
+            idx = self.placeholders.index(PH_PRINTF)
+            mask = self.placeholders[:idx] or None
+            return validate_printf(source, target, mask=mask)
         return None
 
     def extract_translatable(self, text: str) -> str:

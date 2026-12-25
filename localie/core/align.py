@@ -98,7 +98,7 @@ class Sig:
 
 
 def signature(text: str | None, protected: re.Pattern, greek_q: bool = False, stems: bool = False,
-              lang: langs.Language | None = None) -> Sig | None:
+              lang: langs.Language | None = None, *, adapter=None, uid: str | None = None) -> Sig | None:
     """``greek_q``: ';' is the question mark (Greek). ``stems``: collect word stems (target language).
     ``lang``: optional Language profile supplying question marks, sentence stops, and casing."""
     if text is None:
@@ -115,8 +115,14 @@ def signature(text: str | None, protected: re.Pattern, greek_q: bool = False, st
         stops = {".", "!", "?", ";"} if greek_q else {".", "!", "?"}
         cased = True
     raw = text.strip()
-    tags = sum(1 for t in protected.findall(raw) if not _EMPHASIS.fullmatch(t))
-    plain = _SPACE.sub(" ", _NOTES.sub(" ", protected.sub(" ", raw))).strip()
+    prot = (
+        adapter.protected_for(uid)
+        if adapter is not None and uid is not None and hasattr(adapter, "protected_for")
+        else protected
+    )
+    tags = sum(1 for t in prot.findall(raw) if not _EMPHASIS.fullmatch(t))
+    stripped = markup.strip_markup(raw, prot, adapter, uid=uid)
+    plain = _SPACE.sub(" ", _NOTES.sub(" ", stripped)).strip()
     tail = _TRAIL.sub("", plain)
     last = tail[-1:]
     if tail.endswith(("...", "…")):
@@ -518,7 +524,7 @@ def model_for(project) -> Model:
 
 def batch_rows(project, task_id: str) -> list:
     return project.conn.execute(
-        "SELECT ti.n, u.id, u.source, u.source_hash, u.target, u.ref, u.status, u.origin, u.kind FROM task_items ti "
+        "SELECT ti.n, u.id, u.uid, u.source, u.source_hash, u.target, u.ref, u.status, u.origin, u.kind FROM task_items ti "
         "JOIN units u ON u.id = ti.ref_id WHERE ti.task_id=? ORDER BY ti.n", (task_id,)).fetchall()
 
 
@@ -528,7 +534,8 @@ def usable(r) -> bool:
 
 def retrain(project, progress=lambda m: None) -> Model:
     """Learn the project's own weights from a sample of its saved batches."""
-    protected, gq, lang, src_lang = project.adapter.PROTECTED, _greek_q(project), project.lang, _source_lang(project)
+    adapter = project.adapter
+    protected, gq, lang, src_lang = adapter.PROTECTED, _greek_q(project), project.lang, _source_lang(project)
     ids = [r[0] for r in project.conn.execute(
         "SELECT id FROM tasks WHERE kind='translate' AND status='submitted' ORDER BY created_at")]
     random.Random(1).shuffle(ids)
@@ -537,9 +544,9 @@ def retrain(project, progress=lambda m: None) -> Model:
         if lines >= TRAIN_SAMPLE:
             break
         rows = batch_rows(project, tid)
-        batch = [(signature(r["source"], protected, lang=src_lang),
-                  signature(r["target"], protected, gq, True, lang=lang) if usable(r) else None,
-                  signature(r["ref"], protected, gq, True, lang=lang) if r["ref"] else None) for r in rows]
+        batch = [(signature(r["source"], protected, lang=src_lang, adapter=adapter, uid=r["uid"]),
+                  signature(r["target"], protected, gq, True, lang=lang, adapter=adapter, uid=r["uid"]) if usable(r) else None,
+                  signature(r["ref"], protected, gq, True, lang=lang, adapter=adapter, uid=r["uid"]) if r["ref"] else None) for r in rows]
         lines += sum(1 for b in batch if b[1] is not None)
         batches.append(batch)
     if lines < MIN_TRAIN:
@@ -557,16 +564,19 @@ def _snippet(text: str, width: int = 70) -> str:
     return t if len(t) <= width else t[:width - 1].rstrip() + "…"
 
 
-def check_lines(project, lines: list[tuple[str, str | None, str | None]], model: Model | None = None) -> dict[int, dict]:
+def check_lines(project, lines: list[tuple[str, str | None, str | None]], model: Model | None = None,
+                *, uids: list[str | None] | None = None) -> dict[int, dict]:
     """``lines``: (source, translation or None, reference or None) in batch order. Returns
     {position: issue} for translations that sit on the wrong line."""
     if len(lines) < 2:
         return {}
     model = model or model_for(project)
-    protected, gq, lang, src_lang = project.adapter.PROTECTED, _greek_q(project), project.lang, _source_lang(project)
-    src = [signature(s, protected, lang=src_lang) for s, _, _ in lines]
-    tgt = [signature(t, protected, gq, True, lang=lang) if t else None for _, t, _ in lines]
-    ref = [signature(r, protected, gq, True, lang=lang) if r else None for _, _, r in lines]
+    adapter = project.adapter
+    protected, gq, lang, src_lang = adapter.PROTECTED, _greek_q(project), project.lang, _source_lang(project)
+    line_uids = uids if uids is not None else [None] * len(lines)
+    src = [signature(s, protected, lang=src_lang, adapter=adapter, uid=u) for (s, _, _), u in zip(lines, line_uids)]
+    tgt = [signature(t, protected, gq, True, lang=lang, adapter=adapter, uid=u) if t else None for (_, t, _), u in zip(lines, line_uids)]
+    ref = [signature(r, protected, gq, True, lang=lang, adapter=adapter, uid=u) if r else None for (_, _, r), u in zip(lines, line_uids)]
     out: dict[int, dict] = {}
     for i, (d, _) in find_shifts(src, tgt, ref, model).items():
         out[i] = markup.issue(markup.ERROR, "shifted", "this is the translation of another line (“"
@@ -593,14 +603,22 @@ def repair_reply(project, order: list[int], updates: dict[int, dict], extra: int
     if gap == 0:
         return updates, None
     gap = max(-MAX_OFFSET, min(MAX_OFFSET, gap))
-    protected, gq, lang, src_lang = project.adapter.PROTECTED, _greek_q(project), project.lang, _source_lang(project)
+    adapter = project.adapter
+    protected, gq, lang, src_lang = adapter.PROTECTED, _greek_q(project), project.lang, _source_lang(project)
     ids = [unit_ids[n] for n in order if n in unit_ids]
-    refs = {r[0]: r[1] for r in project.conn.execute(
-        f"SELECT id, ref FROM units WHERE id IN ({','.join('?' * len(ids))})", ids)} if ids else {}
-    src = {n: signature(sources[n], protected, lang=src_lang) for n in order}
-    ref = {n: signature(refs.get(unit_ids.get(n)), protected, gq, True, lang=lang) if refs.get(unit_ids.get(n)) else None
+    refs: dict[int, str | None] = {}
+    uids_by_id: dict[int, str] = {}
+    if ids:
+        for row_id, row_uid, row_ref in project.conn.execute(
+            f"SELECT id, uid, ref FROM units WHERE id IN ({','.join('?' * len(ids))})", ids
+        ):
+            uids_by_id[row_id] = row_uid
+            refs[row_id] = row_ref
+    src = {n: signature(sources[n], protected, lang=src_lang, adapter=adapter, uid=uids_by_id.get(unit_ids.get(n))) for n in order}
+    ref = {n: signature(refs.get(unit_ids.get(n)), protected, gq, True, lang=lang, adapter=adapter, uid=uids_by_id.get(unit_ids.get(n)))
+           if refs.get(unit_ids.get(n)) else None
            for n in order}
-    answers = {n: signature(updates[n]["text"], protected, gq, True, lang=lang) for n in answered}
+    answers = {n: signature(updates[n]["text"], protected, gq, True, lang=lang, adapter=adapter, uid=uids_by_id.get(unit_ids.get(n))) for n in answered}
     res = realign(order, answers, src, ref, gap, model_for(project))
     if not res["slipped"] or res["evidence"] < DROP_EVIDENCE:
         return updates, None

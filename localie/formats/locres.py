@@ -62,6 +62,87 @@ def _unquote_unreal_val(val: str) -> str:
     return s
 
 
+_UNREAL_NESTED_PLACEHOLDER = re.compile(r"\{[A-Za-z0-9_]+\}")
+_UNREAL_NESTED_TAG = re.compile(r"<[A-Za-z0-9_.]+(?:\s+[^<>]*)?>|</>")
+
+
+def _unreal_tags_balanced(tags: list[str]) -> bool:
+    depth = 0
+    for tag in tags:
+        if tag == "</>":
+            if depth == 0:
+                return False
+            depth -= 1
+        elif not tag.endswith("/>"):
+            depth += 1
+    return depth == 0
+
+
+def _unreal_branch_tokens(value: str) -> tuple[Counter[str], bool]:
+    ph = _UNREAL_NESTED_PLACEHOLDER.findall(value)
+    tags = _UNREAL_NESTED_TAG.findall(value)
+    toks = Counter(ph)
+    toks.update(tags)
+    return toks, _unreal_tags_balanced(tags)
+
+
+def _validate_unreal_nested_tokens(
+    sig: tuple[str, str],
+    src_values: list[str],
+    tgt_values: list[str],
+) -> list[dict]:
+    if not src_values or not tgt_values:
+        return []
+    src_parsed = [_unreal_branch_tokens(v) for v in src_values]
+    tgt_parsed = [_unreal_branch_tokens(v) for v in tgt_values]
+
+    # Tokens present in every source branch are required in every target branch.
+    required_per_branch: Counter[str] = Counter(src_parsed[0][0])
+    for toks, _ in src_parsed[1:]:
+        required_per_branch &= toks
+
+    # Tokens present in any source branch must survive in at least one target branch
+    # and define the maximum per-branch multiplicity allowed.
+    allowed_per_branch: Counter[str] = Counter()
+    for toks, _ in src_parsed:
+        allowed_per_branch |= toks
+
+    src_all_balanced = all(bal for _, bal in src_parsed)
+    label = f"{sig[0]}|{sig[1]}(...)"
+    issues: list[dict] = []
+
+    if src_all_balanced and any(not bal for _, bal in tgt_parsed):
+        issues.append({
+            "level": "error",
+            "code": "markup",
+            "msg": f"unbalanced rich-text tags inside Unreal {label}",
+        })
+
+    missing_branch: Counter[str] = Counter()
+    extra_branch: Counter[str] = Counter()
+    tgt_union: Counter[str] = Counter()
+    for toks, _ in tgt_parsed:
+        tgt_union |= toks
+        missing_branch |= (required_per_branch - toks)
+        extra_branch |= (toks - allowed_per_branch)
+
+    missing_overall = allowed_per_branch - tgt_union
+    missing_all = missing_branch | missing_overall
+
+    if missing_all or extra_branch:
+        parts: list[str] = []
+        if missing_all:
+            parts.append("missing " + ", ".join(list(missing_all.elements())[:6]))
+        if extra_branch:
+            parts.append("unexpected " + ", ".join(list(extra_branch.elements())[:6]))
+        issues.append({
+            "level": "error",
+            "code": "markup",
+            "msg": f"nested tags/placeholders differ inside Unreal {label}: " + "; ".join(parts),
+        })
+    return issues
+
+
 def _parse_unreal_body(func: str, body: str) -> tuple[list[str], str | None, set[str]]:
     """Parse arguments inside an Unreal ``|func(...)`` expression."""
     if not body.strip():
@@ -80,9 +161,7 @@ def _parse_unreal_body(func: str, body: str) -> tuple[list[str], str | None, set
             if k in keys:
                 return [], f"duplicate |{func}(...) category {k!r}", keys
             keys.add(k)
-            val = _unquote_unreal_val(v)
-            if val:
-                values.append(val)
+            values.append(_unquote_unreal_val(v))
         return values, None, keys
     if func == "gender":
         if not (2 <= len(parts) <= 3):
@@ -138,17 +217,16 @@ def validate_unreal_markup(source: str, target: str) -> tuple[list[dict], set[st
             "msg": "malformed Unreal expression syntax (check |plural(...)/|gender(...) parentheses and name)",
         })
 
-    src_keys_by_sig: dict[tuple[str, str], list[set[str]]] = {}
+    src_parsed_by_sig: dict[tuple[str, str], list[tuple[list[str], str | None, set[str]]]] = {}
     for arg, func, body, _ in src_exprs:
-        _, _, keys = _parse_unreal_body(func, body)
-        src_keys_by_sig.setdefault((arg, func), []).append(keys)
+        src_parsed_by_sig.setdefault((arg, func), []).append(_parse_unreal_body(func, body))
 
-    tgt_keys_by_sig: dict[tuple[str, str], list[set[str]]] = {}
+    tgt_parsed_by_sig: dict[tuple[str, str], list[tuple[list[str], str | None, set[str]]]] = {}
     for arg, func, body, full in tgt_exprs:
-        _, err, keys = _parse_unreal_body(func, body)
+        values, err, keys = _parse_unreal_body(func, body)
         if err:
             issues.append({"level": "error", "code": "markup", "msg": f"invalid Unreal expression {full}: {err}"})
-        tgt_keys_by_sig.setdefault((arg, func), []).append(keys)
+        tgt_parsed_by_sig.setdefault((arg, func), []).append((values, err, keys))
 
     src_sigs = Counter((arg, func) for arg, func, _, _ in src_exprs)
     tgt_sigs = Counter((arg, func) for arg, func, _, _ in tgt_exprs)
@@ -166,15 +244,19 @@ def validate_unreal_markup(source: str, target: str) -> tuple[list[dict], set[st
             "msg": "Unreal expressions differ from the source: " + "; ".join(parts),
         })
     else:
-        for sig, src_key_sets in src_keys_by_sig.items():
+        for sig, src_list in src_parsed_by_sig.items():
+            tgt_list = tgt_parsed_by_sig.get(sig, [])
             if sig[1] in ("plural", "cardinal", "ordinal"):
-                tgt_key_sets = tgt_keys_by_sig.get(sig, [])
-                if any("other" in sk for sk in src_key_sets) and any(tk and "other" not in tk for tk in tgt_key_sets):
+                if any("other" in sk for _, _, sk in src_list) and any(tk and "other" not in tk for _, _, tk in tgt_list):
                     issues.append({
                         "level": "error",
                         "code": "markup",
                         "msg": f"Unreal {sig[0]}|{sig[1]}(...) must include an 'other' category",
                     })
+            if sig[1] in ("plural", "cardinal", "ordinal", "gender"):
+                for (src_vals, src_err, _), (tgt_vals, tgt_err, _) in zip(src_list, tgt_list):
+                    if src_err is None and tgt_err is None:
+                        issues.extend(_validate_unreal_nested_tokens(sig, src_vals, tgt_vals))
     return issues, handled
 
 
@@ -188,7 +270,8 @@ def extract_unreal_translatable(text: str) -> str:
         values, err, _ = _parse_unreal_body(func, m.group("body"))
         if err is not None:
             return " "
-        return " " + " ".join(values) + " " if values else " "
+        non_empty = [v for v in values if v]
+        return " " + " ".join(non_empty) + " " if non_empty else " "
 
     return _UNREAL_EXPR.sub(_repl, text)
 

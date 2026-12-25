@@ -1181,6 +1181,7 @@ class BulkImportValidator:
             kind,
             strict_breaks=not (self.free and self.free(uid)),
             ctx=self.val_ctx,
+            uid=uid,
         )
         src_stripped = source.strip()
         tgt_stripped = target.strip()

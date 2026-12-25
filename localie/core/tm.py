@@ -500,6 +500,7 @@ def _validate_tm_candidate(
             allow_latin=keep_original,
             vocab=vocab,
             strict_breaks=not (free and free(uid)),
+            uid=uid,
         )
     else:
         issues = markup.validate(
@@ -510,6 +511,7 @@ def _validate_tm_candidate(
             kind,
             strict_breaks=not (free and free(uid)),
             ctx=val_ctx,
+            uid=uid,
         )
     tgt_stripped = target.strip()
     if tgt_stripped and tgt_stripped != source.strip():

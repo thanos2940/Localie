@@ -1563,7 +1563,7 @@ def check(project: Project, task_id: str | None = None) -> dict:
                 kept_forms = plurals.source_forms(u, project.lang)
                 report["lines"][n].update(
                     text=langs.primary_plural_text(kept_forms, project.lang.plural_categories), forms=kept_forms)
-            plain = project.adapter.PROTECTED.sub(" ", u["source"])
+            plain = markup.strip_markup(u["source"], project.adapter.PROTECTED, project.adapter, uid=u["uid"])
             if len(plain.split()) >= 3 and langs.looks_like_english(plain, vocab):
                 kept_warns = [markup.issue(markup.WARNING, "kept",
                                            "left unchanged although it looks like English — check it")]
@@ -1583,9 +1583,10 @@ def check(project: Project, task_id: str | None = None) -> dict:
             report["lines"][n] = {"text": text, "f": None, "changed": text != before.get(n, None)}
             continue
 
-        def _validate(source: str, translation: str, kind_: str = u["kind"], strict_: bool = strict) -> list[dict]:
+        def _validate(source: str, translation: str, kind_: str = u["kind"], strict_: bool = strict,
+                      uid_: str = u["uid"]) -> list[dict]:
             return markup.validate(source, translation, project.adapter, project.lang, kind_,
-                                   allow_latin=keep, vocab=vocab, strict_breaks=strict_)
+                                   allow_latin=keep, vocab=vocab, strict_breaks=strict_, uid=uid_)
 
         issues = plurals.check_forms(u, forms, _validate) if forms else _validate(u["source"], text)
         if e.get("f"):
@@ -1627,11 +1628,13 @@ def _check_alignment(project: Project, report: dict, items: dict[int, int], unit
     """Translations that sit on the wrong line (a reply that lost its place) are errors."""
     order = sorted(items)
     lines = []
+    uids = []
     for n in order:
         u, line = units.get(items[n]), report["lines"].get(n)
         ok = u is not None and line is not None and not line.get("kept") and n not in report["errors"]
         lines.append((u["source"] if u else "", line["text"] if ok else None, u["ref"] if u else None))
-    for i, problem in align.check_lines(project, lines).items():
+        uids.append(u["uid"] if u else None)
+    for i, problem in align.check_lines(project, lines, uids=uids).items():
         report["errors"].setdefault(order[i], []).append(problem)
         report["done"] -= 1
 
@@ -2005,7 +2008,8 @@ def parse_reply(text: str, allowed: set[int] | None = None, *, truncated: bool =
     return updates, terms
 
 
-def mark_kept(updates: dict[int, dict], sources: dict[int, str], adapter, vocab: set[str] | None = None) -> int:
+def mark_kept(updates: dict[int, dict], sources: dict[int, str], adapter, vocab: set[str] | None = None,
+              uids: dict[int, str] | None = None) -> int:
     """A model that returns a line unchanged means 'keep it' when the original is not English prose
     (key names, Latin incantations, codes): record that as '=' so it is not mistaken for unfinished."""
     from .langs import looks_like_english
@@ -2013,7 +2017,9 @@ def mark_kept(updates: dict[int, dict], sources: dict[int, str], adapter, vocab:
     for n, upd in updates.items():
         text = upd.get("text")
         src = sources.get(n, "")
-        if text is not None and text.strip() == src.strip() and not looks_like_english(adapter.PROTECTED.sub(" ", src), vocab):
+        uid = uids.get(n) if uids else None
+        if (text is not None and text.strip() == src.strip()
+                and not looks_like_english(markup.strip_markup(src, adapter.PROTECTED, adapter, uid=uid), vocab)):
             upd["text"] = "="
             kept += 1
     return kept

@@ -91,7 +91,9 @@ class RenpyFormat(Format):
                    "doubled [[ or {{, and backslash escapes like \\[, \\], \\{, \\}, \\%, and \\uXXXX.")
 
     def validate_markup(self, source: str, target: str) -> tuple[list[dict], set[str]]:
-        return validate_printf(source, target, named_only=True)
+        idx = self.placeholders.index(PH_PRINTF_NAMED)
+        mask = self.placeholders[:idx] or None
+        return validate_printf(source, target, named_only=True, mask=mask)
 
     def sniff(self, name: str, head: bytes) -> float:
         return 0.9 if name.lower().endswith(".rpy") else 0.0

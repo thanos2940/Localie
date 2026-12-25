@@ -168,16 +168,34 @@ class GenericAdapter:
         self.config = config
         self.manifest_path = self._resolve_manifest_path(config.get("source_path"))
         self.manifest = self._load(self.manifest_path) if self.manifest_path.is_file() else {"resources": []}
-        self._free_breaks = {r["id"] for r in self.manifest.get("resources", [])
-                             if formats.get(r["format"]).free_line_breaks}
-        fids = sorted({r["format"] for r in self.manifest.get("resources", [])}) or ["json"]
+        resources = self.manifest.get("resources", [])
+        self._resource_formats: dict[str, fbase.Format] = {
+            r["id"]: formats.get(r["format"]) for r in resources
+        }
+        self._free_breaks = {r["id"] for r in resources
+                             if self._resource_formats[r["id"]].free_line_breaks}
+        fids = sorted({r["format"] for r in resources}) or ["json"]
         self._formats = [formats.get(fid) for fid in fids]
+        self._protected_by_fid: dict[str, re.Pattern] = {
+            fid: formats.protected_pattern([fid]) for fid in fids
+        }
         self._markup_validators = self._collect_markup_validators(self._formats)
         self._text_extractors = self._collect_text_extractors(self._formats)
         self.PROTECTED = formats.protected_pattern(fids)
         self.HIGHLIGHT = self.PROTECTED.pattern
         self.MARKUP_HELP = formats.markup_help(fids)
         self.GAME_NAME = self.manifest.get("title") or config.get("name") or GAME_NAME
+
+    def _format_for(self, uid: str | None) -> fbase.Format | None:
+        if not uid:
+            return None
+        return self._resource_formats.get(uid.split(":", 1)[0])
+
+    def protected_for(self, uid: str | None = None) -> re.Pattern:
+        fmt = self._format_for(uid)
+        if fmt is not None:
+            return self._protected_by_fid[fmt.id]
+        return self.PROTECTED
 
     @staticmethod
     def _collect_markup_validators(fmts: list[fbase.Format]) -> tuple:
@@ -188,9 +206,10 @@ class GenericAdapter:
             if fn is fbase.Format.validate_markup:
                 if fbase.PH_PRINTF not in fmt.placeholders:
                     continue
-                key = (fn, True)
+                idx = fmt.placeholders.index(fbase.PH_PRINTF)
+                key = (fn, fmt.placeholders[:idx])
             else:
-                key = (fn, False)
+                key = (fn, ())
             if key not in seen:
                 seen.add(key)
                 validators.append(fmt.validate_markup)
@@ -208,7 +227,14 @@ class GenericAdapter:
             extractors.append(fmt.extract_translatable)
         return tuple(extractors)
 
-    def validate_markup(self, source: str, target: str) -> tuple[list[dict], set[str]]:
+    def validate_markup(self, source: str, target: str, uid: str | None = None) -> tuple[list[dict], set[str]]:
+        fmt = self._format_for(uid)
+        if fmt is not None:
+            res = fmt.validate_markup(source, target)
+            if not res:
+                return [], set()
+            fmt_issues, fmt_handled = res
+            return list(fmt_issues), set(fmt_handled) if fmt_handled else set()
         if not self._markup_validators:
             return [], set()
         issues: list[dict] = []
@@ -228,7 +254,10 @@ class GenericAdapter:
                 handled.update(fmt_handled)
         return issues, handled
 
-    def extract_translatable(self, text: str) -> str:
+    def extract_translatable(self, text: str, uid: str | None = None) -> str:
+        fmt = self._format_for(uid)
+        if fmt is not None:
+            return fmt.extract_translatable(text)
         out = text
         for fn in self._text_extractors:
             out = fn(out)
