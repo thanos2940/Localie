@@ -82,11 +82,13 @@ def _build_lang_lookup() -> dict[str, str]:
 _LANG_LOOKUP = _build_lang_lookup()
 
 _TAG_RE = re.compile(r"<[^>]+>")
-_STOP = set(
-    "that this with have from they them their there what when where which would could should about "
-    "your yours been were will just like into than then only some more very also here want know".split()
-)
+_STOP = set(langs.TM_ENGLISH_STOPWORDS)
 _UNSEGMENTED_TM_LIMIT = 50
+_TM_CONJUNCTIVE_TERMS = 4
+_TM_FALLBACK_TERMS = 2
+_TM_FALLBACK_FTS_SCAN = 200
+_TM_MAX_QUERIES = 40
+_TM_STRONG_SCORE = 0.45
 
 PRETRANSLATE_CONFLICT_MODES = ("fill_empty", "overwrite_unapproved")
 
@@ -812,6 +814,28 @@ def _sample_bigrams(text: str, limit: int = 6) -> list[str]:
     return [grams[round(i * step)] for i in range(limit)]
 
 
+def _has_enough_tm_candidates(scored: dict[str, tuple[float, dict]], limit: int, max_chars: int) -> bool:
+    if not scored:
+        return False
+    buffer = max(4, limit // 2)
+    strong_count = 0
+    strong_chars = 0
+    total_chars = 0
+    for score, item in scored.values():
+        size = len(item["source"]) + len(item["target"])
+        total_chars += size
+        if score >= _TM_STRONG_SCORE:
+            strong_count += 1
+            strong_chars += size
+    if strong_count >= limit + buffer:
+        return True
+    if strong_count >= min(limit, 4) and strong_chars >= int(max_chars * 1.5):
+        return True
+    if len(scored) >= limit * 2 + buffer and total_chars >= max_chars:
+        return True
+    return False
+
+
 def query_similar(
     project: project_mod.Project,
     sample_units: list,
@@ -829,34 +853,83 @@ def query_similar(
     src_lang, tgt_code = project_lang_pair(project)
     seen_sources = set(exclude_sources or ())
     scored: dict[str, tuple[float, dict]] = {}
+    single_unit = len(sample_units) <= 1
+    cand_limit = max(16, min(32, limit * 2)) if single_unit else 16
+    fallback_limit = max(8, min(16, limit)) if single_unit else 8
+    fallback_threshold = min(limit, 6) if single_unit else 4
 
     try:
         with db.pooled(path, initialize=False) as conn:
             init_tm(conn)
+            if conn.execute(
+                "SELECT 1 FROM tm_entries WHERE source_lang=? AND target_code=? AND project_slug != ? LIMIT 1",
+                (src_lang, tgt_code, project.slug),
+            ).fetchone() is None:
+                return []
+            seen_signatures: set[frozenset[str]] = set()
+            queries_run = 0
             for u in sample_units:
+                if queries_run >= _TM_MAX_QUERIES:
+                    break
+                if not single_unit and _has_enough_tm_candidates(scored, limit, max_chars):
+                    break
                 mine = _plain_words(u["source"])
                 if not mine:
                     continue
-                fts_words = langs.fts_query_terms(mine, ascii_stopwords=_STOP)
+                sig = frozenset(mine)
+                if sig in seen_signatures:
+                    continue
+                seen_signatures.add(sig)
+                fts_words = langs.fts_query_terms(
+                    mine,
+                    ascii_stopwords=_STOP,
+                    max_terms=max(_TM_CONJUNCTIVE_TERMS, _TM_FALLBACK_TERMS),
+                )
                 has_unseg = any(langs.has_unsegmented_script(w) for w in mine)
                 rows = []
-                if len(fts_words) >= 2 or (has_unseg and len(fts_words) >= 1):
-                    query = "source : (" + " OR ".join(f'"{w}"' for w in fts_words) + ")"
-                    try:
-                        rows = conn.execute(
-                            "SELECT e.id, e.source, e.target, e.status, e.project_slug "
-                            "FROM tm_entries_fts f JOIN tm_entries e ON e.id = f.rowid "
-                            "WHERE tm_entries_fts MATCH ? AND e.source_lang=? AND e.target_code=? "
-                            "AND e.project_slug != ? ORDER BY f.rank LIMIT 4",
-                            (query, src_lang, tgt_code, project.slug),
-                        ).fetchall()
-                    except sqlite3.Error:
-                        rows = []
-                if not rows and has_unseg:
+                seen_row_ids: set[int] = set()
+                if len(fts_words) >= 2:
+                    conj_query = langs.fts_conjunctive_query(fts_words, max_terms=_TM_CONJUNCTIVE_TERMS)
+                    if conj_query:
+                        queries_run += 1
+                        try:
+                            conj_rows = conn.execute(
+                                "SELECT e.id, e.source, e.target, e.status, e.project_slug "
+                                "FROM tm_entries_fts f JOIN tm_entries e ON e.id = f.rowid "
+                                "WHERE tm_entries_fts MATCH ? AND e.source_lang=? AND e.target_code=? "
+                                "AND e.project_slug != ? LIMIT ?",
+                                (conj_query, src_lang, tgt_code, project.slug, cand_limit),
+                            ).fetchall()
+                        except sqlite3.Error:
+                            conj_rows = []
+                        for r in conj_rows:
+                            rows.append(r)
+                            seen_row_ids.add(r["id"])
+                if len(rows) < fallback_threshold and fts_words and queries_run < _TM_MAX_QUERIES:
+                    fb_query = langs.fts_fallback_query(fts_words, max_terms=_TM_FALLBACK_TERMS)
+                    if fb_query:
+                        queries_run += 1
+                        try:
+                            fb_rows = conn.execute(
+                                "SELECT e.id, e.source, e.target, e.status, e.project_slug "
+                                "FROM (SELECT rowid FROM tm_entries_fts WHERE tm_entries_fts MATCH ? LIMIT ?) f "
+                                "JOIN tm_entries e ON e.id = f.rowid "
+                                "WHERE e.source_lang=? AND e.target_code=? "
+                                "AND e.project_slug != ? LIMIT ?",
+                                (fb_query, _TM_FALLBACK_FTS_SCAN, src_lang, tgt_code, project.slug, fallback_limit),
+                            ).fetchall()
+                        except sqlite3.Error:
+                            fb_rows = []
+                        for r in fb_rows:
+                            if r["id"] not in seen_row_ids:
+                                rows.append(r)
+                                seen_row_ids.add(r["id"])
+                if not rows and has_unseg and queries_run < _TM_MAX_QUERIES:
                     cleaned = _TAG_RE.sub(" ", u["source"] or "")
                     probes = _sample_bigrams(cleaned, limit=6)
                     if len(probes) >= 2:
                         cond = " OR ".join("instr(source, ?) > 0" for _ in probes)
+                        queries_run += 1
                         try:
                             rows = conn.execute(
                                 "SELECT id, source, target, status, project_slug FROM tm_entries "
