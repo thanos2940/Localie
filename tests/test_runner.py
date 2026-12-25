@@ -3405,4 +3405,146 @@ def test_safety_block_failover_does_not_trip_zero_progress_exit(project, monkeyp
     assert rows and all(row["status"] == "translated" for row in rows)
 
 
+def test_run_cli_once_ignores_non_object_json_lines(tmp_path):
+    import threading
+
+    cli = tmp_path / "fake_non_object_json.py"
+    cli.write_text(
+        "import json, sys\n"
+        "for raw_line in ('42', 'true', 'null', '\"notice\"', '[\"warn\"]'):\n"
+        "    print(raw_line)\n"
+        "print(json.dumps({'type': 'result', 'is_error': False, 'result': '1| Γειά'}))\n",
+        encoding="utf-8",
+    )
+    reply, blob = runner_mod._run_cli_once(
+        "claude", [sys.executable, str(cli)], "m1", "1| Hello", tmp_path,
+        threading.Event(), lambda p: None, "", extra_flags=(),
+    )
+    assert reply.failure == ""
+    assert reply.text == "1| Γειά"
+    for expected in ("42", "true", "null", '"notice"', '["warn"]'):
+        assert expected in blob
+
+
+def test_run_cli_once_handles_malformed_nested_event_payloads(tmp_path):
+    import threading
+
+    cli = tmp_path / "fake_malformed_nested.py"
+    cli.write_text(
+        "import json\n"
+        "lines = [\n"
+        "    {'event': 'step_update', 'step_update': 'bad'},\n"
+        "    {'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': 123}},\n"
+        "    {'event': 'result', 'result': 'bad'},\n"
+        "    {'type': 'assistant', 'message': 'bad'},\n"
+        "    {'type': 'assistant', 'message': {'content': 'bad'}},\n"
+        "    {'type': 'assistant', 'message': {'content': ['bad', {'type': 'text', 'text': 99}, {'type': 'text', 'text': '1| Γειά'}]}},\n"
+        "    {'type': 'message', 'role': 'assistant', 'content': 456},\n"
+        "]\n"
+        "for ev in lines:\n"
+        "    print(json.dumps(ev))\n",
+        encoding="utf-8",
+    )
+    reply, blob = runner_mod._run_cli_once(
+        "claude", [sys.executable, str(cli)], "m1", "1| Hello", tmp_path,
+        threading.Event(), lambda p: None, "", extra_flags=(),
+    )
+    assert reply.failure == ""
+    assert reply.text == "1| Γειά"
+    assert '"step_update": "bad"' in blob
+    assert '"message": "bad"' in blob
+    assert '"result": "bad"' in blob
+
+
+def test_claude_is_error_result_keeps_reply_text_empty_and_allows_flag_fallback(tmp_path, monkeypatch):
+    import threading
+
+    # 1. Direct _run_cli_once: error result (even with echoed assistant delta) leaves reply.text empty and keeps usage.
+    err_cli = tmp_path / "fake_claude_err.py"
+    err_cli.write_text(
+        "import json\n"
+        "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Error: unknown option --foo'}]}}))\n"
+        "print(json.dumps({'type': 'result', 'is_error': True, 'result': 'Error: unknown option --foo', "
+        "'usage': {'input_tokens': 11, 'output_tokens': 3}}))\n",
+        encoding="utf-8",
+    )
+    reply, blob = runner_mod._run_cli_once(
+        "claude", [sys.executable, str(err_cli)], "m1", "1| Hello", tmp_path,
+        threading.Event(), lambda p: None, "", extra_flags=(),
+    )
+    assert reply.failure == "error"
+    assert reply.text == ""
+    assert reply.tokens_in == 11 and reply.tokens_out == 3
+    assert "unknown option --foo" in blob
+    assert "unknown option --foo" in reply.message
+
+    # 2. call_model retries without optional flags when Claude emits an is_error unknown-option result.
+    count_file = tmp_path / "claude_calls.txt"
+    retry_cli = tmp_path / "fake_claude_retry.py"
+    retry_cli.write_text(
+        "import json, pathlib, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('Options:\\n  --foo  optional flag')\n"
+        "    sys.exit(0)\n"
+        f"cnt = pathlib.Path({str(count_file)!r})\n"
+        "n = int(cnt.read_text()) + 1 if cnt.exists() else 1\n"
+        "cnt.write_text(str(n))\n"
+        "if n == 1:\n"
+        "    print(json.dumps({'type': 'result', 'is_error': True, 'result': 'Error: unknown option --foo', "
+        "'usage': {'input_tokens': 5, 'output_tokens': 2}}))\n"
+        "    sys.exit(0)\n"
+        "print(json.dumps({'type': 'result', 'is_error': False, 'result': '1| Γειά', "
+        "'usage': {'input_tokens': 9, 'output_tokens': 4}}))\n",
+        encoding="utf-8",
+    )
+    exe = [sys.executable, str(retry_cli)]
+    monkeypatch.setitem(runner_mod._FLAG_GROUPS, "claude", ((("--foo", ("--foo",)),),))
+
+    retried = runner_mod.call_model("claude", exe, "m1", "1| Hello", tmp_path, threading.Event())
+    assert int(count_file.read_text()) == 2
+    assert retried.failure == ""
+    assert retried.text == "1| Γειά"
+    assert retried.tokens_in == 9 and retried.tokens_out == 4
+    assert runner_mod._probe_cli_flags("claude", exe) == ()
+
+
+def test_antigravity_error_result_keeps_reply_text_empty_and_preserves_usage(tmp_path):
+    import threading
+
+    err_cli = tmp_path / "fake_agy_err_result.py"
+    err_cli.write_text(
+        "import json\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'error': 'bad request', "
+        "'response': 'Error text that must not become reply.text', "
+        "'usage': {'input_tokens': 20, 'output_tokens': 7}}}))\n",
+        encoding="utf-8",
+    )
+    reply, blob = runner_mod._run_cli_once(
+        "antigravity", [sys.executable, str(err_cli)], "m1", "1| Hello", tmp_path,
+        threading.Event(), lambda p: None, "", extra_flags=(),
+    )
+    assert reply.failure == "error"
+    assert reply.text == ""
+    assert reply.tokens_in == 20 and reply.tokens_out == 7
+    assert "bad request" in blob
+    assert "bad request" in reply.message
+
+    # Valid streamed deltas before a safety-filter abort remain available for salvaging.
+    salvage_cli = tmp_path / "fake_agy_salvage_result.py"
+    salvage_cli.write_text(
+        "import json\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': '1| Γειά\\n'}}))\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'BLOCKED', 'error': 'safety filter', "
+        "'usage': {'input_tokens': 15, 'output_tokens': 6}}}))\n",
+        encoding="utf-8",
+    )
+    salvage_reply, _ = runner_mod._run_cli_once(
+        "antigravity", [sys.executable, str(salvage_cli)], "m1", "1| Hello", tmp_path,
+        threading.Event(), lambda p: None, "", extra_flags=(),
+    )
+    assert salvage_reply.failure == "blocked"
+    assert salvage_reply.text == "1| Γειά\n"
+    assert salvage_reply.tokens_in == 15 and salvage_reply.tokens_out == 6
+
+
 

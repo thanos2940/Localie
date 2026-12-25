@@ -1108,37 +1108,76 @@ def _run_cli_once(engine: str, exe: list[str], model: str, prompt: str | prompts
             except json.JSONDecodeError:
                 raw.append(line[:500])
                 return
+            if not isinstance(ev, dict):
+                raw.append(line[:500])
+                return
             if ev.get("event") == "step_update":                      # Antigravity
-                su = ev.get("step_update") or {}
-                if su.get("step_type") == "agent_response" and su.get("text_delta"):
-                    deltas.append(su["text_delta"])
+                su = ev.get("step_update")
+                if su is None:
+                    return
+                if not isinstance(su, dict):
+                    raw.append(line[:500])
+                    return
+                if su.get("step_type") == "agent_response":
+                    delta = su.get("text_delta")
+                    if isinstance(delta, str) and delta:
+                        deltas.append(delta)
+                    elif delta is not None and not isinstance(delta, str):
+                        raw.append(line[:500])
                 if su.get("step_type") == "tool" and su.get("state") == "ACTIVE":
                     reply.tools_used.append(su.get("tool_name"))
                 if su.get("state") == "ERROR":
                     raw.append(json.dumps(su)[:500])
             elif ev.get("event") == "result":
-                r = ev.get("result") or {}
-                reply.text = r.get("response") or "".join(deltas)
+                r = ev.get("result")
+                if r is None:
+                    r = {}
+                elif not isinstance(r, dict):
+                    raw.append(line[:500])
+                    return
                 tok_in, cached_in, tok_out = _extract_antigravity_usage(r.get("usage") or {})
                 reply.tokens_in += tok_in
                 reply.cached_in += cached_in
                 reply.cached_tokens += cached_in
                 reply.tokens_out += tok_out
-                if str(r.get("status", "")).upper() not in ("SUCCESS", ""):
+                if str(r.get("status") or "").upper() not in ("SUCCESS", ""):
                     status_error = str(r.get("error") or r.get("status"))
+                else:
+                    resp = r.get("response")
+                    if isinstance(resp, str) and resp:
+                        reply.text = resp
+                    else:
+                        if resp is not None and not isinstance(resp, str):
+                            raw.append(line[:500])
+                        reply.text = "".join(deltas)
             elif ev.get("event") == "error":
                 status_error = json.dumps(ev)[:800]
             elif ev.get("type") == "assistant":                        # Claude Code
-                for c in (ev.get("message") or {}).get("content", []):
+                msg = ev.get("message")
+                if msg is None:
+                    return
+                if not isinstance(msg, dict):
+                    raw.append(line[:500])
+                    return
+                content = msg.get("content")
+                if content is None:
+                    return
+                if not isinstance(content, list):
+                    raw.append(line[:500])
+                    return
+                for c in content:
+                    if not isinstance(c, dict):
+                        raw.append(line[:500])
+                        continue
                     if c.get("type") == "text":
-                        deltas.append(c.get("text", ""))
+                        text = c.get("text", "")
+                        if isinstance(text, str):
+                            deltas.append(text)
+                        else:
+                            raw.append(line[:500])
                     elif c.get("type") == "tool_use":
                         reply.tools_used.append(c.get("name") or "tool")
             elif ev.get("type") == "result":
-                if "result" in ev and isinstance(ev["result"], str):
-                    reply.text = ev["result"]
-                elif not reply.text:
-                    reply.text = "".join(deltas)
                 tok_in, cached_in, tok_out = _extract_usage(ev)
                 reply.tokens_in += tok_in
                 reply.cached_in += cached_in
@@ -1146,8 +1185,17 @@ def _run_cli_once(engine: str, exe: list[str], model: str, prompt: str | prompts
                 reply.tokens_out += tok_out
                 if ev.get("is_error") or ev.get("status") == "error":
                     status_error = str(ev.get("result") or ev.get("error") or "error")
+                else:
+                    if "result" in ev and isinstance(ev["result"], str):
+                        reply.text = ev["result"]
+                    elif not reply.text:
+                        reply.text = "".join(deltas)
             elif ev.get("type") == "message" and ev.get("role") == "assistant":   # Gemini CLI
-                deltas.append(ev.get("content") or "")
+                content = ev.get("content")
+                if isinstance(content, str):
+                    deltas.append(content)
+                elif content is not None:
+                    raw.append(line[:500])
             elif ev.get("type") == "tool_use":                                   # Gemini CLI
                 reply.tools_used.append(ev.get("tool_name") or ev.get("name") or "tool")
             elif ev.get("type") == "error":
@@ -1168,8 +1216,14 @@ def _run_cli_once(engine: str, exe: list[str], model: str, prompt: str | prompts
         except OSError as exc:
             return Reply(failure="error", message=f"could not start {ENGINES[engine]}: {exc}"), ""
 
-        if not reply.text:
-            reply.text = "".join(deltas)
+        if not reply.text and deltas:
+            joined = "".join(deltas)
+            if not status_error or (
+                joined.strip()
+                and joined.strip() not in status_error
+                and not _is_unknown_flag_error(joined)
+            ):
+                reply.text = joined
         reply.seconds = time.time() - started
         if stop.is_set() and (returncode != 0 or not reply.text.strip()):
             reply.failure = "stopped"  # cut off; an answer that did arrive is kept and used
