@@ -637,3 +637,74 @@ def test_lzma1_end_marker_is_read_by_an_older_liblzma(monkeypatch: pytest.Monkey
     for data, size in ((body, 999), (body, 3), (body[:-10], len(payload)), (b"\x5d\x00\x00\x80\x00not-lzma", 10)):
         with pytest.raises(ArchiveCorruptError):
             base.lzma1_decompress(data, size, expected_size=size)
+
+
+def test_twpack_colliding_case_paths_read_and_rebuild_exact_entry_only(tmp_path: Path):
+    lower_payload = b"lower-case-original"
+    upper_payload = b"upper-case-original"
+    zstd_lower = struct.pack("<I", len(lower_payload)) + zstandard.ZstdCompressor().compress(lower_payload)
+    pack_path = _make_twpack(
+        tmp_path / "case_collide.pack",
+        [
+            ("Data/A.loc", upper_payload, 0, None),
+            ("data/a.loc", zstd_lower, 1, None),
+        ],
+        magic=b"PFH5",
+    )
+
+    pack = TotalWarPack(pack_path)
+    assert pack.read("Data/A.loc") == upper_payload
+    assert pack.read("data/a.loc") == lower_payload
+    # Case-insensitive fallback still resolves when exact casing is absent
+    assert pack.read("DATA/A.LOC") == lower_payload
+
+    out_path = tmp_path / "case_collide_rebuilt.pack"
+    res = pack.rebuild(out_path, {"Data/A.loc": b"upper-case-updated"})
+    assert res == {"members": 2, "replaced": 1}
+
+    rebuilt = TotalWarPack(out_path)
+    assert rebuilt.read("Data/A.loc") == b"upper-case-updated"
+    assert rebuilt.read("data/a.loc") == lower_payload
+    # Untouched entry kept its compression flag intact
+    by_exact = {e.name: e for e in rebuilt.entries}
+    assert by_exact["Data/A.loc"].compressed == 0
+    assert by_exact["data/a.loc"].compressed == 1
+
+
+def test_zip_colliding_normalized_paths_replace_only_targeted_entry(tmp_path: Path):
+    zp = tmp_path / "collide.zip"
+    with zipfile.ZipFile(zp, "w") as zf:
+        zf.writestr("a.txt", b"plain-a")
+        zf.writestr("./a.txt", b"dot-slash-a")
+        zf.writestr(zipfile.ZipInfo("foo/"), b"")
+        zf.writestr("foo", b"file-named-foo")
+
+    with ZipArchive(zp) as ar:
+        assert ar.read("a.txt") == b"plain-a"
+        assert ar.read("./a.txt") == b"dot-slash-a"
+        assert ar.read("foo") == b"file-named-foo"
+
+        out_path = tmp_path / "collide_rebuilt.zip"
+        res = ar.rebuild(out_path, {"a.txt": b"plain-a-updated", "foo": b"file-foo-updated"})
+        assert res == {"members": 2, "replaced": 2}
+
+    with zipfile.ZipFile(out_path, "r") as zf:
+        assert zf.testzip() is None
+        infos = zf.infolist()
+        assert [i.filename for i in infos] == ["a.txt", "./a.txt", "foo/", "foo"]
+        assert zf.read(infos[0]) == b"plain-a-updated"
+        assert zf.read(infos[1]) == b"dot-slash-a"
+        assert infos[2].is_dir() is True
+        assert zf.read(infos[2]) == b""
+        assert zf.read(infos[3]) == b"file-foo-updated"
+
+    # Verify targeting ./a.txt leaves a.txt intact
+    with ZipArchive(zp) as ar:
+        out2 = tmp_path / "collide_rebuilt_dot.zip"
+        ar.rebuild(out2, {"./a.txt": b"dot-slash-updated"})
+
+    with zipfile.ZipFile(out2, "r") as zf:
+        infos = zf.infolist()
+        assert zf.read(infos[0]) == b"plain-a"
+        assert zf.read(infos[1]) == b"dot-slash-updated"
+

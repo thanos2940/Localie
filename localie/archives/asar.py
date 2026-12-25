@@ -84,6 +84,16 @@ def write_asar(out_path: str | Path, files: dict[str, bytes]) -> None:
             f.write(data)
 
 
+class _AsarEntry:
+    __slots__ = ("tree_path", "raw_path", "norm_path", "entry")
+
+    def __init__(self, tree_path: tuple[str, ...], raw_path: str, norm_path: str, entry: dict[str, Any]):
+        self.tree_path = tree_path
+        self.raw_path = raw_path
+        self.norm_path = norm_path
+        self.entry = entry
+
+
 class AsarArchive(Archive):
     kind = "asar"
     label = "Electron asar"
@@ -141,10 +151,15 @@ class AsarArchive(Archive):
             raise ArchiveError(f"{self.path.name}: invalid asar header JSON (missing 'files' mapping)")
 
         self._base_offset = 8 + header_size
+        self._entries: list[_AsarEntry] = []
+        self._by_raw: dict[str, _AsarEntry] = {}
+        self._by_norm: dict[str, _AsarEntry] = {}
         self._files: dict[str, dict[str, Any]] = {}
         self._parse_tree(self._header_json)
 
-        for name, entry in self._files.items():
+        for item in self._entries:
+            name = item.raw_path
+            entry = item.entry
             if entry.get("unpacked"):
                 raw_size = entry.get("size")
                 if raw_size is not None and (
@@ -153,18 +168,25 @@ class AsarArchive(Archive):
                     raise ArchiveError(f"{self.path.name}: invalid size for {name}")
             else:
                 try:
-                    raw_off = entry["offset"]
                     raw_sz = entry["size"]
-                    if isinstance(raw_off, bool) or isinstance(raw_sz, bool):
+                    if isinstance(raw_sz, bool):
                         raise ValueError("boolean not allowed")
-                    off = int(raw_off)
                     sz = int(raw_sz)
+                    if "offset" in entry:
+                        raw_off = entry["offset"]
+                        if isinstance(raw_off, bool):
+                            raise ValueError("boolean not allowed")
+                        off = int(raw_off)
+                    elif sz == 0:
+                        off = 0
+                    else:
+                        raise KeyError("offset")
                 except (KeyError, TypeError, ValueError):
                     raise ArchiveError(f"{self.path.name}: invalid offset or size for {name}") from None
                 if off < 0 or sz < 0 or self._base_offset + off + sz > self._file_size:
                     raise ArchiveError(f"{self.path.name}: archive truncated (file {name} extends beyond file size)")
 
-    def _parse_tree(self, node: dict[str, Any], prefix: str = "") -> None:
+    def _parse_tree(self, node: dict[str, Any], prefix: str = "", key_prefix: tuple[str, ...] = ()) -> None:
         files = node.get("files")
         if not isinstance(files, dict):
             return
@@ -172,12 +194,24 @@ class AsarArchive(Archive):
             if not isinstance(entry, dict):
                 continue
             path = f"{prefix}{name}" if prefix else name
+            tree_path = (*key_prefix, name)
             if "files" in entry:
-                self._parse_tree(entry, f"{path}/")
+                self._parse_tree(entry, f"{path}/", tree_path)
             elif "link" in entry:
                 continue
             else:
-                self._files[norm(path)] = entry
+                norm_path = norm(path)
+                item = _AsarEntry(tree_path, path, norm_path, entry)
+                self._entries.append(item)
+                self._by_raw[path] = item
+                existing = self._by_norm.get(norm_path)
+                if existing is None or path == norm_path or existing.raw_path != norm_path:
+                    self._by_norm[norm_path] = item
+                    self._files[norm_path] = entry
+
+    def _resolve(self, name: str) -> _AsarEntry | None:
+        norm_name = norm(name)
+        return self._by_raw.get(name) or self._by_raw.get(norm_name) or self._by_norm.get(norm_name)
 
     def _resolve_unpacked(self, norm_name: str) -> Path:
         try:
@@ -227,7 +261,8 @@ class AsarArchive(Archive):
 
     def read(self, name: str) -> bytes:
         norm_name = norm(name)
-        entry = self._files.get(norm_name)
+        item = self._resolve(name)
+        entry = item.entry if item is not None else self._files.get(norm_name)
         if entry is None:
             raise ArchiveError(f"{name} is not in {self.path.name}")
 
@@ -257,48 +292,51 @@ class AsarArchive(Archive):
 
     def rebuild(self, out_path: str | Path, replace: dict[str, bytes]) -> dict[str, Any]:
         out_path = Path(out_path)
-        norm_replace = {norm(k): v for k, v in replace.items()}
-        for k, v in norm_replace.items():
+        replacements_by_path: dict[tuple[str, ...], bytes] = {}
+        missing: list[str] = []
+        for k, v in replace.items():
             if not isinstance(v, (bytes, bytearray)):
                 raise TypeError(f"replacement for {k} must be bytes, got {type(v).__name__}")
+            target = self._resolve(k)
+            if target is None:
+                missing.append(norm(k))
+            else:
+                if target.entry.get("unpacked"):
+                    raise ArchiveError(f"cannot rewrite unpacked file {target.norm_path} in {self.path.name}")
+                replacements_by_path[target.tree_path] = bytes(v)
 
-        missing = [k for k in norm_replace if k not in self._files]
         if missing:
             raise ArchiveError(f"not in {self.path.name}: {', '.join(missing[:3])}")
 
-        for k in norm_replace:
-            if self._files[k].get("unpacked"):
-                raise ArchiveError(f"cannot rewrite unpacked file {k} in {self.path.name}")
-
         new_tree = copy.deepcopy(self._header_json)
-        new_files: dict[str, dict[str, Any]] = {}
+        new_entries: dict[tuple[str, ...], dict[str, Any]] = {}
 
-        def _collect(node: dict[str, Any], prefix: str = "") -> None:
+        def _collect(node: dict[str, Any], key_prefix: tuple[str, ...] = ()) -> None:
             files = node.get("files")
             if not isinstance(files, dict):
                 return
             for name, entry in files.items():
                 if not isinstance(entry, dict):
                     continue
-                path = f"{prefix}{name}" if prefix else name
+                tree_path = (*key_prefix, name)
                 if "files" in entry:
-                    _collect(entry, f"{path}/")
+                    _collect(entry, tree_path)
                 elif "link" in entry:
                     continue
                 else:
-                    new_files[norm(path)] = entry
+                    new_entries[tree_path] = entry
 
         _collect(new_tree)
 
-        packed_names = [name for name, entry in self._files.items() if not entry.get("unpacked")]
-        packed_names.sort(key=lambda name: int(self._files[name]["offset"]))
+        packed_entries = [item for item in self._entries if not item.entry.get("unpacked")]
+        packed_entries.sort(key=lambda item: int(item.entry.get("offset", 0)))
 
         current_offset = 0
-        for name in packed_names:
-            entry = new_files[name]
+        for item in packed_entries:
+            entry = new_entries[item.tree_path]
             entry["offset"] = str(current_offset)
-            if name in norm_replace:
-                new_data = bytes(norm_replace[name])
+            if item.tree_path in replacements_by_path:
+                new_data = replacements_by_path[item.tree_path]
                 entry["size"] = len(new_data)
                 current_offset += len(new_data)
                 if "integrity" in entry and isinstance(entry["integrity"], dict):
@@ -330,19 +368,19 @@ class AsarArchive(Archive):
             with open(tmp_path, "wb") as dst:
                 dst.write(header)
                 with open(self.path, "rb") as src:
-                    for name in packed_names:
-                        if name in norm_replace:
-                            dst.write(norm_replace[name])
+                    for item in packed_entries:
+                        if item.tree_path in replacements_by_path:
+                            dst.write(replacements_by_path[item.tree_path])
                         else:
-                            old_entry = self._files[name]
-                            old_offset = int(old_entry["offset"])
+                            old_entry = item.entry
+                            old_offset = int(old_entry.get("offset", 0))
                             old_size = int(old_entry["size"])
                             src.seek(self._base_offset + old_offset)
                             remaining = old_size
                             while remaining > 0:
                                 chunk = src.read(min(remaining, 1024 * 1024))
                                 if not chunk:
-                                    raise ArchiveError(f"{self.path.name}: truncated while reading {name}")
+                                    raise ArchiveError(f"{self.path.name}: truncated while reading {item.raw_path}")
                                 dst.write(chunk)
                                 remaining -= len(chunk)
             os.replace(tmp_path, out_path)
@@ -355,21 +393,31 @@ class AsarArchive(Archive):
                 pass
             raise
 
-        return {"path": str(out_path), "replaced": len(norm_replace), "files": len(self._files)}
+        return {"path": str(out_path), "replaced": len(replacements_by_path), "files": len(self._files)}
 
     @staticmethod
     def _recompute_integrity(data: bytes, old_integrity: dict[str, Any]) -> dict[str, Any]:
         algo = old_integrity.get("algorithm", "SHA256")
-        block_size = int(old_integrity.get("blockSize", 4194304))
-        h = hashlib.new(algo.lower())
-        h.update(data)
-        file_hash = h.hexdigest()
+        if not isinstance(algo, str) or not algo.strip():
+            raise ArchiveError(f"invalid integrity algorithm: {algo!r}")
+        raw_block_size = old_integrity.get("blockSize", 4194304)
+        if isinstance(raw_block_size, bool) or not isinstance(raw_block_size, int) or raw_block_size <= 0:
+            raise ArchiveError(f"invalid integrity blockSize: {raw_block_size!r}")
+        block_size = raw_block_size
+
+        algo_name = algo.lower()
+        try:
+            h = hashlib.new(algo_name)
+            h.update(data)
+            file_hash = h.hexdigest()
+        except (ValueError, TypeError):
+            raise ArchiveError(f"unsupported integrity algorithm: {algo!r}") from None
 
         blocks: list[str] = []
-        if len(data) > 0 and block_size > 0:
+        if len(data) > 0:
             for boff in range(0, len(data), block_size):
                 chunk = data[boff : boff + block_size]
-                bh = hashlib.new(algo.lower())
+                bh = hashlib.new(algo_name)
                 bh.update(chunk)
                 blocks.append(bh.hexdigest())
 
