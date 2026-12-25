@@ -74,6 +74,7 @@ export async function home(params = {}) {
                   await runGroupSyncPatch({
                     groupId: group.groupId,
                     title: group.title,
+                    sourceLang: group.sourceLang,
                     onDone: refreshProjects,
                   });
                 } catch (err) {

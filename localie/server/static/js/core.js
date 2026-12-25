@@ -700,7 +700,11 @@ export function modal(title, body, actions = [], opts = {}) {
     },
   },
   h('header', {},
-    h('h2', { id: titleId, style: { margin: 0 } }, title),
+    opts.subtitle
+      ? h('div', { class: 'modal-title-group' },
+          h('h2', { id: titleId, style: { margin: 0 } }, title),
+          h('p', { class: 'modal-subtitle' }, opts.subtitle))
+      : h('h2', { id: titleId, style: { margin: 0 } }, title),
     h('div', { class: 'spacer' }),
     actions,
     headerCloseBtn),
@@ -1258,7 +1262,7 @@ export async function openRescanModal(info) {
     const deleting = delOld.checked;
     restoreBox.disabled = !deleting;
     dangerSection.hidden = !deleting;
-    dangerSection.style.display = deleting ? '' : 'none';
+    dangerSection.style.display = deleting ? 'flex' : 'none';
     if (!deleting) confirmInput.value = '';
     goBtn.className = deleting ? 'danger' : '';
     goBtn.textContent = deleting ? 'Delete project & re-scan' : 'Continue to folder scanner';

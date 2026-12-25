@@ -967,6 +967,9 @@ def rescan_game_group(
         raise HTTPException(404, f"no game group '{group_id}'")
 
     dry_run = body.dry_run
+    diff_offset = max(0, int(body.diff_offset or 0))
+    diff_limit = max(1, min(int(body.diff_limit or 200), 500))
+    active_slug = (body.active_slug or "").strip() or None
     keep_uids = body.keep_uids
     keep_all = body.keep_all
     exclude_uids = body.exclude_uids
@@ -1002,6 +1005,23 @@ def rescan_game_group(
                         p_open.close()
                     open_errors.append(err_entry)
             if not opened_projects:
+                if dry_run and open_errors:
+                    return {
+                        "dry_run": True,
+                        "group_id": group_id,
+                        "changed": [],
+                        "changed_files": [],
+                        "projects": [],
+                        "errors": open_errors,
+                        "diffs": [],
+                        "diff_offset": diff_offset,
+                        "diff_limit": diff_limit,
+                        "diff_total": 0,
+                        "has_more_diffs": False,
+                        "qa_error_count": 0,
+                        "qa_error_uids": [],
+                        "preview_lang": "",
+                    }
                 raise ValueError(f"no healthy projects available in game group '{group_id}'")
 
             generic_projects = [p for p in opened_projects if p.config.get("game") == "generic"]
@@ -1011,12 +1031,16 @@ def rescan_game_group(
             seen_changed: set[str] = set()
             per_project: list[dict] = []
             errors: list[dict] = list(open_errors)
+            dry_run_payload: dict | None = None
 
             if generic_projects:
                 res = gamefolder.refresh_group(
                     generic_projects,
                     progress=progress,
                     dry_run=dry_run,
+                    diff_offset=diff_offset,
+                    diff_limit=diff_limit,
+                    active_slug=active_slug,
                     keep_uids=keep_uids,
                     keep_all=keep_all,
                     exclude_uids=exclude_uids,
@@ -1029,9 +1053,21 @@ def rescan_game_group(
                         all_changed.append(f)
                 per_project.extend(res.get("projects") or [])
                 errors.extend(res.get("errors") or [])
+                if dry_run:
+                    dry_run_payload = {
+                        "diffs": res.get("diffs") or [],
+                        "diff_offset": res.get("diff_offset", diff_offset),
+                        "diff_limit": res.get("diff_limit", diff_limit),
+                        "diff_total": res.get("diff_total", 0),
+                        "has_more_diffs": bool(res.get("has_more_diffs", False)),
+                        "qa_error_count": res.get("qa_error_count", 0),
+                        "qa_error_uids": list(res.get("qa_error_uids") or []),
+                        "preview_lang": res.get("preview_lang", ""),
+                    }
 
             if other_projects:
                 extracted_by_path: dict[str, list] = {}
+                other_dry_pairs: list[tuple[Project, dict]] = []
                 for p in other_projects:
                     progress(f"Updating {p.config['target_lang']} ({p.slug})…")
                     try:
@@ -1045,29 +1081,23 @@ def rescan_game_group(
                             entries = p.adapter.extract(str(src_path))
                             extracted_by_path[key] = entries
                         progress(f"{'Previewing' if dry_run else 'Updating'} {p.config['target_lang']} ({p.slug})…")
-                        if dry_run:
-                            imp = p.import_source(
-                                progress=progress,
-                                dry_run=True,
-                                entries_override=entries,
-                                diff_offset=0,
-                                diff_limit=1,
-                            )
-                        else:
-                            imp = p.import_source(
-                                progress=progress,
-                                keep_uids=keep_uids,
-                                keep_all=keep_all,
-                                exclude_uids=exclude_uids,
-                                keep_approvals=keep_approvals,
-                                entries_override=entries,
-                            )
+                        imp = p.import_source(
+                            progress=progress,
+                            dry_run=dry_run,
+                            diff_offset=diff_offset,
+                            diff_limit=diff_limit,
+                            keep_uids=keep_uids,
+                            keep_all=keep_all,
+                            exclude_uids=exclude_uids,
+                            keep_approvals=keep_approvals,
+                            entries_override=entries,
+                        )
                         changed_files = [src_path.name] if (imp.get("added") or imp.get("changed") or imp.get("obsolete")) else []
                         for f in changed_files:
                             if f not in seen_changed:
                                 seen_changed.add(f)
                                 all_changed.append(f)
-                        per_project.append({
+                        row = {
                             "slug": p.slug,
                             "name": p.name,
                             "target_code": p.config["target_code"],
@@ -1079,8 +1109,12 @@ def rescan_game_group(
                             "demoted": imp.get("demoted", 0),
                             "obsolete": imp.get("obsolete", 0),
                             "total": imp.get("total", 0),
-                            "qa_error_count": imp.get("qa_error_count", 0),
-                        })
+                        }
+                        if dry_run:
+                            row["qa_error_count"] = imp.get("qa_error_count", 0)
+                            row["qa_error_uids"] = imp.get("qa_error_uids", [])
+                            other_dry_pairs.append((p, imp))
+                        per_project.append(row)
                     except jobs.Cancelled:
                         raise
                     except Exception as exc:
@@ -1091,8 +1125,26 @@ def rescan_game_group(
                             "target_lang": p.config.get("target_lang", ""),
                             "error": str(exc),
                         })
+                if dry_run and (dry_run_payload is None or (dry_run_payload.get("diff_total") or 0) == 0):
+                    merged_other = gamefolder._merge_group_dry_run_diffs(
+                        other_dry_pairs,
+                        diff_offset=diff_offset,
+                        diff_limit=diff_limit,
+                        active_slug=active_slug,
+                    )
+                    if dry_run_payload is None:
+                        dry_run_payload = merged_other
+                    else:
+                        qa_uids = list(dict.fromkeys(
+                            list(dry_run_payload.get("qa_error_uids") or []) + list(merged_other.get("qa_error_uids") or [])
+                        ))
+                        dry_run_payload = {
+                            **merged_other,
+                            "qa_error_uids": qa_uids,
+                            "qa_error_count": len(qa_uids),
+                        }
 
-            return {
+            out = {
                 "dry_run": dry_run,
                 "group_id": group_id,
                 "changed": all_changed,
@@ -1101,6 +1153,18 @@ def rescan_game_group(
                 "qa_error_count": sum(row.get("qa_error_count", 0) for row in per_project),
                 "errors": errors,
             }
+            if dry_run:
+                out.update(dry_run_payload or {
+                    "diffs": [],
+                    "diff_offset": diff_offset,
+                    "diff_limit": diff_limit,
+                    "diff_total": 0,
+                    "has_more_diffs": False,
+                    "qa_error_count": 0,
+                    "qa_error_uids": [],
+                    "preview_lang": "",
+                })
+            return out
         finally:
             for p in opened_projects:
                 p.close()

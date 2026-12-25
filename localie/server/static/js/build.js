@@ -579,6 +579,8 @@ export async function buildPage() {
             await runGroupSyncPatch({
               groupId: state.info.game_group,
               title: state.info.game_title || state.info.game_name || state.info.name,
+              sourceLang: state.info.source_lang,
+              activeSlug: slug,
               statusEl: bg3SyncStatus,
               onDone: async () => {
                 captureCurrentDrafts();
@@ -926,6 +928,8 @@ function genericGamePage(g, body) {
             await runGroupSyncPatch({
               groupId: state.info.game_group,
               title: state.info.game_title || state.info.game_name || state.info.name,
+              sourceLang: state.info.source_lang,
+              activeSlug: slug,
               statusEl: status,
               onDone: async () => {
                 state.info = await api(`/p/${slug}`);
