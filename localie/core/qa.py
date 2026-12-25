@@ -253,10 +253,12 @@ def validate_unit(
     strict_breaks = not (u_uid and free and free(u_uid))
 
     if val_ctx is None:
-        if keep is None:
-            keep = {r["term"] for r in glossary.usable_rows(project.conn, project=project) if r["keep_original"]}
         if vocab is None:
             vocab = project.vocab()
+        if keep is None:
+            bundle_m, keep = glossary.matcher_bundle(project.conn, vocab, project=project)
+            if matcher is None:
+                matcher = bundle_m
         val_ctx = markup.context(
             project.adapter, project.lang, allow_latin=keep, vocab=vocab,
             source_lang=project.source_lang,

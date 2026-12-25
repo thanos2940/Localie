@@ -210,10 +210,16 @@ SKIP_KINDS = ("dev", "empty")
 LEGACY_ANTIGRAVITY_MODELS = ("gemini-3.8-flash-low", "gemini-hydrogen-low")
 
 
-def clear_caches(folder: Path, *, include_vocab: bool = False) -> None:
-    """Drop in-memory stats and section caches (and optionally vocab cache) for a project folder."""
-    from . import sections
+def cached_vocab(project: "Project") -> set[str] | None:
+    """Return the currently cached in-memory vocabulary set for ``project``, or None if cold."""
+    key = (str(project.folder), project.config.get("imported_at"))
+    with _VOCAB_LOCK:
+        return _VOCAB.get(key)
 
+
+def clear_caches(folder: Path, *, include_vocab: bool = False) -> None:
+    """Drop in-memory stats, section, and glossary caches (and optionally vocab cache) for a project folder."""
+    from . import sections
     key = str(Path(folder))
     with _STATS_LOCK:
         _STATS.pop(key, None)
@@ -222,6 +228,8 @@ def clear_caches(folder: Path, *, include_vocab: bool = False) -> None:
         with _VOCAB_LOCK:
             for k in [k for k in _VOCAB if k[0] == key]:
                 _VOCAB.pop(k, None)
+    from . import glossary as _glossary
+    _glossary.clear_matcher_cache(folder)
 
 
 def delete_project(folder: Path) -> None:
@@ -234,6 +242,8 @@ def delete_project(folder: Path) -> None:
     folder = Path(folder)
     resolved_key = str(folder.resolve())
     clear_caches(folder, include_vocab=True)
+    from . import glossary as _glossary
+    _glossary.clear_matcher_cache(folder, drop_lock=True)
     key = str(folder)
     with _STATS_LOCK:
         _STATS_LOCKS.pop(key, None)

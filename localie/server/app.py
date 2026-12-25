@@ -1953,8 +1953,8 @@ def _row(r) -> dict:
 
 
 def _unit_raw_issues(
-    p: Project, r, matches=None, *, keep: set[str] | None = None, matcher=None,
-    val_ctx: markup.ValidationContext | None = None, check_stored: bool = True,
+    p: Project, r, matches=None, *, keep: set[str] | frozenset[str] | None = None, matcher=None,
+    vocab: set[str] | None = None, val_ctx: markup.ValidationContext | None = None, check_stored: bool = True,
 ) -> list[dict]:
     """Compute raw QA issues for a saved unit row, including plural forms, target_f, kept-unchanged conversion, and stored QA-only flags."""
     target = r["target"] or ""
@@ -1966,6 +1966,7 @@ def _unit_raw_issues(
         matches=matches,
         keep=keep,
         matcher=matcher,
+        vocab=vocab,
         val_ctx=val_ctx,
         include_glossary=True,
         include_kept=True,
@@ -2006,7 +2007,9 @@ def unit_detail(slug: str, uid: int):
         r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
             raise HTTPException(404)
-        m = glossary.matcher(p.conn, p.vocab(), project=p).find(plurals.source_line(r))
+        vocab = p.vocab()
+        g_matcher, keep = glossary.matcher_bundle(p.conn, vocab, project=p)
+        m = g_matcher.find(plurals.source_line(r))
         hist = p.conn.execute(
             "SELECT id, target, target_f, plural_forms, status, origin, at, batch_id FROM history WHERE unit_id=? ORDER BY id DESC LIMIT 20",
             (uid,),
@@ -2030,7 +2033,7 @@ def unit_detail(slug: str, uid: int):
             h_item["batch_twins"] = twin_counts.get(h_item["batch_id"], 0) if h_item["batch_id"] else 0
         twins = p.conn.execute("SELECT count(*) FROM units WHERE source_hash=?", (r["source_hash"],)).fetchone()[0]
         similar = [s for s in tasks.similar_examples(p, [r], 6) if s["id"] != uid] if r["kind"] != "name" else []
-        raw_issues = _unit_raw_issues(p, r, m) if r["target"] else []
+        raw_issues = _unit_raw_issues(p, r, m, keep=keep, matcher=g_matcher, vocab=vocab) if r["target"] else []
         issues, dismissed_issues = _partition_unit_issues(
             p.conn, uid, r["target"], raw_issues,
             plural_forms=r["plural_forms"], target_f=r["target_f"],
@@ -2052,6 +2055,17 @@ def _escape_like(s: str) -> str:
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+CONCORDANCE_FTS_CANDIDATE_LIMIT = 200
+CONCORDANCE_FALLBACK_SCAN_LIMIT = 5000
+_CONCORDANCE_STATUS_RANK = {"reviewed": 0, "checked": 1, "translated": 2}
+_CONCORDANCE_FALLBACK_BUCKETS = (
+    "u.status = 'reviewed'",
+    "u.status = 'checked'",
+    "u.status = 'translated'",
+    "u.status NOT IN ('reviewed', 'checked', 'translated', 'obsolete')",
+)
+
+
 @app.get("/api/p/{slug}/concordance")
 def concordance(slug: str, q: str = "", field: str = "both",
                 exclude_id: int | None = None, translated_only: bool = True,
@@ -2062,48 +2076,76 @@ def concordance(slug: str, q: str = "", field: str = "both",
     with opened(slug) as p:
         if not q:
             return {"rows": [], "has_more": False}
-        where: list[str] = ["u.status != 'obsolete'"]
-        params: list = []
-        if exclude_id is not None:
-            where.append("u.id != ?")
-            params.append(exclude_id)
-        if translated_only:
-            where.append("u.target IS NOT NULL AND trim(u.target) != ''")
-        status_rank = (
-            "CASE u.status "
-            "WHEN 'reviewed' THEN 0 "
-            "WHEN 'checked' THEN 1 "
-            "WHEN 'translated' THEN 2 "
-            "ELSE 3 END"
-        )
         match_expr = db.fts_query(q, cols)
         if match_expr is not None:
-            from_sql = "units_fts f JOIN units u ON u.id = f.rowid"
-            where.insert(0, "units_fts MATCH ?")
-            params.insert(0, match_expr)
-            order_sql = f"{status_rank}, bm25(units_fts), u.id"
+            where: list[str] = ["units_fts MATCH ?", "u.status != 'obsolete'"]
+            params: list = [match_expr]
+            if exclude_id is not None:
+                where.append("u.id != ?")
+                params.append(exclude_id)
+            if translated_only:
+                where.append("u.target IS NOT NULL AND trim(u.target) != ''")
+            candidate_limit = max(int(CONCORDANCE_FTS_CANDIDATE_LIMIT), page_limit + 1)
+            sql = (
+                "SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.speaker, f.rank AS score "
+                "FROM units_fts f JOIN units u ON u.id = f.rowid "
+                f"WHERE {' AND '.join(where)} "
+                "ORDER BY f.rank LIMIT ?"
+            )
+            candidates = p.conn.execute(sql, (*params, candidate_limit)).fetchall()
+            candidates.sort(key=lambda r: (_CONCORDANCE_STATUS_RANK.get(r["status"], 3), r["score"], r["id"]))
+            has_more = len(candidates) > page_limit
+            fetched = candidates[:page_limit]
         else:
             folded_q = langs.fold(q)
             if not folded_q:
                 return {"rows": [], "has_more": False}
-            like = f"%{_escape_like(folded_q)}%"
-            parts: list[str] = []
-            if "source" in cols:
-                parts.append("(fold(u.source) LIKE ? ESCAPE '\\' OR fold(coalesce(u.source_plural, '')) LIKE ? ESCAPE '\\')")
-                params.extend([like, like])
-            if "target" in cols:
-                parts.append("fold(coalesce(u.target, '')) LIKE ? ESCAPE '\\'")
-                params.append(like)
-            where.append("(" + " OR ".join(parts) + ")")
-            from_sql = "units u"
-            order_sql = f"{status_rank}, u.id"
-        sql = (
-            "SELECT u.id, u.uid, u.kind, u.status, u.source, u.target, u.speaker "
-            f"FROM {from_sql} WHERE {' AND '.join(where)} "
-            f"ORDER BY {order_sql} LIMIT ?"
-        )
-        fetched = p.conn.execute(sql, (*params, page_limit + 1)).fetchall()
-        has_more = len(fetched) > page_limit
+            check_source = "source" in cols
+            check_target = "target" in cols
+            scan_limit = max(1, int(CONCORDANCE_FALLBACK_SCAN_LIMIT))
+            scanned = 0
+            capped = False
+            matched: list[sqlite3.Row] = []
+            for bucket_cond in _CONCORDANCE_FALLBACK_BUCKETS:
+                remaining = scan_limit - scanned
+                where_parts = [bucket_cond]
+                params = []
+                if exclude_id is not None:
+                    where_parts.append("u.id != ?")
+                    params.append(exclude_id)
+                sql = (
+                    "SELECT u.id, u.uid, u.kind, u.status, u.source, u.source_plural, u.target, u.speaker "
+                    f"FROM units u WHERE {' AND '.join(where_parts)} LIMIT ?"
+                )
+                cur = p.conn.execute(sql, (*params, remaining + 1))
+                try:
+                    for r in cur:
+                        if scanned >= scan_limit:
+                            capped = True
+                            break
+                        scanned += 1
+                        tgt = r["target"]
+                        if translated_only and not (tgt and tgt.strip()):
+                            continue
+                        hit = (
+                            check_source and (
+                                folded_q in langs.fold(r["source"] or "")
+                                or folded_q in langs.fold(r["source_plural"] or "")
+                            )
+                        ) or (
+                            check_target and folded_q in langs.fold(tgt or "")
+                        )
+                        if hit:
+                            matched.append(r)
+                            if len(matched) > page_limit:
+                                break
+                finally:
+                    cur.close()
+                if capped or len(matched) > page_limit:
+                    break
+            matched.sort(key=lambda r: (_CONCORDANCE_STATUS_RANK.get(r["status"], 3), r["id"]))
+            has_more = capped or len(matched) > page_limit
+            fetched = matched[:page_limit]
         rows = [
             {
                 "id": r["id"],
@@ -2114,7 +2156,7 @@ def concordance(slug: str, q: str = "", field: str = "both",
                 "target": r["target"],
                 "speaker": r["speaker"],
             }
-            for r in fetched[:page_limit]
+            for r in fetched
         ]
         return {"rows": rows, "has_more": has_more}
 
@@ -2130,7 +2172,7 @@ def _trim_breaks(text: str, source: str) -> str:
 
 
 def _validate(p: Project, source: str, target: str, kind: str, matches=None, uid: str | None = None,
-              *, keep: set[str] | None = None, matcher=None, vocab: set[str] | None = None,
+              *, keep: set[str] | frozenset[str] | None = None, matcher=None, vocab: set[str] | None = None,
               val_ctx: markup.ValidationContext | None = None,
               check_stored: bool = True, include_kept: bool = False) -> list[dict]:
     """Issues for one translation; with ``uid`` also what depends on the string's file: whether its line
@@ -2158,6 +2200,8 @@ def _validate_unit_text(
     matches=None,
     *,
     target_f: str | None = None,
+    keep: set[str] | frozenset[str] | None = None,
+    vocab: set[str] | None = None,
     val_ctx: markup.ValidationContext | None = None,
     matcher=None,
     check_stored: bool = True,
@@ -2166,7 +2210,8 @@ def _validate_unit_text(
     if not forms and not unit["source_plural"] and not (target_f and target_f.strip()):
         return _validate(
             p, unit["source"], target, unit["kind"], matches, uid=unit["uid"],
-            val_ctx=val_ctx, matcher=matcher, check_stored=check_stored, include_kept=True,
+            keep=keep, vocab=vocab, val_ctx=val_ctx, matcher=matcher,
+            check_stored=check_stored, include_kept=True,
         )
     return qa.validate_unit(
         unit,
@@ -2175,6 +2220,8 @@ def _validate_unit_text(
         plural_forms=forms,
         target_f=target_f,
         matches=matches,
+        keep=keep,
+        vocab=vocab,
         val_ctx=val_ctx,
         matcher=matcher,
         include_glossary=True,
@@ -2262,12 +2309,12 @@ def restore_unit_warning(slug: str, uid: int, code: str = "", body: dict | None 
             raise HTTPException(404)
         if r["task_id"]:
             raise HTTPException(400, f"this string is part of open task {r['task_id']}; release the task first")
+        raw_issues = _unit_raw_issues(p, r) if r["target"] else []
         with db.Tx(p.conn):
             p.conn.execute(
                 "DELETE FROM dismissed_flags WHERE unit_id=? AND code=?",
                 (uid, target_code),
             )
-            raw_issues = _unit_raw_issues(p, r) if r["target"] else []
             active_issues, dismissed_issues = _partition_unit_issues(
                 p.conn, uid, r["target"], raw_issues,
                 plural_forms=r["plural_forms"], target_f=r["target_f"],
@@ -2317,7 +2364,10 @@ def _suggest_max_tokens(source: str) -> int:
     return max(256, min(4096, 2 * len(source or "")))
 
 
-def _suggest_from_tm(p: Project, r, matches: list[dict]) -> dict | None:
+def _suggest_from_tm(
+    p: Project, r, matches: list[dict], *, keep: set[str] | frozenset[str] | None = None,
+    matcher=None, vocab: set[str] | None = None,
+) -> dict | None:
     """Return a validated exact TM suggestion from the current project or tm.db, skipping the current target."""
     source_hash = r["source_hash"]
     if not source_hash:
@@ -2351,7 +2401,7 @@ def _suggest_from_tm(p: Project, r, matches: list[dict]) -> dict | None:
         if current_target and cand.strip() == current_target:
             continue
         cand_f = _trim_breaks(raw_target_f, source) if raw_target_f else None
-        issues = _validate(p, source, cand, kind, matches, uid=unit_uid)
+        issues = _validate(p, source, cand, kind, matches, uid=unit_uid, keep=keep, matcher=matcher, vocab=vocab)
         if cand_f:
             issues += [
                 dict(i, msg="feminine: " + i["msg"])
@@ -2371,8 +2421,14 @@ def suggest_unit(slug: str, uid: int):
         r = p.conn.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
         if r is None:
             raise HTTPException(404)
-        matches = glossary.matcher(p.conn, p.vocab(), project=p).find(r["source"])
-        tm_suggestion = _suggest_from_tm(p, r, matches) if not r["source_plural"] else None
+        vocab = p.vocab()
+        g_matcher, keep = glossary.matcher_bundle(p.conn, vocab, project=p)
+        matches = g_matcher.find(r["source"])
+        tm_suggestion = (
+            _suggest_from_tm(p, r, matches, keep=keep, matcher=g_matcher, vocab=vocab)
+            if not r["source_plural"]
+            else None
+        )
         if tm_suggestion is not None:
             return tm_suggestion
         around_ids: set[int] = set()
@@ -3168,9 +3224,8 @@ def units_bulk(slug: str, body: schemas.UnitsBulkRequest):
 
             pages = _select_bulk_units(p, selector, action="replace", dry_run=dry_run)
             vocab = p.vocab()
-            keep = {g["term"] for g in glossary.usable_rows(p.conn, project=p) if g["keep_original"]}
+            matcher, keep = glossary.matcher_bundle(p.conn, vocab, project=p)
             val_ctx = markup.context(p.adapter, p.lang, allow_latin=keep, vocab=vocab, source_lang=p.source_lang)
-            matcher = glossary.matcher(p.conn, vocab, project=p)
             stored_as = getattr(p.adapter, "stored_as", None)
 
             deadline = time.monotonic() + BULK_REPLACE_DEADLINE
@@ -3459,9 +3514,8 @@ def units_bulk(slug: str, body: schemas.UnitsBulkRequest):
             elif raw_code and raw_code != "all":
                 target_codes_r = [raw_code]
             vocab = p.vocab()
-            keep = {g["term"] for g in glossary.usable_rows(p.conn, project=p) if g["keep_original"]}
+            matcher, keep = glossary.matcher_bundle(p.conn, vocab, project=p)
             val_ctx = markup.context(p.adapter, p.lang, allow_latin=keep, vocab=vocab, source_lang=p.source_lang)
-            matcher = glossary.matcher(p.conn, vocab, project=p)
             stored_as = getattr(p.adapter, "stored_as", None)
             updated_total_r = 0
             restored_total = 0
