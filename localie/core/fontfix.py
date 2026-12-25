@@ -120,6 +120,15 @@ def font_bytes(font_id: str) -> bytes:
     raise KeyError(f"unknown font id: {font_id}")
 
 
+def scan_status(fonts: list[dict], diagnostics: list[dict]) -> str:
+    """Classify a font scan outcome as 'complete', 'partial', or 'failed'."""
+    if not diagnostics:
+        return "complete"
+    if fonts or all(d.get("code") == "truncated" for d in diagnostics):
+        return "partial"
+    return "failed"
+
+
 def scan_project_fonts(
     p: Project,
     progress: Callable[[str], None] = lambda m: None,
@@ -867,7 +876,8 @@ def _parse_ai_json(text: str) -> dict:
 
 def match_with_ai(p: Project, missing_fonts: list[dict] | None = None,
                   progress: Callable[[str], None] = lambda m: None,
-                  call_fn: Callable[[str], tuple[str, str]] | None = None) -> dict:
+                  call_fn: Callable[[str], tuple[str, str]] | None = None,
+                  diagnostics: list[dict] | None = None) -> dict:
     """Ask the configured AI agent CLI to match each incompatible game font to the closest library font.
     Falls back cleanly to heuristic matching if no CLI is available or the reply cannot be parsed."""
     from ..server import runner
@@ -876,11 +886,21 @@ def match_with_ai(p: Project, missing_fonts: list[dict] | None = None,
     lib = library(script)
     if not lib:
         raise ValueError("no compatible replacement fonts found in tools/fonts/")
+    diags: list[dict] = diagnostics if diagnostics is not None else []
     if missing_fonts is None:
-        missing_fonts = scan_project_fonts(p, progress=progress)
+        missing_fonts = scan_project_fonts(p, progress=progress, diagnostics=diags)
+    status = scan_status(missing_fonts, diags)
     if not missing_fonts:
-        db.set_meta(p.conn, PREPARED_META_KEY, {"at": db.now(), "used_ai": False, "model": "", "count": 0})
-        return {"matched": {}, "used_ai": False, "model": "", "count": 0}
+        if not diags:
+            db.set_meta(p.conn, PREPARED_META_KEY, {"at": db.now(), "used_ai": False, "model": "", "count": 0})
+        return {
+            "matched": {},
+            "used_ai": False,
+            "model": "",
+            "count": 0,
+            "diagnostics": list(diags),
+            "scan_status": status,
+        }
 
     fallback = match_heuristic(missing_fonts, lib)
     replaceable = [f for f in missing_fonts if f.get("action") != "tmp_multi_atlas"]
@@ -926,5 +946,13 @@ def match_with_ai(p: Project, missing_fonts: list[dict] | None = None,
     # Fill any unmatched / multi-atlas fonts with heuristic / deterministic entries
     merged = {**fallback, **chosen}
     saved = save_replacements(p, merged)
-    db.set_meta(p.conn, PREPARED_META_KEY, {"at": db.now(), "used_ai": used_ai, "model": model_used, "count": len(saved)})
-    return {"matched": saved, "used_ai": used_ai, "model": model_used, "count": len(saved)}
+    if not diags:
+        db.set_meta(p.conn, PREPARED_META_KEY, {"at": db.now(), "used_ai": used_ai, "model": model_used, "count": len(saved)})
+    return {
+        "matched": saved,
+        "used_ai": used_ai,
+        "model": model_used,
+        "count": len(saved),
+        "diagnostics": list(diags),
+        "scan_status": status,
+    }

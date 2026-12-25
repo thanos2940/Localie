@@ -181,7 +181,7 @@ def test_runner_prepare_runs_auto_fonts_once(tmp_path: Path, monkeypatch):
         ]
         scan_calls = 0
 
-        def fake_scan(proj, progress=lambda m: None):
+        def fake_scan(proj, progress=lambda m: None, diagnostics=None):
             nonlocal scan_calls
             scan_calls += 1
             return missing
@@ -1533,6 +1533,161 @@ def test_unity_styled_dynamic_fallback_end_to_end_scan_match_rebuild_verify(tmp_
         assert unity.verify_font_inventory(ar.font_inventory(), fpatches) == []
     finally:
         db.close_all_pools()
+
+
+def test_scan_status_classification():
+    assert fontfix.scan_status([], []) == "complete"
+    assert fontfix.scan_status([{"key": "a.ttf"}], []) == "complete"
+    assert fontfix.scan_status([], [{"code": "truncated", "message": "capped"}]) == "partial"
+    assert fontfix.scan_status([{"key": "a.ttf"}], [{"code": "archive_read_error"}]) == "partial"
+    assert fontfix.scan_status([], [{"code": "archive_read_error"}]) == "failed"
+    assert fontfix.scan_status([], [{"code": "missing_unitypy"}]) == "failed"
+    assert fontfix.scan_status([], [{"code": "truncated"}, {"code": "unreadable_font"}]) == "failed"
+
+
+def test_match_with_ai_diagnostics_guard_failed_partial_and_recovered(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    (game_dir / "localization").mkdir(parents=True)
+    (game_dir / "localization" / "en.json").write_text(json.dumps({"k1": "Hello world"}), encoding="utf-8")
+
+    # Broken pak + corrupt loose font -> scan returns [] with archive_read_error and unreadable_font
+    bad_pak = game_dir / "broken.pak"
+    bad_pak.write_bytes(b"not-a-valid-pak")
+    fonts_sub = game_dir / "fonts"
+    fonts_sub.mkdir()
+    corrupt_ttf = fonts_sub / "corrupt.ttf"
+    corrupt_ttf.write_bytes(b"not-a-valid-sfnt")
+
+    rep = scanner.scan(game_dir, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("MatchDiagGuard", "Greek", "el", str(game_dir),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        p.adapter.manifest["resources"].append({"container": "ue_pak", "path": "broken.pak"})
+        monkeypatch.setattr(runner, "engine_command", lambda e: None)
+
+        # 1) Failed scan: diagnostics surfaced, PREPARED_META_KEY NOT written
+        out_failed = fontfix.match_with_ai(p)
+        assert out_failed["scan_status"] == "failed"
+        assert out_failed["count"] == 0
+        assert out_failed["matched"] == {}
+        assert {d["code"] for d in out_failed["diagnostics"]} >= {"archive_read_error", "unreadable_font"}
+        assert db.get_meta(p.conn, fontfix.PREPARED_META_KEY) is None
+
+        # 2) Partial scan: valid Latin-only font discovered alongside corrupt font/pak
+        latin_only = _build_sfnt(_cmap_table([(3, 10, _cmap_fmt12([(0x0041, 0x005A, 1)]))]))
+        (fonts_sub / "ui.ttf").write_bytes(latin_only)
+        out_partial = fontfix.match_with_ai(p)
+        assert out_partial["scan_status"] == "partial"
+        assert out_partial["count"] == 1
+        assert "fonts/ui.ttf" in out_partial["matched"]
+        assert "fonts/ui.ttf" in fontfix.saved_replacements(p)
+        assert {d["code"] for d in out_partial["diagnostics"]} >= {"archive_read_error", "unreadable_font"}
+        assert db.get_meta(p.conn, fontfix.PREPARED_META_KEY) is None
+
+        # 3) Recovered clean scan: remove broken archive + corrupt font -> writes PREPARED_META_KEY
+        p.adapter.manifest["resources"] = [
+            r for r in p.adapter.manifest["resources"] if r.get("path") != "broken.pak"
+        ]
+        corrupt_ttf.unlink()
+        out_clean = fontfix.match_with_ai(p)
+        assert out_clean["scan_status"] == "complete"
+        assert out_clean["diagnostics"] == []
+        assert out_clean["count"] == 1
+        prep = db.get_meta(p.conn, fontfix.PREPARED_META_KEY)
+        assert prep is not None and prep["count"] == 1
+    finally:
+        p.close()
+        db.close_all_pools()
+
+
+def test_runner_prepare_fonts_skips_cache_on_failed_and_partial_scans(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    (game_dir / "localization").mkdir(parents=True)
+    (game_dir / "localization" / "en.json").write_text(json.dumps({"k1": "Hello world"}), encoding="utf-8")
+
+    rep = scanner.scan(game_dir, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project("RunnerDiagGuard", "Greek", "el", str(game_dir),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        (p.folder / "context_guide.md").write_text("# Context\n\nA dark mystery game.\n" * 12, encoding="utf-8")
+        (p.folder / "style_rules.md").write_text("- **Tone**: Natural Greek.\n" * 12, encoding="utf-8")
+
+        scan_calls = 0
+        mode = {"state": "failed"}
+        missing_font = [{
+            "key": "fonts/ui.ttf",
+            "path": "fonts/ui.ttf",
+            "member": "",
+            "container": "",
+            "install": "replace",
+            "name": "UI Sans",
+            "coverage": 0.0,
+        }]
+
+        def fake_scan(proj, progress=lambda m: None, diagnostics=None):
+            nonlocal scan_calls
+            scan_calls += 1
+            if mode["state"] == "failed":
+                if diagnostics is not None:
+                    diagnostics.append({
+                        "code": "archive_read_error",
+                        "message": "Could not open broken.pak: corrupt header",
+                        "path": "broken.pak",
+                    })
+                return []
+            if mode["state"] == "partial":
+                if diagnostics is not None:
+                    diagnostics.append({
+                        "code": "archive_read_error",
+                        "message": "Could not open broken.pak: corrupt header",
+                        "path": "broken.pak",
+                    })
+                return missing_font
+            return []
+
+        monkeypatch.setattr(fontfix, "scan_project_fonts", fake_scan)
+        monkeypatch.setattr(runner, "engine_command", lambda e: None)
+
+        r = runner.Runner(p.folder)
+        r.lanes[0] = {"state": "starting"}
+        logs: list[tuple[str, str]] = []
+        r.log = lambda msg, level="info": logs.append((msg, level))  # type: ignore[method-assign]
+
+        # 1) Failed scan: logs warning, skips PREPARED_META_KEY
+        r._prepare_fonts(p)
+        assert scan_calls == 1
+        assert db.get_meta(p.conn, fontfix.PREPARED_META_KEY) is None
+        assert any(level == "warn" and "corrupt header" in msg for msg, level in logs)
+        assert not any("all detected game fonts support" in msg for msg, _ in logs)
+
+        # 2) Partial scan with missing font: saves replacements, logs warning, still skips PREPARED_META_KEY
+        logs.clear()
+        mode["state"] = "partial"
+        r._prepare_fonts(p)
+        assert scan_calls == 2
+        assert "fonts/ui.ttf" in fontfix.saved_replacements(p)
+        assert db.get_meta(p.conn, fontfix.PREPARED_META_KEY) is None
+        assert any(level == "warn" and "partial" in msg and "corrupt header" in msg for msg, level in logs)
+
+        # 3) Clear saved replacements and recover to clean scan -> retries and caches PREPARED_META_KEY
+        db.set_meta(p.conn, fontfix.META_KEY, {})
+        logs.clear()
+        mode["state"] = "clean"
+        r._prepare_fonts(p)
+        assert scan_calls == 3
+        prep = db.get_meta(p.conn, fontfix.PREPARED_META_KEY)
+        assert prep is not None and prep["count"] == 0
+        assert any("all detected game fonts support" in msg for msg, _ in logs)
+    finally:
+        p.close()
+        db.close_all_pools()
+
 
 
 

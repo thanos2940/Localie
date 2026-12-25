@@ -388,3 +388,93 @@ def test_api_fonts_scan_status_complete_partial_and_failed(tmp_path: Path, monke
         assert r.json()["scan_status"] == "partial"
     finally:
         db.close_all_pools()
+
+
+def test_api_fonts_match_surfaces_diagnostics_and_guards_prepared_cache(tmp_path: Path, monkeypatch):
+    p, game_dir, a_path, b_path = _make_two_file_generic_project(tmp_path, monkeypatch)
+    slug = p.slug
+    folder = p.folder
+    p.close()
+    try:
+        client = _api_client()
+        monkeypatch.setattr(runner_mod, "engine_command", lambda e: None)
+
+        def _read_prepared():
+            proj = Project(folder)
+            try:
+                return db.get_meta(proj.conn, fontfix.PREPARED_META_KEY)
+            finally:
+                proj.close()
+
+        # 1) Failed scan -> scan_status="failed", diagnostics present, PREPARED_META_KEY unset
+        def _failed_scan(proj, progress=lambda m: None, diagnostics=None):
+            if diagnostics is not None:
+                diagnostics.append({
+                    "code": "archive_read_error",
+                    "message": "Could not open broken.pak: bad magic",
+                    "path": "Paks/broken.pak",
+                })
+            return []
+
+        monkeypatch.setattr(fontfix, "scan_project_fonts", _failed_scan)
+        resp = client.post(f"/api/p/{slug}/fonts/match")
+        assert resp.status_code == 200
+        job = _wait_job(client, resp.json()["job"])
+        assert job["status"] == "done"
+        res = job["result"]
+        assert res["scan_status"] == "failed"
+        assert res["count"] == 0
+        assert res["matched"] == {}
+        assert res["used_ai"] is False
+        assert res["model"] == ""
+        assert len(res["diagnostics"]) == 1
+        assert res["diagnostics"][0]["code"] == "archive_read_error"
+        assert _read_prepared() is None
+
+        # 2) Partial scan -> replacements saved, scan_status="partial", PREPARED_META_KEY still unset
+        def _partial_scan(proj, progress=lambda m: None, diagnostics=None):
+            if diagnostics is not None:
+                diagnostics.append({
+                    "code": "unreadable_font",
+                    "message": "Could not parse font cmap for broken.ttf",
+                    "path": "fonts/broken.ttf",
+                })
+            return [{
+                "key": "fonts/ui.ttf",
+                "path": "fonts/ui.ttf",
+                "member": "",
+                "container": "",
+                "install": "replace",
+                "name": "UI",
+                "coverage": 0.0,
+                "size": 1024,
+                "engine_fallback": False,
+            }]
+
+        monkeypatch.setattr(fontfix, "scan_project_fonts", _partial_scan)
+        resp2 = client.post(f"/api/p/{slug}/fonts/match")
+        assert resp2.status_code == 200
+        job2 = _wait_job(client, resp2.json()["job"])
+        assert job2["status"] == "done"
+        res2 = job2["result"]
+        assert res2["scan_status"] == "partial"
+        assert res2["count"] == 1
+        assert "fonts/ui.ttf" in res2["matched"]
+        assert len(res2["diagnostics"]) == 1
+        assert res2["diagnostics"][0]["code"] == "unreadable_font"
+        assert _read_prepared() is None
+
+        # 3) Clean recovered scan -> scan_status="complete", diagnostics=[], PREPARED_META_KEY written
+        monkeypatch.setattr(fontfix, "scan_project_fonts", lambda proj, progress=lambda m: None, diagnostics=None: [])
+        resp3 = client.post(f"/api/p/{slug}/fonts/match")
+        assert resp3.status_code == 200
+        job3 = _wait_job(client, resp3.json()["job"])
+        assert job3["status"] == "done"
+        res3 = job3["result"]
+        assert res3["scan_status"] == "complete"
+        assert res3["diagnostics"] == []
+        assert res3["count"] == 0
+        prep = _read_prepared()
+        assert prep is not None and prep["count"] == 0
+    finally:
+        db.close_all_pools()

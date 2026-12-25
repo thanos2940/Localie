@@ -4254,12 +4254,7 @@ def project_fonts(slug: str):
         script = fontscan.script_for(p.config.get("target_code") or "el")
         diagnostics: list[dict] = []
         fonts = fontfix.scan_project_fonts(p, diagnostics=diagnostics)
-        if not diagnostics:
-            scan_status = "complete"
-        elif fonts or all(d.get("code") == "truncated" for d in diagnostics):
-            scan_status = "partial"
-        else:
-            scan_status = "failed"
+        scan_status = fontfix.scan_status(fonts, diagnostics)
         return {
             "script": script,
             "fonts": fonts,
