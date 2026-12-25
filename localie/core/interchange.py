@@ -125,15 +125,6 @@ def _csv_safe(value: str | None) -> str:
 
 def _csv_unescape(value: str | None) -> str:
     text = value or ""
-    if text.startswith("'"):
-        stripped = text.lstrip("'")
-        if stripped and stripped[0] in _FORMULA_PREFIXES:
-            return text[1:]
-    return text
-
-
-def _csv_unescape(value: str | None) -> str:
-    text = value or ""
     if text.startswith("'") and _needs_csv_guard(text[1:]):
         return text[1:]
     return text
