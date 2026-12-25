@@ -1381,6 +1381,7 @@ class Runner:
         self.batch_sizes: dict[str, dict] ={m: dict(v) for m, v in (state.get("batch_sizes") or {}).items()}
         self.quota_streak: dict[str, int] = {}
         self.recovering: dict[str, int | None] = {k: None for k in self.pauses}  # model -> lane testing it after a pause
+        self._recovering_groups: dict[str, set[str]] = {}  # model -> quota-group sibling keys paused together
         self.quota: dict | None = None
         self.quota_lock = threading.Lock()
         self.unexported = 0
@@ -1617,6 +1618,7 @@ class Runner:
         with self.lock:
             self.pauses.clear()
             self.recovering.clear()
+            self._recovering_groups.clear()
             self._budget_paused.clear()
             self._unpriced_logged.clear()
             self._clear_api_saturation_gate()
@@ -1949,6 +1951,7 @@ class Runner:
                             self.pauses.pop(m, None)
                             save_needed = True
                         self.recovering.pop(m, None)
+                        self._recovering_groups.pop(m, None)
                     self._budget_paused.clear()
                 self._budget_logged = None
             if self._budget_paused != before_budget_paused:
@@ -2138,6 +2141,8 @@ class Runner:
         paused_waits: list[tuple[str, float]] = []
         waits: list[float] = []
         selected: tuple[str, str, list[str] | None] | None = None
+        cli_probing = False
+        probing_group: set[str] = set()
 
         with self.lock:
             for m in models:
@@ -2145,6 +2150,8 @@ class Runner:
                 if exclude and key in exclude:
                     continue
                 if api_engine.is_api(m):
+                    if lane is not None and cli_probing:
+                        continue
                     if budget["blocked"]:
                         if not blocked_reason:
                             blocked_reason = str(budget.get("reason") or "")
@@ -2179,12 +2186,19 @@ class Runner:
                     paused_waits.append((key, wait_s))
                     waits.append(wait_s)
                     continue
-                if lane is not None and key in self.recovering:
-                    owner = self.recovering[key]
-                    if owner not in (None, lane):
-                        waits.append(5.0)  # another lane is testing whether the quota is back
+                if lane is not None:
+                    if not api_engine.is_api(m) and key in probing_group:
+                        waits.append(5.0)
                         continue
-                    self.recovering[key] = lane
+                    if key in self.recovering:
+                        owner = self.recovering[key]
+                        if owner not in (None, lane):
+                            if not api_engine.is_api(m):
+                                cli_probing = True
+                                probing_group.update(self._recovery_group_members(key, models))
+                            waits.append(5.0)  # another lane is testing whether the quota is back
+                            continue
+                        self.recovering[key] = lane
                 selected = (m, call_engine, call_exe)
                 break
 
@@ -2223,15 +2237,35 @@ class Runner:
             return None, 0.0
         return None, 60.0
 
+    def _recovery_group_members(self, key: str, pool: list[str] | None = None) -> set[str]:
+        """Resolve tracked quota-group siblings for ``key``, falling back to cached ``self.quota`` (no I/O)."""
+        members: set[str] = {key}
+        tracked = self._recovering_groups.get(key)
+        if tracked:
+            members.update(tracked)
+        groups = (self.quota or {}).get("groups")
+        if groups and not api_engine.is_api(key):
+            grp = group_of(key, groups)
+            if grp is not None:
+                candidates = set(self.recovering) | set(self.quota_streak)
+                if pool:
+                    candidates.update((m or "default") for m in pool)
+                for cand in candidates:
+                    if not api_engine.is_api(cand) and group_of(cand, groups) is grp:
+                        members.add(cand)
+        return members
+
     def _pause(self, model: str, seconds: float, why: str, group: list[str] | None = None,
                touch_recovering: bool = True) -> None:
         """Pause ``model`` (and the other models of its quota ``group``). Several lanes reporting the
         same quota stop count once."""
         until_ts = time.time() + seconds
         keys = sorted({(m or "default") for m in (group or [model])})
+        released_probe = False
         with self.lock:
             fresh = [k for k in keys if self.pauses.get(k, 0) < until_ts - 60]
             budget_changed = False
+            group_keys = set(keys) if (touch_recovering and len(keys) > 1) else None
             for k in keys:
                 existing = self.pauses.get(k, 0)
                 if until_ts >= existing and k in self._budget_paused:
@@ -2239,7 +2273,13 @@ class Runner:
                     budget_changed = True
                 self.pauses[k] = max(existing, until_ts)
                 if touch_recovering:
+                    if self.recovering.get(k) is not None:
+                        released_probe = True
                     self.recovering[k] = None
+                    if group_keys is not None:
+                        self._recovering_groups[k] = set(group_keys)
+        if released_probe:
+            self._wake()
         if not fresh and not budget_changed:
             return
         self._save()
@@ -2249,9 +2289,14 @@ class Runner:
         self.log(f"{why} — {', '.join(keys)} paused until {until:%H:%M} ({_human(seconds)}).", "warn")
 
     def _recovered(self, model: str) -> None:
+        key = model or "default"
         with self.lock:
-            self.recovering.pop(model or "default", None)
-            self.quota_streak[model or "default"] = 0
+            members = self._recovery_group_members(key)
+            for k in members:
+                self.recovering.pop(k, None)
+                self._recovering_groups.pop(k, None)
+                self.quota_streak[k] = 0
+        self._wake()
 
     # ---- provider quota (Antigravity reports it exactly) ------------------------------------------
     def quota_status(self, force: bool = False) -> dict | None:
@@ -2494,10 +2539,14 @@ class Runner:
         return None, None, wait, None
 
     def _release_probe(self, model: str | None, lane: int) -> None:
+        released = False
         with self.lock:
             key = model or "default"
             if self.recovering.get(key) == lane:
                 self.recovering[key] = None
+                released = True
+        if released:
+            self._wake()
 
     # ---- lane loop -----------------------------------------------------------------------------
     def _lane(self, lane: int) -> None:

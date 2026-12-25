@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -3988,6 +3989,156 @@ def test_live_update_via_http_returns_400_on_invalid_config(project, monkeypatch
         r.stop(now=True)
         wait_done(r, timeout=5)
         runner_mod._RUNNERS.pop(project.folder.name, None)
+
+
+def test_recovery_probe_gates_paid_api_fallback(project, monkeypatch):
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+    project.update_settings({"api_fallbacks": "api:openai:gpt-4o-mini"})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="claude", model="cli-primary", fallback_models=[])
+    r._pause("cli-primary", 60, "quota")
+    r.pauses["cli-primary"] = time.time() - 1
+
+    # Interactive single-call selection (lane=None) must not mutate recovering ownership.
+    assert r._pick("translate", lane=None, check_quota=False) == ("cli-primary", 0.0)
+    assert r.recovering["cli-primary"] is None
+
+    # Lane 0 claims the recovery probe; sibling lanes 1-3 wait instead of spilling to the paid API.
+    assert r._pick("translate", lane=0, check_quota=False) == ("cli-primary", 0.0)
+    for sibling in (1, 2, 3):
+        assert r._pick("translate", lane=sibling, check_quota=False) == (None, 5.0)
+
+    # Once lane 0 recovers, sibling lanes resume on the free CLI model.
+    r._recovered("cli-primary")
+    for sibling in (1, 2, 3):
+        assert r._pick("translate", lane=sibling, check_quota=False) == ("cli-primary", 0.0)
+
+
+def test_recovery_probe_gates_same_quota_group_and_allows_cross_group_cli(project, monkeypatch):
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+    project.update_settings({"api_fallbacks": "api:openai:gpt-4o-mini"})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(
+        engine="antigravity",
+        model="gemini-2.5-pro",
+        fallback_models=["gemini-2.5-flash"],
+    )
+    r._pause("gemini-2.5-pro", 300, "quota", group=["gemini-2.5-pro", "gemini-2.5-flash"])
+    r.pauses["gemini-2.5-pro"] = time.time() - 1
+    r.pauses["gemini-2.5-flash"] = time.time() - 1
+
+    assert r._pick("translate", lane=0, check_quota=False) == ("gemini-2.5-pro", 0.0)
+    assert r._pick("translate", lane=1, check_quota=False) == (None, 5.0)
+    assert r.recovering["gemini-2.5-flash"] is None
+
+    # Cross-group CLI fallback remains selectable while the Gemini group is probing.
+    r.config["fallback_models"] = ["gemini-2.5-flash", "claude-sonnet-4-6"]
+    assert r._pick("translate", lane=1, check_quota=False) == ("claude-sonnet-4-6", 0.0)
+
+    # Reloaded state from disk (empty _recovering_groups) falls back to cached self.quota.
+    r.pauses["gemini-2.5-pro"] = time.time() + 300
+    r.pauses["gemini-2.5-flash"] = time.time() + 300
+    r._save()
+    r2 = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r2.config.update(
+        engine="antigravity",
+        model="gemini-2.5-pro",
+        fallback_models=["gemini-2.5-flash"],
+    )
+    r2.quota = {
+        "groups": [{"name": "Gemini Models", "description": "Gemini Flash, Gemini Pro", "buckets": []}],
+        "fetched": time.time(),
+    }
+    assert r2._recovering_groups == {}
+    r2.pauses["gemini-2.5-pro"] = time.time() - 1
+    r2.pauses["gemini-2.5-flash"] = time.time() - 1
+    assert r2._pick("translate", lane=0, check_quota=False) == ("gemini-2.5-pro", 0.0)
+    assert r2._pick("translate", lane=1, check_quota=False) == (None, 5.0)
+
+
+def test_recovered_clears_quota_group_and_wakes_sleeping_lanes(project):
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="gemini-2.5-pro", fallback_models=["gemini-2.5-flash"])
+    r._pause("gemini-2.5-pro", 300, "quota", group=["gemini-2.5-pro", "gemini-2.5-flash"])
+    r.quota_streak["gemini-2.5-pro"] = 2
+    r.quota_streak["gemini-2.5-flash"] = 2
+    r.pauses["gemini-2.5-pro"] = time.time() - 1
+    r.pauses["gemini-2.5-flash"] = time.time() - 1
+    assert r._pick("translate", lane=0, check_quota=False) == ("gemini-2.5-pro", 0.0)
+
+    r.wake_event.clear()
+    seq_before = r._wake_seq
+    r._recovered("gemini-2.5-pro")
+    assert "gemini-2.5-pro" not in r.recovering
+    assert "gemini-2.5-flash" not in r.recovering
+    assert r.quota_streak["gemini-2.5-pro"] == 0
+    assert r.quota_streak["gemini-2.5-flash"] == 0
+    assert r._wake_seq == seq_before + 1
+    assert r.wake_event.is_set()
+
+    # Verify a sleeping lane wakes immediately instead of waiting 6s.
+    r.wake_event.clear()
+    started = threading.Event()
+    finished = threading.Event()
+
+    def sleeper():
+        started.set()
+        r._sleep(6.0)
+        finished.set()
+
+    t = threading.Thread(target=sleeper, daemon=True)
+    t.start()
+    assert started.wait(1.0)
+    time.sleep(0.05)
+    t0 = time.monotonic()
+    r._recovered("gemini-2.5-pro")
+    assert finished.wait(1.0)
+    assert time.monotonic() - t0 < 1.0
+    t.join(timeout=1.0)
+
+
+def test_release_probe_and_failed_probe_wake_sleeping_lanes(project, monkeypatch):
+    monkeypatch.setattr(runner_mod, "antigravity_models", lambda force=False: [])
+    project.update_settings({"api_fallbacks": "api:openai:gpt-4o-mini"})
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="claude", model="cli-primary", fallback_models=[])
+    r._pause("cli-primary", 60, "quota")
+    r.pauses["cli-primary"] = time.time() - 1
+    assert r._pick("translate", lane=0, check_quota=False) == ("cli-primary", 0.0)
+
+    # Direct _release_probe (e.g. aborted probe) wakes sleeping lanes.
+    r.wake_event.clear()
+    seq_before = r._wake_seq
+    r._release_probe("cli-primary", 0)
+    assert r.recovering["cli-primary"] is None
+    assert r._wake_seq == seq_before + 1
+    assert r.wake_event.is_set()
+
+    # Re-claim probe, sleep a sibling lane, then fail the probe with a quota error.
+    assert r._pick("translate", lane=0, check_quota=False) == ("cli-primary", 0.0)
+    assert r._pick("translate", lane=1, check_quota=False) == (None, 5.0)
+    r.wake_event.clear()
+    started = threading.Event()
+    finished = threading.Event()
+
+    def sleeper():
+        started.set()
+        r._sleep(6.0)
+        finished.set()
+
+    t = threading.Thread(target=sleeper, daemon=True)
+    t.start()
+    assert started.wait(1.0)
+    time.sleep(0.05)
+    t0 = time.monotonic()
+    r._failure(runner_mod.Reply(failure="quota", message="Your AI credits balance is too low."), "cli-primary", 0, "t1")
+    r._release_probe("cli-primary", 0)
+    assert finished.wait(1.0)
+    assert time.monotonic() - t0 < 1.0
+    t.join(timeout=1.0)
+
+    # Sibling lane now fails over immediately to the configured paid API fallback.
+    assert r._pick("translate", lane=1, check_quota=False) == ("api:openai:gpt-4o-mini", 0.0)
 
 
 
