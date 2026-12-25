@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --bg: #f6f7f9; --panel: #ffffff; --panel-2: #f1f3f6; --border: #e1e4ea; --text: #1d2330; --muted: #5b6375;
   --accent: #5b5bd6; --accent-2: #ecebff; --on-accent: #ffffff; --ok: #14753d; --ok-bg: #e5f5ec; --on-ok: #ffffff; --warn: #945700; --warn-bg: #fff3dc;
   --err: #c03535; --err-bg: #fde8e8; --info-bg: #e8f1fd; --info: #2361b5; --tok: #7a3db8; --tok-bg: #f3eafc;
@@ -9,6 +10,7 @@
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --bg: #12141a; --panel: #1a1d25; --panel-2: #22262f; --border: #2e333e; --text: #e6e8ee; --muted: #9aa2b2;
     --accent: #8b8bff; --accent-2: #2a2950; --on-accent: #101223; --ok: #5bd18f; --ok-bg: #173226; --on-ok: #0b2116; --warn: #f0b552; --warn-bg: #3a2c12;
     --err: #ff7b7b; --err-bg: #3b1d1f; --info-bg: #1b2a40; --info: #8fb8ff; --tok: #d1a2ff; --tok-bg: #2f2340;
@@ -18,6 +20,7 @@
   }
 }
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #12141a; --panel: #1a1d25; --panel-2: #22262f; --border: #2e333e; --text: #e6e8ee; --muted: #9aa2b2;
   --accent: #8b8bff; --accent-2: #2a2950; --on-accent: #101223; --ok: #5bd18f; --ok-bg: #173226; --on-ok: #0b2116; --warn: #f0b552; --warn-bg: #3a2c12;
   --err: #ff7b7b; --err-bg: #3b1d1f; --info-bg: #1b2a40; --info: #8fb8ff; --tok: #d1a2ff; --tok-bg: #2f2340;
@@ -201,6 +204,7 @@ code, .mono { font-family: var(--mono); font-size: 12.5px; }
   transition: border-color .16s ease, box-shadow .16s ease; }
 .card + .card { margin-top: 14px; }
 .grid > .card + .card, .split > .card + .card { margin-top: 0; }
+.game-group-grid > .card { margin-top: 0; }
 .grid { display: grid; gap: 14px; }
 .g2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .g3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -276,7 +280,7 @@ code, .mono { font-family: var(--mono); font-size: 12.5px; }
 .donut-wrap { position: relative; width: 124px; height: 124px; display: grid; place-items: center; margin: 0 auto; }
 .donut-wrap svg { width: 124px; height: 124px; transform: rotate(-90deg); }
 .donut-center { position: absolute; text-align: center; pointer-events: none; }
-.donut-center .pct { font-size: 24px; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.donut-center .pct { font-size: 18px; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; max-width: 74px; }
 .donut-center .lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
 
 .seg-bar { display: flex; height: 14px; border-radius: 99px; overflow: hidden; background: var(--panel-2); border: 1px solid var(--border); }
@@ -382,7 +386,7 @@ code, .mono { font-family: var(--mono); font-size: 12.5px; }
 .cli-name { font-size: 14px; font-weight: 600; color: var(--text); min-width: 110px; }
 .cli-path { font-family: var(--mono); font-size: 12px; color: var(--muted); background: var(--panel-2);
   padding: 2px 8px; border-radius: 6px; word-break: break-all; }
-.provider-summary-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; }
+.provider-summary-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 8px; }
 .provider-summary-item { display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel-2); min-width: 0; }
 .provider-summary-name { font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -409,6 +413,7 @@ a:focus-visible, button:focus-visible, .btn:focus-visible, dialog.modal footer b
 input, select, textarea { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--border);
   border-radius: 8px; padding: 6px 9px; }
 input[type="range"] { padding: 0; border: none; background: transparent; accent-color: var(--accent); }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
 textarea { width: 100%; resize: vertical; line-height: 1.5; }
 label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); min-width: 0; }
