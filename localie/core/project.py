@@ -24,7 +24,7 @@ from ..paths import DEFAULTS_DIR, PROJECTS_DIR
 from . import db, langs, plurals
 from .atomic import atomic_write_text
 
-STUCK_AFTER = 3  # failed batches after which the runner leaves a string to a person
+STUCK_AFTER = db.STUCK_AFTER  # failed batches after which the runner leaves a string to a person
 SOURCE_CHANGE_CHUNK = 2000
 WAL_CHECKPOINT_ROWS = 10000
 _VOCAB: dict[tuple, set[str]] = {}
@@ -506,8 +506,11 @@ class Project:
             dirty = conn.total_changes != getattr(self, "_conn_changes", 0)
             db.release(conn)
             if dirty:
+                key = str(self.folder)
                 with _STATS_LOCK:
-                    _STATS.pop(str(self.folder), None)
+                    hit = _STATS.get(key)
+                    if hit is not None:
+                        _STATS[key] = (hit[0], None, hit[2])
 
     @staticmethod
     def delete(folder: Path) -> None:
@@ -952,8 +955,10 @@ class Project:
         has_base_writes = bool(inserts or versions or reclass or gone or adopted or extras or (changes and not chunk_changes))
         if has_base_writes:
             with db.Tx(conn):
-                if bulk:  # indexing row by row is slow; rebuild the search index once instead
+                if bulk:  # indexing row by row is slow; rebuild the search index and stats once instead
                     conn.execute("DROP TRIGGER IF EXISTS units_ai")
+                    conn.execute("DROP TRIGGER IF EXISTS units_stats_ai")
+                    conn.execute("DROP TRIGGER IF EXISTS units_pending_ai")
                 conn.executemany(
                     "INSERT INTO units(uid, version, source, source_hash, source_plural, target, plural_forms, "
                     "kind, status, origin, updated_at, context, grp, ord, speaker) "
@@ -962,6 +967,7 @@ class Project:
                 if bulk:
                     progress("Building the search index…")
                     db.rebuild_units_fts(conn)
+                    db.rebuild_unit_stats(conn)
                 if changes and not chunk_changes:
                     conn.executemany(
                         "UPDATE units SET version=?, source=?, source_hash=?, source_plural=?, kind=?, status=?, flags=?, risk=?, task_id=NULL, "
@@ -981,6 +987,7 @@ class Project:
                     conn.executemany("UPDATE units SET context=?, grp=?, ord=?, speaker=?, source_plural=? WHERE id=?", extras)
         if bulk:
             db.create_units_fts_triggers(conn)  # restores the insert trigger
+            db.create_unit_stats_triggers(conn)
         if chunk_changes:
             since_checkpoint = 0
             for i in range(0, len(changes), SOURCE_CHANGE_CHUNK):
@@ -1198,14 +1205,10 @@ class Project:
         by_status: dict[str, int] = {}
         by_kind: dict[str, dict] = {}
         words = 0
+        flagged = 0
         stuck = 0
-        for kind, status, n, chars, w, st in conn.execute(
-            "SELECT kind, status, count(*), sum(length(source)), "
-            "sum(CASE WHEN status NOT IN ('skip','obsolete') "
-            "THEN length(source) - length(replace(source, ' ', '')) + 1 ELSE 0 END), "
-            "sum(CASE WHEN status = 'new' AND attempts >= ? THEN 1 ELSE 0 END) "
-            "FROM units GROUP BY kind, status",
-            (STUCK_AFTER,),
+        for kind, status, n, chars, w, fl, st in conn.execute(
+            "SELECT kind, status, n, chars, words, flagged, stuck FROM unit_stats WHERE n > 0"
         ):
             by_status[status] = by_status.get(status, 0) + n
             k = by_kind.setdefault(kind, {"total": 0, "chars": 0})
@@ -1213,15 +1216,15 @@ class Project:
             k["total"] += n
             k["chars"] += chars or 0
             words += w or 0
+            flagged += fl or 0
             stuck += st or 0
         total = sum(v for k, v in by_status.items() if k != "obsolete")
         active = total - by_status.get("skip", 0)
         done = sum(by_status.get(s, 0) for s in TRANSLATED)
-        unique_left = conn.execute(
-            "SELECT count(DISTINCT source_hash) FROM units WHERE status IN ('new','claimed')").fetchone()[0]
+        row = conn.execute("SELECT unique_left FROM unit_stats_meta WHERE id = 1").fetchone()
+        unique_left = row[0] if row else 0
         gloss = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM glossary GROUP BY status")}
         tasks = {r[0]: r[1] for r in conn.execute("SELECT status, count(*) FROM tasks GROUP BY status")}
-        flagged = conn.execute("SELECT count(DISTINCT unit_id) FROM unit_flags").fetchone()[0]
         return {"total": total, "active": active, "done": done, "by_status": by_status, "by_kind": by_kind,
                 "words": words, "unique_left": unique_left, "glossary": gloss, "tasks": tasks, "flagged": flagged,
                 "stuck": stuck, "percent": round(100 * done / active, 2) if active else 0.0}
@@ -1343,6 +1346,8 @@ def clone_project_language(
 
         with db.Tx(dst_conn):
             dst_conn.execute("DROP TRIGGER IF EXISTS units_ai")
+            dst_conn.execute("DROP TRIGGER IF EXISTS units_stats_ai")
+            dst_conn.execute("DROP TRIGGER IF EXISTS units_pending_ai")
             cur = src_conn.execute(
                 "SELECT uid, version, source, source_hash, source_plural, kind, grp, ord, speaker, context, status "
                 "FROM units WHERE status != 'obsolete' ORDER BY id"
@@ -1376,6 +1381,7 @@ def clone_project_language(
                 unit_count += len(rows)
 
             db.rebuild_units_fts(dst_conn)
+            db.rebuild_unit_stats(dst_conn)
 
             dialog_rows = [
                 (r["grp"], r["path"], r["synopsis"], r["trigger"], r["category"], r["lines"])
@@ -1416,6 +1422,7 @@ def clone_project_language(
                     glossary_count = len(gloss_rows)
 
         db.create_units_fts_triggers(dst_conn)
+        db.create_unit_stats_triggers(dst_conn)
         dst.close()
 
         # Re-open cleanly so GenericAdapter loads the copied manifest.json and fresh stats.
