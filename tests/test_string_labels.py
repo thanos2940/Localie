@@ -280,11 +280,17 @@ def test_csv_export_and_import_with_tags_and_labels_columns(project):
     assert fname.endswith(".csv")
     assert count == 4  # excludes obsolete u05
     rows = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
-    assert list(rows[0].keys()) == ["uid", "source", "target", "status", "note", "tags"]
+    assert list(rows[0].keys()) == ["uid", "source", "target", "status", "note", "tags", "speaker", "context", "flags"]
     by_uid = {r["uid"]: r for r in rows}
     assert by_uid["u01"]["tags"] == "act-1-tavern, patch-1.4"
     assert by_uid["u02"]["tags"] == "'=formula-tag"  # _csv_safe formula escaping
     assert by_uid["u04"]["tags"] == ""
+
+    # Round-tripping the exported CSV unescapes '=formula-tag back to =formula-tag without adding duplicate tags
+    roundtrip = interchange.import_strings(project, csv_bytes, "export.csv", dry_run=False)
+    assert roundtrip["updated"] == 0
+    assert roundtrip["labels_added"] == 0
+    assert db.load_unit_labels(project.conn, [ids["u02"]])[ids["u02"]] == ["=formula-tag"]
 
     # Import CSV with `tags` column (updates u04 translation + attaches tags; attaches tag to unchanged u01 without corrupting translation)
     import_csv = (

@@ -29,6 +29,8 @@ WRITE_CHUNK = 500
 GLOSSARY_CONFLICT_MODES = ("preserve_approved", "add_only", "overwrite_all")
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_XLIFF_READONLY_NOTE_SOURCES = frozenset({"status", "speaker", "context", "qa"})
+_PO_READONLY_COMMENT_PREFIXES = ("status:", "speaker:", "context:", "qa:")
 _XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _UID_HEADERS = {"uid", "id", "key", "string_id", "stringid", "handle", "contentuid"}
 _SOURCE_HEADERS = {"source", "original", "english", "en", "msgid"}
@@ -109,16 +111,15 @@ def _counting_pages(pages: Iterator[list], counter: list[int]) -> Iterator[list]
         yield page
 
 
+def _needs_csv_guard(text: str) -> bool:
+    stripped = text.lstrip("'")
+    return bool(stripped) and stripped[0] in _FORMULA_PREFIXES
+
+
 def _csv_safe(value: str | None) -> str:
     text = value or ""
-    if not text:
-        return text
-    if text[0] in _FORMULA_PREFIXES:
+    if text and _needs_csv_guard(text):
         return "'" + text
-    if text[0] == "'":
-        stripped = text.lstrip("'")
-        if stripped and stripped[0] in _FORMULA_PREFIXES:
-            return "'" + text
     return text
 
 
@@ -129,6 +130,40 @@ def _csv_unescape(value: str | None) -> str:
         if stripped and stripped[0] in _FORMULA_PREFIXES:
             return text[1:]
     return text
+
+
+def _csv_unescape(value: str | None) -> str:
+    text = value or ""
+    if text.startswith("'") and _needs_csv_guard(text[1:]):
+        return text[1:]
+    return text
+
+
+def _parse_export_flags(raw_flags: str | None) -> list[dict]:
+    if not raw_flags:
+        return []
+    try:
+        parsed = json.loads(raw_flags)
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [f for f in parsed if isinstance(f, dict)]
+
+
+def _format_flag_item(flag: dict) -> str:
+    level = str(flag.get("level") or "").strip().lower()
+    code = str(flag.get("code") or "").strip()
+    msg = str(flag.get("msg") or "").strip()
+    prefix = f"[{level}:{code}]" if level and code else (f"[{code}]" if code else (f"[{level}]" if level else ""))
+    if prefix and msg:
+        return f"{prefix} {msg}"
+    return msg or prefix
+
+
+def _format_flags(raw_flags: str | None) -> str:
+    parts = [s for s in (_format_flag_item(f) for f in _parse_export_flags(raw_flags)) if s]
+    return "; ".join(parts)
 
 
 def _reject_dtd(*_args, **_kwargs) -> None:
@@ -195,7 +230,7 @@ def _export_units_where(scope: str) -> str:
 def _iter_units_for_export(project: Project, scope: str, page_size: int = PAGE_SIZE) -> Iterator[list]:
     where = _export_units_where(scope)
     sql = (
-        f"SELECT id, uid, source, source_plural, target, plural_forms, status, note, context "
+        f"SELECT id, uid, source, source_plural, target, plural_forms, status, note, speaker, context, flags "
         f"FROM units WHERE id > ? AND ({where}) ORDER BY id LIMIT ?"
     )
     last_id = 0
@@ -220,10 +255,10 @@ def _stream_strings_csv(
         writer.writerow([
             "uid", "source", "source_plural", "target",
             *[f"target_{cat}" for cat in plural_categories],
-            "status", "note", "tags",
+            "status", "note", "tags", "speaker", "context", "flags",
         ])
     else:
-        writer.writerow(["uid", "source", "target", "status", "note", "tags"])
+        writer.writerow(["uid", "source", "target", "status", "note", "tags", "speaker", "context", "flags"])
     yield buf.getvalue().encode("utf-8")
     for page in pages:
         buf = io.StringIO(newline="")
@@ -248,6 +283,9 @@ def _stream_strings_csv(
                     _csv_safe(r["status"]),
                     _csv_safe(r["note"]),
                     _csv_safe(", ".join(labels_by_id.get(r["id"], ()))),
+                    _csv_safe(r["speaker"]),
+                    _csv_safe(r["context"]),
+                    _csv_safe(_format_flags(r["flags"])),
                 ])
             else:
                 writer.writerow([
@@ -257,6 +295,9 @@ def _stream_strings_csv(
                     _csv_safe(r["status"]),
                     _csv_safe(r["note"]),
                     _csv_safe(", ".join(labels_by_id.get(r["id"], ()))),
+                    _csv_safe(r["speaker"]),
+                    _csv_safe(r["context"]),
+                    _csv_safe(_format_flags(r["flags"])),
                 ])
         yield buf.getvalue().encode("utf-8")
 
@@ -293,6 +334,9 @@ def _stream_strings_xliff(project: Project, pages: Iterator[list]) -> Iterator[b
             target = r["target"] or ""
             status = r["status"] or "new"
             note = r["note"] or ""
+            speaker = r["speaker"] or ""
+            context = r["context"] or ""
+            flags_text = _format_flags(r["flags"])
             approved = "yes" if status == "reviewed" else "no"
             if source_plural:
                 forms = plurals.parse(r["plural_forms"]) or (
@@ -302,6 +346,12 @@ def _stream_strings_xliff(project: Project, pages: Iterator[list]) -> Iterator[b
                 lines.append(f'        <note from="status">{_xml_text(status)}</note>')
                 if not has_one:
                     lines.append(f'        <note from="source-plural">{_xml_text(source_plural)}</note>')
+                if speaker:
+                    lines.append(f'        <note from="speaker">{_xml_text(speaker)}</note>')
+                if context:
+                    lines.append(f'        <note from="context">{_xml_text(context)}</note>')
+                if flags_text:
+                    lines.append(f'        <note from="qa">{_xml_text(flags_text)}</note>')
                 if note:
                     lines.append(f'        <note from="localie">{_xml_text(note)}</note>')
                 for idx, cat in enumerate(cats):
@@ -321,6 +371,12 @@ def _stream_strings_xliff(project: Project, pages: Iterator[list]) -> Iterator[b
                 lines.append(f"        <source>{_xml_text(source)}</source>")
                 lines.append(f'        <target state="{state}">{_xml_text(target)}</target>')
                 lines.append(f'        <note from="status">{_xml_text(status)}</note>')
+                if speaker:
+                    lines.append(f'        <note from="speaker">{_xml_text(speaker)}</note>')
+                if context:
+                    lines.append(f'        <note from="context">{_xml_text(context)}</note>')
+                if flags_text:
+                    lines.append(f'        <note from="qa">{_xml_text(flags_text)}</note>')
                 if note:
                     lines.append(f'        <note from="localie">{_xml_text(note)}</note>')
                 lines.append("      </trans-unit>")
@@ -350,9 +406,21 @@ def _stream_strings_po(project: Project, pages: Iterator[list]) -> Iterator[byte
             target = r["target"] or ""
             status = r["status"] or "new"
             note = r["note"] or ""
+            speaker = r["speaker"] or ""
+            context = r["context"] or ""
+            flag_items = [s for s in (_format_flag_item(f) for f in _parse_export_flags(r["flags"])) if s]
             entry_lines = [f"#. status: {status}"]
+            if speaker:
+                for sline in speaker.replace("\r\n", "\n").replace("\r", "\n").splitlines():
+                    entry_lines.append(f"#. speaker: {sline}")
+            if context:
+                for cline in context.replace("\r\n", "\n").replace("\r", "\n").splitlines():
+                    entry_lines.append(f"#. context: {cline}")
+            for fitem in flag_items:
+                for fline in fitem.replace("\r\n", "\n").replace("\r", "\n").splitlines():
+                    entry_lines.append(f"#. qa: {fline}")
             if note:
-                for nline in note.replace("\r\n", "\n").splitlines():
+                for nline in note.replace("\r\n", "\n").replace("\r", "\n").splitlines():
                     entry_lines.append(f"#. note: {nline}")
             entry_lines.append(f"#: {uid}")
             entry_lines.append(f"msgctxt {po_fmt._q(uid)}")
@@ -453,6 +521,7 @@ def _stream_strings_tmx(project: Project, pages: Iterator[list]) -> Iterator[byt
             if tuid:
                 attrs.append(f"tuid={_xml_attr(str(tuid))}")
             attr_str = (" " + " ".join(attrs)) if attrs else ""
+            flags_text = _format_flags(r["flags"])
             if source_plural:
                 forms = plurals.parse(r["plural_forms"]) or (
                     {project.lang.primary_plural_category: target} if target else {}
@@ -465,6 +534,12 @@ def _stream_strings_tmx(project: Project, pages: Iterator[list]) -> Iterator[byt
                         lines.append(f'      <prop type="x-status">{_xml_text(r["status"])}</prop>')
                     lines.append(f'      <prop type="x-plural-category">{_xml_text(cat)}</prop>')
                     lines.append(f'      <prop type="x-source-plural">{_xml_text(source_plural)}</prop>')
+                    if r["speaker"]:
+                        lines.append(f'      <prop type="x-speaker">{_xml_text(r["speaker"])}</prop>')
+                    if r["context"]:
+                        lines.append(f'      <prop type="x-context">{_xml_text(r["context"])}</prop>')
+                    if flags_text:
+                        lines.append(f'      <prop type="x-qa">{_xml_text(flags_text)}</prop>')
                     if r["note"]:
                         lines.append(f"      <note>{_xml_text(r['note'])}</note>")
                     lines.append(f"      <tuv xml:lang={_xml_attr(src_code)}>")
@@ -480,6 +555,12 @@ def _stream_strings_tmx(project: Project, pages: Iterator[list]) -> Iterator[byt
                     lines.append(f'      <prop type="x-project">{_xml_text(slug)}</prop>')
                 if r["status"]:
                     lines.append(f'      <prop type="x-status">{_xml_text(r["status"])}</prop>')
+                if r["speaker"]:
+                    lines.append(f'      <prop type="x-speaker">{_xml_text(r["speaker"])}</prop>')
+                if r["context"]:
+                    lines.append(f'      <prop type="x-context">{_xml_text(r["context"])}</prop>')
+                if flags_text:
+                    lines.append(f'      <prop type="x-qa">{_xml_text(flags_text)}</prop>')
                 if r["note"]:
                     lines.append(f"      <note>{_xml_text(r['note'])}</note>")
                 lines.append(f"      <tuv xml:lang={_xml_attr(src_code)}>")
@@ -798,7 +879,8 @@ def _parse_xliff_import(data: bytes, target_code: str = "") -> list[dict]:
         unit_note_parts = []
         for n in node.iter():
             if n is not node and _local_tag(n.tag) == "note":
-                if _xliff_attr(n, "from") == "status":
+                note_from = (_xliff_attr(n, "from") or "").strip().lower()
+                if note_from in _XLIFF_READONLY_NOTE_SOURCES:
                     continue
                 val = "".join(n.itertext()).strip()
                 if val:
@@ -863,9 +945,10 @@ def _parse_po_import(data: bytes, target_code: str = "") -> list[dict]:
         for c in e.comments:
             if c.startswith("#."):
                 body = c[2:].strip()
-                if body.lower().startswith("status:"):
+                low_body = body.lower()
+                if any(low_body.startswith(p) for p in _PO_READONLY_COMMENT_PREFIXES):
                     continue
-                if body.lower().startswith("note:"):
+                if low_body.startswith("note:"):
                     body = body[5:].strip()
                 if body:
                     note_lines.append(body)
@@ -1099,8 +1182,16 @@ class BulkImportValidator:
             strict_breaks=not (self.free and self.free(uid)),
             ctx=self.val_ctx,
         )
+        src_stripped = source.strip()
         tgt_stripped = target.strip()
-        if tgt_stripped and tgt_stripped != source.strip():
+        if tgt_stripped and tgt_stripped == src_stripped and any(i["code"] == "untranslated" for i in issues):
+            issues = [i for i in issues if i["code"] not in ("untranslated", "kept")]
+            issues.append(markup.issue(
+                markup.WARNING,
+                "kept",
+                "left unchanged — check that it should stay in the original language",
+            ))
+        if tgt_stripped and tgt_stripped != src_stripped:
             if stored:
                 issues += self._format_issues(uid, target)
             issues += glossary.check_terms(target, self.matcher.find(source), self.project.lang)
