@@ -16,6 +16,7 @@ from .markup import WARNING, issue
 _UNSET = object()
 
 STALE_META_KEY = "glossary_stale"
+PENDING_PROPAGATION_META_KEY = "glossary_pending_propagation"
 
 TYPES = ["character", "location", "organization", "deity", "creature", "item", "spell",
          "mechanic", "title", "other"]
@@ -513,16 +514,38 @@ def _term_probes(
     return tuple(probes), need
 
 
-def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[dict]:
-    """Warnings for glossary terms whose agreed translation does not appear in ``target``.
+def _precompute_probes(
+    rows: Iterable[dict],
+    lang: langs.Language,
+) -> dict[str, tuple[tuple[tuple[str, str, str], ...], int]]:
+    """Precompute significant folded words, stems, and thresholds once per glossary translation."""
+    suffixes = lang.suffixes
+    stopwords = lang.stopwords
+    definite_articles = lang.definite_articles
+    char_map_items = tuple(sorted(lang.char_map.items())) if lang.char_map else ()
+    construct_endings = lang.construct_endings
+    out: dict[str, tuple[tuple[tuple[str, str, str], ...], int]] = {}
+    for r in rows:
+        if r.get("keep_original"):
+            continue
+        tr = (r.get("translation") or "").strip()
+        if tr and tr not in out:
+            out[tr] = _term_probes(tr, suffixes, stopwords, definite_articles, char_map_items, construct_endings)
+    return out
 
-    Inflected nouns decline or take proclitics, so words are compared by stem (accent-folded and
-    normalized per language profile). An ambiguous term (an everyday word, or one with a written-down
-    sense) is only checked where a game tag marks it as the term: elsewhere the translator decides
-    from the sentence whether the word is meant that way."""
+
+def _check_terms_detailed(
+    target: str,
+    matches: list[dict],
+    lang: langs.Language,
+    *,
+    precomputed: dict[str, tuple[tuple[tuple[str, str, str], ...], int]] | None = None,
+) -> tuple[list[dict], list[int]]:
+    """Single-pass glossary check returning both warning dicts and failing term IDs."""
     if not matches:
-        return []
+        return [], []
     out: list[dict] = []
+    failing_ids: list[int] = []
     tgt = target or ""
     tgt_lower: str | None = None
     tgt_stems: set[str] | None = None
@@ -540,11 +563,16 @@ def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[
                 tgt_lower = tgt.lower()
             if m["term"].lower() not in tgt_lower:
                 out.append(issue(WARNING, "glossary", f"glossary: keep \"{m['term']}\" as is"))
+                if "id" in m:
+                    failing_ids.append(m["id"])
             continue
         tr = (m.get("translation") or "").strip()
         if not tr:
             continue
-        probes, need = _term_probes(tr, suffixes, stopwords, definite_articles, char_map_items, construct_endings)
+        if precomputed is not None and tr in precomputed:
+            probes, need = precomputed[tr]
+        else:
+            probes, need = _term_probes(tr, suffixes, stopwords, definite_articles, char_map_items, construct_endings)
         if not probes:
             continue
         if tgt_stems is None:
@@ -556,7 +584,18 @@ def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[
                 hits += 1
         if hits < need:
             out.append(issue(WARNING, "glossary", f"glossary: \"{m['term']}\" should be \"{tr}\" (declined as needed)"))
-    return out
+            if "id" in m:
+                failing_ids.append(m["id"])
+    return out, failing_ids
+
+
+def check_terms(target: str, matches: list[dict], lang: langs.Language) -> list[dict]:
+    """Warnings for glossary terms whose agreed translation does not appear in ``target``.
+
+    Greek nouns decline, so words are compared by stem (accent-folded). An ambiguous term (an everyday
+    word, or one with a written-down sense) is only checked where a game tag marks it as the term:
+    elsewhere the translator decides from the sentence whether the word is meant that way."""
+    return _check_terms_detailed(target, matches, lang)[0]
 
 
 def check_unit_terms(
@@ -984,11 +1023,55 @@ def clear_stale_counts(conn: sqlite3.Connection, gids: Iterable[int]) -> None:
         db.set_meta(conn, STALE_META_KEY, stale)
 
 
+def _dedupe_terms(terms: Iterable[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for t in terms:
+        s = str(t or "").strip()
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            out.append(s)
+    return out
+
+
+def get_pending_propagation(conn: sqlite3.Connection) -> list[str]:
+    """Pending glossary terms awaiting deferred propagation, persisted in ``meta``."""
+    raw = db.get_meta(conn, PENDING_PROPAGATION_META_KEY, [])
+    if not isinstance(raw, list):
+        return []
+    return _dedupe_terms(raw)
+
+
+def add_pending_propagation(conn: sqlite3.Connection, terms: Iterable[str]) -> list[str]:
+    """Persist ``terms`` into the pending glossary propagation list in ``meta``."""
+    clean = _dedupe_terms(terms)
+    if not clean:
+        return get_pending_propagation(conn)
+    existing = get_pending_propagation(conn)
+    merged = _dedupe_terms([*existing, *clean])
+    if merged != existing:
+        db.set_meta(conn, PENDING_PROPAGATION_META_KEY, merged)
+    return merged
+
+
+def remove_pending_propagation(conn: sqlite3.Connection, terms: Iterable[str]) -> list[str]:
+    """Remove completed ``terms`` from the pending glossary propagation list in ``meta``."""
+    done = {str(t or "").strip().lower() for t in terms if str(t or "").strip()}
+    if not done:
+        return get_pending_propagation(conn)
+    existing = get_pending_propagation(conn)
+    remaining = [t for t in existing if t.lower() not in done]
+    if remaining != existing:
+        db.set_meta(conn, PENDING_PROPAGATION_META_KEY, remaining)
+    return remaining
+
+
 def term_usage(
     conn: sqlite3.Connection,
     row: dict,
     lang: langs.Language,
     ordinary: set[str] | None = None,
+    chunk_size: int = 500,
 ):
     """Every non-obsolete string whose original has this term, with how its translation treats it:
     True (uses the rendering), False (does not), 'context' (an everyday word or kept unchanged),
@@ -996,46 +1079,64 @@ def term_usage(
     term = (row.get("term") or "").strip()
     query = _fts_query(term)
     m = Matcher([row], ordinary)
+    precomputed = _precompute_probes([row], lang)
     if query:
         try:
-            candidates = conn.execute(
-                "SELECT u.id, u.uid, u.source, u.source_plural, u.target, u.target_f, u.plural_forms, u.status "
-                "FROM units_fts f JOIN units u ON u.id=f.rowid "
-                "WHERE units_fts MATCH ? AND u.status != 'obsolete' ORDER BY u.id", (query,)).fetchall()
+            candidate_ids = [
+                r[0] for r in conn.execute(
+                    "SELECT u.id FROM units_fts f JOIN units u ON u.id=f.rowid "
+                    "WHERE units_fts MATCH ? AND u.status != 'obsolete' ORDER BY u.id",
+                    (query,),
+                )
+            ]
         except sqlite3.OperationalError:
             return
     elif langs.has_unsegmented_script(term):
         if row.get("case_sensitive"):
-            candidates = conn.execute(
-                "SELECT id, uid, source, source_plural, target, target_f, plural_forms, status FROM units "
-                "WHERE status != 'obsolete' AND (instr(source, ?) > 0 OR instr(coalesce(source_plural, ''), ?) > 0) "
-                "ORDER BY id LIMIT ?",
-                (term, term, _UNSEGMENTED_CANDIDATE_LIMIT),
-            ).fetchall()
+            candidate_ids = [
+                r[0] for r in conn.execute(
+                    "SELECT id FROM units "
+                    "WHERE status != 'obsolete' AND (instr(source, ?) > 0 OR instr(coalesce(source_plural, ''), ?) > 0) "
+                    "ORDER BY id LIMIT ?",
+                    (term, term, _UNSEGMENTED_CANDIDATE_LIMIT),
+                )
+            ]
         else:
-            candidates = conn.execute(
-                "SELECT id, uid, source, source_plural, target, target_f, plural_forms, status FROM units "
-                "WHERE status != 'obsolete' "
-                "AND (instr(lower(source), ?) > 0 OR instr(lower(coalesce(source_plural, '')), ?) > 0) "
-                "ORDER BY id LIMIT ?",
-                (term.lower(), term.lower(), _UNSEGMENTED_CANDIDATE_LIMIT),
-            ).fetchall()
+            candidate_ids = [
+                r[0] for r in conn.execute(
+                    "SELECT id FROM units "
+                    "WHERE status != 'obsolete' "
+                    "AND (instr(lower(source), ?) > 0 OR instr(lower(coalesce(source_plural, '')), ?) > 0) "
+                    "ORDER BY id LIMIT ?",
+                    (term.lower(), term.lower(), _UNSEGMENTED_CANDIDATE_LIMIT),
+                )
+            ]
     else:
         return
-    for r in candidates:
-        hits = m.find(plurals.source_line(r))
-        if not hits:
-            continue
-        used = None
-        if r["target"]:
-            is_kept = _unit_is_kept(r, lang)
-            if is_kept and not row.get("keep_original"):
-                used = "context"
-            elif hits[0]["ambiguous"] and not hits[0]["in_tag"]:
-                used = "context"
-            else:
-                used = not check_unit_terms(r, hits, lang)
-        yield r, used
+
+    step = min(max(1, int(chunk_size or 500)), 500)
+    for i in range(0, len(candidate_ids), step):
+        id_chunk = candidate_ids[i:i + step]
+        placeholders = ",".join("?" * len(id_chunk))
+        rows = conn.execute(
+            f"SELECT id, uid, source, source_plural, target, target_f, plural_forms, status "
+            f"FROM units WHERE id IN ({placeholders}) ORDER BY id",
+            id_chunk,
+        ).fetchall()
+        for r in rows:
+            hits = m.find(plurals.source_line(r))
+            if not hits:
+                continue
+            used = None
+            if r["target"]:
+                is_kept = _unit_is_kept(r, lang)
+                if is_kept and not row.get("keep_original"):
+                    used = "context"
+                elif hits[0]["ambiguous"] and not hits[0]["in_tag"]:
+                    used = "context"
+                else:
+                    used = not check_unit_terms(r, hits, lang)
+            yield r, used
 
 
 def _unit_is_kept(u, lang: langs.Language) -> bool:
@@ -1091,6 +1192,7 @@ def propagate(
     progress(f"Checking translations for {len(term_texts):,} glossary term(s)…")
     active_rows = usable_rows(conn, project=project)
     full_matcher = Matcher(active_rows, ordinary)
+    precomputed = _precompute_probes(active_rows, lang)
 
     target_norms = {_key(_TOKEN.findall(t)) for t in term_texts if _TOKEN.findall(t)}
     active_target_ids = {
@@ -1103,70 +1205,36 @@ def propagate(
     }
     inactive_target_ids = all_matching_ids - active_target_ids
 
-    candidates: dict[int, sqlite3.Row] = {}
+    candidate_id_set: set[int] = set()
     for t in term_texts:
         query = _fts_query(t)
         if query:
             try:
-                rows = conn.execute(
-                    "SELECT u.id, u.source, u.source_plural, u.target, u.target_f, u.plural_forms, u.status, u.flags "
+                cur = conn.execute(
+                    "SELECT u.id "
                     "FROM units_fts f JOIN units u ON u.id = f.rowid "
                     "WHERE units_fts MATCH ? AND u.status IN ('translated','checked','reviewed') "
                     "AND u.target IS NOT NULL",
                     (query,),
-                ).fetchall()
+                )
+                for (uid,) in cur:
+                    candidate_id_set.add(uid)
             except sqlite3.OperationalError:
                 continue
         elif langs.has_unsegmented_script(t):
-            rows = conn.execute(
-                "SELECT id, source, source_plural, target, target_f, plural_forms, status, flags FROM units "
+            cur = conn.execute(
+                "SELECT id FROM units "
                 "WHERE status IN ('translated','checked','reviewed') "
                 "AND target IS NOT NULL "
                 "AND (instr(lower(source), ?) > 0 OR instr(lower(coalesce(source_plural, '')), ?) > 0) "
                 "ORDER BY id LIMIT ?",
                 (t.lower(), t.lower(), _UNSEGMENTED_CANDIDATE_LIMIT),
-            ).fetchall()
-        else:
-            continue
-        for r in rows:
-            candidates[r["id"]] = r
+            )
+            for (uid,) in cur:
+                candidate_id_set.add(uid)
 
-    dismissed_by_unit = db.active_dismissed_codes_batch(
-        conn, [(u["id"], u["target"], u["plural_forms"], u["target_f"]) for u in candidates.values()]
-    )
-
-    flag_updates: list[tuple[str | None, int]] = []
-    stale_counts: Counter = Counter()
-    flagged = 0
-    cleared = 0
-
-    for u in candidates.values():
-        old_flags = _parse_flags(u["flags"])
-        had_glossary = any(isinstance(f, dict) and f.get("code") == "glossary" for f in old_flags)
-        other_flags = [f for f in old_flags if not (isinstance(f, dict) and f.get("code") == "glossary")]
-        dismissed_codes = dismissed_by_unit.get(u["id"], set())
-
-        if _unit_is_kept(u, lang) or "glossary" in dismissed_codes:
-            new_glossary: list[dict] = []
-        else:
-            hits = full_matcher.find(plurals.source_line(u))
-            new_glossary = [
-                f for f in check_unit_terms(u, hits, lang)
-                if not (f.get("level") == WARNING and f.get("code") in dismissed_codes)
-            ]
-            for h in hits:
-                if h["id"] in active_target_ids and not (h.get("ambiguous") and not h.get("in_tag")):
-                    if check_unit_terms(u, [h], lang):
-                        stale_counts[h["id"]] += 1
-
-        new_flags = other_flags + new_glossary
-        if new_flags != old_flags:
-            new_json = json.dumps(new_flags, ensure_ascii=False) if new_flags else None
-            flag_updates.append((new_json, u["id"]))
-            if new_glossary:
-                flagged += 1
-            elif had_glossary:
-                cleared += 1
+    candidate_ids = sorted(candidate_id_set)
+    del candidate_id_set
 
     def _apply_chunk(chunk: list[tuple[str | None, int]]) -> None:
         conn.executemany("UPDATE units SET flags=? WHERE id=?", chunk)
@@ -1199,24 +1267,94 @@ def propagate(
                 stale.pop(str(gid), None)
         db.set_meta(conn, STALE_META_KEY, stale)
 
+    stale_counts: Counter = Counter()
+    checked = 0
+    updated = 0
+    flagged = 0
+    cleared = 0
+    step = max(1, int(chunk_size or 500))
+    total_candidates = len(candidate_ids)
+
+    for i in range(0, total_candidates, step):
+        if i:
+            progress(f"Checking {i:,} / {total_candidates:,} translations…")
+        id_chunk = candidate_ids[i:i + step]
+        chunk_rows: list[sqlite3.Row] = []
+        for j in range(0, len(id_chunk), 500):
+            sub = id_chunk[j:j + 500]
+            placeholders = ",".join("?" * len(sub))
+            chunk_rows.extend(
+                conn.execute(
+                    f"SELECT id, source, source_plural, target, target_f, plural_forms, status, flags "
+                    f"FROM units WHERE id IN ({placeholders}) ORDER BY id",
+                    sub,
+                ).fetchall()
+            )
+        if not chunk_rows:
+            continue
+        checked += len(chunk_rows)
+        dismissed_by_unit = db.active_dismissed_codes_batch(
+            conn, [(u["id"], u["target"], u["plural_forms"], u["target_f"]) for u in chunk_rows]
+        )
+
+        chunk_updates: list[tuple[str | None, int]] = []
+        for u in chunk_rows:
+            old_flags = _parse_flags(u["flags"])
+            had_glossary = any(isinstance(f, dict) and f.get("code") == "glossary" for f in old_flags)
+            other_flags = [f for f in old_flags if not (isinstance(f, dict) and f.get("code") == "glossary")]
+            dismissed_codes = dismissed_by_unit.get(u["id"], set())
+
+            if _unit_is_kept(u, lang) or "glossary" in dismissed_codes:
+                new_glossary: list[dict] = []
+            else:
+                hits = full_matcher.find(plurals.source_line(u))
+                has_multi = bool(u["source_plural"]) or bool((u["target_f"] or "").strip())
+                if has_multi:
+                    new_glossary = [
+                        f for f in check_unit_terms(u, hits, lang)
+                        if not (f.get("level") == WARNING and f.get("code") in dismissed_codes)
+                    ]
+                    for h in hits:
+                        if h["id"] in active_target_ids and not (h.get("ambiguous") and not h.get("in_tag")):
+                            if check_unit_terms(u, [h], lang):
+                                stale_counts[h["id"]] += 1
+                else:
+                    warns, failing_ids = _check_terms_detailed(u["target"], hits, lang, precomputed=precomputed)
+                    new_glossary = [
+                        f for f in warns
+                        if not (f.get("level") == WARNING and f.get("code") in dismissed_codes)
+                    ]
+                    for fid in failing_ids:
+                        if fid in active_target_ids:
+                            stale_counts[fid] += 1
+
+            new_flags = other_flags + new_glossary
+            if new_flags != old_flags:
+                new_json = json.dumps(new_flags, ensure_ascii=False) if new_flags else None
+                chunk_updates.append((new_json, u["id"]))
+                updated += 1
+                if new_glossary:
+                    flagged += 1
+                elif had_glossary:
+                    cleared += 1
+
+        if chunk_updates:
+            if conn.in_transaction:
+                _apply_chunk(chunk_updates)
+            else:
+                with db.Tx(conn):
+                    _apply_chunk(chunk_updates)
+
     if conn.in_transaction:
-        if flag_updates:
-            _apply_chunk(flag_updates)
         _update_stale_meta()
     else:
-        for i in range(0, len(flag_updates), chunk_size):
-            chunk = flag_updates[i:i + chunk_size]
-            if i:
-                progress(f"Updating {i:,} / {len(flag_updates):,} translations…")
-            with db.Tx(conn):
-                _apply_chunk(chunk)
         with db.Tx(conn):
             _update_stale_meta()
 
     return {
         "terms": len(term_texts),
-        "checked": len(candidates),
-        "updated": len(flag_updates),
+        "checked": checked,
+        "updated": updated,
         "flagged": flagged,
         "cleared": cleared,
         "stale": {str(gid): stale_counts.get(gid, 0) for gid in active_target_ids},

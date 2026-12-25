@@ -590,3 +590,197 @@ def test_workspace_mutations_and_settings_fanout_coalesced_propagation(tmp_path,
         p_french.close()
         p_deleting.close()
         db.close_all_pools()
+
+
+def test_tasks_submit_defer_propagation_persists_meta_and_skips_inline(project, monkeypatch):
+    conn = project.conn
+    with db.Tx(conn):
+        conn.execute(
+            "INSERT INTO glossary(term, type, status, freq) VALUES ('Goblin Camp', 'location', 'candidate', 5)"
+        )
+
+    called = []
+    orig_propagate = glossary.propagate
+
+    def spy_propagate(*args, **kwargs):
+        called.append((args, kwargs))
+        return orig_propagate(*args, **kwargs)
+
+    monkeypatch.setattr(glossary, "propagate", spy_propagate)
+
+    info = tasks.claim(project, kind="glossary", agent="test", commands=False)
+    work = Path(info["path"]) / tasks.GLOSSARY_WORK
+    out = []
+    for line in work.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^(\d+)\| (.+)$", line)
+        if m and m.group(2) == "Goblin Camp":
+            line = f"{m.group(1)}| Καταυλισμός Γκόμπλιν | location | masculine | |"
+        out.append(line)
+    work.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+    report = tasks.submit(project, info["id"], agent="test", defer_propagation=True)
+    assert report["ok"]
+    assert report["affected_terms"] == ["Goblin Camp"]
+    assert called == []
+    # Persisted in meta inside submit transaction; flags not yet applied inline
+    assert glossary.get_pending_propagation(conn) == ["Goblin Camp"]
+    assert _flags(conn, "u09") == []
+    assert _risk(conn, "u09") == 0
+
+    # Scheduling coalesced worker completes propagation and clears pending meta
+    jid = jobs.schedule_glossary_propagation(project.folder, project.slug, report["affected_terms"], persist=False)
+    assert jid
+    assert wait_job(jid)["status"] == "done"
+    assert len(called) == 1
+    assert [f["code"] for f in _flags(conn, "u09")] == ["glossary"]
+    assert _risk(conn, "u09") == 40
+    assert glossary.get_pending_propagation(conn) == []
+
+
+def test_http_task_submit_defers_propagation_to_coalesced_job(project):
+    conn = project.conn
+    with db.Tx(conn):
+        conn.execute(
+            "INSERT INTO glossary(term, type, status, freq) VALUES ('Goblin Camp', 'location', 'candidate', 5)"
+        )
+    info = tasks.claim(project, kind="glossary", agent="test", commands=False)
+    work = Path(info["path"]) / tasks.GLOSSARY_WORK
+    out = []
+    for line in work.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^(\d+)\| (.+)$", line)
+        if m and m.group(2) == "Goblin Camp":
+            line = f"{m.group(1)}| Καταυλισμός Γκόμπλιν | location | masculine | |"
+        out.append(line)
+    work.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+    res = api_json("POST", f"/api/p/{project.slug}/tasks/{info['id']}/submit", {"agent": "test"})
+    assert res["ok"] is True
+    assert res.get("affected_terms") == ["Goblin Camp"]
+    assert res.get("propagation_job")
+    j = wait_job(res["propagation_job"])
+    assert j["status"] == "done"
+
+    assert [f["code"] for f in _flags(conn, "u09")] == ["glossary"]
+    assert _risk(conn, "u09") == 40
+    assert glossary.get_pending_propagation(conn) == []
+
+
+def test_deferred_propagation_durability_resumes_on_project_open_and_after_cancel(project, monkeypatch):
+    conn = project.conn
+    with db.Tx(conn):
+        conn.execute(
+            "INSERT INTO glossary(term, translation, type, status) VALUES "
+            "('Goblin Camp', 'Καταυλισμός Γκόμπλιν', 'location', 'approved')"
+        )
+        conn.execute(
+            "INSERT INTO glossary(term, translation, type, status) VALUES "
+            "('Moonrise Towers', 'Πύργοι της Σεληνανατολής', 'location', 'approved')"
+        )
+        glossary.add_pending_propagation(conn, ["Goblin Camp"])
+
+    # 1) Simulate interrupted/cancelled propagation: pending term must stay in meta
+    orig_propagate = glossary.propagate
+
+    def cancel_propagate(*args, **kwargs):
+        raise jobs.Cancelled()
+
+    monkeypatch.setattr(glossary, "propagate", cancel_propagate)
+    jid = jobs.resume_pending_glossary_propagation(project.folder, project.slug)
+    assert jid
+    assert wait_job(jid)["status"] == "cancelled"
+    assert glossary.get_pending_propagation(conn) == ["Goblin Camp"]
+    assert _flags(conn, "u09") == []
+
+    # 2) Restore propagate and open project via GET /api/p/{slug} -> resumes and completes
+    monkeypatch.setattr(glossary, "propagate", orig_propagate)
+    api_json("GET", f"/api/p/{project.slug}")
+    resumed_job = jobs.active_job(f"glossary_propagate:{project.slug}")
+    if resumed_job:
+        assert wait_job(resumed_job)["status"] == "done"
+    else:
+        # Job may already have finished before active_job check; poll briefly if needed
+        deadline = time.time() + 5.0
+        while time.time() < deadline and glossary.get_pending_propagation(conn):
+            time.sleep(0.01)
+    assert [f["code"] for f in _flags(conn, "u09")] == ["glossary"]
+    assert _risk(conn, "u09") == 40
+    assert glossary.get_pending_propagation(conn) == []
+
+    # 3) Opening glossary list also resumes leftover pending terms
+    with db.Tx(conn):
+        glossary.add_pending_propagation(conn, ["Moonrise Towers"])
+    listing = api_json("GET", f"/api/p/{project.slug}/glossary")
+    assert listing.get("propagation_job")
+    assert wait_job(listing["propagation_job"])["status"] == "done"
+    assert [f["code"] for f in _flags(conn, "u10")] == ["glossary"]
+    assert _risk(conn, "u10") == 40
+    assert glossary.get_pending_propagation(conn) == []
+
+
+def test_propagate_single_pass_no_redundant_check_terms_and_chunked_streaming(project, monkeypatch):
+    conn = project.conn
+    with db.Tx(conn):
+        conn.execute(
+            "INSERT INTO glossary(term, translation, type, status) VALUES "
+            "('Emerald Grove', 'Σμαραγδένιο Άλσος', 'location', 'approved')"
+        )
+        conn.execute(
+            "INSERT INTO glossary(term, translation, type, status) VALUES "
+            "('Shadowheart', 'Σάντοουχαρτ', 'character', 'approved')"
+        )
+    eg_id = conn.execute("SELECT id FROM glossary WHERE term='Emerald Grove'").fetchone()[0]
+    sh_id = conn.execute("SELECT id FROM glossary WHERE term='Shadowheart'").fetchone()[0]
+
+    # Spy on check_terms and _check_terms_detailed
+    check_terms_calls = 0
+    detailed_calls = 0
+    orig_check_terms = glossary.check_terms
+    orig_detailed = glossary._check_terms_detailed
+
+    def spy_check_terms(*args, **kwargs):
+        nonlocal check_terms_calls
+        check_terms_calls += 1
+        return orig_check_terms(*args, **kwargs)
+
+    def spy_detailed(*args, **kwargs):
+        nonlocal detailed_calls
+        detailed_calls += 1
+        return orig_detailed(*args, **kwargs)
+
+    monkeypatch.setattr(glossary, "check_terms", spy_check_terms)
+    monkeypatch.setattr(glossary, "_check_terms_detailed", spy_detailed)
+
+    messages: list[str] = []
+    res = glossary.propagate(
+        conn,
+        project.lang,
+        ordinary=project.vocab(),
+        terms=["Emerald Grove", "Shadowheart"],
+        progress=messages.append,
+        chunk_size=2,
+    )
+
+    # Zero redundant check_terms calls; _check_terms_detailed called once per non-identical candidate
+    # Candidates for Emerald Grove + Shadowheart are u01, u02, u03 (identical -> skipped), u04 -> 3 detailed calls
+    assert check_terms_calls == 0
+    assert detailed_calls == 3
+    assert res["checked"] == 4
+    assert res["stale"] == {str(eg_id): 2, str(sh_id): 1}
+    assert any("Checking 2 / 4" in m for m in messages)
+    assert [f["code"] for f in _flags(conn, "u02")] == ["glossary"]
+    assert [f["code"] for f in _flags(conn, "u04")].count("glossary") == 2
+    assert _flags(conn, "u03") == []
+
+
+def test_term_usage_streams_in_bounded_chunks_preserving_order(project):
+    conn = project.conn
+    with db.Tx(conn):
+        conn.execute(
+            "INSERT INTO glossary(term, translation, type, status) VALUES "
+            "('Emerald Grove', 'Σμαραγδένιο Άλσος', 'location', 'approved')"
+        )
+    row = dict(conn.execute("SELECT * FROM glossary WHERE term='Emerald Grove'").fetchone())
+    full = [(r["uid"], used) for r, used in glossary.term_usage(conn, row, project.lang, project.vocab(), chunk_size=500)]
+    chunked = [(r["uid"], used) for r, used in glossary.term_usage(conn, row, project.lang, project.vocab(), chunk_size=1)]
+    assert chunked == full
+    assert [uid for uid, _ in chunked] == ["u01", "u02", "u03", "u04"]

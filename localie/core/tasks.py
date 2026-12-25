@@ -1797,7 +1797,7 @@ def _merge_blocked_flags(existing_flags_json: str | None, errs: list[dict]) -> s
 
 def submit(project: Project, task_id: str | None = None, partial: bool = False, agent: str | None = None,
            count_untranslated: bool = True, blocked: set[int] | None = None,
-           reviewed: set[int] | None = None) -> dict:
+           reviewed: set[int] | None = None, defer_propagation: bool = False) -> dict:
     """Validate and save a batch. With ``partial`` the valid lines are saved and the rest goes back to
     the queue; each returned string counts a failed attempt (strings left untranslated only when
     ``count_untranslated``, i.e. not when the batch was merely interrupted). Line numbers in ``blocked``
@@ -2081,7 +2081,10 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
                 report["problems"].append(f"{TERMS} is not valid JSON and was ignored: {exc}")
         conn.execute("UPDATE tasks SET status='submitted', finished_at=?, report=? WHERE id=?",
                      (stamp, json.dumps({"saved": saved, "released": released, "terms": terms_result}), task["id"]))
-    if affected_terms:
+        affected_terms = glossary._dedupe_terms(affected_terms)
+        if defer_propagation and affected_terms:
+            glossary.add_pending_propagation(conn, affected_terms)
+    if affected_terms and not defer_propagation:
         glossary.propagate(conn, project.lang, ordinary=project.vocab(), terms=affected_terms, project=project)
     if task["kind"] == "review" and saved_ids and project.settings.get("share_tm", True):
         from . import tm
@@ -2092,6 +2095,8 @@ def submit(project: Project, task_id: str | None = None, partial: bool = False, 
             pass
     retention.trim_task(project.path("work", task["id"]))   # the brief and the context are not read again
     report.update(ok=True, saved=saved, released=released, saved_lines=saved_line_nums, terms=terms_result)
+    if defer_propagation:
+        report["affected_terms"] = affected_terms
     return report
 
 

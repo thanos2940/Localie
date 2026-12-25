@@ -1169,6 +1169,9 @@ def project_info(slug: str):
             "qa_flagged": s.get("flagged", 0),
             "exported": bool(db.get_meta(p.conn, "game_export") or db.get_meta(p.conn, "last_export")),
         }
+        jobs.resume_pending_glossary_propagation(
+            p.folder, slug, conn=p.conn, is_deleting=lambda: _is_deleting(slug)
+        )
         return {
             **p.summary(),
             "settings": p.settings,
@@ -3839,6 +3842,9 @@ def glossary_list(slug: str, status: str = "", q: str = "", type: str = "", offs
             d["flags"] = _parse_glossary_flags(d.get("flags"))
             d["stale_count"] = stale_counts.get(str(d["id"]), 0)
             out.append(d)
+        prop_job = jobs.resume_pending_glossary_propagation(
+            p.folder, slug, conn=p.conn, is_deleting=lambda: _is_deleting(slug)
+        )
         return {
             "total": total,
             "rows": out,
@@ -3849,7 +3855,7 @@ def glossary_list(slug: str, status: str = "", q: str = "", type: str = "", offs
             "next_cursor": next_cursor,
             "prev_cursor": prev_cursor,
             "has_more": has_more,
-            "propagation_job": jobs.active_job(f"glossary_propagate:{slug}"),
+            "propagation_job": prop_job or jobs.active_job(f"glossary_propagate:{slug}"),
         }
 
 
@@ -3879,19 +3885,11 @@ def _strip_blocked_flag(flags_json: str | None) -> str | None:
     return json.dumps(kept, ensure_ascii=False) if kept else None
 
 
-def _schedule_glossary_propagation(slug: str, terms) -> str | None:
-    clean = [str(t or "").strip() for t in terms if str(t or "").strip()]
-    if not clean:
-        return None
+def _schedule_glossary_propagation(slug: str, terms, *, persist: bool = True) -> str | None:
     folder = resolve_project_dir(slug)
-
-    def work(batch: list[str], progress):
-        if _is_deleting(slug) or not (folder / "project.json").is_file():
-            return {"terms": 0, "checked": 0, "updated": 0, "flagged": 0, "cleared": 0, "stale": {}}
-        with opened(slug) as p:
-            return glossary.propagate(p.conn, p.lang, ordinary=p.vocab(), terms=batch, progress=progress, project=p)
-
-    return jobs.coalesce(f"glossary_propagate:{slug}", "glossary-propagate", clean, work, project=slug)
+    return jobs.schedule_glossary_propagation(
+        folder, slug, terms, persist=persist, is_deleting=lambda: _is_deleting(slug)
+    )
 
 
 def _fanout_workspace_glossary_propagation(
@@ -4353,11 +4351,25 @@ def glossary_requeue(slug: str, gid: int):
     """Lines whose translation does not use the term's rendering go back to the translation queue."""
     with opened(slug) as p:
         row = _glossary_row(p, gid)
-        ids = [r["id"] for r, used in glossary.term_usage(p.conn, row, p.lang, p.vocab()) if used is False]
-        count = qa.requeue_chunked(p.conn, ids)
+        total_stale = 0
+        requeued = 0
+        batch: list[int] = []
+        for r, used in glossary.term_usage(p.conn, row, p.lang, p.vocab()):
+            if used is not False:
+                continue
+            total_stale += 1
+            batch.append(r["id"])
+            if len(batch) >= BULK_WRITE_CHUNK:
+                with db.Tx(p.conn):
+                    requeued += qa.requeue(p.conn, batch)
+                batch.clear()
+        if batch:
+            with db.Tx(p.conn):
+                requeued += qa.requeue(p.conn, batch)
+            batch.clear()
         with db.Tx(p.conn):
-            glossary.set_stale_count(p.conn, gid, max(0, len(ids) - count))
-        return {"count": count}
+            glossary.set_stale_count(p.conn, gid, max(0, total_stale - requeued))
+        return {"count": requeued}
 
 
 def _glossary_row(p: Project, gid: int) -> dict:
@@ -4379,10 +4391,6 @@ def glossary_usage(slug: str, gid: int, limit: int = 200):
             bucket = missing if used is False else others
             if len(bucket) < limit:
                 bucket.append({**dict(r), "uses_term": used})
-        if row["status"] in glossary.USABLE and ((row.get("translation") or "").strip() or row.get("keep_original")):
-            glossary.set_stale_count(p.conn, gid, counts["missing"])
-        else:
-            glossary.set_stale_count(p.conn, gid, 0)
         return {"term": row, "rows": (missing + others)[:limit], "total": sum(counts.values()), "counts": counts}
 
 
@@ -4549,11 +4557,24 @@ def task_save_file(slug: str, task_id: str, body: schemas.TaskSaveFileRequest):
 
 @app.post("/api/p/{slug}/tasks/{task_id}/{action}")
 def task_action(slug: str, task_id: str, action: str, body: dict = Body(default={})):
+    if action == "submit":
+        with opened(slug) as p:
+            res = tasks.submit(
+                p,
+                task_id,
+                partial=bool(body.get("partial")),
+                agent=body.get("agent") or None,
+                defer_propagation=True,
+            )
+        affected = res.get("affected_terms") or []
+        if affected:
+            job_id = _schedule_glossary_propagation(slug, affected, persist=False)
+            if job_id:
+                res["propagation_job"] = job_id
+        return res
     with opened(slug) as p:
         if action == "check":
             return tasks.check(p, task_id)
-        if action == "submit":
-            return tasks.submit(p, task_id, partial=bool(body.get("partial")), agent=body.get("agent") or None)
         if action == "release":
             return tasks.release(p, task_id)
         raise HTTPException(404)

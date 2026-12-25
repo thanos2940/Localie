@@ -111,3 +111,61 @@ def test_glossary_add_duplicate_returns_409_and_missing_edit_returns_404(project
     )
     assert status == 404, body
 
+
+def test_usage_get_is_strictly_read_only_and_succeeds_under_write_lock(project):
+    import sqlite3
+
+    from localie.core import glossary
+
+    gid = term_id(project, "Emerald Grove")
+    # Ensure stale_counts in meta is initially empty
+    assert glossary.get_stale_counts(project.conn) == {}
+
+    # Hold a SQLite write lock on a separate connection
+    locker = sqlite3.connect(str(project.path("localie.db")), isolation_level=None, timeout=0.2)
+    try:
+        locker.execute("BEGIN IMMEDIATE")
+        r = get(f"/api/p/{project.slug}/glossary/{gid}/usage")
+        assert r["total"] == 4
+        assert r["counts"] == {"used": 1, "missing": 2, "context": 0, "untranslated": 1}
+        assert len(r["rows"]) == 4
+        assert r["term"]["id"] == gid
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+
+    # Verify zero writes to meta (stale_counts remains untouched)
+    assert glossary.get_stale_counts(project.conn) == {}
+
+    # Also verify total_changes delta is 0 on a direct connection call
+    before_changes = project.conn.total_changes
+    row = dict(project.conn.execute("SELECT * FROM glossary WHERE id=?", (gid,)).fetchone())
+    _ = list(glossary.term_usage(project.conn, row, project.lang, project.vocab()))
+    assert project.conn.total_changes == before_changes
+
+
+def test_requeue_streams_in_bounded_transactions_and_updates_stale_count(project, monkeypatch):
+    from localie.core import glossary, qa
+
+    gid = term_id(project, "Emerald Grove")
+    # Force chunk size of 1 so 2 stale units execute across 2 separate bounded transactions
+    monkeypatch.setattr(server, "BULK_WRITE_CHUNK", 1)
+
+    batch_sizes: list[int] = []
+    orig_requeue = qa.requeue
+
+    def spy_requeue(conn, ids):
+        batch_sizes.append(len(ids))
+        assert conn.in_transaction
+        return orig_requeue(conn, ids)
+
+    monkeypatch.setattr(qa, "requeue", spy_requeue)
+
+    status, body = call("POST", f"/api/p/{project.slug}/glossary/{gid}/requeue", {**GOOD, **TOKEN})
+    assert status == 200 and json.loads(body) == {"count": 2}
+    assert batch_sizes == [1, 1]
+    assert glossary.get_stale_counts(project.conn).get(str(gid), 0) == 0
+    left = get(f"/api/p/{project.slug}/glossary/{gid}/usage")["counts"]
+    assert left == {"used": 1, "missing": 0, "context": 0, "untranslated": 3}
+
+
