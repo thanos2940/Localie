@@ -109,14 +109,29 @@ def test_match_with_ai_and_patch_pak_export(tmp_path: Path, monkeypatch):
 
         # Mock AI agent call
         monkeypatch.setattr(runner, "engine_command", lambda e: ["fake-cli"] if e == "antigravity" else None)
+        monkeypatch.setattr(runner, "antigravity_models", lambda **kw: [{"id": "fake-agy-model"}])
         ai_json = json.dumps({
             missing[0]["key"]: {"font_id": "caudex-bold", "reason": "Gothic bold serif matches dark horror style"}
         })
-        monkeypatch.setattr(runner, "call_model", lambda *a, **kw: runner.Reply(text=f"```json\n{ai_json}\n```"))
+        monkeypatch.setattr(
+            runner,
+            "call_model",
+            lambda *a, **kw: runner.Reply(text=f"```json\n{ai_json}\n```", tokens_in=120, tokens_out=40, seconds=0.05),
+        )
 
         out = fontfix.match_with_ai(p, missing_fonts=missing)
         assert out["used_ai"] is True
+        assert out["model"] == "fake-agy-model"
         assert out["matched"][missing[0]["key"]]["font_id"] == "caudex-bold"
+        usage_rows = p.conn.execute("SELECT engine, model, calls, tokens_in, tokens_out FROM usage").fetchall()
+        assert len(usage_rows) == 1
+        assert dict(usage_rows[0]) == {
+            "engine": "antigravity",
+            "model": "fake-agy-model",
+            "calls": 1,
+            "tokens_in": 120,
+            "tokens_out": 40,
+        }
 
         # Export writes both the translated locres AND the replacement .ufont into Localie_el_P.pak
         exp = gamefiles.export_to_game(p)
@@ -132,7 +147,9 @@ def test_match_with_ai_and_patch_pak_export(tmp_path: Path, monkeypatch):
         assert restored["restored"]
         assert not patch_pak.is_file()
     finally:
+        runner.drop(res["slug"])
         p.close()
+        db.close_all_pools()
 
 
 def test_runner_prepare_runs_auto_fonts_once(tmp_path: Path, monkeypatch):
@@ -1786,5 +1803,277 @@ def test_fontfix_rejects_escaping_manifest_paths_and_symlinked_backups(tmp_path:
     assert ("unsafe_path", "Game_Data/linked.assets") in u_diag_paths
 
 
+def _make_font_match_project(tmp_path: Path, monkeypatch, name: str = "FontGuardTest") -> tuple[Project, str, list[dict]]:
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    (game_dir / "localization").mkdir(parents=True)
+    (game_dir / "localization" / "en.json").write_text(json.dumps({"k1": "Hello world"}), encoding="utf-8")
+    (game_dir / "fonts").mkdir(parents=True)
+    latin_only = _build_sfnt(_cmap_table([(3, 10, _cmap_fmt12([(0x0041, 0x005A, 1)]))]))
+    (game_dir / "fonts" / "Cinzel-Bold.ttf").write_bytes(latin_only)
+
+    rep = scanner.scan(game_dir, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project(name, "Greek", "el", str(game_dir),
+                                    [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine)
+    slug = res["slug"]
+    p = Project(tmp_path / "projects" / slug)
+    missing = [{
+        "key": "fonts/Cinzel-Bold.ttf",
+        "path": "fonts/Cinzel-Bold.ttf",
+        "member": "",
+        "container": "",
+        "install": "replace",
+        "name": "Cinzel Bold",
+        "coverage": 0.0,
+    }]
+    return p, slug, missing
 
 
+def test_match_with_ai_enforces_cli_only_and_paused_api_model(tmp_path: Path, monkeypatch):
+    import time
+
+    p, slug, missing = _make_font_match_project(tmp_path, monkeypatch, "FontCliOnly")
+    try:
+        paused_api = "api:gemini:gemini-2.5-flash"
+        p.update_settings({"cli_only": True, "api_fallbacks": paused_api})
+        monkeypatch.setattr(runner, "engine_command", lambda e: ["fake-claude"] if e == "claude" else None)
+        monkeypatch.setattr(runner.api_engine, "available", lambda m: True)
+
+        rn = runner.get(p.folder)
+        rn.config.update(engine="antigravity", model=paused_api, fallback_models=[])
+        rn.pauses[paused_api] = time.time() + 600
+
+        cli_calls: list[tuple[str, str]] = []
+        api_calls: list[str] = []
+        monkeypatch.setattr(
+            runner,
+            "call_model",
+            lambda engine, exe, model, *a, **kw: (cli_calls.append((engine, model)), runner.Reply(text="{}"))[1],
+        )
+        monkeypatch.setattr(
+            runner.api_engine,
+            "call",
+            lambda model, *a, **kw: (api_calls.append(model), runner.api_engine.ApiReply(text="{}"))[1],
+        )
+
+        msgs: list[str] = []
+        out = fontfix.match_with_ai(p, missing_fonts=missing, progress=msgs.append)
+        assert cli_calls == []
+        assert api_calls == []
+        assert out["used_ai"] is False
+        assert out["model"] == ""
+        assert out["count"] == 1
+        assert out["matched"][missing[0]["key"]]["font_id"] == "alegreya-sc-bold"
+        assert any("falling back to style matching" in m.lower() for m in msgs)
+        assert p.conn.execute("SELECT COUNT(*) FROM usage").fetchone()[0] == 0
+
+        # Even if claude is the configured engine with a paused API model and cli_only=True, never pass API model to CLI
+        rn.config.update(engine="claude", model=paused_api, fallback_models=[])
+        out2 = fontfix.match_with_ai(p, missing_fonts=missing)
+        assert all(not runner.api_engine.is_api(m) for _, m in cli_calls)
+        assert api_calls == []
+        assert out2["used_ai"] is False
+    finally:
+        runner.drop(slug)
+        p.close()
+        db.close_all_pools()
+
+
+def test_match_with_ai_respects_pause_and_budget_and_logs_usage(tmp_path: Path, monkeypatch):
+    import time
+
+    p, slug, missing = _make_font_match_project(tmp_path, monkeypatch, "FontPauseBudget")
+    try:
+        api_model = "api:gemini:gemini-2.5-flash"
+        p.update_settings({
+            "cli_only": False,
+            "antigravity_fallbacks": "",
+            "api_fallbacks": api_model,
+            "budget_cost_project": 1.0,
+        })
+        monkeypatch.setattr(runner, "engine_command", lambda e: ["fake-agy"] if e == "antigravity" else None)
+        monkeypatch.setattr(runner, "antigravity_models", lambda **kw: [{"id": "cli-primary"}])
+        monkeypatch.setattr(runner.api_engine, "available", lambda m: True)
+
+        rn = runner.get(p.folder)
+        rn.config.update(engine="antigravity", model="cli-primary", fallback_models=[])
+        rn.pauses["cli-primary"] = time.time() + 600
+
+        cli_calls: list[str] = []
+        monkeypatch.setattr(
+            runner,
+            "call_model",
+            lambda engine, exe, model, *a, **kw: (cli_calls.append(model), runner.Reply(text="{}"))[1],
+        )
+
+        ai_json = json.dumps({
+            missing[0]["key"]: {"font_id": "caudex-bold", "reason": "Gothic serif match"}
+        })
+        api_calls: list[str] = []
+
+        def fake_api_call(model, prompt, stop=None, **kw):
+            api_calls.append(model)
+            return runner.api_engine.ApiReply(
+                text=ai_json,
+                tokens_in=80,
+                tokens_out=25,
+                cost_usd=0.002,
+                seconds=0.04,
+            )
+
+        monkeypatch.setattr(runner.api_engine, "call", fake_api_call)
+
+        out = fontfix.match_with_ai(p, missing_fonts=missing)
+        assert cli_calls == []
+        assert api_calls == [api_model]
+        assert out["used_ai"] is True
+        assert out["model"] == api_model
+        assert out["matched"][missing[0]["key"]]["font_id"] == "caudex-bold"
+        rows = p.conn.execute("SELECT engine, model, calls, tokens_in, tokens_out FROM usage").fetchall()
+        assert len(rows) == 1
+        assert dict(rows[0]) == {
+            "engine": "api",
+            "model": api_model,
+            "calls": 1,
+            "tokens_in": 80,
+            "tokens_out": 25,
+        }
+
+        # Exhaust project cost budget -> API model is blocked and heuristic fallback runs
+        p.update_settings({"budget_cost_project": 0.001})
+        out_budget = fontfix.match_with_ai(p, missing_fonts=missing)
+        assert api_calls == [api_model]  # no second API call
+        assert out_budget["used_ai"] is False
+        assert out_budget["model"] == ""
+        assert out_budget["matched"][missing[0]["key"]]["font_id"] == "alegreya-sc-bold"
+    finally:
+        runner.drop(slug)
+        p.close()
+        db.close_all_pools()
+
+
+def test_match_with_ai_timeout_stops_slow_cli_and_isolates_batch_lane(tmp_path: Path, monkeypatch):
+    import time
+
+    p, slug, missing = _make_font_match_project(tmp_path, monkeypatch, "FontTimeout")
+    rn = None
+    try:
+        p.update_settings({"cli_only": True})
+        monkeypatch.setattr(runner, "engine_command", lambda e: ["fake-agy"] if e == "antigravity" else None)
+        monkeypatch.setattr(runner, "antigravity_models", lambda **kw: [{"id": "slow-cli"}])
+
+        rn = runner.get(p.folder)
+        rn.config.update(engine="antigravity", model="slow-cli", fallback_models=[])
+        sentinel_proc = object()
+        rn.procs[0] = sentinel_proc
+        rn.recovering["slow-cli"] = 0
+
+        def slow_call(engine, exe, model, prompt, cwd, stop, **kw):
+            stop.wait(timeout=2.0)
+            return runner.Reply(failure="stopped", message="stopped")
+
+        monkeypatch.setattr(runner, "call_model", slow_call)
+
+        msgs: list[str] = []
+        t0 = time.monotonic()
+        out = fontfix.match_with_ai(p, missing_fonts=missing, progress=msgs.append, timeout=0.1)
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 1.5
+        assert out["used_ai"] is False
+        assert out["model"] == ""
+        assert out["matched"][missing[0]["key"]]["font_id"] == "alegreya-sc-bold"
+        assert any("ai request timed out" in m.lower() for m in msgs)
+        # Batch-lane isolation: stop_event, procs, and recovering are untouched
+        assert not rn.stop_event.is_set()
+        assert rn.procs.get(0) is sentinel_proc
+        assert rn.recovering.get("slow-cli") == 0
+    finally:
+        if rn is not None:
+            rn.procs.pop(0, None)
+        runner.drop(slug)
+        p.close()
+        db.close_all_pools()
+
+
+def test_post_fonts_match_api_closes_db_during_call_single_and_logs_usage(tmp_path: Path, monkeypatch):
+    import contextlib
+    import time
+    from starlette.testclient import TestClient
+    from localie.server import app as server_app
+
+    p, slug, _missing = _make_font_match_project(tmp_path, monkeypatch, "FontApiMatch")
+    p.close()
+    monkeypatch.setattr(server_app, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runner, "engine_command", lambda e: ["fake-agy"] if e == "antigravity" else None)
+    monkeypatch.setattr(runner, "antigravity_models", lambda **kw: [{"id": "fake-agy-model"}])
+
+    open_depth = 0
+    observed_depth_during_call: list[int] = []
+    orig_opened = server_app.opened
+
+    @contextlib.contextmanager
+    def tracked_opened(project_slug: str):
+        nonlocal open_depth
+        open_depth += 1
+        try:
+            with orig_opened(project_slug) as proj:
+                yield proj
+        finally:
+            open_depth -= 1
+
+    monkeypatch.setattr(server_app, "opened", tracked_opened)
+
+    ai_json = json.dumps({
+        "fonts/Cinzel-Bold.ttf": {"font_id": "caudex-bold", "reason": "Serif match via API endpoint"}
+    })
+
+    def fake_call_model(engine, exe, model, prompt, cwd, stop, **kw):
+        observed_depth_during_call.append(open_depth)
+        return runner.Reply(text=f"```json\n{ai_json}\n```", tokens_in=95, tokens_out=30, seconds=0.03)
+
+    monkeypatch.setattr(runner, "call_model", fake_call_model)
+
+    try:
+        client = TestClient(
+            server_app.app,
+            base_url="http://127.0.0.1:8765",
+            headers={"X-Localie-Token": server_app.API_TOKEN},
+        )
+        r = client.post(f"/api/p/{slug}/fonts/match")
+        assert r.status_code == 200, r.text
+        job_id = r.json()["job"]
+
+        job_body = None
+        for _ in range(100):
+            jr = client.get(f"/api/jobs/{job_id}")
+            assert jr.status_code == 200, jr.text
+            job_body = jr.json()
+            if job_body.get("status") in ("done", "error"):
+                break
+            time.sleep(0.02)
+        assert job_body and job_body.get("status") == "done", job_body
+        assert not job_body.get("error"), job_body
+
+        res = job_body["result"]
+        assert set(res.keys()) == {"matched", "used_ai", "model", "count", "diagnostics", "scan_status"}
+        assert res["used_ai"] is True
+        assert res["model"] == "fake-agy-model"
+        assert res["count"] == 1
+        assert res["matched"]["fonts/Cinzel-Bold.ttf"]["font_id"] == "caudex-bold"
+        assert observed_depth_during_call == [0]
+
+        with orig_opened(slug) as p2:
+            rows = p2.conn.execute("SELECT engine, model, calls, tokens_in, tokens_out FROM usage").fetchall()
+            assert len(rows) == 1
+            assert dict(rows[0]) == {
+                "engine": "antigravity",
+                "model": "fake-agy-model",
+                "calls": 1,
+                "tokens_in": 95,
+                "tokens_out": 30,
+            }
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()

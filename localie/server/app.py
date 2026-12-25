@@ -4331,7 +4331,21 @@ def match_project_fonts(slug: str):
 
     def work(progress):
         with opened(slug) as p:
-            return fontfix.match_with_ai(p, progress=progress)
+            plan = fontfix.prepare_ai_match(p, progress=progress)
+        if plan["done"]:
+            return plan["result"]
+        reply_text = ""
+        model_used = ""
+        if plan["replaceable"]:
+            reply_text, model_used = fontfix.call_ai_match(
+                plan["folder"],
+                plan["settings"],
+                plan["prompt"],
+                len(plan["replaceable"]),
+                progress=progress,
+            )
+        with opened(slug) as p:
+            return fontfix.apply_ai_match(p, plan, reply_text, model_used, progress=progress)
     return {"job": jobs.start("fonts", work, project=slug)}
 
 

@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import re
-import threading
 from pathlib import Path
 from typing import Callable
 
@@ -922,14 +921,16 @@ def _parse_ai_json(text: str) -> dict:
         return {}
 
 
-def match_with_ai(p: Project, missing_fonts: list[dict] | None = None,
-                  progress: Callable[[str], None] = lambda m: None,
-                  call_fn: Callable[[str], tuple[str, str]] | None = None,
-                  diagnostics: list[dict] | None = None) -> dict:
-    """Ask the configured AI agent CLI to match each incompatible game font to the closest library font.
-    Falls back cleanly to heuristic matching if no CLI is available or the reply cannot be parsed."""
-    from ..server import runner
+FONT_MATCH_TIMEOUT = 45.0
 
+
+def prepare_ai_match(
+    p: Project,
+    missing_fonts: list[dict] | None = None,
+    progress: Callable[[str], None] = lambda m: None,
+    diagnostics: list[dict] | None = None,
+) -> dict:
+    """Scan/validate fonts and build the AI prompt while ``p`` is open."""
     script = fontscan.script_for(p.config.get("target_code") or "el")
     lib = library(script)
     if not lib:
@@ -942,65 +943,132 @@ def match_with_ai(p: Project, missing_fonts: list[dict] | None = None,
         if not diags:
             db.set_meta(p.conn, PREPARED_META_KEY, {"at": db.now(), "used_ai": False, "model": "", "count": 0})
         return {
-            "matched": {},
-            "used_ai": False,
-            "model": "",
-            "count": 0,
-            "diagnostics": list(diags),
-            "scan_status": status,
+            "done": True,
+            "result": {
+                "matched": {},
+                "used_ai": False,
+                "model": "",
+                "count": 0,
+                "diagnostics": list(diags),
+                "scan_status": status,
+            },
         }
 
     fallback = match_heuristic(missing_fonts, lib)
     replaceable = [f for f in missing_fonts if f.get("action") != "tmp_multi_atlas"]
-    valid_ids = {c["id"] for c in lib}
-    by_key = {f["key"]: f for f in replaceable}
-
-    used_ai = False
-    model_used = ""
-    chosen: dict[str, dict] = {}
-
-    if replaceable:
-        reply_text = ""
-        if call_fn is not None:
-            progress(f"Asking AI agent to match {len(replaceable)} font(s)…")
-            reply_text, model_used = call_fn(_build_ai_prompt(p, replaceable, lib))
-        else:
-            r = runner.get(p.folder)
-            engine = r.config.get("engine") or "antigravity"
-            exe = r.exe_override.get(engine) or runner.engine_command(engine)
-            if not exe:
-                for alt in ("antigravity", "claude", "gemini"):
-                    exe = runner.engine_command(alt)
-                    if exe:
-                        engine = alt
-                        break
-            if exe:
-                model_used = r.config.get("model") or p.settings.get(f"{engine}_model") or ""
-                progress(f"Asking {runner.ENGINES.get(engine, engine)} ({model_used or 'default'}) to match {len(replaceable)} font(s)…")
-                reply = runner.call_model(engine, exe, model_used, _build_ai_prompt(p, replaceable, lib), p.folder, threading.Event())
-                if not reply.failure and reply.text:
-                    reply_text = reply.text
-
-        if reply_text:
-            parsed = _parse_ai_json(reply_text)
-            for key, item in parsed.items():
-                if key not in by_key or not isinstance(item, dict):
-                    continue
-                fid = (item.get("font_id") or "").strip()
-                if fid in valid_ids:
-                    chosen[key] = _entry_from_match(by_key[key], fid, str(item.get("reason") or "Matched by AI agent"))
-            used_ai = bool(chosen)
-
-    # Fill any unmatched / multi-atlas fonts with heuristic / deterministic entries
-    merged = {**fallback, **chosen}
-    saved = save_replacements(p, merged)
-    if not diags:
-        db.set_meta(p.conn, PREPARED_META_KEY, {"at": db.now(), "used_ai": used_ai, "model": model_used, "count": len(saved)})
+    prompt = _build_ai_prompt(p, replaceable, lib) if replaceable else ""
     return {
-        "matched": saved,
-        "used_ai": used_ai,
-        "model": model_used,
-        "count": len(saved),
+        "done": False,
+        "folder": p.folder,
+        "settings": dict(p.settings),
+        "lib": lib,
+        "fallback": fallback,
+        "replaceable": replaceable,
+        "prompt": prompt,
         "diagnostics": list(diags),
         "scan_status": status,
     }
+
+
+def call_ai_match(
+    folder: Path,
+    settings: dict,
+    prompt: str,
+    replaceable_count: int,
+    *,
+    progress: Callable[[str], None] = lambda m: None,
+    timeout: float = FONT_MATCH_TIMEOUT,
+) -> tuple[str, str]:
+    """Execute an interactive font-matching prompt through ``Runner.call_single``."""
+    from ..server import runner
+
+    progress(f"Asking AI agent to match {replaceable_count} font(s)…")
+    rn = runner.get(folder)
+    reply, model = rn.call_single(
+        prompt,
+        phase="translate",
+        settings=settings,
+        timeout=timeout,
+        cwd=folder,
+        cache_static=False,
+    )
+    if not reply.failure and reply.text:
+        return reply.text, model or ""
+    reason = reply.message or reply.failure or "empty response"
+    progress(f"AI font matching unavailable ({reason}); falling back to style matching…")
+    return "", ""
+
+
+def apply_ai_match(
+    p: Project,
+    plan: dict,
+    reply_text: str,
+    model_used: str,
+    *,
+    progress: Callable[[str], None] = lambda m: None,
+) -> dict:
+    """Parse AI font-matching output, merge with heuristic fallback, and persist results."""
+    valid_ids = {c["id"] for c in plan["lib"]}
+    by_key = {f["key"]: f for f in plan["replaceable"]}
+    chosen: dict[str, dict] = {}
+
+    if reply_text:
+        parsed = _parse_ai_json(reply_text)
+        for key, item in parsed.items():
+            if key not in by_key or not isinstance(item, dict):
+                continue
+            fid = (item.get("font_id") or "").strip()
+            if fid in valid_ids:
+                chosen[key] = _entry_from_match(by_key[key], fid, str(item.get("reason") or "Matched by AI agent"))
+        if not chosen:
+            progress("AI reply had no valid font matches; falling back to style matching…")
+
+    used_ai = bool(chosen)
+    recorded_model = model_used if used_ai else ""
+
+    # Fill any unmatched / multi-atlas fonts with heuristic / deterministic entries
+    merged = {**plan["fallback"], **chosen}
+    saved = save_replacements(p, merged)
+    diags = list(plan.get("diagnostics") or [])
+    status = plan.get("scan_status") or scan_status(plan.get("replaceable") or [], diags)
+    if not diags:
+        db.set_meta(p.conn, PREPARED_META_KEY, {"at": db.now(), "used_ai": used_ai, "model": recorded_model, "count": len(saved)})
+    return {
+        "matched": saved,
+        "used_ai": used_ai,
+        "model": recorded_model,
+        "count": len(saved),
+        "diagnostics": diags,
+        "scan_status": status,
+    }
+
+
+def match_with_ai(p: Project, missing_fonts: list[dict] | None = None,
+                  progress: Callable[[str], None] = lambda m: None,
+                  call_fn: Callable[[str], tuple[str, str]] | None = None,
+                  diagnostics: list[dict] | None = None,
+                  *,
+                  timeout: float = FONT_MATCH_TIMEOUT) -> dict:
+    """Ask the configured AI agent to match each incompatible game font to the closest library font.
+    Falls back cleanly to heuristic matching if no model is available, the call fails, or the reply cannot be parsed."""
+    plan = prepare_ai_match(p, missing_fonts=missing_fonts, progress=progress, diagnostics=diagnostics)
+    if plan["done"]:
+        return plan["result"]
+
+    reply_text = ""
+    model_used = ""
+    if plan["replaceable"]:
+        if call_fn is not None:
+            progress(f"Asking AI agent to match {len(plan['replaceable'])} font(s)…")
+            reply_text, model_used = call_fn(plan["prompt"])
+        else:
+            reply_text, model_used = call_ai_match(
+                plan["folder"],
+                plan["settings"],
+                plan["prompt"],
+                len(plan["replaceable"]),
+                progress=progress,
+                timeout=timeout,
+            )
+
+    return apply_ai_match(p, plan, reply_text, model_used, progress=progress)

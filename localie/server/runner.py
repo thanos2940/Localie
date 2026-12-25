@@ -2770,7 +2770,7 @@ class Runner:
             if attempt > 0 and remaining <= 0:
                 return Reply(
                     failure="stopped",
-                    message=f"AI suggestion timed out after {int(round(req_timeout))} seconds.",
+                    message=f"AI request timed out after {int(round(req_timeout))} seconds.",
                 ), last_model
 
             sel = self._select_candidates(
@@ -2870,7 +2870,7 @@ class Runner:
                 if stop_ev.is_set() and (reply.failure == "stopped" or not (reply.text or "").strip()):
                     return Reply(
                         failure="stopped",
-                        message=f"AI suggestion timed out after {int(round(req_timeout))} seconds.",
+                        message=f"AI request timed out after {int(round(req_timeout))} seconds.",
                     ), model
 
             if not reply.failure:
