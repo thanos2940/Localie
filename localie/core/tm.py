@@ -895,6 +895,41 @@ def query_similar(
     return picked
 
 
+_WORKSPACE_EXPORT_PAGE_SQL = (
+    "SELECT id, source_hash, source, target, project_slug, origin, status, updated_at "
+    "FROM tm_entries NOT INDEXED "
+    "WHERE source_lang=? AND target_code=? AND id > ? "
+    "ORDER BY id LIMIT ?"
+)
+
+
+def iter_workspace_entries(
+    project: project_mod.Project,
+    page_size: int = TM_PAGE_SIZE,
+) -> Iterator[list[dict]]:
+    """Yield workspace tm_entries for the project's language pair in keyset-paginated chunks."""
+    path = tm_db_path(project)
+    if not path.is_file():
+        return
+    src_lang, tgt_code = project_lang_pair(project)
+    limit = max(1, int(page_size))
+    try:
+        with db.pooled(path, initialize=False) as conn:
+            init_tm(conn)
+            last_id = 0
+            while True:
+                rows = conn.execute(
+                    _WORKSPACE_EXPORT_PAGE_SQL,
+                    (src_lang, tgt_code, last_id, limit),
+                ).fetchall()
+                if not rows:
+                    break
+                yield [dict(r) for r in rows]
+                last_id = rows[-1]["id"]
+    except sqlite3.Error:
+        return
+
+
 def list_workspace_entries(project: project_mod.Project) -> list[dict]:
     """Return all tm_entries for the project's language pair (for workspace TMX export)."""
     path = tm_db_path(project)
@@ -927,17 +962,26 @@ def import_entries(
     """Dry-run or commit parsed TMX segments into workspace tm.db for the project's language pair."""
     src_lang, tgt_code = project_lang_pair(project)
     path = tm_db_path(project)
-    existing_by_hash: dict[str, dict] = {}
-    if path.is_file():
+    candidate_hashes: list[str] = []
+    seen_candidate_hashes: set[str] = set()
+    for seg in segments:
+        if seg.get("error"):
+            continue
+        source = (seg.get("source") or "").replace("\r\n", "\n")
+        target = (seg.get("target") or "").replace("\r\n", "\n")
+        if not source.strip() or not target.strip():
+            continue
+        sh = project_mod.text_hash(source)
+        if sh not in seen_candidate_hashes:
+            seen_candidate_hashes.add(sh)
+            candidate_hashes.append(sh)
+
+    existing_by_hash: dict[str, list[dict]] = {}
+    if candidate_hashes and path.is_file():
         try:
             with db.pooled(path, initialize=False) as conn:
                 init_tm(conn)
-                for r in conn.execute(
-                    "SELECT source_hash, source, target, project_slug FROM tm_entries "
-                    "WHERE source_lang=? AND target_code=?",
-                    (src_lang, tgt_code),
-                ):
-                    existing_by_hash[r["source_hash"]] = dict(r)
+                existing_by_hash = _lookup_exact_conn(conn, src_lang, tgt_code, candidate_hashes)
         except sqlite3.Error:
             pass
 
@@ -978,8 +1022,9 @@ def import_entries(
             continue
         seen_hashes.add(sh)
 
-        prev = existing_by_hash.get(sh)
-        if prev and prev["source"] == source:
+        matches = existing_by_hash.get(sh) or ()
+        prev = next((m for m in matches if m["source"] == source), None)
+        if prev is not None:
             matched_count += 1
             action = "matched"
             old_target = prev["target"]
