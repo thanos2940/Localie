@@ -357,6 +357,62 @@ def _validate_unit(
     )
 
 
+def _retranslated_in(conn, unit_ids: list[int]) -> set[int]:
+    """Return unit_ids that have at least 2 history rows, queried in bounded chunks via ix_history_unit."""
+    if not unit_ids:
+        return set()
+    out: set[int] = set()
+    for i in range(0, len(unit_ids), WRITE_CHUNK):
+        chunk = unit_ids[i:i + WRITE_CHUNK]
+        placeholders = ",".join("?" * len(chunk))
+        for r in conn.execute(
+            f"SELECT unit_id FROM history WHERE unit_id IN ({placeholders}) "
+            f"GROUP BY unit_id HAVING count(*) >= 2",
+            chunk,
+        ):
+            out.add(r[0])
+    return out
+
+
+def _has_extra_flag(flags_json: str | None) -> bool:
+    """Return True if persisted flags JSON may contain an extra-pass issue ('format' or 'shifted')."""
+    return bool(flags_json and ('"format"' in flags_json or '"shifted"' in flags_json))
+
+
+def _flush_pending(conn, pending: dict[int, tuple[str | None, int, str, str | None, str | None, str]]) -> None:
+    """Write ``pending`` updates in WRITE_CHUNK transactions and clear ``pending``."""
+    if not pending:
+        return
+    items = [
+        (flags_json, new_risk, unit_id, expected_target, expected_pf, expected_tf, expected_status)
+        for unit_id, (flags_json, new_risk, expected_target, expected_pf, expected_tf, expected_status) in pending.items()
+    ]
+    pending.clear()
+    for i in range(0, len(items), WRITE_CHUNK):
+        chunk = items[i:i + WRITE_CHUNK]
+        with db.Tx(conn):
+            conn.executemany(
+                "UPDATE units SET flags=?, risk=? "
+                "WHERE id=? AND target IS ? AND plural_forms IS ? AND target_f IS ? AND status=?",
+                chunk,
+            )
+
+
+def _flush_null_target_risk_updates(conn, updates: list[tuple[int, int, str]]) -> None:
+    """Write ``null_target_risk_updates`` in WRITE_CHUNK transactions and clear the list."""
+    if not updates:
+        return
+    items = list(updates)
+    updates.clear()
+    for i in range(0, len(items), WRITE_CHUNK):
+        chunk = items[i:i + WRITE_CHUNK]
+        with db.Tx(conn):
+            conn.executemany(
+                "UPDATE units SET risk=? WHERE id=? AND target IS NULL AND status=?",
+                chunk,
+            )
+
+
 def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> dict:
     conn = project.conn
     total, inconsistent = _inconsistent_counts(conn)
@@ -368,12 +424,8 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
     val_ctx = markup.context(project.adapter, project.lang, allow_latin=keep, vocab=vocab,
                              source_lang=project.source_lang)
     free = getattr(project.adapter, "free_line_breaks", None)
+    stored_as_stream = getattr(project.adapter, "stored_as_stream", None)
     stored_as = getattr(project.adapter, "stored_as", None)
-    retranslated = {
-        r[0] for r in conn.execute(
-            "SELECT unit_id FROM history GROUP BY unit_id HAVING count(*) >= 2"
-        )
-    }
     stale_risk_ids = [
         r[0] for r in conn.execute(
             f"SELECT id FROM units WHERE risk != 0 AND status NOT IN {_TRANSLATED_SQL}"
@@ -398,11 +450,18 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
     error_ids: set[int] = set()
     # unit_id -> (flags_json, new_risk, expected_target, expected_plural_forms, expected_target_f, expected_status)
     pending: dict[int, tuple[str | None, int, str, str | None, str | None, str]] = {}
+    # Rows whose persisted flags already include 'format'/'shifted' are deferred until
+    # extra_issues is computed so unchanged extra flags incur zero DB writes.
+    deferred_extra: dict[int, tuple[str | None, int, str, str | None, str | None, str]] = {}
     null_target_risk_updates: list[tuple[int, int, str]] = []
     by_uid: dict[str, int] = {}
     stored_texts: dict[str, str | dict[str, str]] = {}
     by_uid_f: dict[str, int] = {}
     stored_f_texts: dict[str, str] = {}
+    adapter_dict = getattr(project.adapter, "__dict__", {})
+    use_stream = stored_as_stream is not None and (
+        "stored_as" not in adapter_dict or "stored_as_stream" in adapter_dict
+    )
 
     last_id = 0
     while True:
@@ -415,10 +474,11 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
         ).fetchall()
         if not page:
             break
+        page_retranslated = _retranslated_in(conn, [r["id"] for r in page])
         for r in page:
             uid_id = r["id"]
             tgt = r["target"]
-            hist = 2 if uid_id in retranslated else 0
+            hist = 2 if uid_id in page_retranslated else 0
             if tgt is None:
                 new_risk = risk.score(
                     risk._parse_flags(r["flags"]), r["source"], None,
@@ -428,6 +488,8 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
                 bands[risk.band(new_risk)] += 1
                 if new_risk != r["risk"]:
                     null_target_risk_updates.append((new_risk, uid_id, r["status"]))
+                    if len(null_target_risk_updates) >= WRITE_CHUNK:
+                        _flush_null_target_risk_updates(conn, null_target_risk_updates)
                 continue
 
             if checked and checked % 20000 == 0:
@@ -462,13 +524,20 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
 
             flags_json = _dump_flags(issues)
             if flags_json != r["flags"] or new_risk != r["risk"]:
-                pending[uid_id] = (flags_json, new_risk, tgt, r["plural_forms"], r["target_f"], r["status"])
+                entry = (flags_json, new_risk, tgt, r["plural_forms"], r["target_f"], r["status"])
+                if _has_extra_flag(r["flags"]):
+                    deferred_extra[uid_id] = entry
+                else:
+                    pending[uid_id] = entry
+                    if len(pending) >= WRITE_CHUNK:
+                        _flush_pending(conn, pending)
 
             if stored_as is not None:
-                payload = stored_payload(r, project.lang)
-                if payload is not None:
-                    by_uid[r["uid"]] = uid_id
-                    stored_texts[r["uid"]] = payload
+                if not use_stream:
+                    payload = stored_payload(r, project.lang)
+                    if payload is not None:
+                        by_uid[r["uid"]] = uid_id
+                        stored_texts[r["uid"]] = payload
                 tgt_f = r["target_f"]
                 if tgt_f and tgt_f.strip() and tgt_f.strip() != r["source"].strip():
                     by_uid_f[r["uid"]] = uid_id
@@ -476,7 +545,46 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
         last_id = page[-1]["id"]
 
     extra_issues: dict[int, list[dict]] = defaultdict(list)
-    if stored_as is not None:
+    if use_stream:
+        progress("Checking that the game's files can hold every translation…")
+
+        def _fetch_prefix(lower: str, upper: str):
+            for row in conn.execute(
+                f"SELECT uid, source, source_plural, target, plural_forms FROM units "
+                f"WHERE uid >= ? AND uid < ? AND +status IN {_TRANSLATED_SQL} AND target IS NOT NULL",
+                (lower, upper),
+            ):
+                payload = stored_payload(row, project.lang)
+                if payload is not None:
+                    yield row["uid"], payload
+
+        differ = stored_as_stream(_fetch_prefix)
+        if differ:
+            fail_uids = list(differ)
+            uid_to_id: dict[str, int] = {}
+            for i in range(0, len(fail_uids), WRITE_CHUNK):
+                chunk = fail_uids[i:i + WRITE_CHUNK]
+                placeholders = ",".join("?" * len(chunk))
+                for row in conn.execute(
+                    f"SELECT id, uid FROM units WHERE uid IN ({placeholders})",
+                    chunk,
+                ):
+                    uid_to_id[row["uid"]] = row["id"]
+            for uid, stored in differ.items():
+                unit_id = uid_to_id.get(uid)
+                if unit_id is not None:
+                    extra_issues[unit_id].append(markup.format_issue(stored))
+                    error_ids.add(unit_id)
+        if stored_f_texts and stored_as is not None:
+            differ_f = stored_as(stored_f_texts)
+            for uid, stored in differ_f.items():
+                unit_id = by_uid_f[uid]
+                fi = markup.format_issue(stored)
+                extra_issues[unit_id].append(dict(fi, msg=f"feminine: {fi['msg']}"))
+                error_ids.add(unit_id)
+        by_uid_f.clear()
+        stored_f_texts.clear()
+    elif stored_as is not None:
         progress("Checking that the game's files can hold every translation…")
         for uid, fmt_issue in check_stored_batch(project, stored_texts).items():
             unit_id = by_uid[uid]
@@ -499,8 +607,9 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
 
     if extra_issues:
         extra_ids = list(extra_issues)
-        for i in range(0, len(extra_ids), 500):
-            chunk = extra_ids[i:i + 500]
+        for i in range(0, len(extra_ids), WRITE_CHUNK):
+            chunk = extra_ids[i:i + WRITE_CHUNK]
+            chunk_retranslated = _retranslated_in(conn, chunk)
             placeholders = ",".join("?" * len(chunk))
             for r in conn.execute(
                 f"SELECT id, uid, source, source_plural, source_hash, target, target_f, plural_forms, "
@@ -509,7 +618,7 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
                 chunk,
             ):
                 unit_id = r["id"]
-                hist = 2 if unit_id in retranslated else 0
+                hist = 2 if unit_id in chunk_retranslated else 0
                 unit_dismissed = dismissed_map.get(unit_id)
                 raw_base = _validate_unit(r, project, val_ctx, m, free, inconsistent)
                 base_issues, _ = partition_issues(raw_base, unit_dismissed)
@@ -542,35 +651,23 @@ def run(project: Project, progress: Callable[[str], None] = lambda m: None) -> d
                     bands[old_band] -= 1
                     bands[new_band] += 1
 
+                deferred_extra.pop(unit_id, None)
                 flags_json = _dump_flags(merged_issues)
                 if flags_json != r["flags"] or new_risk != r["risk"]:
                     pending[unit_id] = (flags_json, new_risk, r["target"], r["plural_forms"], r["target_f"], r["status"])
+                    if len(pending) >= WRITE_CHUNK:
+                        _flush_pending(conn, pending)
                 else:
                     pending.pop(unit_id, None)
 
+    if deferred_extra:
+        pending.update(deferred_extra)
+        deferred_extra.clear()
+
     if pending or null_target_risk_updates or stale_risk_ids:
         progress("Saving quality check results…")
-        if pending:
-            items = [
-                (flags_json, new_risk, unit_id, expected_target, expected_pf, expected_tf, expected_status)
-                for unit_id, (flags_json, new_risk, expected_target, expected_pf, expected_tf, expected_status) in pending.items()
-            ]
-            for i in range(0, len(items), WRITE_CHUNK):
-                chunk = items[i:i + WRITE_CHUNK]
-                with db.Tx(conn):
-                    conn.executemany(
-                        "UPDATE units SET flags=?, risk=? "
-                        "WHERE id=? AND target IS ? AND plural_forms IS ? AND target_f IS ? AND status=?",
-                        chunk,
-                    )
-        if null_target_risk_updates:
-            for i in range(0, len(null_target_risk_updates), WRITE_CHUNK):
-                chunk = null_target_risk_updates[i:i + WRITE_CHUNK]
-                with db.Tx(conn):
-                    conn.executemany(
-                        "UPDATE units SET risk=? WHERE id=? AND target IS NULL AND status=?",
-                        chunk,
-                    )
+        _flush_pending(conn, pending)
+        _flush_null_target_risk_updates(conn, null_target_risk_updates)
         if stale_risk_ids:
             for i in range(0, len(stale_risk_ids), WRITE_CHUNK):
                 chunk = [(unit_id,) for unit_id in stale_risk_ids[i:i + WRITE_CHUNK]]
@@ -701,30 +798,51 @@ def send_back(project: Project, codes: list[str]) -> dict:
     if not codes:
         return {"count": 0, "skipped": 0}
     conn = project.conn
-    with db.Tx(conn):
-        ids = [r[0] for r in conn.execute(
-            f"SELECT DISTINCT uf.unit_id "
-            f"FROM unit_flags uf JOIN units u ON u.id = uf.unit_id "
-            f"WHERE uf.code IN ({','.join('?' * len(codes))}) "
-            f"AND u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL",
-            codes)]
-        count = requeue(conn, ids)
-        skipped = len(ids) - count
-        last = db.get_meta(conn, "qa_last")
-        if last:  # keep the summary honest until the next full check
-            db.set_meta(conn, "qa_last", _live_summary(conn, at=last.get("at")))
+    ids = [r[0] for r in conn.execute(
+        f"SELECT DISTINCT uf.unit_id "
+        f"FROM unit_flags uf JOIN units u ON u.id = uf.unit_id "
+        f"WHERE uf.code IN ({','.join('?' * len(codes))}) "
+        f"AND u.status IN {_TRANSLATED_SQL} AND u.target IS NOT NULL",
+        codes)]
+    count = requeue_chunked(conn, ids)
+    skipped = len(ids) - count
+    last = db.get_meta(conn, "qa_last")
+    if last:  # keep the summary honest until the next full check
+        summary = _live_summary(conn, at=last.get("at"))
+        with db.Tx(conn):
+            db.set_meta(conn, "qa_last", summary)
     return {"count": count, "skipped": skipped}
+
+
+def requeue_chunked(conn, ids: list[int], *, chunk_size: int = WRITE_CHUNK) -> int:
+    """Put translated strings back in the translation queue in bounded write transactions.
+
+    Each chunk of ``chunk_size`` IDs commits in its own ``db.Tx(conn)`` so the SQLite write lock
+    is yielded between chunks, keeping concurrent writers responsive.
+    """
+    if not ids:
+        return 0
+    total = 0
+    for i in range(0, len(ids), chunk_size):
+        chunk = ids[i:i + chunk_size]
+        with db.Tx(conn):
+            total += requeue(conn, chunk)
+    return total
 
 
 def requeue(conn, ids: list[int]) -> int:
     """Put translated strings back in the translation queue (inside a transaction); the current text
     is kept in the history. Your own edits, approved strings and strings in open batches are skipped."""
+    if not ids:
+        return 0
     rows = []
-    for i in range(0, len(ids), 500):
-        chunk = ids[i:i + 500]
+    for i in range(0, len(ids), WRITE_CHUNK):
+        chunk = ids[i:i + WRITE_CHUNK]
         rows += conn.execute(
             f"SELECT id, target, target_f, plural_forms, status, origin FROM units WHERE id IN ({','.join('?' * len(chunk))}) AND task_id IS NULL "
             "AND status IN ('translated','checked') AND coalesce(origin, '') != 'human'", chunk).fetchall()
+    if not rows:
+        return 0
     stamp = db.now()
     conn.executemany(
         "INSERT INTO history(unit_id, target, target_f, plural_forms, status, origin, at) VALUES (?,?,?,?,?,?,?)",

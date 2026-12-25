@@ -191,3 +191,241 @@ def test_send_back_empty_or_non_retranslatable_codes(tmp_path: Path, monkeypatch
     finally:
         runner.drop(slug)
         db.close_all_pools()
+
+
+def test_send_back_chunks_writes_runs_summary_readonly_and_updates_fts(tmp_path: Path, monkeypatch):
+    slug, _ = _seed_project(tmp_path, monkeypatch)
+    try:
+        with server.opened(slug) as p:
+            conn = p.conn
+            stamp = db.now()
+            n_eligible = 1150  # 3 chunks: 500, 500, 150
+            markup_flag = json.dumps([{"level": "error", "code": "markup", "msg": "missing tag"}])
+            with db.Tx(conn):
+                conn.executemany(
+                    "INSERT INTO units(uid, source, source_hash, kind, target, status, origin, flags, risk, updated_at) "
+                    "VALUES (?, ?, ?, 'dialogue', ?, 'translated', 'agent:gemini', ?, 80, ?)",
+                    [
+                        (
+                            f"chunk_u_{i}",
+                            f"Health {i}: {{0}}/{{1}}",
+                            f"h_chunk_{i}",
+                            f"Υγεία {i}: {{0}} μοναδικήλέξη{i:04d}",
+                            markup_flag,
+                            stamp,
+                        )
+                        for i in range(n_eligible)
+                    ],
+                )
+            # Confirm FTS5 indexes one of the targets before send_back
+            token = db.fts_query("μοναδικήλέξη0042", ("target",))
+            assert token is not None
+            before_fts = conn.execute(
+                "SELECT rowid FROM units_fts WHERE units_fts MATCH ?", (token,)
+            ).fetchall()
+            assert len(before_fts) == 1
+
+            # Spy on _live_summary to verify it runs outside any write transaction
+            summary_in_tx: list[bool] = []
+            orig_live_summary = qa._live_summary
+
+            def spy_live_summary(c, *, at=None):
+                summary_in_tx.append(bool(c.in_transaction))
+                return orig_live_summary(c, at=at)
+
+            monkeypatch.setattr(qa, "_live_summary", spy_live_summary)
+
+            stmts: list[str] = []
+            conn.set_trace_callback(stmts.append)
+            try:
+                res = qa.send_back(p, ["markup"])
+            finally:
+                conn.set_trace_callback(None)
+
+            # 1150 new + 2 seeded eligible = 1152 requeued; 3 seeded skipped
+            assert res == {"count": n_eligible + 2, "skipped": 3}
+            assert summary_in_tx == [False]
+
+            # Count BEGIN IMMEDIATE transactions and verify each requeue chunk updates <= WRITE_CHUNK rows
+            tx_unit_updates: list[int] = []
+            in_tx = False
+            cur_updates: set[str] = set()
+            for s in stmts:
+                up = s.strip().upper()
+                if up == "BEGIN IMMEDIATE":
+                    in_tx = True
+                    cur_updates = set()
+                elif up == "COMMIT":
+                    if in_tx:
+                        tx_unit_updates.append(len(cur_updates))
+                    in_tx = False
+                elif in_tx and up.startswith("UPDATE UNITS"):
+                    cur_updates.add(s)
+
+            # 1155 matching IDs -> 3 requeue chunks (500, 500, 155) + 1 final qa_last meta tx (0 unit updates)
+            assert len(tx_unit_updates) == 4
+            assert sum(tx_unit_updates) == n_eligible + 2
+            assert all(c <= qa.WRITE_CHUNK for c in tx_unit_updates)
+            assert tx_unit_updates[-1] == 0
+
+            # FTS5 must immediately exclude cleared targets
+            after_fts = conn.execute(
+                "SELECT rowid FROM units_fts WHERE units_fts MATCH ?", (token,)
+            ).fetchall()
+            assert after_fts == []
+
+            # History must preserve cleared translations
+            hist_count = conn.execute(
+                "SELECT count(*) FROM history h JOIN units u ON u.id = h.unit_id WHERE u.uid LIKE 'chunk_u_%'"
+            ).fetchone()[0]
+            assert hist_count == n_eligible
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_send_back_allows_concurrent_writer_interleaving(tmp_path: Path, monkeypatch):
+    import threading
+    import time
+
+    slug, ids = _seed_project(tmp_path, monkeypatch)
+    try:
+        with server.opened(slug) as p:
+            conn = p.conn
+            stamp = db.now()
+            n_eligible = 1500  # 3 chunks of 500
+            markup_flag = json.dumps([{"level": "error", "code": "markup", "msg": "missing tag"}])
+            with db.Tx(conn):
+                conn.executemany(
+                    "INSERT INTO units(uid, source, source_hash, kind, target, status, origin, flags, risk, updated_at) "
+                    "VALUES (?, ?, ?, 'dialogue', ?, 'translated', 'agent:gemini', ?, 80, ?)",
+                    [
+                        (
+                            f"conc_u_{i}",
+                            f"Spell {i}: {{0}}/{{1}}",
+                            f"h_conc_{i}",
+                            f"Ξόρκι {i}: {{0}}",
+                            markup_flag,
+                            stamp,
+                        )
+                        for i in range(n_eligible)
+                    ],
+                )
+
+            db_path = p.folder / "localie.db"
+            chunk_done = threading.Event()
+            writer_done = threading.Event()
+            writer_elapsed: list[float] = []
+            writer_error: list[BaseException] = []
+
+            orig_requeue = qa.requeue
+            calls = 0
+
+            def paced_requeue(c, chunk_ids):
+                nonlocal calls
+                out = orig_requeue(c, chunk_ids)
+                calls += 1
+                if calls == 1:
+                    chunk_done.set()
+                return out
+
+            monkeypatch.setattr(qa, "requeue", paced_requeue)
+
+            def concurrent_writer():
+                other = db.connect(db_path)
+                try:
+                    assert chunk_done.wait(timeout=10.0)
+                    t0 = time.perf_counter()
+                    with db.Tx(other):
+                        other.execute(
+                            "UPDATE units SET target=?, origin='human' WHERE id=?",
+                            ("Άνοιξε την αρχαία πύλη.", ids["u_clean"]),
+                        )
+                    writer_elapsed.append(time.perf_counter() - t0)
+                except BaseException as exc:
+                    writer_error.append(exc)
+                finally:
+                    other.close()
+                    writer_done.set()
+
+            t = threading.Thread(target=concurrent_writer, daemon=True)
+            t.start()
+            res = qa.send_back(p, ["markup"])
+            t.join(timeout=10.0)
+
+            assert writer_done.is_set()
+            assert not writer_error, writer_error
+            assert writer_elapsed and writer_elapsed[0] < 1.0, writer_elapsed
+            assert res["count"] == n_eligible + 2
+            assert conn.execute(
+                "SELECT target, origin FROM units WHERE id=?", (ids["u_clean"],)
+            ).fetchone()[:] == ("Άνοιξε την αρχαία πύλη.", "human")
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
+
+def test_glossary_requeue_chunks_over_500_updates_stale_count_and_fts(tmp_path: Path, monkeypatch):
+    from localie.core import glossary as gloss_mod
+
+    slug, _ = _seed_project(tmp_path, monkeypatch)
+    try:
+        with server.opened(slug) as p:
+            conn = p.conn
+            stamp = db.now()
+            with db.Tx(conn):
+                cur = conn.execute(
+                    "INSERT INTO glossary(term, translation, type, status, case_sensitive, keep_original) "
+                    "VALUES ('Aetherblade', 'Αιθερολεπίδα', 'item', 'approved', 0, 0)"
+                )
+                gid = cur.lastrowid
+                n_eligible = 620  # 2 chunks: 500 + 120
+                conn.executemany(
+                    "INSERT INTO units(uid, source, source_hash, kind, target, status, origin, updated_at) "
+                    "VALUES (?, ?, ?, 'dialogue', ?, 'translated', 'agent:gemini', ?)",
+                    [
+                        (
+                            f"gloss_u_{i}",
+                            f"Draw the Aetherblade {i}.",
+                            f"h_gloss_{i}",
+                            f"Τράβα το παλιόσπαθο{i}.",
+                            stamp,
+                        )
+                        for i in range(n_eligible)
+                    ],
+                )
+                # 2 non-eligible stale units (human + reviewed) -> must remain in stale count
+                conn.execute(
+                    "INSERT INTO units(uid, source, source_hash, kind, target, status, origin, updated_at) VALUES "
+                    "('gloss_human', 'Draw the Aetherblade now.', 'h_gh', 'dialogue', 'Τράβα το σπαθί.', 'translated', 'human', ?),"
+                    "('gloss_rev', 'Draw the Aetherblade fast.', 'h_gr', 'dialogue', 'Τράβα το σπαθί.', 'reviewed', 'agent:gemini', ?)",
+                    (stamp, stamp),
+                )
+
+        # Spy on qa.requeue_chunked to verify chunked path is invoked
+        chunk_calls: list[int] = []
+        orig_requeue = qa.requeue
+
+        def spy_requeue(c, chunk_ids):
+            chunk_calls.append(len(chunk_ids))
+            return orig_requeue(c, chunk_ids)
+
+        monkeypatch.setattr(qa, "requeue", spy_requeue)
+
+        status, body = _api("POST", f"/api/p/{slug}/glossary/{gid}/requeue")
+        assert status == 200
+        assert body == {"count": n_eligible}
+        # 622 stale IDs -> 2 chunks of (500, 122)
+        assert chunk_calls == [qa.WRITE_CHUNK, 122]
+
+        with server.opened(slug) as p:
+            assert gloss_mod.get_stale_counts(p.conn).get(str(gid)) == 2
+            token = db.fts_query("παλιόσπαθο15", ("target",))
+            assert token is not None
+            assert p.conn.execute(
+                "SELECT rowid FROM units_fts WHERE units_fts MATCH ?", (token,)
+            ).fetchall() == []
+    finally:
+        runner.drop(slug)
+        db.close_all_pools()
+
