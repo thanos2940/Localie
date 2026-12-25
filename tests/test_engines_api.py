@@ -1079,43 +1079,30 @@ def test_openai_reasoning_effort_and_prompt_cache_key_payloads(fake_server, monk
     static_text = "## Game context\nExact static prefix — do not mutate.\n"
     parts = PromptParts(static=static_text, dynamic="1| Hello\n")
 
-    # Reasoning models (gpt-5, o4-mini, o3-mini) get reasoning_effort="low" and deterministic prompt_cache_key
-    keys_seen: list[str] = []
+    # Loopback fake_server overrides OPENAI_BASE_URL, so reasoning models keep reasoning_effort="low"
+    # while omitting prompt_cache_key (which is restricted to official https://api.openai.com).
     for model in ("api:openai:gpt-5", "api:openai:o4-mini", "api:openai:o3-mini"):
         queue.append(_ok_openai_resp())
         r = call(model, parts, phase="translate")
         assert r.failure == ""
         body = recorded[-1][2]
         assert body["reasoning_effort"] == "low"
-        assert "prompt_cache_key" in body
-        assert len(body["prompt_cache_key"]) <= 64
+        assert "prompt_cache_key" not in body
         assert body["messages"][0] == {"role": "system", "content": static_text}
-        keys_seen.append(body["prompt_cache_key"])
-    assert len(set(keys_seen)) == 1
 
-    # Different phase or different static produces a different deterministic key
-    queue.append(_ok_openai_resp())
-    call("api:openai:gpt-5", parts, phase="review")
-    review_key = recorded[-1][2]["prompt_cache_key"]
-    assert review_key != keys_seen[0]
-
-    queue.append(_ok_openai_resp())
-    call("api:openai:gpt-5", PromptParts(static=static_text + " ", dynamic="1| Hello\n"), phase="translate")
-    assert recorded[-1][2]["prompt_cache_key"] != keys_seen[0]
-
-    # Empty static omits prompt_cache_key but keeps reasoning_effort on reasoning models
+    # Plain string prompt keeps reasoning_effort on reasoning models and omits prompt_cache_key
     queue.append(_ok_openai_resp())
     call("api:openai:gpt-5", "Plain user prompt", phase="translate")
     plain_body = recorded[-1][2]
     assert plain_body["reasoning_effort"] == "low"
     assert "prompt_cache_key" not in plain_body
 
-    # Non-reasoning official OpenAI model (gpt-4o) omits reasoning_effort but includes prompt_cache_key
+    # Non-reasoning official OpenAI model (gpt-4o) omits reasoning_effort and omits prompt_cache_key on loopback
     queue.append(_ok_openai_resp())
     call("api:openai:gpt-4o", parts, phase="translate")
     gpt4o_body = recorded[-1][2]
     assert "reasoning_effort" not in gpt4o_body
-    assert gpt4o_body["prompt_cache_key"] == keys_seen[0]
+    assert "prompt_cache_key" not in gpt4o_body
 
     # Unrecognized custom local models omit both reasoning_effort and prompt_cache_key
     for custom in ("api:openai:local-model", "api:openai:gpt-oss-120b", "api:openai:my-custom-local-llm"):
@@ -1134,6 +1121,85 @@ def test_openai_reasoning_effort_and_prompt_cache_key_payloads(fake_server, monk
     queue.append(_ok_openai_resp())
     call("api:openai:o4-mini", parts, phase="translate", reasoning_effort="high")
     assert recorded[-1][2]["reasoning_effort"] == "high"
+
+
+def test_openai_prompt_cache_key_gating_and_prefix_hashing(monkeypatch):
+    def _build_body(model_name: str, prompt: str | PromptParts, *, cache_static: bool = True, phase: str = "translate") -> dict:
+        req = api._build_request(
+            "openai",
+            model_name,
+            prompt,
+            "k-oai",
+            cache_static=cache_static,
+            phase=phase,
+        )
+        return json.loads(req.data.decode("utf-8"))
+
+    static_text = "## Game context\nExact static prefix — do not mutate.\n"
+    parts = PromptParts(static=static_text, dynamic="1| Hello\n")
+
+    # Default official endpoint (https://api.openai.com/v1) emits deterministic prompt_cache_key
+    keys_seen: list[str] = []
+    for model_name in ("gpt-5", "o4-mini", "o3-mini", "gpt-4o"):
+        body = _build_body(model_name, parts, phase="translate")
+        assert "prompt_cache_key" in body
+        assert len(body["prompt_cache_key"]) <= 64
+        assert body["messages"][0] == {"role": "system", "content": static_text}
+        keys_seen.append(body["prompt_cache_key"])
+    assert len(set(keys_seen)) == 1
+    assert keys_seen[0] == api._openai_prompt_cache_key(static_text, "translate")
+
+    # Different phase or different static produces a different deterministic key
+    assert _build_body("gpt-5", parts, phase="review")["prompt_cache_key"] != keys_seen[0]
+    assert _build_body("gpt-5", PromptParts(static=static_text + " ", dynamic="1| Hello\n"))["prompt_cache_key"] != keys_seen[0]
+
+    # cache_static=False omits prompt_cache_key while preserving reasoning_effort
+    uncached = _build_body("gpt-5", parts, cache_static=False, phase="translate")
+    assert uncached["reasoning_effort"] == "low"
+    assert "prompt_cache_key" not in uncached
+
+    # Distinct PromptParts.shared values produce distinct prompt_cache_key hashes
+    shared_a = _build_body("gpt-5", PromptParts(static=static_text, shared="Glossary A: Sword = Σπαθί", dynamic="1| Hello\n"))
+    shared_b = _build_body("gpt-5", PromptParts(static=static_text, shared="Glossary B: Shield = Ασπίδα", dynamic="1| Hello\n"))
+    assert "prompt_cache_key" in shared_a and "prompt_cache_key" in shared_b
+    assert shared_a["prompt_cache_key"] != shared_b["prompt_cache_key"]
+    assert shared_a["prompt_cache_key"] != keys_seen[0]
+    assert shared_a["prompt_cache_key"] == api._openai_prompt_cache_key(
+        f"{static_text}\n\nGlossary A: Sword = Σπαθί", "translate"
+    )
+
+    # Shared-only prompts emit prompt_cache_key hashed from shared prefix
+    shared_only = _build_body("gpt-5", PromptParts(static="", shared="Glossary only", dynamic="1| Hello\n"))
+    assert shared_only["messages"][0] == {"role": "system", "content": "Glossary only"}
+    assert shared_only["prompt_cache_key"] == api._openai_prompt_cache_key("Glossary only", "translate")
+
+    # Plain string and whitespace-only static/shared omit prompt_cache_key
+    assert "prompt_cache_key" not in _build_body("gpt-5", "Plain user prompt")
+    ws_body = _build_body("gpt-5", PromptParts(static="   \n\t ", shared="  ", dynamic="1| Hello\n"))
+    assert "prompt_cache_key" not in ws_body
+    assert [m["role"] for m in ws_body["messages"]] == ["user"]
+
+    # Unrecognized custom models omit prompt_cache_key even against api.openai.com
+    for custom in ("local-model", "gpt-oss-120b", "my-custom-local-llm"):
+        assert "prompt_cache_key" not in _build_body(custom, parts)
+
+    # Official OpenAI URL variants (uppercase hostname and trailing dot) still emit prompt_cache_key
+    for official_url in ("https://API.OPENAI.COM/v1", "https://API.OPENAI.COM./v1", "https://api.openai.com:443/v1"):
+        monkeypatch.setenv("OPENAI_BASE_URL", official_url)
+        assert _build_body("gpt-5", parts)["prompt_cache_key"] == keys_seen[0]
+
+    # Non-official base URLs omit prompt_cache_key
+    for custom_url in (
+        "http://127.0.0.1:8000/v1",
+        "http://localhost:11434/v1",
+        "http://api.openai.com/v1",
+        "https://gateway.example.com/v1",
+        "https://api.openai.com.example.com/v1",
+    ):
+        monkeypatch.setenv("OPENAI_BASE_URL", custom_url)
+        body = _build_body("gpt-5", parts)
+        assert "prompt_cache_key" not in body
+        assert body["reasoning_effort"] == "low"
 
 
 def test_parse_truncation_flags():

@@ -869,6 +869,19 @@ def _is_openai_cache_key_model(model_name: str) -> bool:
     return _matches_model_prefix(target, _OPENAI_KNOWN_PREFIXES) or price_for("openai", model_name) is not None
 
 
+def _is_openai_api_base_url(url: str) -> bool:
+    """Return True when ``url`` targets the official ``https://api.openai.com`` endpoint."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    return parsed.scheme.lower() == "https" and host == "api.openai.com"
+
+
 def _parse_nonneg_int(value: object) -> int | None:
     if value is None or isinstance(value, bool):
         return None
@@ -924,10 +937,10 @@ def _resolve_reasoning_effort(
     return "low"
 
 
-def _openai_prompt_cache_key(static: str, phase: str = "") -> str:
-    """Return a deterministic OpenAI ``prompt_cache_key`` (<= 64 chars) from static prefix and phase."""
+def _openai_prompt_cache_key(prefix: str, phase: str = "") -> str:
+    """Return a deterministic OpenAI ``prompt_cache_key`` (<= 64 chars) from system prefix and phase."""
     norm_phase = re.sub(r"[^a-z0-9_-]+", "", (phase or "").strip().lower())[:16] or "default"
-    digest = hashlib.sha256(f"{norm_phase}\0{static}".encode("utf-8")).hexdigest()[:32]
+    digest = hashlib.sha256(f"{norm_phase}\0{prefix}".encode("utf-8")).hexdigest()[:32]
     return f"localie:{norm_phase}:{digest}"
 
 
@@ -993,8 +1006,9 @@ def _build_request(
         if key:
             headers["Authorization"] = f"Bearer {key}"
         messages: list[dict] = []
-        if prefix_blocks:
-            messages.append({"role": "system", "content": "\n\n".join(prefix_blocks)})
+        system_prefix = "\n\n".join(prefix_blocks)
+        if system_prefix:
+            messages.append({"role": "system", "content": system_prefix})
         messages.append({"role": "user", "content": dynamic})
         payload = {
             "model": model_name,
@@ -1006,8 +1020,13 @@ def _build_request(
         effort = _resolve_reasoning_effort(model_name, reasoning_effort=reasoning_effort)
         if effort is not None:
             payload["reasoning_effort"] = effort
-        if static and _is_openai_cache_key_model(model_name):
-            payload["prompt_cache_key"] = _openai_prompt_cache_key(static, phase)
+        if (
+            cache_static
+            and system_prefix
+            and _is_openai_cache_key_model(model_name)
+            and _is_openai_api_base_url(base)
+        ):
+            payload["prompt_cache_key"] = _openai_prompt_cache_key(system_prefix, phase)
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     return urllib.request.Request(url, data=body, headers=headers, method="POST")
 
