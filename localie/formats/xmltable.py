@@ -243,6 +243,28 @@ class XmlTableFormat(Format):
         if not entries:
             return None
 
+        # Inspect existing <item> children for inline XML tags and CDATA style.
+        existing_items: dict[str, xmlspan.Node] = {}
+        has_inline_xml = False
+        cdata_sample = ""
+        for child in node.children:
+            if child.local != "item":
+                continue
+            qty = (child.attr("quantity") or "").strip()
+            if qty:
+                existing_items[qty] = child
+            if child.children:
+                has_inline_xml = True
+            elif not cdata_sample:
+                child_raw = xmlspan.inner(text, child)
+                if child_raw.lstrip().startswith("<![CDATA["):
+                    cdata_sample = child_raw
+
+        def _format_item(cat: str, val: str) -> str:
+            old_raw = xmlspan.inner(text, existing_items[cat]) if cat in existing_items else cdata_sample
+            body = _format_element_body(val, newline, raw=has_inline_xml, old_raw=old_raw)
+            return f'<item quantity="{xmlspan.escape(cat, quote=True)}">{body}</item>'
+
         # Preserve indentation from existing <item> children or parent <plurals> line.
         first_item = next((c for c in node.children if c.local == "item"), None)
         line_start = text.rfind("\n", 0, node.start) + 1
@@ -252,20 +274,12 @@ class XmlTableFormat(Format):
             item_indent = re.match(r"[ \t]*", text[item_ls:first_item.start]).group(0)
             if not item_indent and "\n" not in text[node.cstart:node.cend]:
                 # Inline <plurals><item ...>...</item></plurals>
-                inner = "".join(
-                    f'<item quantity="{xmlspan.escape(cat, quote=True)}">'
-                    f"{xmlspan.escape(with_newlines(val, newline))}</item>"
-                    for cat, val in entries
-                )
+                inner = "".join(_format_item(cat, val) for cat, val in entries)
                 return _content_edit(text, node, inner)
         else:
             item_indent = parent_indent + "    "
 
-        lines = [
-            f'{item_indent}<item quantity="{xmlspan.escape(cat, quote=True)}">'
-            f"{xmlspan.escape(with_newlines(val, newline))}</item>"
-            for cat, val in entries
-        ]
+        lines = [f"{item_indent}{_format_item(cat, val)}" for cat, val in entries]
         body = newline + newline.join(lines) + newline + parent_indent
         return _content_edit(text, node, body)
 
@@ -325,7 +339,12 @@ class XmlTableFormat(Format):
                     if target_item is None:
                         target_item = next((c for c in node.children if c.local == "item"), None)
                     if target_item is not None:
-                        body = xmlspan.escape(with_newlines(str(val), newline))
+                        body = _format_element_body(
+                            str(val),
+                            newline,
+                            raw=bool(target_item.children),
+                            old_raw=xmlspan.inner(doc.text, target_item),
+                        )
                         edits.append(_content_edit(doc.text, target_item, body))
                 continue
             value, start, end, raw = self._text_of(doc.text, item)
@@ -340,12 +359,7 @@ class XmlTableFormat(Format):
                 edits.append((start, end, escaped_attr))
                 continue
             old_raw = doc.text[start:end]
-            if raw:
-                body = _escape_raw_xml(with_newlines(new, newline))
-            elif old_raw.lstrip().startswith("<![CDATA[") and "]]>" not in new:
-                body = "<![CDATA[" + with_newlines(new, newline) + "]]>"
-            else:
-                body = xmlspan.escape(with_newlines(new, newline))
+            body = _format_element_body(new, newline, raw=raw, old_raw=old_raw)
             if body != old_raw:
                 edits.append(_content_edit(doc.text, node, body))
         return encode(doc, splice(doc.text, edits))[0]
@@ -369,6 +383,16 @@ class XmlTableFormat(Format):
 
 
 _BARE_AMP = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
+
+
+def _format_element_body(new: str, newline: str, *, raw: bool, old_raw: str = "") -> str:
+    """Format an XML element's inner text, preserving inline tags or CDATA when appropriate."""
+    text = with_newlines(new, newline)
+    if raw:
+        return _escape_raw_xml(text)
+    if old_raw.lstrip().startswith("<![CDATA[") and "]]>" not in new:
+        return f"<![CDATA[{text}]]>"
+    return xmlspan.escape(text)
 
 
 def _content_edit(text: str, node: xmlspan.Node, body: str) -> tuple[int, int, str]:

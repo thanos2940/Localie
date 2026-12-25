@@ -254,6 +254,229 @@ def test_android_xml_plurals_read_and_write_inserts_missing_cldr_items():
     assert back["iron_swords"].plural_forms == pl_forms
 
 
+def test_android_xml_plurals_preserves_inline_xml_and_escapes_bare_chars():
+    xliff_ns = "{urn:oasis:names:tc:xliff:document:1.2}"
+    xml_src = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">\n'
+        '    <plurals name="iron_swords">\n'
+        '        <item quantity="one"><b><xliff:g id="count">%d</xliff:g></b> iron sword</item>\n'
+        '        <item quantity="other"><b><xliff:g id="count">%d</xliff:g></b> iron swords</item>\n'
+        '    </plurals>\n'
+        '</resources>\n'
+    ).encode("utf-8")
+
+    fmt = formats.get("xml_table")
+    opts = fmt.detect(xml_src, "res/values/strings.xml")
+
+    pl_forms = {
+        "one": '<b><xliff:g id="count">%d</xliff:g></b> miecz & tarcza',
+        "few": '<b><xliff:g id="count">%d</xliff:g></b> miecze (< 5)',
+        "many": '<b><xliff:g id="count">%d</xliff:g></b> mieczy &amp; tarcz',
+        "other": '<b><xliff:g id="count">%d</xliff:g></b> miecza',
+    }
+    out = fmt.write(xml_src, {"iron_swords": pl_forms}, {**opts, "target_code": "pl"})
+    fmt.validate(out, opts)
+
+    root = ET.fromstring(out.decode("utf-8"))
+    pl_el = root.find("plurals[@name='iron_swords']")
+    assert pl_el is not None
+    items = {el.get("quantity"): el for el in pl_el.findall("item")}
+    assert list(items) == ["one", "few", "many", "other"]
+    for qty, item in items.items():
+        b_el = item.find("b")
+        assert b_el is not None, f"{qty} lost <b> child element"
+        g_el = b_el.find(f"{xliff_ns}g")
+        assert g_el is not None, f"{qty} lost <xliff:g> child element"
+        assert g_el.get("id") == "count"
+        assert g_el.text == "%d"
+    assert items["one"].find("b").tail == " miecz & tarcza"
+    assert items["few"].find("b").tail == " miecze (< 5)"
+    assert items["many"].find("b").tail == " mieczy & tarcz"
+
+    back = {e.key: e for e in fmt.read(out, {**opts, "view": "written", "target_code": "pl"})}
+    assert back["iron_swords"].plural_forms == {
+        "one": '<b><xliff:g id="count">%d</xliff:g></b> miecz &amp; tarcza',
+        "few": '<b><xliff:g id="count">%d</xliff:g></b> miecze (&lt; 5)',
+        "many": '<b><xliff:g id="count">%d</xliff:g></b> mieczy &amp; tarcz',
+        "other": '<b><xliff:g id="count">%d</xliff:g></b> miecza',
+    }
+
+
+def test_android_xml_plurals_inline_layout_preserves_inline_xml():
+    xliff_ns = "{urn:oasis:names:tc:xliff:document:1.2}"
+    xml_src = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">'
+        '<plurals name="hits"><item quantity="one"><b><xliff:g id="n">%d</xliff:g></b> hit</item>'
+        '<item quantity="other"><b><xliff:g id="n">%d</xliff:g></b> hits</item></plurals>'
+        '</resources>\n'
+    ).encode("utf-8")
+
+    fmt = formats.get("xml_table")
+    opts = fmt.detect(xml_src, "res/values/strings.xml")
+
+    pl_forms = {
+        "one": '<b><xliff:g id="n">%d</xliff:g></b> trafienie',
+        "few": '<b><xliff:g id="n">%d</xliff:g></b> trafienia & bonus',
+        "many": '<b><xliff:g id="n">%d</xliff:g></b> trafień',
+        "other": '<b><xliff:g id="n">%d</xliff:g></b> trafienia',
+    }
+    out = fmt.write(xml_src, {"hits": pl_forms}, {**opts, "target_code": "pl"})
+    fmt.validate(out, opts)
+    decoded = out.decode("utf-8")
+    # Inline layout stays on a single line.
+    assert '<plurals name="hits"><item quantity="one"><b>' in decoded
+
+    root = ET.fromstring(decoded)
+    items = {el.get("quantity"): el for el in root.find("plurals[@name='hits']").findall("item")}
+    assert list(items) == ["one", "few", "many", "other"]
+    for qty, item in items.items():
+        b_el = item.find("b")
+        assert b_el is not None, f"{qty} lost <b> child element"
+        g_el = b_el.find(f"{xliff_ns}g")
+        assert g_el is not None and g_el.get("id") == "n" and g_el.text == "%d"
+    assert items["few"].find("b").tail == " trafienia & bonus"
+
+
+def test_android_xml_plurals_single_string_fallback_preserves_inline_xml_and_cdata():
+    xliff_ns = "{urn:oasis:names:tc:xliff:document:1.2}"
+    xml_src = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">\n'
+        '    <plurals name="tagged">\n'
+        '        <item quantity="one"><b><xliff:g id="count">%d</xliff:g></b> sword</item>\n'
+        '        <item quantity="other"><b><xliff:g id="count">%d</xliff:g></b> swords</item>\n'
+        '    </plurals>\n'
+        '    <plurals name="cdata_keep">\n'
+        '        <item quantity="one"><![CDATA[<b>%d</b> sword]]></item>\n'
+        '        <item quantity="other"><![CDATA[<b>%d</b> swords]]></item>\n'
+        '    </plurals>\n'
+        '    <plurals name="cdata_end_seq">\n'
+        '        <item quantity="one"><![CDATA[%d sword]]></item>\n'
+        '        <item quantity="other"><![CDATA[%d swords]]></item>\n'
+        '    </plurals>\n'
+        '    <plurals name="plain">\n'
+        '        <item quantity="one">%d sword</item>\n'
+        '        <item quantity="other">%d swords</item>\n'
+        '    </plurals>\n'
+        '</resources>\n'
+    ).encode("utf-8")
+
+    fmt = formats.get("xml_table")
+    opts = fmt.detect(xml_src, "res/values/strings.xml")
+
+    out = fmt.write(
+        xml_src,
+        {
+            "tagged": '<b><xliff:g id="count">%d</xliff:g></b> miecz & < 2',
+            "cdata_keep": "<b>%d</b> miecz & tarcza",
+            "cdata_end_seq": "%d miecz ]]> koniec",
+            "plain": "<b>%d</b> & < 2",
+        },
+        opts,
+    )
+    fmt.validate(out, opts)
+    decoded = out.decode("utf-8")
+    assert "<![CDATA[<b>%d</b> miecz & tarcza]]>" in decoded
+    assert "]]&gt;" in decoded
+
+    root = ET.fromstring(decoded)
+    tagged_one = root.find("plurals[@name='tagged']/item[@quantity='one']")
+    b_el = tagged_one.find("b")
+    assert b_el is not None
+    g_el = b_el.find(f"{xliff_ns}g")
+    assert g_el is not None and g_el.get("id") == "count" and g_el.text == "%d"
+    assert b_el.tail == " miecz & < 2"
+
+    cdata_one = root.find("plurals[@name='cdata_keep']/item[@quantity='one']")
+    assert list(cdata_one) == []
+    assert cdata_one.text == "<b>%d</b> miecz & tarcza"
+
+    cdata_end_one = root.find("plurals[@name='cdata_end_seq']/item[@quantity='one']")
+    assert list(cdata_end_one) == []
+    assert cdata_end_one.text == "%d miecz ]]> koniec"
+
+    plain_one = root.find("plurals[@name='plain']/item[@quantity='one']")
+    assert list(plain_one) == []
+    assert plain_one.text == "<b>%d</b> & < 2"
+
+
+def test_android_xml_plurals_cdata_preservation_inheritance_and_end_marker_fallback():
+    xml_src = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<resources>\n'
+        '    <plurals name="spells">\n'
+        '        <item quantity="one"><![CDATA[<i>%d</i> spell]]></item>\n'
+        '        <item quantity="other"><![CDATA[<i>%d</i> spells]]></item>\n'
+        '    </plurals>\n'
+        '</resources>\n'
+    ).encode("utf-8")
+
+    fmt = formats.get("xml_table")
+    opts = fmt.detect(xml_src, "res/values/strings.xml")
+
+    pl_forms = {
+        "one": "<i>%d</i> zaklęcie",
+        "few": "<i>%d</i> zaklęcia & runy",
+        "many": "<i>%d</i> zaklęć ]]> bonus",
+        "other": "<i>%d</i> zaklęcia",
+    }
+    out = fmt.write(xml_src, {"spells": pl_forms}, {**opts, "target_code": "pl"})
+    fmt.validate(out, opts)
+    decoded = out.decode("utf-8")
+
+    assert '<item quantity="one"><![CDATA[<i>%d</i> zaklęcie]]></item>' in decoded
+    assert '<item quantity="few"><![CDATA[<i>%d</i> zaklęcia & runy]]></item>' in decoded
+    assert '<item quantity="other"><![CDATA[<i>%d</i> zaklęcia]]></item>' in decoded
+    # Item containing "]]>" falls back to xmlspan.escape() to keep XML well-formed.
+    assert '<item quantity="many">&lt;i&gt;%d&lt;/i&gt; zaklęć ]]&gt; bonus</item>' in decoded
+
+    root = ET.fromstring(decoded)
+    items = {el.get("quantity"): el for el in root.find("plurals[@name='spells']").findall("item")}
+    assert list(items) == ["one", "few", "many", "other"]
+    for qty, item in items.items():
+        assert list(item) == []
+        assert item.text == pl_forms[qty]
+
+    back = {e.key: e for e in fmt.read(out, {**opts, "view": "written", "target_code": "pl"})}
+    assert back["spells"].plural_forms == pl_forms
+
+
+def test_android_xml_plurals_plain_text_still_escapes_xml_chars():
+    xml_src = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<resources>\n'
+        '    <plurals name="arrows">\n'
+        '        <item quantity="one">%d arrow</item>\n'
+        '        <item quantity="other">%d arrows</item>\n'
+        '    </plurals>\n'
+        '</resources>\n'
+    ).encode("utf-8")
+
+    fmt = formats.get("xml_table")
+    opts = fmt.detect(xml_src, "res/values/strings.xml")
+
+    pl_forms = {
+        "one": "<b>%d</b> strzała & łuk",
+        "few": "%d < 5 strzał",
+        "many": "%d > 4 strzał",
+        "other": "%d strzały",
+    }
+    out = fmt.write(xml_src, {"arrows": pl_forms}, {**opts, "target_code": "pl"})
+    fmt.validate(out, opts)
+
+    root = ET.fromstring(out.decode("utf-8"))
+    items = {el.get("quantity"): el for el in root.find("plurals[@name='arrows']").findall("item")}
+    assert list(items) == ["one", "few", "many", "other"]
+    for qty, item in items.items():
+        assert list(item) == [], f"plain-text item {qty} should not produce child elements"
+        assert item.text == pl_forms[qty]
+
+    back = {e.key: e for e in fmt.read(out, {**opts, "view": "written", "target_code": "pl"})}
+    assert back["arrows"].plural_forms == pl_forms
+
+
 # ---- 5 & 6. Full Project: PO Interchange + Server API --------------------------------------------
 
 
