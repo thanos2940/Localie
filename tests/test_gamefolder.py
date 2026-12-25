@@ -1684,13 +1684,15 @@ def test_refresh_group_aborts_cleanly_on_second_resource_read_error(projects):
                 [tuple(r) for r in p.conn.execute("SELECT uid, source, status FROM units ORDER BY uid").fetchall()],
             ))
 
-        # Patch resource 1 (new game file), delete resource 2 so Phase 1 fails with FileNotFoundError
+        # Patch resource 1 (new game file), delete resource 2 so Phase 1 records FileNotFoundError
         a_live.write_text(json.dumps({"A1": "Patched hello world"}), encoding="utf-8")
         b_live.unlink()
         b_backup.unlink()
 
-        with pytest.raises(FileNotFoundError):
-            gamefolder.refresh_group([p1, p2])
+        out = gamefolder.refresh_group([p1, p2])
+        assert out["projects"] == []
+        assert {e["slug"] for e in out["errors"]} == {p1.slug, p2.slug}
+        assert all("b.json" in (e.get("error") or "") for e in out["errors"])
 
         assert a_backup.read_bytes() == a_backup_before
         for p, (a_orig, orig_before, man_before, man_mem_before, export_before, units_before) in zip((p1, p2), snapshots):

@@ -676,21 +676,19 @@ def test_strings_guarded_refresh_and_ai_apply_contracts() -> None:
     assert "open(selected).catch(() => {})" not in strings_src
     assert "onAdded: () => open(u.id).catch(fail)" not in strings_src
 
-    # Guarded refresh helper exists and checks dirty state, prompts, warns on cancel, and force-reloads with fail().
+    # Dirty-aware refresh helper exists (stale-banner + live glossary chip update from #220).
     assert "async function refreshOpenEditor(" in strings_src
-    assert "if (editorDirtyCheck())" in strings_src
-    assert "await confirmDiscardEditor(actionDesc)" in strings_src
-    assert "toast(keptDraftMessage, 'warn')" in strings_src
-    assert "await open(id, { force: true })" in strings_src
+    assert "editorDirtyCheck()" in strings_src
 
     # All 6 bulk handlers + openEditorAddTerm invoke refreshOpenEditor.
-    assert strings_src.count("await refreshOpenEditor();") == 6
-    assert "onAdded: () => refreshOpenEditor(u.id," in strings_src
+    assert strings_src.count("if (selected) refreshOpenEditor().catch(() => {});") == 6
+    assert "onAdded: () => refreshOpenEditor({ mode: 'glossary', expectedId: u.id }).catch(fail)" in strings_src
 
     # AI suggestion Apply checks singular, plural, and feminine dirty state before overwriting.
     assert "const isAnyTargetDirty = () => (isPlural ? pluralState() !== origPlurals : ta.value !== origTarget) || taF.value !== origTargetF;" in strings_src
-    assert "if (isAnyTargetDirty())" in strings_src
-    assert "await confirmReplaceTarget(" in strings_src
+    assert "dirty = isAnyTargetDirty();" in strings_src
+    assert "if (differs && dirty)" in strings_src
+    assert "await confirmDialog({" in strings_src
 
 
 def test_agents_open_task_error_and_dirty_guards() -> None:
