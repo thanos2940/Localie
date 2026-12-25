@@ -39,6 +39,9 @@ export function apiStatusInfo(p, { testing = false, draftTest = null } = {}) {
     if (draftTest.status === 'ok') {
       return { cls: 'ok', text: 'Draft verified · Save to persist' };
     }
+    if (draftTest.status === 'blocked') {
+      return { cls: 'warn', text: draftTest.message || 'Save base URL before testing' };
+    }
     if (draftTest.status === 'auth_error' || draftTest.status === 'unreachable') {
       return { cls: 'err', text: draftTest.message || 'Connection failed' };
     }
@@ -405,7 +408,7 @@ export async function providersPage() {
           }
           if (!silent) {
             if (res.ok) toast(`${res.name || current?.name || id}: draft verified — click Save to persist.`, 'ok');
-            else toast(`${res.name || current?.name || id}: ${res.message || res.status}`, res.status === 'not_configured' ? 'warn' : 'error');
+            else toast(`${res.name || current?.name || id}: ${res.message || res.status}`, (res.status === 'not_configured' || res.status === 'blocked') ? 'warn' : 'error');
           }
         } else {
           providerData.api = providerData.api.map((p) => (p.id === id ? { ...p, last_test: res } : p));

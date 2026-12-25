@@ -665,3 +665,217 @@ def test_scoped_batch_tests_api_and_cli(monkeypatch):
     assert status == 400
 
 
+def test_url_origin_normalization():
+    assert api_engine._url_origin("https://API.OpenAI.COM:443/v1") == ("https", "api.openai.com", 443)
+    assert api_engine._url_origin("https://api.openai.com/v2/custom") == ("https", "api.openai.com", 443)
+    assert api_engine._url_origin("https://api.openai.com:8443/v1") == ("https", "api.openai.com", 8443)
+    assert api_engine._url_origin("http://LOCALHOST:80/v1") == ("http", "localhost", 80)
+    assert api_engine._url_origin("http://localhost/v1") == ("http", "localhost", 80)
+    assert api_engine._url_origin("http://[::1]:11434/v1") == ("http", "::1", 11434)
+    assert api_engine._url_origin("ftp://example.com") is None
+    assert api_engine._url_origin("") is None
+
+
+def test_unsaved_draft_url_blocks_stored_key_without_network_call(monkeypatch):
+    stored_secret = "sk-stored-secret-9001"
+    paths.save_config(keys={"openai_api_key": stored_secret})
+
+    def fail_key_for(_provider: str) -> str:
+        raise AssertionError("key_for must not be called for an unsaved draft origin")
+
+    def fail_connect(*args, **kwargs):
+        raise AssertionError("_open_connection must not be called when stored key is isolated from unsaved draft URL")
+
+    monkeypatch.setattr(api_engine, "key_for", fail_key_for)
+    monkeypatch.setattr(api_engine, "_open_connection", fail_connect)
+
+    status, body = _call("POST", "/api/providers/test", AUTH, {
+        "provider": "openai",
+        "kind": "api",
+        "base_url": "https://attacker.example.com/v1",
+    })
+    assert status == 200
+    assert stored_secret.encode() not in body
+    res = json.loads(body)
+    assert res["ok"] is False
+    assert res["status"] == "blocked"
+    assert res["draft"] is True
+    assert "draft api key" in res["message"].lower()
+    assert "save" in res["message"].lower()
+    with server._PROVIDER_CACHE_LOCK:
+        assert ("api", "openai") not in server._PROVIDER_TEST_CACHE
+
+
+def test_unsaved_draft_url_blocks_env_key_even_with_draft_key(monkeypatch):
+    env_secret = "sk-env-secret-8002"
+    draft_secret = "sk-draft-secret-8003"
+    monkeypatch.setenv("OPENAI_API_KEY", env_secret)
+
+    def fail_key_for(_provider: str) -> str:
+        raise AssertionError("key_for must not be called for an unsaved draft origin")
+
+    def fail_connect(*args, **kwargs):
+        raise AssertionError("_open_connection must not be called when env key is isolated from unsaved draft URL")
+
+    monkeypatch.setattr(api_engine, "key_for", fail_key_for)
+    monkeypatch.setattr(api_engine, "_open_connection", fail_connect)
+
+    for payload in (
+        {"provider": "openai", "kind": "api", "base_url": "https://attacker.example.com/v1"},
+        {"provider": "openai", "kind": "api", "api_key": draft_secret, "base_url": "https://attacker.example.com/v1"},
+    ):
+        status, body = _call("POST", "/api/providers/test", AUTH, payload)
+        assert status == 200
+        assert env_secret.encode() not in body
+        assert draft_secret.encode() not in body
+        res = json.loads(body)
+        assert res["ok"] is False
+        assert res["status"] == "blocked"
+        assert res["draft"] is True
+        assert "save" in res["message"].lower()
+        assert "environment" in res["message"].lower()
+
+
+def test_unsaved_draft_url_with_draft_key_sends_only_draft_key(fake_api_server, monkeypatch):
+    base, recorded, queue = fake_api_server
+    stored_secret = "sk-stored-must-not-leak-1111"
+    draft_secret = "sk-draft-only-2222"
+    paths.save_config(keys={"openai_api_key": stored_secret})
+    saved_raw_key = paths.load_config()["keys"]["openai_api_key"]
+
+    def fail_key_for(_provider: str) -> str:
+        raise AssertionError("key_for must not be called when testing unsaved draft origin with draft key")
+
+    monkeypatch.setattr(api_engine, "key_for", fail_key_for)
+    queue.append((200, {"data": [{"id": "gpt-4o-mini"}]}))
+
+    status, body = _call("POST", "/api/providers/test", AUTH, {
+        "provider": "openai",
+        "kind": "api",
+        "api_key": draft_secret,
+        "base_url": base,
+    })
+    assert status == 200
+    assert stored_secret.encode() not in body
+    assert draft_secret.encode() not in body
+    res = json.loads(body)
+    assert res["ok"] is True
+    assert res["status"] == "ok"
+    assert res["draft"] is True
+    assert recorded[-1][0] == "/models"
+    assert recorded[-1][1]["authorization"] == f"Bearer {draft_secret}"
+    stored_after = paths.load_config()["keys"]["openai_api_key"]
+    assert stored_after == saved_raw_key
+    assert paths.unprotect_secret(stored_after) == stored_secret
+    assert "openai_base_url" not in paths.load_config()["keys"]
+    with server._PROVIDER_CACHE_LOCK:
+        assert ("api", "openai") not in server._PROVIDER_TEST_CACHE
+
+
+def test_unsaved_draft_url_openai_unauthenticated_when_no_key_exists(fake_api_server, monkeypatch):
+    base, recorded, queue = fake_api_server
+
+    def fail_key_for(_provider: str) -> str:
+        raise AssertionError("key_for must not be called for an unsaved draft origin")
+
+    monkeypatch.setattr(api_engine, "key_for", fail_key_for)
+    queue.append((200, {"data": [{"id": "local-model"}]}))
+
+    status, body = _call("POST", "/api/providers/test", AUTH, {
+        "provider": "openai",
+        "kind": "api",
+        "base_url": base,
+    })
+    assert status == 200
+    res = json.loads(body)
+    assert res["ok"] is True
+    assert res["status"] == "ok"
+    assert res["draft"] is True
+    assert recorded[-1][0] == "/models"
+    assert "authorization" not in recorded[-1][1]
+
+
+def test_unsaved_draft_url_non_openai_without_any_key_returns_not_configured(monkeypatch):
+    def fail_connect(*args, **kwargs):
+        raise AssertionError("_open_connection must not be called without a key for gemini/anthropic")
+
+    monkeypatch.setattr(api_engine, "_open_connection", fail_connect)
+    for prov in ("gemini", "anthropic"):
+        status, body = _call("POST", "/api/providers/test", AUTH, {
+            "provider": prov,
+            "kind": "api",
+            "base_url": "https://proxy.example.com",
+        })
+        assert status == 200
+        res = json.loads(body)
+        assert res["ok"] is False
+        assert res["status"] == "not_configured"
+        assert res["draft"] is True
+
+
+def test_draft_url_same_origin_path_edit_and_clear_to_default_use_active_key(fake_api_server, monkeypatch):
+    base, recorded, queue = fake_api_server
+    stored_secret = "sk-saved-origin-key-3333"
+    paths.save_config(keys={"openai_api_key": stored_secret, "openai_base_url": f"{base}/v1"})
+
+    # 1. Editing only the path on the saved origin continues to use the stored key
+    queue.append((200, {"data": [{"id": "gpt-4o-mini"}]}))
+    status, body = _call("POST", "/api/providers/test", AUTH, {
+        "provider": "openai",
+        "kind": "api",
+        "base_url": f"{base}/v2",
+    })
+    assert status == 200
+    assert stored_secret.encode() not in body
+    res = json.loads(body)
+    assert res["ok"] is True
+    assert res["draft"] is True
+    assert recorded[-1][0] == "/v2/models"
+    assert recorded[-1][1]["authorization"] == f"Bearer {stored_secret}"
+
+    # 2. Clearing custom base_url to "" tests the official default origin with the active key
+    opened_urls: list[str] = []
+
+    class FakeResp:
+        status = 200
+
+        def read(self, _n: int = 4096) -> bytes:
+            return b'{"data": []}'
+
+    class FakeConn:
+        def __init__(self) -> None:
+            self.headers: dict[str, str] = {}
+
+        def request(self, _method: str, _target: str, headers: dict[str, str] | None = None) -> None:
+            self.headers = dict(headers or {})
+
+        def getresponse(self) -> FakeResp:
+            return FakeResp()
+
+        def close(self) -> None:
+            return
+
+    conns: list[FakeConn] = []
+
+    def fake_open(url: str, timeout: float):
+        opened_urls.append(url)
+        conn = FakeConn()
+        conns.append(conn)
+        return conn, "/v1/models", {}
+
+    monkeypatch.setattr(api_engine, "_open_connection", fake_open)
+    status, body = _call("POST", "/api/providers/test", AUTH, {
+        "provider": "openai",
+        "kind": "api",
+        "base_url": "",
+    })
+    assert status == 200
+    assert stored_secret.encode() not in body
+    res = json.loads(body)
+    assert res["ok"] is True
+    assert res["draft"] is True
+    assert opened_urls == ["https://api.openai.com/v1/models"]
+    assert conns[-1].headers["Authorization"] == f"Bearer {stored_secret}"
+
+
+
