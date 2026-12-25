@@ -23,6 +23,7 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "lz4>=4.3",
     "regex>=2024.11",
+    "PyYAML>=6.0",
 ]
 
 [project.urls]

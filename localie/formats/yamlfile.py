@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+import yaml
+
 from . import language
 from .base import (
     PH_BRACES,
@@ -93,68 +95,6 @@ def _is_safe_plain(text: str, *, in_flow: bool = False) -> bool:
     return True
 
 
-def _unescape_double_quoted(raw: str) -> str:
-    body = raw[1:-1]
-    if "\\" not in body:
-        return body
-    out = []
-    i = 0
-    n = len(body)
-    while i < n:
-        c = body[i]
-        if c != "\\":
-            out.append(c)
-            i += 1
-            continue
-        i += 1
-        if i >= n:
-            out.append("\\")
-            break
-        e = body[i]
-        i += 1
-        if e == "n":
-            out.append("\n")
-        elif e == "t":
-            out.append("\t")
-        elif e == "r":
-            out.append("\r")
-        elif e == '"':
-            out.append('"')
-        elif e == "\\":
-            out.append("\\")
-        elif e == "/":
-            out.append("/")
-        elif e == "b":
-            out.append("\b")
-        elif e == "f":
-            out.append("\f")
-        elif e == "0":
-            out.append("\0")
-        elif e == "x" and i + 2 <= n:
-            hex_str = body[i : i + 2]
-            try:
-                out.append(chr(int(hex_str, 16)))
-                i += 2
-            except ValueError:
-                out.append("\\x")
-        elif e == "u" and i + 4 <= n:
-            hex_str = body[i : i + 4]
-            try:
-                code = int(hex_str, 16)
-                i += 4
-                if 0xD800 <= code < 0xDC00 and body[i : i + 2] == "\\u" and i + 6 <= n:
-                    low = int(body[i + 2 : i + 6], 16)
-                    if 0xDC00 <= low < 0xE000:
-                        code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
-                        i += 6
-                out.append(chr(code))
-            except ValueError:
-                out.append("\\u")
-        else:
-            out.append(e)
-    return "".join(out)
-
-
 def _has_control_chars(text: str) -> bool:
     for c in text:
         o = ord(c)
@@ -183,139 +123,43 @@ def _quote_double(text: str) -> str:
     return f'"{escaped}"'
 
 
-def _fold_block(lines: list[str]) -> str:
-    out = []
-    for line in lines:
-        if not line:
-            out.append("\n")
-        else:
-            if out and not out[-1].endswith("\n"):
-                out.append(" ")
-            out.append(line)
-    return "".join(out)
-
-
-def _ends_with_unescaped_bs(s: str) -> bool:
-    bs = 0
-    j = len(s) - 1
-    while j >= 0 and s[j] == "\\":
-        bs += 1
-        j -= 1
-    return bs % 2 == 1
-
-
-def _rstrip_unescaped_ws(s: str) -> str:
-    end = len(s)
-    while end > 0 and s[end - 1] in (" ", "\t"):
-        bs = 0
-        j = end - 2
-        while j >= 0 and s[j] == "\\":
-            bs += 1
-            j -= 1
-        if bs % 2 == 1:
-            break
-        end -= 1
-    return s[:end]
-
-
-def _fold_double_quoted(raw_lines: list[str]) -> str:
-    if len(raw_lines) == 1:
-        return _unescape_double_quoted('"' + raw_lines[0] + '"')
-    out: list[str] = []
-    n = len(raw_lines)
-    i = 0
-    while i < n:
-        line = raw_lines[i]
-        if i > 0:
-            line = line.lstrip(" \t")
-        if i == n - 1:
-            out.append(_unescape_double_quoted('"' + line + '"'))
-            break
-        if _ends_with_unescaped_bs(line):
-            out.append(_unescape_double_quoted('"' + line[:-1] + '"'))
-            i += 1
-            empty_count = 0
-            while i < n - 1 and raw_lines[i].strip(" \t") == "":
-                empty_count += 1
-                i += 1
-            if empty_count > 0:
-                out.append("\n" * empty_count)
-        else:
-            line = _rstrip_unescaped_ws(line)
-            out.append(_unescape_double_quoted('"' + line + '"'))
-            i += 1
-            empty_count = 0
-            while i < n - 1 and raw_lines[i].strip(" \t") == "":
-                empty_count += 1
-                i += 1
-            if empty_count > 0:
-                out.append("\n" * empty_count)
-            else:
-                out.append(" ")
-    return "".join(out)
-
-
-def _fold_single_quoted(raw_lines: list[str]) -> str:
-    if len(raw_lines) == 1:
-        return raw_lines[0].replace("''", "'")
-    n = len(raw_lines)
-    processed = [raw_lines[0].rstrip(" \t")]
-    for idx in range(1, n - 1):
-        processed.append(raw_lines[idx].strip(" \t"))
-    processed.append(raw_lines[-1].lstrip(" \t"))
-    out: list[str] = [processed[0]]
-    i = 1
-    while i < n:
-        empty_count = 0
-        while i < n - 1 and processed[i] == "":
-            empty_count += 1
-            i += 1
-        if empty_count > 0:
-            out.append("\n" * empty_count)
-        else:
-            out.append(" ")
-        out.append(processed[i])
-        i += 1
-    return "".join(out).replace("''", "'")
-
-
 def _format_block_scalar(item: _YamlItem, clean_text: str, nl: str) -> str:
     if not clean_text or _has_control_chars(clean_text):
-        return _quote_double(clean_text)
+        return _quote_double(clean_text) + item.header_suffix
 
     indicator = item.indicator
     is_folded = indicator.startswith(">")
 
     if "-" in indicator:
         if clean_text.endswith("\n") or "\n" not in clean_text:
-            return _quote_double(clean_text)
+            return _quote_double(clean_text) + item.header_suffix
         content_body = clean_text
         trailing_blanks = 0
     elif "+" in indicator:
         if not clean_text.endswith("\n"):
-            return _quote_double(clean_text)
+            return _quote_double(clean_text) + item.header_suffix
         stripped = clean_text.rstrip("\n")
         if not stripped:
-            return _quote_double(clean_text)
+            return _quote_double(clean_text) + item.header_suffix
         content_body = stripped
         trailing_blanks = len(clean_text) - len(stripped) - 1
     else:
         if not clean_text.endswith("\n") or clean_text.endswith("\n\n"):
-            return _quote_double(clean_text)
+            return _quote_double(clean_text) + item.header_suffix
         content_body = clean_text[:-1]
         if not content_body:
-            return _quote_double(clean_text)
+            return _quote_double(clean_text) + item.header_suffix
         trailing_blanks = 0
 
     lines = content_body.split("\n")
     if any(line and not line.strip() for line in lines):
-        return _quote_double(clean_text)
+        return _quote_double(clean_text) + item.header_suffix
 
     if is_folded:
         if content_body.startswith("\n"):
-            return _quote_double(clean_text)
+            return _quote_double(clean_text) + item.header_suffix
         if any(line.startswith((" ", "\t")) for line in lines if line):
-            return _quote_double(clean_text)
+            return _quote_double(clean_text) + item.header_suffix
         parts: list[str] = []
         for seg in re.split(r"(\n+)", content_body):
             if not seg:
@@ -333,12 +177,12 @@ def _format_block_scalar(item: _YamlItem, clean_text: str, nl: str) -> str:
                 if 1 <= rel_indent <= 9:
                     indicator = f"{indicator}{rel_indent}"
                 else:
-                    return _quote_double(clean_text)
+                    return _quote_double(clean_text) + item.header_suffix
         body = nl.join((item.block_indent + line if line else "") for line in lines)
 
     if trailing_blanks:
         body += nl * trailing_blanks
-    return f"{indicator}{nl}{body}"
+    return f"{indicator}{item.header_suffix}{nl}{body}"
 
 
 @dataclass
@@ -352,785 +196,328 @@ class _YamlItem:
     block_indent: str = ""  # "    "
     parent_indent: int = 0
     in_flow: bool = False
+    header_suffix: str = "" # e.g. " # header comment"
+
+
+_YAML_STR_TAG = "tag:yaml.org,2002:str"
+_YAML_NON_STR_TAGS = frozenset(
+    {
+        "tag:yaml.org,2002:null",
+        "tag:yaml.org,2002:bool",
+        "tag:yaml.org,2002:int",
+        "tag:yaml.org,2002:float",
+        "tag:yaml.org,2002:timestamp",
+        "tag:yaml.org,2002:binary",
+        "tag:yaml.org,2002:merge",
+        "tag:yaml.org,2002:value",
+    }
+)
 
 
 @dataclass
-class _StackFrame:
-    indent: int
-    kind: str               # "map", "seq", "seq_map"
-    key: str = ""           # key segment for map
-    index: int = 0          # index for seq
-    has_children: bool = False
+class _Frame:
+    kind: str               # "map", "seq", "skip_key", "skip_val"
+    flow: bool = False
+    is_top_level: bool = False
+    expecting_key: bool = True
+    current_key: str | None = None
+    key_col: int = 0
+    index: int = 0
+    indent: int = 0
 
 
-def _current_path(stack: list[_StackFrame]) -> list[str]:
-    path: list[str] = []
-    for f in stack:
-        if f.kind == "map":
-            if f.key:
-                path.append(f.key)
-        elif f.kind == "seq":
-            path.append(str(f.index))
-        elif f.kind == "seq_map":
-            if f.key:
-                path.append(f.key)
-    return path
-
-
-def _parse_mapping_key(content: str) -> tuple[str, str, int] | None:
-    """Returns (key, val_part, val_col_in_content) or None."""
-    if content.startswith('"'):
-        i = 1
-        escaped = False
-        closing = -1
-        while i < len(content):
-            c = content[i]
-            if escaped:
-                escaped = False
-            elif c == "\\":
-                escaped = True
-            elif c == '"':
-                closing = i
-                break
-            i += 1
-        if closing != -1:
-            key_raw = content[1:closing]
-            key = _unescape_double_quoted('"' + key_raw + '"')
-            rest = content[closing + 1 :]
-            m = re.match(r"^\s*:(?:\s+(.*)|\s*(#.*)?)$", rest)
-            if m:
-                val_part = m.group(1) or ""
-                if m.group(1) is not None:
-                    val_col = closing + 1 + m.start(1)
-                else:
-                    val_col = closing + 1 + rest.index(":") + 1
-                return key, val_part, val_col
-        return None
-
-    if content.startswith("'"):
-        i = 1
-        closing = -1
-        while i < len(content):
-            c = content[i]
-            if c == "'":
-                if i + 1 < len(content) and content[i + 1] == "'":
-                    i += 2
-                    continue
-                closing = i
-                break
-            i += 1
-        if closing != -1:
-            key_raw = content[1:closing]
-            key = key_raw.replace("''", "'")
-            rest = content[closing + 1 :]
-            m = re.match(r"^\s*:(?:\s+(.*)|\s*(#.*)?)$", rest)
-            if m:
-                val_part = m.group(1) or ""
-                if m.group(1) is not None:
-                    val_col = closing + 1 + m.start(1)
-                else:
-                    val_col = closing + 1 + rest.index(":") + 1
-                return key, val_part, val_col
-        return None
-
-    m = re.match(r"^([^:#\t\r\n]+?)\s*:(?:\s+(.*)|\s*(#.*)?)$", content)
-    if m:
-        key = m.group(1).strip()
-        val_part = m.group(2) or ""
-        if m.group(2) is not None:
-            val_col = m.start(2)
-        else:
-            val_col = content.index(":") + 1
-        return key, val_part, val_col
-
-    return None
-
-
-def _parse_scalar(
-    val_str: str,
-    line_start: int,
-    col_offset: int,
-    lines_info: list[tuple[int, str, bool]],
-    line_idx: int,
-    parent_indent: int,
-) -> tuple[_YamlItem | None, int]:
-    """Parse scalar from val_str. Returns (_YamlItem or None, new_line_idx)."""
-    val_stripped = val_str.lstrip(" ")
-    col = col_offset + (len(val_str) - len(val_stripped))
-
-    if not val_stripped or val_stripped.startswith("#"):
-        return None, line_idx
-
-    # Block scalar
-    m_block = re.match(r"^([|>](?:[+-]?[1-9]?|[1-9][+-]))(?:\s*(?:#.*)?)?$", val_stripped)
-    if m_block:
-        indicator = m_block.group(1)
-        indicator_start = line_start + col
-        explicit_indent_m = re.search(r"[1-9]", indicator)
-        explicit_indent = int(explicit_indent_m.group(0)) if explicit_indent_m else None
-
-        # Scan subsequent lines for block body
-        first_non_blank_idx = None
-        first_non_blank_indent = None
-        next_idx = line_idx + 1
-        while next_idx < len(lines_info):
-            l_start, l_text, _ = lines_info[next_idx]
-            if l_text.strip():
-                first_non_blank_idx = next_idx
-                first_non_blank_indent = len(l_text) - len(l_text.lstrip(" "))
-                break
-            next_idx += 1
-
-        if explicit_indent is not None:
-            block_indent_len = parent_indent + explicit_indent
-            if first_non_blank_idx is None or first_non_blank_indent is None or first_non_blank_indent < block_indent_len:
-                return None, line_idx
-        else:
-            block_indent_len = first_non_blank_indent
-            if first_non_blank_idx is None or block_indent_len is None or block_indent_len <= parent_indent:
-                return None, line_idx
-
-        block_indent_str = " " * block_indent_len
-        body_lines: list[str] = []
-        last_body_line_end = indicator_start + len(indicator)
-        last_body_has_nl = False
-        trailing_blank_ends: list[tuple[int, bool]] = []
-        curr_idx = line_idx + 1
-        while curr_idx < len(lines_info):
-            l_start, l_text, l_has_nl = lines_info[curr_idx]
-            l_stripped = l_text.strip()
-            if not l_stripped:
-                body_lines.append("")
-                trailing_blank_ends.append((l_start + len(l_text), l_has_nl))
-                curr_idx += 1
-                continue
-            indent = len(l_text) - len(l_text.lstrip(" "))
-            if indent < block_indent_len:
-                break
-            body_lines.append(l_text[block_indent_len:])
-            last_body_line_end = l_start + len(l_text)
-            last_body_has_nl = l_has_nl
-            trailing_blank_ends.clear()
-            curr_idx += 1
-
-        trailing_blanks = 0
-        while body_lines and not body_lines[-1]:
-            body_lines.pop()
-            trailing_blanks += 1
-
-        if indicator.startswith(">"):
-            text_val = _fold_block(body_lines)
-        else:
-            text_val = "\n".join(body_lines)
-
-        span_end = last_body_line_end
-        if "-" in indicator:
-            pass
-        elif "+" in indicator:
-            if trailing_blank_ends:
-                span_end = trailing_blank_ends[-1][0]
-            if last_body_has_nl:
-                text_val += "\n" * (1 + trailing_blanks)
-            elif trailing_blanks:
-                text_val += "\n" * trailing_blanks
-        else:
-            if body_lines and last_body_has_nl:
-                text_val += "\n"
-
-        item = _YamlItem(
-            key="",
-            text=text_val,
-            span_start=indicator_start,
-            span_end=span_end,
-            style="block",
-            indicator=indicator,
-            block_indent=block_indent_str,
-            parent_indent=parent_indent,
-        )
-        return item, curr_idx - 1
-
-    # Double-quoted scalar (single-line or multiline)
-    if val_stripped.startswith('"'):
-        span_start = line_start + col
-        raw_lines: list[str] = []
-        curr_idx = line_idx
-        close_col = -1
-        while curr_idx < len(lines_info):
-            l_start, l_text, _ = lines_info[curr_idx]
-            seg_start = col + 1 if curr_idx == line_idx else 0
-            escaped = False
-            found_at = -1
-            for i in range(seg_start, len(l_text)):
-                c = l_text[i]
-                if escaped:
-                    escaped = False
-                elif c == "\\":
-                    escaped = True
-                elif c == '"':
-                    found_at = i
-                    break
-            if found_at != -1:
-                raw_lines.append(l_text[seg_start:found_at])
-                close_col = found_at
-                break
-            raw_lines.append(l_text[seg_start:])
-            curr_idx += 1
-        if close_col == -1:
-            return None, line_idx
-        close_line_start, close_line_text, _ = lines_info[curr_idx]
-        rest = close_line_text[close_col + 1 :].strip()
-        if rest and not rest.startswith("#"):
-            return None, line_idx
-        text_val = _fold_double_quoted(raw_lines)
-        span_end = close_line_start + close_col + 1
-        item = _YamlItem(
-            key="",
-            text=text_val,
-            span_start=span_start,
-            span_end=span_end,
-            style="double",
-        )
-        return item, curr_idx
-
-    # Single-quoted scalar (single-line or multiline)
-    if val_stripped.startswith("'"):
-        span_start = line_start + col
-        raw_lines = []
-        curr_idx = line_idx
-        close_col = -1
-        while curr_idx < len(lines_info):
-            l_start, l_text, _ = lines_info[curr_idx]
-            seg_start = col + 1 if curr_idx == line_idx else 0
-            found_at = -1
-            i = seg_start
-            while i < len(l_text):
-                if l_text[i] == "'":
-                    if i + 1 < len(l_text) and l_text[i + 1] == "'":
-                        i += 2
-                        continue
-                    found_at = i
-                    break
-                i += 1
-            if found_at != -1:
-                raw_lines.append(l_text[seg_start:found_at])
-                close_col = found_at
-                break
-            raw_lines.append(l_text[seg_start:])
-            curr_idx += 1
-        if close_col == -1:
-            return None, line_idx
-        close_line_start, close_line_text, _ = lines_info[curr_idx]
-        rest = close_line_text[close_col + 1 :].strip()
-        if rest and not rest.startswith("#"):
-            return None, line_idx
-        text_val = _fold_single_quoted(raw_lines)
-        span_end = close_line_start + close_col + 1
-        item = _YamlItem(
-            key="",
-            text=text_val,
-            span_start=span_start,
-            span_end=span_end,
-            style="single",
-        )
-        return item, curr_idx
-
-    # Plain scalar (single-line or multiline)
-    comment_m = re.search(r"[ \t]#", val_stripped)
-    has_comment = comment_m is not None
-    plain_part = val_stripped[: comment_m.start()] if comment_m else val_stripped
-    val_text = plain_part.rstrip()
-    if not val_text:
-        return None, line_idx
-    if val_text[0] in ("&", "*", "!", "[", "{"):
-        return None, line_idx
-
-    span_start = line_start + col
-    last_content_end = span_start + len(val_text)
-    last_content_idx = line_idx
-    plain_lines: list[str] = [val_text]
-
-    if not has_comment and val_text not in ("-", "?", ":"):
-        curr_idx = line_idx + 1
-        pending_blanks = 0
-        while curr_idx < len(lines_info):
-            l_start, l_text, _ = lines_info[curr_idx]
-            l_stripped = l_text.strip()
-            if not l_stripped:
-                pending_blanks += 1
-                curr_idx += 1
-                continue
-            if l_stripped.startswith("#"):
-                break
-            if l_stripped.startswith("---") or l_stripped.startswith("..."):
-                break
-            indent = len(l_text) - len(l_text.lstrip(" "))
-            if indent <= parent_indent:
-                break
-            cont_raw = l_text[indent:]
-            cont_comment_m = re.search(r"[ \t]#", cont_raw)
-            cont_part = cont_raw[: cont_comment_m.start()] if cont_comment_m else cont_raw
-            cont_text = cont_part.rstrip()
-            if not cont_text:
-                break
-            if pending_blanks:
-                plain_lines.extend([""] * pending_blanks)
-                pending_blanks = 0
-            plain_lines.append(cont_text)
-            last_content_end = l_start + indent + len(cont_text)
-            last_content_idx = curr_idx
-            curr_idx += 1
-            if cont_comment_m is not None:
-                break
-
-    folded_text = _fold_block(plain_lines) if len(plain_lines) > 1 else plain_lines[0]
-    if _is_yaml_keyword_or_number(folded_text):
-        return None, last_content_idx
-
-    item = _YamlItem(
-        key="",
-        text=folded_text,
-        span_start=span_start,
-        span_end=last_content_end,
-        style="plain",
-    )
-    return item, last_content_idx
-
-
-class _FlowParser:
-    """Recursive-descent parser for YAML flow sequences [...] and mappings {...}."""
-
-    def __init__(self, text: str, start: int) -> None:
-        self.text = text
-        self.pos = start
-        self.n = len(text)
-
-    def _skip_ws_and_comments(self) -> None:
-        text = self.text
-        n = self.n
-        while self.pos < n:
-            c = text[self.pos]
-            if c in (" ", "\t", "\r", "\n"):
-                self.pos += 1
-            elif c == "#":
-                while self.pos < n and text[self.pos] not in ("\r", "\n"):
-                    self.pos += 1
-            else:
-                break
-
-    def _parse_double_quoted(self) -> tuple[str, int, int] | None:
-        text = self.text
-        n = self.n
-        start = self.pos
-        if start >= n or text[start] != '"':
-            return None
-        i = start + 1
-        escaped = False
-        while i < n:
-            c = text[i]
-            if escaped:
-                escaped = False
-            elif c == "\\":
-                escaped = True
-            elif c == '"':
-                raw_body = text[start + 1 : i]
-                raw_lines = re.split(r"\r\n|\n|\r", raw_body)
-                val = _fold_double_quoted(raw_lines)
-                self.pos = i + 1
-                return val, start, self.pos
-            i += 1
-        return None
-
-    def _parse_single_quoted(self) -> tuple[str, int, int] | None:
-        text = self.text
-        n = self.n
-        start = self.pos
-        if start >= n or text[start] != "'":
-            return None
-        i = start + 1
-        while i < n:
-            if text[i] == "'":
-                if i + 1 < n and text[i + 1] == "'":
-                    i += 2
-                    continue
-                raw_body = text[start + 1 : i]
-                raw_lines = re.split(r"\r\n|\n|\r", raw_body)
-                val = _fold_single_quoted(raw_lines)
-                self.pos = i + 1
-                return val, start, self.pos
-            i += 1
-        return None
-
-    def _parse_plain_flow_scalar(self, *, stop_at_colon: bool = False) -> tuple[str, int, int] | None:
-        text = self.text
-        n = self.n
-        start = self.pos
-        i = start
-        while i < n:
-            c = text[i]
-            if c in (",", "[", "]", "{", "}"):
-                break
-            if c == "#" and i > start and text[i - 1] in (" ", "\t", "\r", "\n"):
-                break
-            if stop_at_colon and c == ":":
-                nxt = text[i + 1] if i + 1 < n else ""
-                if nxt in ("", " ", "\t", "\r", "\n", ",", "]", "}", "[", "{"):
-                    break
-            i += 1
-        end = i
-        while end > start and text[end - 1] in (" ", "\t", "\r", "\n"):
-            end -= 1
-        self.pos = i
-        if end == start:
-            return None
-        raw_lines = [ln.strip(" \t") for ln in re.split(r"\r\n|\n|\r", text[start:end])]
-        val = _fold_block(raw_lines) if len(raw_lines) > 1 else raw_lines[0]
-        return val, start, end
-
-    def parse_node(self, path: list[str], items: list[_YamlItem]) -> bool:
-        self._skip_ws_and_comments()
-        if self.pos >= self.n:
-            return False
-        c = self.text[self.pos]
-        if c == "[":
-            return self.parse_seq(path, items)
-        if c == "{":
-            return self.parse_map(path, items)
-        return self.parse_scalar(path, items)
-
-    def parse_seq(self, path: list[str], items: list[_YamlItem]) -> bool:
-        if self.pos >= self.n or self.text[self.pos] != "[":
-            return False
-        self.pos += 1
-        index = 0
-        while True:
-            self._skip_ws_and_comments()
-            if self.pos >= self.n:
-                return False
-            if self.text[self.pos] == "]":
-                self.pos += 1
-                return True
-            if self.text[self.pos] == ",":
-                self.pos += 1
-                index += 1
-                continue
-            if not self.parse_node(path + [str(index)], items):
-                return False
-            index += 1
-            self._skip_ws_and_comments()
-            if self.pos >= self.n:
-                return False
-            if self.text[self.pos] == ",":
-                self.pos += 1
-                continue
-            if self.text[self.pos] == "]":
-                self.pos += 1
-                return True
-            return False
-
-    def parse_map(self, path: list[str], items: list[_YamlItem]) -> bool:
-        if self.pos >= self.n or self.text[self.pos] != "{":
-            return False
-        self.pos += 1
-        while True:
-            self._skip_ws_and_comments()
-            if self.pos >= self.n:
-                return False
-            if self.text[self.pos] == "}":
-                self.pos += 1
-                return True
-            c = self.text[self.pos]
-            if c == '"':
-                res = self._parse_double_quoted()
-            elif c == "'":
-                res = self._parse_single_quoted()
-            else:
-                res = self._parse_plain_flow_scalar(stop_at_colon=True)
-            if res is None:
-                return False
-            key_str = res[0]
-            self._skip_ws_and_comments()
-            if self.pos >= self.n:
-                return False
-            if self.text[self.pos] == ":":
-                self.pos += 1
-                self._skip_ws_and_comments()
-                if self.pos < self.n and self.text[self.pos] not in (",", "}"):
-                    if not self.parse_node(path + [key_str], items):
-                        return False
-            self._skip_ws_and_comments()
-            if self.pos >= self.n:
-                return False
-            if self.text[self.pos] == ",":
-                self.pos += 1
-                continue
-            if self.text[self.pos] == "}":
-                self.pos += 1
-                return True
-            return False
-
-    def parse_scalar(self, path: list[str], items: list[_YamlItem]) -> bool:
-        self._skip_ws_and_comments()
-        if self.pos >= self.n:
-            return False
-        c = self.text[self.pos]
-        if c == '"':
-            res = self._parse_double_quoted()
-            if res is None:
-                return False
-            val, start, end = res
-            items.append(
-                _YamlItem(
-                    key=".".join(path),
-                    text=val,
-                    span_start=start,
-                    span_end=end,
-                    style="double",
-                    in_flow=True,
-                )
-            )
-            return True
-        if c == "'":
-            res = self._parse_single_quoted()
-            if res is None:
-                return False
-            val, start, end = res
-            items.append(
-                _YamlItem(
-                    key=".".join(path),
-                    text=val,
-                    span_start=start,
-                    span_end=end,
-                    style="single",
-                    in_flow=True,
-                )
-            )
-            return True
-        res = self._parse_plain_flow_scalar(stop_at_colon=False)
-        if res is None:
-            return False
-        val, start, end = res
-        if not val or _is_yaml_keyword_or_number(val) or val[0] in ("&", "*", "!"):
-            return True
-        items.append(
-            _YamlItem(
-                key=".".join(path),
-                text=val,
-                span_start=start,
-                span_end=end,
-                style="plain",
-                in_flow=True,
-            )
-        )
-        return True
-
-
-def _parse_flow_collection(
+def _advance_past_properties(
     text: str,
-    start_offset: int,
-    lines_info: list[tuple[int, str, bool]],
-    line_idx: int,
-    base_path: list[str],
-) -> tuple[list[_YamlItem], int]:
-    parser = _FlowParser(text, start_offset)
-    flow_items: list[_YamlItem] = []
-    if not parser.parse_node(base_path, flow_items):
-        return [], line_idx
-    end_offset = parser.pos
-    end_line_idx = line_idx
-    while end_line_idx + 1 < len(lines_info) and lines_info[end_line_idx + 1][0] <= end_offset - 1:
-        end_line_idx += 1
-    end_line_start, end_line_text, _ = lines_info[end_line_idx]
-    trailing = end_line_text[end_offset - end_line_start :].strip()
-    if trailing and not trailing.startswith("#"):
-        return [], line_idx
-    return flow_items, end_line_idx
+    start: int,
+    end: int,
+    anchor: str | None,
+    tag: str | None,
+) -> int:
+    """Advance span_start past any leading &anchor or !tag prefix so write() keeps them."""
+    if anchor is None and tag is None:
+        return start
+    pos = start
+    seen_anchor = False
+    seen_tag = False
+    while pos < end:
+        c = text[pos]
+        if c in (" ", "\t", "\r", "\n"):
+            pos += 1
+        elif c == "#":
+            while pos < end and text[pos] not in ("\r", "\n"):
+                pos += 1
+        elif anchor is not None and not seen_anchor and c == "&":
+            seen_anchor = True
+            if text[pos + 1 :].startswith(anchor):
+                pos += 1 + len(anchor)
+            else:
+                pos += 1
+                while pos < end and text[pos] not in (" ", "\t", "\r", "\n", ",", "[", "]", "{", "}"):
+                    pos += 1
+        elif tag is not None and not seen_tag and c == "!":
+            seen_tag = True
+            if pos + 1 < end and text[pos + 1] == "<":
+                gt = text.find(">", pos + 2, end)
+                pos = gt + 1 if gt != -1 else end
+            else:
+                pos += 1
+                while pos < end and text[pos] not in (" ", "\t", "\r", "\n", ",", "[", "]", "{", "}"):
+                    pos += 1
+        else:
+            break
+    return pos
+
+
+def _extract_block_metadata(
+    text: str,
+    span_start: int,
+    span_end: int,
+    parent_indent: int,
+) -> tuple[int, str, str, str]:
+    """Return (trimmed_span_end, indicator, header_suffix, block_indent) for a block scalar."""
+    raw = text[span_start:span_end]
+    lines = raw.splitlines(keepends=True)
+    header_no_nl = lines[0].rstrip("\r\n") if lines else ""
+    m = re.match(r"^([|>](?:[+-]?[1-9]?|[1-9][+-]))(.*)$", header_no_nl)
+    if m:
+        indicator = m.group(1)
+        header_suffix = m.group(2)
+    else:
+        indicator = raw[:1] if raw else "|"
+        header_suffix = ""
+
+    explicit_m = re.search(r"[1-9]", indicator)
+    if explicit_m:
+        block_indent_len = parent_indent + int(explicit_m.group(0))
+    else:
+        block_indent_len = None
+        for line in lines[1:]:
+            stripped_nl = line.rstrip("\r\n")
+            if stripped_nl.strip():
+                block_indent_len = len(stripped_nl) - len(stripped_nl.lstrip(" "))
+                break
+        if block_indent_len is None:
+            block_indent_len = parent_indent + 2
+    block_indent = " " * block_indent_len
+
+    trimmed_end = span_end
+    if "+" in indicator:
+        if raw.endswith("\r\n"):
+            trimmed_end -= 2
+        elif raw.endswith(("\n", "\r")):
+            trimmed_end -= 1
+    else:
+        idx = len(lines) - 1
+        while idx > 0 and not lines[idx].strip():
+            trimmed_end -= len(lines[idx])
+            idx -= 1
+        if idx >= 0:
+            last_line = lines[idx]
+            if last_line.endswith("\r\n"):
+                trimmed_end -= 2
+            elif last_line.endswith(("\n", "\r")):
+                trimmed_end -= 1
+
+    return trimmed_end, indicator, header_suffix, block_indent
 
 
 def _scan(text: str) -> tuple[list[_YamlItem], list[str]]:
-    lines_raw = text.splitlines(keepends=True)
-    for line_no, line in enumerate(lines_raw, start=1):
-        leading = line[: len(line) - len(line.lstrip(" \t"))]
-        if "\t" in leading:
-            raise FormatError(f"tabs used for indentation (line {line_no})")
-
-    lines_info: list[tuple[int, str, bool]] = []
-    curr_pos = 0
-    for line in lines_raw:
-        no_nl = line.rstrip("\r\n")
-        has_nl = len(no_nl) < len(line)
-        lines_info.append((curr_pos, no_nl, has_nl))
-        curr_pos += len(line)
-
     items: list[_YamlItem] = []
     top_level_keys: list[str] = []
-    stack: list[_StackFrame] = []
+    stack: list[_Frame] = []
+    resolver = yaml.SafeLoader("")
 
-    line_idx = 0
-    n_lines = len(lines_info)
+    def _finish_value() -> None:
+        if not stack:
+            return
+        parent = stack[-1]
+        if parent.kind == "map":
+            parent.expecting_key = True
+            parent.current_key = None
+        elif parent.kind == "seq":
+            parent.index += 1
 
-    while line_idx < n_lines:
-        line_start, line_text, _ = lines_info[line_idx]
-        stripped = line_text.strip()
-        if not stripped or stripped.startswith("#"):
-            line_idx += 1
-            continue
+    def _current_path() -> list[str]:
+        path: list[str] = []
+        for frame in stack:
+            if frame.kind == "map":
+                if frame.current_key is not None:
+                    path.append(frame.current_key)
+            elif frame.kind == "seq":
+                path.append(str(frame.index))
+        return path
 
-        if stripped.startswith("---") or stripped.startswith("..."):
-            stack.clear()
-            line_idx += 1
-            continue
+    def _parent_indent() -> int:
+        if not stack:
+            return 0
+        parent = stack[-1]
+        if parent.kind == "map":
+            return parent.key_col
+        if parent.kind == "seq":
+            return parent.indent
+        return 0
 
-        line_indent = len(line_text) - len(line_text.lstrip(" "))
-        content = line_text[line_indent:]
-        is_dash = content == "-" or content.startswith(("- ", "-\t"))
-
-        # Pop finished scopes
-        while stack:
-            top = stack[-1]
-            if top.kind == "seq":
-                if is_dash and line_indent == top.indent:
-                    break
-                if line_indent < top.indent:
-                    stack.pop()
-                    continue
-                if line_indent == top.indent and not is_dash:
-                    stack.pop()
-                    continue
-                break
-            else:
-                if is_dash and line_indent == top.indent and not top.has_children:
-                    break
-                if line_indent <= top.indent:
-                    stack.pop()
-                    continue
-                break
-
-        if stack:
-            stack[-1].has_children = True
-
-        if is_dash:
-            if stack and stack[-1].kind == "seq" and stack[-1].indent == line_indent:
-                stack[-1].index += 1
-            else:
-                stack.append(_StackFrame(indent=line_indent, kind="seq", index=0))
-
-            after_dash = content[1:].lstrip(" ")
-            spaces_after_dash = len(content[1:]) - len(after_dash)
-            col_after_dash = line_indent + 1 + spaces_after_dash
-
-            map_res = _parse_mapping_key(after_dash)
-            if map_res:
-                map_key, val_part, val_col = map_res
-                stack.append(_StackFrame(indent=col_after_dash, kind="seq_map"))
-                base_path = _current_path(stack) + [map_key]
-                key_path = ".".join(base_path)
-                val_stripped = val_part.lstrip(" ")
-                val_abs_col = col_after_dash + val_col + (len(val_part) - len(val_stripped))
-                if val_stripped.startswith(("[", "{")):
-                    flow_items, next_idx = _parse_flow_collection(
-                        text,
-                        line_start + val_abs_col,
-                        lines_info,
-                        line_idx,
-                        base_path,
-                    )
-                    items.extend(flow_items)
-                else:
-                    item, next_idx = _parse_scalar(
-                        val_part,
-                        line_start,
-                        col_after_dash + val_col,
-                        lines_info,
-                        line_idx,
-                        col_after_dash,
-                    )
-                    if item:
-                        item.key = key_path
-                        items.append(item)
-                    elif not val_part.strip() or val_part.strip().startswith("#"):
-                        stack.append(_StackFrame(indent=col_after_dash, kind="map", key=map_key))
-                line_idx = next_idx + 1
-                continue
-            else:
-                base_path = _current_path(stack)
-                key_path = ".".join(base_path)
-                if after_dash.startswith(("[", "{")):
-                    flow_items, next_idx = _parse_flow_collection(
-                        text,
-                        line_start + col_after_dash,
-                        lines_info,
-                        line_idx,
-                        base_path,
-                    )
-                    items.extend(flow_items)
-                else:
-                    item, next_idx = _parse_scalar(
-                        after_dash,
-                        line_start,
-                        col_after_dash,
-                        lines_info,
-                        line_idx,
-                        line_indent,
-                    )
-                    if item:
-                        item.key = key_path
-                        items.append(item)
-                line_idx = next_idx + 1
+    try:
+        for ev in yaml.parse(text, Loader=yaml.SafeLoader):
+            if isinstance(
+                ev,
+                (yaml.StreamStartEvent, yaml.StreamEndEvent, yaml.DocumentStartEvent, yaml.DocumentEndEvent),
+            ):
                 continue
 
-        # Standalone flow collection (e.g. indented under a mapping key)
-        if content.startswith(("[", "{")):
-            base_path = _current_path(stack)
-            flow_items, next_idx = _parse_flow_collection(
-                text,
-                line_start + line_indent,
-                lines_info,
-                line_idx,
-                base_path,
+            if stack and stack[-1].kind in ("skip_key", "skip_val"):
+                if isinstance(ev, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
+                    stack.append(_Frame(kind=stack[-1].kind))
+                elif isinstance(ev, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
+                    popped = stack.pop()
+                    if not (stack and stack[-1].kind in ("skip_key", "skip_val")):
+                        if popped.kind == "skip_key":
+                            if stack and stack[-1].kind == "map":
+                                stack[-1].current_key = None
+                                stack[-1].expecting_key = False
+                        else:
+                            _finish_value()
+                continue
+
+            in_key_pos = bool(stack and stack[-1].kind == "map" and stack[-1].expecting_key)
+            in_skipped_val = bool(
+                stack and stack[-1].kind == "map" and not stack[-1].expecting_key and stack[-1].current_key is None
             )
-            items.extend(flow_items)
-            line_idx = next_idx + 1
-            continue
 
-        # Mapping key
-        map_res = _parse_mapping_key(content)
-        if map_res:
-            key, val_part, val_col = map_res
-            if line_indent == 0 and not stack:
-                top_level_keys.append(key)
-
-            base_path = _current_path(stack) + [key]
-            key_path = ".".join(base_path)
-            val_stripped = val_part.lstrip(" ")
-            val_abs_col = line_indent + val_col + (len(val_part) - len(val_stripped))
-            if val_stripped.startswith(("[", "{")):
-                flow_items, next_idx = _parse_flow_collection(
-                    text,
-                    line_start + val_abs_col,
-                    lines_info,
-                    line_idx,
-                    base_path,
-                )
-                items.extend(flow_items)
-            else:
-                item, next_idx = _parse_scalar(
-                    val_part,
-                    line_start,
-                    line_indent + val_col,
-                    lines_info,
-                    line_idx,
-                    line_indent,
-                )
-                if item:
-                    item.key = key_path
-                    items.append(item)
+            if isinstance(ev, yaml.MappingStartEvent):
+                if in_key_pos:
+                    stack.append(_Frame(kind="skip_key"))
+                elif in_skipped_val:
+                    stack.append(_Frame(kind="skip_val"))
                 else:
-                    if not val_part.strip() or val_part.strip().startswith("#"):
-                        stack.append(_StackFrame(indent=line_indent, kind="map", key=key))
-            line_idx = next_idx + 1
-            continue
+                    in_flow = bool(ev.flow_style) or (stack[-1].flow if stack else False)
+                    stack.append(
+                        _Frame(
+                            kind="map",
+                            flow=in_flow,
+                            is_top_level=(len(stack) == 0),
+                        )
+                    )
+                continue
 
-        line_idx += 1
+            if isinstance(ev, yaml.SequenceStartEvent):
+                if in_key_pos:
+                    stack.append(_Frame(kind="skip_key"))
+                elif in_skipped_val:
+                    stack.append(_Frame(kind="skip_val"))
+                else:
+                    in_flow = bool(ev.flow_style) or (stack[-1].flow if stack else False)
+                    stack.append(
+                        _Frame(
+                            kind="seq",
+                            flow=in_flow,
+                            index=0,
+                            indent=ev.start_mark.column,
+                        )
+                    )
+                continue
+
+            if isinstance(ev, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
+                if stack:
+                    stack.pop()
+                _finish_value()
+                continue
+
+            if isinstance(ev, yaml.AliasEvent):
+                if in_key_pos:
+                    stack[-1].current_key = None
+                    stack[-1].expecting_key = False
+                else:
+                    _finish_value()
+                continue
+
+            if isinstance(ev, yaml.ScalarEvent):
+                if in_key_pos:
+                    parent = stack[-1]
+                    parent.current_key = ev.value
+                    parent.key_col = ev.start_mark.column
+                    parent.expecting_key = False
+                    if parent.is_top_level:
+                        top_level_keys.append(ev.value)
+                    continue
+
+                if in_skipped_val:
+                    _finish_value()
+                    continue
+
+                path = _current_path()
+                if path:
+                    if ev.style == '"':
+                        style = "double"
+                    elif ev.style == "'":
+                        style = "single"
+                    elif ev.style in ("|", ">"):
+                        style = "block"
+                    else:
+                        style = "plain"
+
+                    include = True
+                    if ev.tag is not None:
+                        if ev.tag in _YAML_NON_STR_TAGS:
+                            include = False
+                    elif style == "plain":
+                        if not ev.value:
+                            include = False
+                        elif resolver.resolve(yaml.ScalarNode, ev.value, ev.implicit) != _YAML_STR_TAG:
+                            include = False
+
+                    if include:
+                        span_start = _advance_past_properties(
+                            text,
+                            ev.start_mark.index,
+                            ev.end_mark.index,
+                            ev.anchor,
+                            ev.tag,
+                        )
+                        span_end = ev.end_mark.index
+                        if span_start < span_end:
+                            in_flow = stack[-1].flow if stack else False
+                            if style == "block":
+                                p_indent = _parent_indent()
+                                span_end, indicator, header_suffix, block_indent = _extract_block_metadata(
+                                    text, span_start, span_end, p_indent
+                                )
+                                items.append(
+                                    _YamlItem(
+                                        key=".".join(path),
+                                        text=ev.value,
+                                        span_start=span_start,
+                                        span_end=span_end,
+                                        style="block",
+                                        indicator=indicator,
+                                        block_indent=block_indent,
+                                        parent_indent=p_indent,
+                                        in_flow=in_flow,
+                                        header_suffix=header_suffix,
+                                    )
+                                )
+                            else:
+                                items.append(
+                                    _YamlItem(
+                                        key=".".join(path),
+                                        text=ev.value,
+                                        span_start=span_start,
+                                        span_end=span_end,
+                                        style=style,
+                                        in_flow=in_flow,
+                                    )
+                                )
+
+                _finish_value()
+                continue
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        if mark is not None:
+            problem = getattr(exc, "problem", None) or str(exc)
+            raise FormatError(
+                f"invalid YAML at line {mark.line + 1}, column {mark.column + 1}: {problem}"
+            ) from exc
+        raise FormatError(f"invalid YAML: {exc}") from exc
 
     return items, top_level_keys
 
@@ -1248,10 +635,6 @@ class YamlFormat(Format):
                     raise FormatError(f"YAML plain scalar contains tab ({item.key})")
                 if ": " in item.text or ":\t" in item.text:
                     raise FormatError(f"YAML plain scalar contains ': ' ({item.key})")
-        try:
-            import yaml  # type: ignore[import-untyped]
-        except ImportError:
-            return
         try:
             list(yaml.safe_load_all(doc.text))
         except Exception as exc:

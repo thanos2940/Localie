@@ -299,14 +299,14 @@ def test_yaml_bare_dash_or_plus_not_block_indicator():
     assert entries["en.plus"] == parsed["en"]["plus"] == "+"
     assert entries["en.next"] == parsed["en"]["next"] == "Hello"
 
-    # Bare '-' must not be mistaken for a block scalar indicator consuming indented lines
+    # Bare '-' followed by newline is invalid YAML (sequence indicator not allowed after mapping key)
     dash_src = (
         "en:\n"
         "  dash: -\n"
         "    not_a_block\n"
     ).encode("utf-8")
-    dash_entries = {e.key: e.text for e in fmt.read(dash_src)}
-    assert dash_entries["en.dash"] == "-"
+    with pytest.raises(FormatError):
+        fmt.read(dash_src)
 
 
 def test_yaml_block_chomping_indentation_and_fallbacks():
@@ -816,6 +816,316 @@ def test_yaml_explicit_encoding_cp1253_roundtrip():
         "el.greeting": "Καλησπέρα",
         "el.untouched": "Αμετάβλητο κείμενο",
     }
+
+
+def _flatten_yaml_strings(obj, prefix: str = "") -> dict[str, str]:
+    """Recursively flatten parsed YAML into dot-separated string leaf entries."""
+    out: dict[str, str] = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key = f"{prefix}.{k}" if prefix else str(k)
+            out.update(_flatten_yaml_strings(v, key))
+    elif isinstance(obj, list):
+        for idx, v in enumerate(obj):
+            key = f"{prefix}.{idx}" if prefix else str(idx)
+            out.update(_flatten_yaml_strings(v, key))
+    elif isinstance(obj, str):
+        if prefix:
+            out[prefix] = obj
+    return out
+
+
+def test_yaml_next_line_scalars():
+    import yaml
+
+    fmt = YamlFormat()
+    src = (
+        "en:\n"
+        "  plain_next:\n"
+        "    Next line plain text\n"
+        "  dq_next:\n"
+        '    "Next line double quoted"\n'
+        "  sq_next:\n"
+        "    'Next line single quoted'\n"
+        "  block_next:\n"
+        "    |\n"
+        "      Next line block 1\n"
+        "      Next line block 2\n"
+    ).encode("utf-8")
+
+    entries = fmt.read(src)
+    by_key = {e.key: e.text for e in entries}
+    assert by_key == _flatten_yaml_strings(yaml.safe_load(src))
+
+    trans = {
+        "en.plain_next": "Επόμενη γραμμή: απλό",
+        "en.dq_next": "Επόμενη γραμμή διπλά",
+        "en.sq_next": "Επόμενη 'μονά'",
+        "en.block_next": "Μπλοκ 1\nΜπλοκ 2\n",
+    }
+    out = fmt.write(src, trans)
+    fmt.validate(out)
+    assert {e.key: e.text for e in fmt.read(out)} == trans
+    assert _flatten_yaml_strings(yaml.safe_load(out)) == trans
+
+
+def test_yaml_plain_keys_with_colons():
+    import yaml
+
+    fmt = YamlFormat()
+    src = (
+        "en:\n"
+        "  ui:button:ok: Confirm\n"
+        "  ui:button:cancel: Cancel\n"
+    ).encode("utf-8")
+
+    entries = fmt.read(src)
+    by_key = {e.key: e.text for e in entries}
+    assert by_key == {
+        "en.ui:button:ok": "Confirm",
+        "en.ui:button:cancel": "Cancel",
+    }
+    assert by_key == _flatten_yaml_strings(yaml.safe_load(src))
+
+    trans = {
+        "en.ui:button:ok": "Επιβεβαίωση",
+        "en.ui:button:cancel": "Ακύρωση",
+    }
+    out = fmt.write(src, trans)
+    fmt.validate(out)
+    assert {e.key: e.text for e in fmt.read(out)} == trans
+    assert yaml.safe_load(out) == {
+        "en": {"ui:button:ok": "Επιβεβαίωση", "ui:button:cancel": "Ακύρωση"}
+    }
+
+
+def test_yaml_nested_block_sequences():
+    import yaml
+
+    fmt = YamlFormat()
+    src = (
+        "en:\n"
+        "  grid:\n"
+        "    - - Top Left\n"
+        "      - Top Right\n"
+        "    - - Bottom Left\n"
+    ).encode("utf-8")
+
+    entries = fmt.read(src)
+    assert [e.key for e in entries] == ["en.grid.0.0", "en.grid.0.1", "en.grid.1.0"]
+    assert {e.key: e.text for e in entries} == _flatten_yaml_strings(yaml.safe_load(src))
+
+    trans = {
+        "en.grid.0.0": "Πάνω Αριστερά",
+        "en.grid.1.0": "Κάτω: Αριστερά",
+    }
+    out = fmt.write(src, trans)
+    fmt.validate(out)
+    parsed = yaml.safe_load(out)
+    assert parsed == {
+        "en": {
+            "grid": [
+                ["Πάνω Αριστερά", "Top Right"],
+                ["Κάτω: Αριστερά"],
+            ]
+        }
+    }
+    assert {e.key: e.text for e in fmt.read(out)} == _flatten_yaml_strings(parsed)
+
+
+def test_yaml_double_quoted_unicode_U_escapes():
+    import yaml
+
+    fmt = YamlFormat()
+    src = (
+        "en:\n"
+        '  emoji: "Victory \\U0001F3C6!"\n'
+        '  rocket: "Launch \\U0001F680"\n'
+    ).encode("utf-8")
+
+    entries = fmt.read(src)
+    by_key = {e.key: e.text for e in entries}
+    assert by_key == {
+        "en.emoji": "Victory \U0001F3C6!",
+        "en.rocket": "Launch \U0001F680",
+    }
+    assert by_key == _flatten_yaml_strings(yaml.safe_load(src))
+
+    trans = {"en.emoji": "Νίκη \U0001F3C6!"}
+    out = fmt.write(src, trans)
+    fmt.validate(out)
+    parsed = yaml.safe_load(out)
+    assert parsed == {"en": {"emoji": "Νίκη \U0001F3C6!", "rocket": "Launch \U0001F680"}}
+    assert {e.key: e.text for e in fmt.read(out)} == _flatten_yaml_strings(parsed)
+
+
+def test_yaml_anchors_aliases_and_tags():
+    import yaml
+
+    fmt = YamlFormat()
+    src = (
+        "defaults: &def\n"
+        "  title: Default Title\n"
+        '  greeting: &greet "Hello"\n'
+        "  tagged: !!str &tstr 'Tagged'\n"
+        "en:\n"
+        "  <<: *def\n"
+        "  copy: *greet\n"
+        "  subtitle: Welcome\n"
+    ).encode("utf-8")
+
+    entries = fmt.read(src)
+    keys = [e.key for e in entries]
+    # Aliases (*def, *greet) must be skipped so they do not duplicate or corrupt spans
+    assert keys == [
+        "defaults.title",
+        "defaults.greeting",
+        "defaults.tagged",
+        "en.subtitle",
+    ]
+
+    trans = {
+        "defaults.title": "Προεπιλεγμένος Τίτλος",
+        "defaults.greeting": "Γεια",
+        "defaults.tagged": "Με ετικέτα",
+        "en.subtitle": "Καλώς ήρθατε",
+    }
+    out = fmt.write(src, trans)
+    fmt.validate(out)
+    out_text = out.decode("utf-8")
+
+    # Anchors, tags, and aliases must be preserved verbatim
+    assert "defaults: &def" in out_text
+    assert 'greeting: &greet "Γεια"' in out_text
+    assert "tagged: !!str &tstr 'Με ετικέτα'" in out_text
+    assert "<<: *def" in out_text
+    assert "copy: *greet" in out_text
+
+    parsed = yaml.safe_load(out)
+    assert parsed["defaults"]["title"] == "Προεπιλεγμένος Τίτλος"
+    assert parsed["defaults"]["greeting"] == "Γεια"
+    assert parsed["defaults"]["tagged"] == "Με ετικέτα"
+    assert parsed["en"]["copy"] == "Γεια"
+    assert parsed["en"]["subtitle"] == "Καλώς ήρθατε"
+
+    back = {e.key: e.text for e in fmt.read(out)}
+    assert back == trans
+
+
+def test_yaml_tabs_inside_block_scalars():
+    import yaml
+
+    fmt = YamlFormat()
+    src = (
+        "en:\n"
+        "  code: |\n"
+        "    line one\n"
+        "    \tindented with tab\n"
+        "  after: Done\n"
+    ).encode("utf-8")
+
+    entries = fmt.read(src)
+    by_key = {e.key: e.text for e in entries}
+    assert by_key == {
+        "en.code": "line one\n\tindented with tab\n",
+        "en.after": "Done",
+    }
+    assert by_key == _flatten_yaml_strings(yaml.safe_load(src))
+
+    trans = {"en.code": "γραμμή ένα\n\tμε tab\n"}
+    out = fmt.write(src, trans)
+    fmt.validate(out)
+    parsed = yaml.safe_load(out)
+    assert parsed == {"en": {"code": "γραμμή ένα\n\tμε tab\n", "after": "Done"}}
+    assert {e.key: e.text for e in fmt.read(out)} == _flatten_yaml_strings(parsed)
+
+
+def test_yaml_block_header_comments_preserved():
+    import yaml
+
+    fmt = YamlFormat()
+    src = (
+        "en:\n"
+        "  intro: | # keep block comment\n"
+        "    Line 1\n"
+        "    Line 2\n"
+        "  note: |- # keep strip comment\n"
+        "    Alpha\n"
+        "    Beta\n"
+        "  after: End\n"
+    ).encode("utf-8")
+
+    trans = {
+        "en.intro": "Γραμμή 1\nΓραμμή 2\n",
+        "en.note": "Μία μόνο γραμμή",  # falls back to double-quoted
+    }
+    out = fmt.write(src, trans)
+    fmt.validate(out)
+    out_text = out.decode("utf-8")
+    assert "| # keep block comment" in out_text
+    assert '# keep strip comment' in out_text
+    assert yaml.safe_load(out) == {
+        "en": {
+            "intro": "Γραμμή 1\nΓραμμή 2\n",
+            "note": "Μία μόνο γραμμή",
+            "after": "End",
+        }
+    }
+    assert {e.key: e.text for e in fmt.read(out)} == {
+        "en.intro": "Γραμμή 1\nΓραμμή 2\n",
+        "en.note": "Μία μόνο γραμμή",
+        "en.after": "End",
+    }
+
+
+def test_yaml_malformed_raises_format_error_with_location():
+    fmt = YamlFormat()
+    bad_inputs = [
+        b"en:\n\tmenu:\n\t\tstart: Start\n",
+        b'en:\n  broken: "unterminated\n',
+        b"en:\n  a: [1, 2\n",
+    ]
+    for bad in bad_inputs:
+        with pytest.raises(FormatError) as exc_info:
+            fmt.read(bad)
+        msg = str(exc_info.value)
+        assert "line" in msg.lower()
+        assert "column" in msg.lower()
+
+
+def test_yaml_differential_roundtrip_all_six_cases():
+    import yaml
+
+    fmt = YamlFormat()
+    src = (
+        "# complex localization file\n"
+        "defaults: &def\n"
+        "  next_plain:\n"
+        "    Next line value\n"
+        "  ui:button:ok: Confirm\n"
+        "  grid:\n"
+        "    - - Cell A\n"
+        "      - Cell B\n"
+        "    - - Cell C\n"
+        '  emoji: "Hi \\U0001F600"\n'
+        "  tabbed: |\n"
+        "    row1\n"
+        "    \trow2\n"
+        "  count: 10\n"
+        "  flag: false\n"
+    ).encode("utf-8")
+
+    entries = fmt.read(src)
+    by_key = {e.key: e.text for e in entries}
+    assert by_key == _flatten_yaml_strings(yaml.safe_load(src))
+
+    trans = {k: tr(v) for k, v in by_key.items()}
+    out = fmt.write(src, trans)
+    fmt.validate(out)
+    assert "# complex localization file" in out.decode("utf-8")
+    assert "defaults: &def" in out.decode("utf-8")
+    assert {e.key: e.text for e in fmt.read(out)} == trans
+    assert _flatten_yaml_strings(yaml.safe_load(out)) == trans
 
 
 
