@@ -309,3 +309,183 @@ def test_glossary_submit_clears_bootstrap_note_but_preserves_genuine_note_and_cl
     assert "[proposed]" in brief_text
     assert "game keyword (tooltip" not in brief_text
 
+
+def test_at_sentence_start_matches_regex_across_edge_cases():
+    legacy_re = re.compile(r"(^|[.!?…:;\"*(\[—–-])\s*$")
+    samples = [
+        "Karlach speaks.",
+        "   \t\n\u00a0Karlach speaks.",
+        "Hello. Karlach speaks.",
+        "Hello!   Karlach speaks.",
+        "Hello?\n\tKarlach speaks.",
+        "Wait… Karlach!",
+        "Note: Karlach; Shadowheart.",
+        '"Karlach" (*Karlach*) [Karlach]',
+        "Wait—Karlach, wait–Shadowheart, wait-Astarion.",
+        "We met Karlach yesterday.",
+        "Line one\nKarlach",
+        "Line one.\nKarlach",
+        "Comma, Karlach",
+        "Apostrophe 'Karlach'",
+        "Slash / Karlach",
+        "Dash —   Karlach",
+        "",
+    ]
+    for text in samples:
+        for pos in range(len(text) + 1):
+            assert glossary._at_sentence_start(text, pos) == bool(legacy_re.search(text[:pos])), (
+                f"mismatch at pos={pos} in {text!r}"
+            )
+
+
+def test_matcher_find_tokens_matches_find():
+    rows = [
+        *ROWS,
+        {"id": 5, "term": "Baldur's Gate", "translation": "Πύλη του Μπάλντουρ", "type": "location", "case_sensitive": 1},
+        {"id": 6, "term": "魔法", "translation": "Μαγεία", "type": "mechanic", "case_sensitive": 0},
+    ]
+    m_ord = glossary.Matcher(rows, ORDINARY)
+    m_plain = glossary.Matcher(rows)
+    samples = [
+        "Press Load to travel to Baldur’s Gate.",
+        "You carry a heavy load on the Risen Road.",
+        'Cast <LSTag Tooltip="X">Hold</LSTag> on Lady Shar.',
+        "彼女は魔法を使った。",
+        "",
+    ]
+    for text in samples:
+        plain = glossary._plain(text)
+        toks = glossary._TOKEN.findall(plain)
+        norm_toks = [t.lower().replace("’", "'") for t in toks]
+        assert m_plain.find_tokens(text, plain, toks, norm_toks) == m_plain.find(text)
+        # With ordinary set and starts=None, find_tokens falls back cleanly to token offsets
+        assert m_ord.find_tokens(text, plain, toks, norm_toks) == m_ord.find(text)
+
+
+def test_bootstrap_skips_pass_2_when_no_candidate_names_and_uses_find_tokens(tmp_path, monkeypatch):
+    from localie.core import db as core_db
+
+    conn = core_db.connect(tmp_path / "empty_names.db")
+    core_db.init(conn)
+    try:
+        rows = [
+            (f"u{i}", f"h{i}", 'the goblin uses <LSTag Tooltip="Dash">dash</LSTag> here.', "dialogue", "new")
+            for i in range(6)
+        ]
+        with core_db.Tx(conn):
+            conn.executemany(
+                "INSERT INTO units(uid, source_hash, source, kind, status) VALUES (?,?,?,?,?)",
+                rows,
+            )
+
+        monkeypatch.setattr(glossary, "_BOOTSTRAP_BATCH_SIZE", 2)
+        messages: list[str] = []
+        find_calls = 0
+        orig_find = glossary.Matcher.find
+
+        def spy_find(self, text):
+            nonlocal find_calls
+            find_calls += 1
+            return orig_find(self, text)
+
+        monkeypatch.setattr(glossary.Matcher, "find", spy_find)
+
+        res = glossary.bootstrap(conn, progress=messages.append, min_freq=3, seeds={"goblin": "creature"})
+        assert find_calls == 0, "bootstrap should use Matcher.find_tokens without calling Matcher.find"
+        assert not any("Counting usage" in msg for msg in messages), f"Pass 2 should be skipped: {messages}"
+        assert res["keywords"] == 1
+        terms = {r["term"]: r["freq"] for r in conn.execute("SELECT term, freq FROM glossary")}
+        assert terms["dash"] == 6
+        assert terms["goblin"] == 6
+    finally:
+        conn.close()
+
+
+def test_bootstrap_streaming_batches_and_cancellation_leaves_glossary_unchanged(tmp_path, monkeypatch):
+    from localie.core import db as core_db
+    from localie.server import jobs
+
+    conn = core_db.connect(tmp_path / "cancel.db")
+    core_db.init(conn)
+    try:
+        units_data = [
+            # Name rows + dialogue rows with sentence-initial ordinary words, proper nouns, interjections, tags, seeds
+            ("n1", "hn1", "Emerald Grove", "name", "new"),
+            ("n2", "hn2", "Emerald Grove", "name", "new"),
+            ("d1", "hd1", "Walk into the Emerald Grove with Karlach.", "dialogue", "new"),
+            ("d2", "hd2", "Karlach guards the Emerald Grove from a goblin.", "dialogue", "new"),
+            ("d3", "hd3", "Heh, walk away from the Emerald Grove, Karlach!", "dialogue", "new"),
+            ("d4", "hd4", "Heh, the goblin fears Karlach near the Emerald Grove.", "dialogue", "new"),
+            ("d5", "hd5", "Heh, walk quietly past the goblin.", "dialogue", "new"),
+            ("d6", "hd6", "Heh, walk faster toward Emerald Grove.", "dialogue", "new"),
+            ("d7", "hd7", "Obsolete Emerald Grove mention.", "dialogue", "obsolete"),
+            ("d8", "hd8", "Dev Emerald Grove mention.", "dev", "new"),
+        ]
+        with core_db.Tx(conn):
+            conn.executemany(
+                "INSERT INTO units(uid, source_hash, source, kind, status) VALUES (?,?,?,?,?)",
+                units_data,
+            )
+            conn.execute(
+                "INSERT INTO glossary(term, translation, status, freq, examples, origin) "
+                "VALUES ('ExistingTerm', 'Υπάρχων', 'candidate', 5, '[]', 'bootstrap')"
+            )
+
+        monkeypatch.setattr(glossary, "_BOOTSTRAP_BATCH_SIZE", 2)
+
+        def snapshot():
+            return [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT term, translation, status, freq, origin FROM glossary ORDER BY id"
+                )
+            ]
+
+        before = snapshot()
+
+        # Cancel between Pass 1 streamed batches
+        pass1_calls = 0
+
+        def cancel_in_pass1(msg: str) -> None:
+            nonlocal pass1_calls
+            pass1_calls += 1
+            if pass1_calls == 3:  # initial + 2nd batch
+                raise jobs.Cancelled()
+
+        with pytest.raises(jobs.Cancelled):
+            glossary.bootstrap(conn, progress=cancel_in_pass1, min_freq=3, seeds={"goblin": "creature"})
+        assert snapshot() == before
+
+        # Cancel between Pass 2 streamed batches
+        pass2_batches = 0
+
+        def cancel_in_pass2(msg: str) -> None:
+            nonlocal pass2_batches
+            if msg.startswith("Counting usage") and "strings" in msg:
+                pass2_batches += 1
+                if pass2_batches == 2:
+                    raise jobs.Cancelled()
+
+        with pytest.raises(jobs.Cancelled):
+            glossary.bootstrap(conn, progress=cancel_in_pass2, min_freq=3, seeds={"goblin": "creature"})
+        assert pass2_batches == 2
+        assert snapshot() == before
+
+        # Full run succeeds and discovers expected terms across small streamed batches
+        progress_msgs: list[str] = []
+        res = glossary.bootstrap(conn, progress=progress_msgs.append, min_freq=3, seeds={"goblin": "creature"})
+        assert res["replaced_old"] == 1
+        found = {r["term"]: dict(r) for r in conn.execute("SELECT term, freq, type FROM glossary")}
+        assert "Emerald Grove" in found and found["Emerald Grove"]["freq"] == 5
+        assert "Karlach" in found and found["Karlach"]["freq"] == 4
+        assert "goblin" in found and found["goblin"]["freq"] == 3 and found["goblin"]["type"] == "creature"
+        # Sentence-initial ordinary word ("Walk") and interjection ("Heh") are filtered out
+        assert "Walk" not in found
+        assert "Heh" not in found
+        # Progress reported per batch in both Pass 1 and Pass 2
+        assert sum(1 for m in progress_msgs if m.startswith("Scanning strings")) == 4
+        assert sum(1 for m in progress_msgs if m.startswith("Counting usage") and "strings" in m) == 3
+    finally:
+        conn.close()
+
+
