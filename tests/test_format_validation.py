@@ -433,6 +433,16 @@ def test_uetext_schema_errors_raise_format_error(doc: dict):
     {"unity": 1, "type": "i2", "rows": [{"o": 1, "p": "UI/A"}]},                # missing v
     {"unity": 1, "type": "i2", "rows": [{"o": 1, "p": "UI/A", "v": 99}]},       # wrong v type
     {"unity": 1, "type": "mono", "rows": [{"o": 1, "p": "m_Text", "v": "Hi", "l": 5}]},  # wrong l type
+    {"unity": 1, "type": "i2", "rows": [{"o": 1, "p": "UI/A", "v": "Hi", "li": "0"}]},  # wrong li type
+    {"unity": 1, "type": "i2", "rows": [{"o": 1, "p": "UI/A", "v": "Hi", "li": True}]},  # bool for li
+    {"unity": 1, "type": "i2", "rows": [{"o": 1, "p": "UI/A", "v": "Hi", "li": -1}]},  # negative li
+    {"unity": 1, "type": "i2", "rows": [{"o": 1, "p": "UI/A", "v": "Hi", "ti": "0"}]},  # wrong ti type
+    {"unity": 1, "type": "i2", "rows": [{"o": 1, "p": "UI/A", "v": "Hi", "ti": False}]},  # bool for ti
+    {"unity": 1, "type": "i2", "rows": [{"o": 1, "p": "UI/A", "v": "Hi", "ti": -2}]},  # negative ti
+    {"unity": 1, "type": "i2", "languages": [{"index": "0", "code": "en"}], "rows": []},  # wrong lang index type
+    {"unity": 1, "type": "i2", "languages": [{"index": True, "code": "en"}], "rows": []},  # bool lang index
+    {"unity": 1, "type": "i2", "languages": [{"index": -1, "code": "en"}], "rows": []},  # negative lang index
+    {"unity": 1, "type": "i2", "languages": [{"raw_code": 123, "code": "en"}], "rows": []},  # wrong raw_code type
 ])
 def test_unitytext_schema_errors_raise_format_error(doc: dict):
     data = json.dumps(doc).encode("utf-8")

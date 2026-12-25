@@ -556,7 +556,9 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
                             ar.rebuild(tmp, {r["member"]: new[r["id"]] for r in res})
                     with archives.open_archive(tmp, res[0].get("container") or None) as check:
                         for r in res:
-                            if check.read(r["member"]) != new[r["id"]]:
+                            actual = check.read(r["member"])
+                            expected = new[r["id"]]
+                            if actual != expected and not (is_unity and _unity_i2_legacy_matches(actual, expected)):
                                 raise RuntimeError(f"{rel}: the rebuilt archive did not verify; the game was not touched")
                         if is_unity and fpatches:
                             try:
@@ -879,6 +881,46 @@ def export(p: Project, fallback: str | None = None, reason: str = "manual",
     info = _save_checkpoint(in_progress=False)
     db.set_meta(p.conn, "last_export", {"at": info["at"], "counts": counts, "reason": reason, "status": info["status"]})
     return info
+
+
+def _unity_i2_legacy_matches(actual: bytes, expected: bytes) -> bool:
+    """Allow legacy I2 ``.unitytext`` manifests (created before ``ti``/``li``/``index``/``raw_code``
+    fields were added) to verify cleanly against a rebuilt archive whose ``UnityAssets._doc()`` now
+    emits those coordinate fields."""
+    if not expected.startswith(b'{"unity":1,') or not actual.startswith(b'{"unity":1,'):
+        return False
+    try:
+        exp_doc = json.loads(expected)
+        act_doc = json.loads(actual)
+    except Exception:
+        return False
+    if not isinstance(exp_doc, dict) or not isinstance(act_doc, dict):
+        return False
+    if exp_doc.get("unity") != 1 or exp_doc.get("type") != "i2" or act_doc.get("type") != "i2":
+        return False
+    exp_rows = exp_doc.get("rows")
+    act_rows = act_doc.get("rows")
+    if not isinstance(exp_rows, list) or not isinstance(act_rows, list):
+        return False
+    # Only activate for legacy expected documents that lack the new coordinate/slot metadata
+    if any(isinstance(r, dict) and ("ti" in r or "li" in r) for r in exp_rows):
+        return False
+    exp_langs = exp_doc.get("languages")
+    if isinstance(exp_langs, list) and any(
+        isinstance(l, dict) and ("index" in l or "raw_code" in l) for l in exp_langs
+    ):
+        return False
+    stripped = dict(act_doc)
+    if isinstance(act_doc.get("languages"), list):
+        stripped["languages"] = [
+            {k: v for k, v in l.items() if k not in ("index", "raw_code")} if isinstance(l, dict) else l
+            for l in act_doc["languages"]
+        ]
+    stripped["rows"] = [
+        {k: v for k, v in r.items() if k not in ("ti", "li")} if isinstance(r, dict) else r
+        for r in act_rows
+    ]
+    return stripped == exp_doc
 
 
 def _unity_catalog(

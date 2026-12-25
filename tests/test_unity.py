@@ -1176,4 +1176,179 @@ def test_patch_fonts_rejects_conflicting_font_targets_before_mutation() -> None:
     assert unity.verify_font_inventory(ar.font_inventory(), single_patch) == []
 
 
+def _make_fake_i2_archive(tree: dict, path_id: int = 42):
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    sf0 = SimpleNamespace(name="CAB-i2", header=SimpleNamespace(endian="<"), externals=[])
+
+    class FakeI2Obj:
+        def __init__(self, af, pid: int, data: dict):
+            self.assets_file = af
+            self.path_id = pid
+            self.type = SimpleNamespace(name="MonoBehaviour")
+            self.tree = deepcopy(data)
+
+        def read_typetree(self, nodes=None):
+            return deepcopy(self.tree)
+
+        def save_typetree(self, new_tree, nodes=None):
+            self.tree = deepcopy(new_tree)
+
+    obj = FakeI2Obj(sf0, path_id, tree)
+    ar = _make_fake_unity_archive([obj])
+    spec = {"type": "i2", "class": "LanguageSourceAsset", "objs": [obj], "nodes": None}
+    return ar, obj, spec
+
+
+def test_i2_regional_variants_and_duplicate_terms_roundtrip() -> None:
+    tree = {
+        "m_Name": "I2Languages",
+        "mSource": {
+            "mLanguages": [
+                {"Name": "English (US)", "Code": "en-US"},
+                {"Name": "English (UK)", "Code": "en-GB"},
+                {"Name": "French", "Code": "fr"},
+            ],
+            "mTerms": [
+                {"Term": "UI/Color", "Languages": ["Color", "Colour", "Couleur"]},
+                {"Term": "UI/Dup", "Languages": ["First US", "First UK", "Premier"]},
+                {"Term": "UI/Dup", "Languages": ["Second US", "Second UK", "Deuxieme"]},
+            ],
+        },
+    }
+    ar, obj, spec = _make_fake_i2_archive(tree, path_id=42)
+    doc = ar._doc(spec)
+    assert doc["languages"] == [
+        {"index": 0, "name": "English (US)", "code": "en", "raw_code": "en-US"},
+        {"index": 1, "name": "English (UK)", "code": "en", "raw_code": "en-GB"},
+        {"index": 2, "name": "French", "code": "fr", "raw_code": "fr"},
+    ]
+    assert all("ti" in r and "li" in r for r in doc["rows"])
+
+    raw = unity.dumps(doc)
+    fmt = formats.get("unitytext")
+
+    # detect("en") picks slot 0 (en-US) while keeping normalized language/languages for scanner
+    opts = fmt.detect(raw, "I2/I2Languages.42.unitytext", "en")
+    assert opts["language"] == "en"
+    assert opts["languages"] == ["en", "fr"]
+    assert opts["lang_index"] == 0
+
+    # detect("en-GB") prefers exact raw_code match -> slot 1, keeping normalized language == "en"
+    opts_gb = fmt.detect(raw, "I2/I2Languages.42.unitytext", "en-GB")
+    assert opts_gb["language"] == "en"
+    assert opts_gb["languages"] == ["en", "fr"]
+    assert opts_gb["lang_index"] == 1
+    entries_gb = fmt.read(raw, opts_gb)
+    assert [e.text for e in entries_gb] == ["Colour", "First UK", "Second UK"]
+
+    # read with slot 0 returns only slot 0 rows with disambiguated duplicate term keys
+    entries = fmt.read(raw, opts)
+    assert [e.key for e in entries] == ["42:UI/Color", "42:UI/Dup", "42:UI/Dup#2"]
+    assert [e.text for e in entries] == ["Color", "First US", "Second US"]
+
+    # Translate UI/Color and first UI/Dup only
+    written = fmt.write(raw, {"42:UI/Color": "Farbe", "42:UI/Dup": "Erster"}, opts)
+    written_doc = json.loads(written)
+    assert all("ti" in r and "li" in r for r in written_doc["rows"])
+
+    changed = ar._apply(spec, written)
+    assert changed == 2
+
+    m_terms = obj.tree["mSource"]["mTerms"]
+    assert m_terms[0]["Languages"] == ["Farbe", "Colour", "Couleur"]
+    assert m_terms[1]["Languages"] == ["Erster", "First UK", "Premier"]
+    assert m_terms[2]["Languages"] == ["Second US", "Second UK", "Deuxieme"]
+
+    # Re-reading rebuilt asset produces byte-identical .unitytext output
+    rebuilt_bytes = unity.dumps(ar._doc(spec))
+    assert rebuilt_bytes == written
+
+
+def test_i2_apply_ignores_out_of_bounds_or_mismatched_term_coords() -> None:
+    tree = {
+        "mSource": {
+            "mLanguages": [{"Name": "English", "Code": "en-US"}],
+            "mTerms": [
+                {"Term": "UI/One", "Languages": ["One"]},
+                {"Term": "UI/Two", "Languages": ["Two"]},
+            ],
+        }
+    }
+    ar, obj, spec = _make_fake_i2_archive(tree, path_id=7)
+    bad_doc = {
+        "unity": 1,
+        "type": "i2",
+        "class": "LanguageSourceAsset",
+        "languages": [{"index": 0, "name": "English", "code": "en", "raw_code": "en-US"}],
+        "rows": [
+            {"o": 7, "p": "UI/One", "l": "en", "li": 0, "ti": 1, "v": "WrongTermIdx"},
+            {"o": 7, "p": "UI/One", "l": "en", "li": 5, "ti": 0, "v": "OutOfBoundsLi"},
+            {"o": 7, "p": "UI/One", "l": "en", "li": 0, "ti": 99, "v": "OutOfBoundsTi"},
+            {"o": 7, "p": "UI/One", "l": "en", "li": -1, "ti": 0, "v": "NegLi"},
+            {"o": 7, "p": "UI/Two", "l": "en", "li": 0, "ti": 1, "v": "Zwei"},
+        ],
+    }
+    changed = ar._apply(spec, unity.dumps(bad_doc))
+    assert changed == 1
+    assert obj.tree["mSource"]["mTerms"][0]["Languages"] == ["One"]
+    assert obj.tree["mSource"]["mTerms"][1]["Languages"] == ["Zwei"]
+
+
+def test_i2_legacy_document_without_ti_li_applies_duplicates_in_order_and_verifies() -> None:
+    from localie.core.gamefolder import _unity_i2_legacy_matches
+
+    tree = {
+        "mSource": {
+            "mLanguages": [
+                {"Name": "English", "Code": "en-US"},
+                {"Name": "French", "Code": "fr"},
+            ],
+            "mTerms": [
+                {"Term": "UI/Dup", "Languages": ["First", "Premier"]},
+                {"Term": "UI/Dup", "Languages": ["Second", "Deuxieme"]},
+            ],
+        }
+    }
+    ar, obj, spec = _make_fake_i2_archive(tree, path_id=42)
+    legacy_doc = {
+        "unity": 1,
+        "type": "i2",
+        "class": "LanguageSourceAsset",
+        "languages": [
+            {"name": "English", "code": "en"},
+            {"name": "French", "code": "fr"},
+        ],
+        "rows": [
+            {"o": 42, "p": "UI/Dup", "l": "en", "v": "First"},
+            {"o": 42, "p": "UI/Dup", "l": "fr", "v": "Premier"},
+            {"o": 42, "p": "UI/Dup", "l": "en", "v": "Second"},
+            {"o": 42, "p": "UI/Dup", "l": "fr", "v": "Deuxieme"},
+        ],
+    }
+    legacy_bytes = unity.dumps(legacy_doc)
+    fmt = formats.get("unitytext")
+    opts = fmt.detect(legacy_bytes, "I2/Legacy.42.unitytext", "en")
+    assert opts["language"] == "en"
+    assert "lang_index" not in opts
+
+    entries = fmt.read(legacy_bytes, opts)
+    assert [e.key for e in entries] == ["42:UI/Dup", "42:UI/Dup#2"]
+
+    written = fmt.write(legacy_bytes, {"42:UI/Dup": "Erster"}, opts)
+    changed = ar._apply(spec, written)
+    assert changed == 1
+    assert obj.tree["mSource"]["mTerms"][0]["Languages"] == ["Erster", "Premier"]
+    assert obj.tree["mSource"]["mTerms"][1]["Languages"] == ["Second", "Deuxieme"]
+
+    # Re-reading rebuilt asset produces new-format bytes with ti/li/index/raw_code;
+    # legacy verification guard accepts it only when all values match.
+    rebuilt_bytes = unity.dumps(ar._doc(spec))
+    assert rebuilt_bytes != written
+    assert _unity_i2_legacy_matches(rebuilt_bytes, written) is True
+    assert _unity_i2_legacy_matches(rebuilt_bytes, legacy_bytes) is False
+
+
+
 
