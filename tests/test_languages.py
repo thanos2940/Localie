@@ -512,3 +512,143 @@ def test_punctuation_checks_multiscript_latin_and_kept_as_is():
             assert not any(c == "punctuation" for _, c in codes), (code, kept, codes)
 
 
+def test_rtl_script_ranges_are_letter_only_and_allow_latin_next_to_punctuation():
+    import unicodedata
+
+    ar = langs.get("ar")
+    he = langs.get("he")
+
+    # Both ar.json and he.json script patterns must match zero non-letter Unicode codepoints
+    for lang in (ar, he):
+        assert lang.script is not None
+        non_letters = [
+            f"U+{cp:04X}"
+            for cp in range(0x110000)
+            if lang.script.fullmatch(chr(cp)) and not unicodedata.category(chr(cp)).startswith("L")
+        ]
+        assert non_letters == [], (lang.code, non_letters[:10])
+
+    # Punctuation, digits, diacritics, and BiDi marks alone must not satisfy has_target_script
+    assert langs.has_target_script("Open the door؟", ar) is False
+    assert langs.has_target_script("Open ١٥٠", ar) is False
+    assert langs.has_target_script("،؛؟\u061c", ar) is False
+    assert langs.has_target_script("Open the door־", he) is False
+    assert langs.has_target_script("׳״־", he) is False
+    assert langs.has_target_script("افتح الباب", ar) is True
+    assert langs.has_target_script("פתח את הדלת", he) is True
+
+    # Untranslated English strings with only Arabic punctuation or digits trigger ERROR: untranslated
+    assert ("error", "untranslated") in issue_codes("Open the door?", "Open the door؟", "ar")
+    assert ("error", "untranslated") in issue_codes("Open 150", "Open ١٥٠", "ar")
+
+    # Allowlisted Latin tokens adjacent to Arabic punctuation must not trigger ERROR: script
+    allow = {"Xbox", "Steam", "Shift", "Ctrl"}
+    ctx = markup.context(bg3, ar, allow_latin=allow)
+    valid_cases = [
+        ("Do you use Xbox?", "هل تستخدم Xbox؟"),
+        ("Open Steam, then play.", "افتح Steam، ثم العب."),
+        ("Use Shift; then press Ctrl.", "استخدم Shift؛ ثم اضغط Ctrl."),
+    ]
+    for src, tgt in valid_cases:
+        assert langs.mixed_script_words(tgt, ar) == [], tgt
+        direct = markup.validate(src, tgt, bg3, ar, allow_latin=allow)
+        with_ctx = markup.validate(src, tgt, bg3, ar, ctx=ctx)
+        assert direct == with_ctx
+        assert not any(i["code"] == "script" for i in direct), (tgt, direct)
+
+    # Real mixed-script words (Latin letter touching Arabic/Hebrew letter) still fail with ERROR: script
+    assert ("error", "script") in issue_codes("Open Xbox", "افتح Xboxالباب", "ar", allow_latin=allow)
+    assert ("error", "script") in issue_codes("Open Xbox", "פתח Xboxדלת", "he", allow_latin=allow)
+
+
+def test_semitic_proclitics_construct_normalization_and_glossary_matching():
+    ar = langs.get("ar")
+    he = langs.get("he")
+    el = langs.get("el")
+
+    # Non-RTL profiles and manual Language construction default to empty proclitic/normalization fields
+    assert el.prefixes == () and el.definite_articles == () and el.char_map == {} and el.construct_endings == ()
+    manual = langs.Language("zz", "Zed", None)
+    assert manual.prefixes == () and manual.definite_articles == () and manual.char_map == {} and manual.construct_endings == ()
+
+    # All six verified Arabic & Hebrew inflected cases pass with zero glossary warnings
+    ar_cases = [
+        ("Gate", "بوابة", "اقتربنا من وبوابتها المغلقة."),
+        ("Gate", "البوابة", "اقتربنا من وبوابتها المغلقة."),
+        ("Fortress", "قلعة", "دافعوا عن وقلعتهم الحصينة."),
+        ("Fortress", "القلعة", "دافعوا عن وقلعتهم الحصينة."),
+        ("Spell", "تعويذة", "أصابهم بتعويذته القوية."),
+        ("Spell", "التعويذة", "أصابهم بتعويذته القوية."),
+        ("The Absolute", "المطلق", "إنهم يخضعون للمطلق وحده."),
+        ("Absolute", "مطلق", "إنهم يخضعون للمطلق وحده."),
+    ]
+    for term, tr, tgt in ar_cases:
+        assert glossary.check_terms(tgt, [{"term": term, "translation": tr}], ar) == [], (term, tr, tgt)
+
+    he_cases = [
+        ("Queen", "מלכה", "המלך ומלכתו הגיעו."),
+        ("Queen", "המלכה", "המלך ומלכתו הגיעו."),
+        ("King", "המלך", "השליח דיבר למלך."),
+        ("King", "מלך", "השליח דיבר למלך."),
+    ]
+    for term, tr, tgt in he_cases:
+        assert glossary.check_terms(tgt, [{"term": term, "translation": tr}], he) == [], (term, tr, tgt)
+
+    # Conservative 3-character minimum stem guardrail: short 3-letter words are not stripped below 3 chars
+    assert "لم" not in langs.stem_variants("ولم", ar)
+    assert "גן" not in langs.stem_variants("בגן", he)
+
+    # Genuinely missing glossary terms still emit WARNING: glossary
+    assert glossary.check_terms("افتح الباب الآن.", [{"term": "Gate", "translation": "بوابة"}], ar)
+    assert glossary.check_terms("إنهم ينظرون للشمس.", [{"term": "The Absolute", "translation": "المطلق"}], ar)
+    assert glossary.check_terms("השליח הגיע לעיר.", [{"term": "King", "translation": "המלך"}], he)
+    assert glossary.check_terms("האביר נלחם לבד.", [{"term": "Queen", "translation": "מלכה"}], he)
+
+
+def test_bidi_control_balance_validation_and_qa_metadata():
+    from localie.core import risk
+
+    ar = langs.get("ar")
+    he = langs.get("he")
+    allow = {"Xbox"}
+    ctx_ar = markup.context(bg3, ar, allow_latin=allow)
+
+    # Unpaired BiDi override, isolate, stray closer, cross-nested, and cross-line controls fail with ERROR: bidi
+    bad_cases = [
+        ("Open the door.", "افتح \u202eالباب.", ar),
+        ("Open the door.", "افتح الباب\u202c.", ar),
+        ("Open Xbox.", "افتح \u2066Xbox.", ar),
+        ("Open Xbox.", "افتح Xbox\u2069.", ar),
+        ("Open Xbox.", "افتح \u2066\u202eXbox\u2069\u202c.", ar),
+        ("Line 1\nLine 2", "سطر \u202eأول\nسطر ثاني\u202c", ar),
+        ("Open the door.", "פתח \u202eאת הדלת.", he),
+    ]
+    for src, tgt, lang in bad_cases:
+        ctx = markup.context(bg3, lang, allow_latin=allow)
+        direct = markup.validate(src, tgt, bg3, lang, allow_latin=allow)
+        with_ctx = markup.validate(src, tgt, bg3, lang, ctx=ctx)
+        assert direct == with_ctx
+        assert any(i["level"] == markup.ERROR and i["code"] == "bidi" for i in direct), (tgt, direct)
+
+    # Properly paired isolates and overrides pass with zero bidi issues
+    good_cases = [
+        ("Use Xbox.", "استخدم \u2066Xbox\u2069.", ar),
+        ("Open the door.", "\u202bافتح الباب.\u202c", ar),
+        ("Use Xbox.", "\u2067استخدم \u2066Xbox\u2069 الآن.\u2069", ar),
+        ("Use Xbox.", "השתמש ב\u2066Xbox\u2069.", he),
+    ]
+    for src, tgt, lang in good_cases:
+        ctx = ctx_ar if lang is ar else markup.context(bg3, lang, allow_latin=allow)
+        direct = markup.validate(src, tgt, bg3, lang, allow_latin=allow)
+        with_ctx = markup.validate(src, tgt, bg3, lang, ctx=ctx)
+        assert direct == with_ctx
+        assert not any(i["code"] == "bidi" for i in direct), (tgt, direct)
+
+    # QA metadata and risk weights register "bidi"
+    assert "bidi" in qa.CODES and qa.CODES["bidi"].strip()
+    assert "bidi" in qa.ERROR_CODES
+    assert "bidi" in qa.RETRANSLATE
+    assert "bidi" in risk.WEIGHTS
+
+
+

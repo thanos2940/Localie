@@ -9,7 +9,7 @@ from .project import STUCK_AFTER
 
 # Chance that a string with this QA issue needs a change (judgement values, not measurements).
 WEIGHTS: dict[str, float] = {
-    "empty": 1.0, "shifted": 0.9, "markup": 0.8, "format": 0.8, "script": 0.7, "untranslated": 0.7,
+    "empty": 1.0, "shifted": 0.9, "markup": 0.8, "format": 0.8, "script": 0.7, "bidi": 0.7, "untranslated": 0.7,
     "blocked": 0.6, "newlines": 0.5, "glossary": 0.4, "inconsistent": 0.35, "latin": 0.3, "length": 0.3,
     "kept": 0.25, "emphasis": 0.2, "punctuation": 0.15, "asterisks": 0.15,
 }

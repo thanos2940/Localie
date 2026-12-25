@@ -76,6 +76,10 @@ class Language:
     plural_forms_header: str = DEFAULT_PLURAL_FORMS_HEADER
     uses_sentence_periods: bool = True
     capitalizes_nouns: bool = False
+    prefixes: tuple[str, ...] = ()
+    definite_articles: tuple[str, ...] = ()
+    char_map: dict[str, str] = field(default_factory=dict)
+    construct_endings: tuple[tuple[str, str], ...] = ()
 
     @property
     def primary_plural_category(self) -> str:
@@ -106,6 +110,30 @@ def _load_profile(path: Path) -> Language:
             {fs for s in raw.get("suffixes", ()) if (fs := _fold(s))},
             key=lambda s: (-len(s), s),
         )
+    )
+    prefixes = tuple(
+        sorted(
+            {fp for p in raw.get("prefixes", ()) if (fp := _fold(p))},
+            key=lambda p: (-len(p), p),
+        )
+    )
+    definite_articles = tuple(
+        sorted(
+            {fa for a in raw.get("definite_articles", ()) if (fa := _fold(a))},
+            key=lambda a: (-len(a), a),
+        )
+    )
+    raw_char_map = raw.get("char_map")
+    char_map = (
+        {_fold(str(k)): _fold(str(v)) for k, v in raw_char_map.items() if _fold(str(k))}
+        if isinstance(raw_char_map, dict)
+        else {}
+    )
+    construct_endings = tuple(
+        (fk, fv)
+        for pair in raw.get("construct_endings", ())
+        if isinstance(pair, (list, tuple)) and len(pair) == 2
+        and (fk := _fold(str(pair[0]))) and (fv := _fold(str(pair[1])))
     )
     punct_checks = [(re.compile(pat), msg) for pat, msg in raw.get("punctuation_checks", ())]
     aliases = tuple(a.lower().replace("_", "-") for a in raw.get("aliases", ()))
@@ -138,6 +166,10 @@ def _load_profile(path: Path) -> Language:
         plural_forms_header=plural_forms_header,
         uses_sentence_periods=bool(raw.get("uses_sentence_periods", True)),
         capitalizes_nouns=bool(raw.get("capitalizes_nouns", False)),
+        prefixes=prefixes,
+        definite_articles=definite_articles,
+        char_map=char_map,
+        construct_endings=construct_endings,
     )
 
 
