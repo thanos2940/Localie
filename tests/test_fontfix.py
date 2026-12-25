@@ -1689,5 +1689,102 @@ def test_runner_prepare_fonts_skips_cache_on_failed_and_partial_scans(tmp_path: 
         db.close_all_pools()
 
 
+def test_fontfix_rejects_escaping_manifest_paths_and_symlinked_backups(tmp_path: Path, monkeypatch):
+    import pytest
+    from localie.archives import unity
+
+    monkeypatch.setattr("localie.core.project.PROJECTS_DIR", tmp_path / "projects")
+    game_dir = tmp_path / "game"
+    (game_dir / "localization").mkdir(parents=True)
+    (game_dir / "localization" / "en.json").write_text(json.dumps({"k1": "Hello world"}), encoding="utf-8")
+
+    # Outside files that must NEVER be opened or read
+    outside_pak = tmp_path / "outside.pak"
+    outside_pak.write_bytes(b"NOT A REAL PAK")
+    outside_font = tmp_path / "outside.ttf"
+    outside_font.write_bytes(fontfix.font_bytes("noto-sans-regular"))
+    outside_unity = tmp_path / "outside.assets"
+    outside_unity.write_bytes(b"\x00" * 300)
+
+    # Loose font inside game_dir whose .localie-original backup is a symlink to outside_font
+    fonts_sub = game_dir / "Fonts"
+    fonts_sub.mkdir()
+    loose_font = fonts_sub / "ui.ttf"
+    loose_font.write_bytes(b"placeholder")
+    loose_bak = fonts_sub / "ui.ttf.localie-original"
+    try:
+        loose_bak.symlink_to(outside_font)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+
+    rep = scanner.scan(game_dir, "en", "el")
+    chosen = [r for r in rep.resources if r.selected]
+    res = gamefolder.create_project(
+        "FontGuardTest", "Greek", "el", str(game_dir),
+        [r.__dict__ | {"id": r.id} for r in chosen], rep.title, rep.engine,
+    )
+    p = Project(tmp_path / "projects" / res["slug"])
+    try:
+        # Inject escaping Unreal manifest path
+        p.adapter.manifest["resources"].append({
+            "id": "r_evil_pak",
+            "path": "../outside.pak",
+            "container": "ue_pak",
+        })
+
+        opened_archives: list[Path] = []
+        orig_open_archive = archives.open_archive
+
+        def spy_open_archive(path, *a, **kw):
+            opened_archives.append(Path(path))
+            return orig_open_archive(path, *a, **kw)
+
+        monkeypatch.setattr(archives, "open_archive", spy_open_archive)
+
+        diags: list[dict] = []
+        found = fontfix.scan_project_fonts(p, diagnostics=diags)
+        assert not opened_archives
+        assert not any(f["path"] == "Fonts/ui.ttf" for f in found)
+        diag_paths = {(d["code"], d.get("path")) for d in diags}
+        assert ("unsafe_path", "../outside.pak") in diag_paths
+        assert ("unsafe_path", "Fonts/ui.ttf") in diag_paths
+    finally:
+        p.close()
+        db.close_all_pools()
+
+    # Unity font scanning: escaping manifest path and symlinked .localie-original backup
+    unity_data = game_dir / "Game_Data"
+    unity_data.mkdir()
+    live_asset = unity_data / "resources.assets"
+    live_asset.write_bytes(b"\x00" * 300)
+    (unity_data / "resources.assets.localie-original").symlink_to(outside_unity)
+    sym_asset = unity_data / "linked.assets"
+    sym_asset.symlink_to(outside_unity)
+
+    opened_unity: list[Path] = []
+    monkeypatch.setattr(unity, "have_unitypy", lambda: True)
+    monkeypatch.setattr(
+        unity,
+        "UnityAssets",
+        lambda path: (_ for _ in ()).throw(AssertionError(f"UnityAssets should not open {path}"))
+        if opened_unity.append(Path(path)) is None else None,
+    )
+    monkeypatch.setattr(
+        fontfix,
+        "_unity_font_candidates",
+        lambda *a, **kw: ["../outside.assets", "Game_Data/resources.assets", "Game_Data/linked.assets"],
+    )
+
+    u_diags: list[dict] = []
+    u_found: list[dict] = []
+    fontfix._scan_unity_fonts(game_dir, {}, "greek", u_found, set(), lambda m: None, diagnostics=u_diags)
+    assert opened_unity == []
+    assert u_found == []
+    u_diag_paths = {(d["code"], d.get("path")) for d in u_diags}
+    assert ("unsafe_path", "../outside.assets") in u_diag_paths
+    assert ("unsafe_path", "Game_Data/resources.assets") in u_diag_paths
+    assert ("unsafe_path", "Game_Data/linked.assets") in u_diag_paths
+
+
 
 

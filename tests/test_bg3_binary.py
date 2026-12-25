@@ -327,23 +327,29 @@ def test_write_pak_and_bg3_build_preserve_flags_and_clean_tmp(tmp_path: Path, mo
     bad_target = tmp_path / "fail_write.pak"
     with pytest.raises(PakError, match="path too long"):
         write_pak(bad_target, [("x" * 260, b"data")])
-    assert not list(tmp_path.glob(f".{bad_target.name}.*.tmp"))
+    assert not list(tmp_path.glob(f"*{bad_target.name}*.tmp"))
     assert not bad_target.exists()
 
-    # .tmp cleanup on replace failure
+    # .tmp cleanup on replace failure (atomic staged_file uses os.replace with randomized sibling)
     replace_target = tmp_path / "fail_replace.pak"
     orig_replace = os.replace
+    seen_tmps: list[Path] = []
 
-    def failing_replace(src, target, *a, **kw):
-        if Path(target) == replace_target:
+    def failing_replace(src, dst, *a, **kw):
+        if Path(dst) == replace_target:
+            seen_tmps.append(Path(src))
             raise PermissionError("locked")
-        return orig_replace(src, target, *a, **kw)
+        return orig_replace(src, dst, *a, **kw)
 
     monkeypatch.setattr(os, "replace", failing_replace)
     with pytest.raises(PermissionError):
         write_pak(replace_target, [("a.txt", b"ok")])
     assert not replace_target.exists()
-    assert not list(tmp_path.glob(f".{replace_target.name}.*.tmp"))
+    assert seen_tmps
+    assert seen_tmps[0].parent == tmp_path
+    assert seen_tmps[0].name != replace_target.name + ".tmp"
+    assert not seen_tmps[0].exists()
+    assert not list(tmp_path.glob(f"*{replace_target.name}*.tmp"))
 
 
 def test_write_pak_rejects_embedded_nul_and_cleans_tmp(tmp_path: Path):
@@ -398,22 +404,26 @@ def test_bg3_build_supports_loca_xml_backups_and_cleans_tmp(tmp_path: Path, monk
     fail_loca = tmp_path / "locked.loca"
     fail_xml = tmp_path / "locked.xml"
     orig_replace = os.replace
+    seen_tmps: list[Path] = []
 
-    def failing_replace(src, target, *a, **kw):
-        if Path(target) in (fail_loca, fail_xml):
+    def failing_replace(src, dst, *a, **kw):
+        if Path(dst) in (fail_loca, fail_xml):
+            seen_tmps.append(Path(src))
             raise PermissionError("locked")
-        return orig_replace(src, target, *a, **kw)
+        return orig_replace(src, dst, *a, **kw)
 
     monkeypatch.setattr(os, "replace", failing_replace)
     with pytest.raises(PermissionError):
         bg3.build(src_loca, fail_loca, {"h1": "Γεια"})
     assert not fail_loca.exists()
-    assert not list(tmp_path.glob(f".{fail_loca.name}.*.tmp"))
+    assert not list(tmp_path.glob(f"*{fail_loca.name}*.tmp"))
 
     with pytest.raises(PermissionError):
         bg3.build(src_xml, fail_xml, {"h1": "Γεια"})
     assert not fail_xml.exists()
-    assert not list(tmp_path.glob(f".{fail_xml.name}.*.tmp"))
+    assert not list(tmp_path.glob(f"*{fail_xml.name}*.tmp"))
+    assert len(seen_tmps) >= 2
+    assert all(not p.exists() for p in seen_tmps)
 
 
 def test_bg3_verify_build_skips_lslib_for_non_pak_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -706,3 +716,168 @@ def test_read_xml_rejects_malformed_missing_uid_and_bad_version(tmp_path: Path):
     high_ver.write_text('<?xml version="1.0"?><contentList><content contentuid="h1" version="70000">Hello</content></contentList>', encoding="utf-8")
     with pytest.raises(LocaError, match="version out of range"):
         bg3.extract(high_ver)
+
+
+# ---- Safety hardening tests (bounded decompression, pathguard, atomic staging) -------------------
+
+def test_pak_reader_enforces_index_and_decompression_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from localie.adapters.bg3 import pak as bg3_pak
+    from localie.archives.base import ArchiveMissingCodecError, DEFAULT_MAX_DECOMPRESSED_BYTES, DEFAULT_MAX_INDEX_BYTES
+
+    # 1. File list count * ENTRY.size exceeding DEFAULT_MAX_INDEX_BYTES fails cleanly with PakError
+    too_many_entries = (DEFAULT_MAX_INDEX_BYTES // PAK_ENTRY.size) + 1
+    oversized_index = _pack_custom_pak(
+        tmp_path / "huge_index.pak",
+        [],
+        raw_table_override=b"\x00",
+        count_override=too_many_entries,
+    )
+    with pytest.raises(PakError, match="exceeds maximum"):
+        PakReader(oversized_index)
+
+    # 2. Entry offset before HEADER.size or past EOF fails cleanly
+    bad_off_pak = _pack_custom_pak(
+        tmp_path / "bad_off.pak",
+        [("a.txt", b"hello", METHOD_NONE, 5, 5)],
+    )
+    reader = PakReader(bad_off_pak)
+    reader.entries[0].offset = 4
+    with pytest.raises(PakError, match="out of bounds"):
+        reader.read("a.txt")
+
+    # 3. METHOD_NONE declared size above DEFAULT_MAX_DECOMPRESSED_BYTES fails with PakError
+    none_big = _pack_custom_pak(
+        tmp_path / "none_big.pak",
+        [("big.bin", b"abcd", METHOD_NONE, 4, DEFAULT_MAX_DECOMPRESSED_BYTES + 1)],
+    )
+    with pytest.raises(PakError, match="exceeds maximum"):
+        PakReader(none_big).read("big.bin")
+
+    # 4. METHOD_LZ4 declared size above DEFAULT_MAX_DECOMPRESSED_BYTES fails with PakError
+    lz4_small = lz4.block.compress(b"hello", store_size=False)
+    lz4_big = _pack_custom_pak(
+        tmp_path / "lz4_big.pak",
+        [("bomb.lz4", lz4_small, METHOD_LZ4 | LEVEL_DEFAULT, len(lz4_small), DEFAULT_MAX_DECOMPRESSED_BYTES + 1)],
+    )
+    with pytest.raises(PakError, match="exceeds maximum"):
+        PakReader(lz4_big).read("bomb.lz4")
+
+    # 5. METHOD_ZLIB declared size above DEFAULT_MAX_DECOMPRESSED_BYTES fails with PakError
+    z_small = zlib.compress(b"hello")
+    z_big_declared = _pack_custom_pak(
+        tmp_path / "z_big_decl.pak",
+        [("bomb_decl.z", z_small, METHOD_ZLIB, len(z_small), DEFAULT_MAX_DECOMPRESSED_BYTES + 1)],
+    )
+    with pytest.raises(PakError, match="exceeds maximum"):
+        PakReader(z_big_declared).read("bomb_decl.z")
+
+    # 6. METHOD_ZLIB bomb expanding beyond its declared e.size fails with PakError
+    z_bomb = zlib.compress(b"A" * 4096)
+    z_bomb_pak = _pack_custom_pak(
+        tmp_path / "z_bomb.pak",
+        [("bomb.z", z_bomb, METHOD_ZLIB, len(z_bomb), 16)],
+    )
+    with pytest.raises(PakError, match="exceeded maximum output size"):
+        PakReader(z_bomb_pak).read("bomb.z")
+
+    # 7. ArchiveMissingCodecError is translated to PakError
+    valid_lz4 = _pack_custom_pak(
+        tmp_path / "valid_lz4.pak",
+        [("ok.txt", lz4_small, METHOD_LZ4 | LEVEL_DEFAULT, len(lz4_small), 5)],
+    )
+    reader_lz4 = PakReader(valid_lz4)
+    monkeypatch.setattr(
+        bg3_pak,
+        "lz4_block_decompress",
+        lambda *a, **kw: (_ for _ in ()).throw(ArchiveMissingCodecError("lz4 missing")),
+    )
+    with pytest.raises(PakError, match="lz4 missing"):
+        reader_lz4.read("ok.txt")
+
+
+def test_bg3_install_target_rejects_traversal_and_symlink_escapes(tmp_path: Path):
+    game_dir = tmp_path / "bg3"
+    loc_dir = game_dir / "Data" / "Localization"
+    loc_dir.mkdir(parents=True)
+
+    # Valid filename resolves inside Data/Localization
+    assert bg3.install_target(game_dir, "English.pak") == (loc_dir / "English.pak").resolve()
+
+    # Traversal, absolute, Windows drive prefix, empty, and NUL byte are rejected
+    for bad in (
+        "../outside.pak",
+        "sub/../../outside.pak",
+        "/etc/passwd",
+        "\\server\\share\\evil.pak",
+        "C:evil.pak",
+        "C:\\evil.pak",
+        "",
+        "bad\x00.pak",
+    ):
+        with pytest.raises(ValueError):
+            bg3.install_target(game_dir, bad)
+
+    # Symlink escape inside Data/Localization is rejected
+    outside = tmp_path / "outside.pak"
+    outside.write_bytes(b"outside")
+    escaped_link = loc_dir / "escape.pak"
+    try:
+        escaped_link.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+    with pytest.raises(ValueError):
+        bg3.install_target(game_dir, "escape.pak")
+
+    # Direct symlink inside Data/Localization is also rejected
+    inside = loc_dir / "real.pak"
+    inside.write_bytes(b"real")
+    inside_link = loc_dir / "alias.pak"
+    inside_link.symlink_to(inside)
+    with pytest.raises(ValueError, match="symlink"):
+        bg3.install_target(game_dir, "alias.pak")
+
+
+def test_bg3_write_pak_and_write_atomic_reject_symlinks_and_use_randomized_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("DO NOT TOUCH", encoding="utf-8")
+
+    # Reject direct symlink destinations
+    sym_pak = tmp_path / "sym.pak"
+    sym_loca = tmp_path / "sym.loca"
+    try:
+        sym_pak.symlink_to(victim)
+        sym_loca.symlink_to(victim)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+
+    with pytest.raises(ValueError, match="symlink"):
+        write_pak(sym_pak, [("a.txt", b"data")])
+    with pytest.raises(ValueError, match="symlink"):
+        bg3._write_atomic(sym_loca, b"data")
+    assert victim.read_text(encoding="utf-8") == "DO NOT TOUCH"
+
+    # Pre-existing legacy .tmp symlinks are ignored because randomized sibling temp files are used
+    out_pak = tmp_path / "safe.pak"
+    out_loca = tmp_path / "safe.loca"
+    (tmp_path / "safe.pak.tmp").symlink_to(victim)
+    (tmp_path / "safe.loca.tmp").symlink_to(victim)
+
+    recorded_srcs: list[Path] = []
+    orig_replace = os.replace
+
+    def spy_replace(src, dst):
+        recorded_srcs.append(Path(src))
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy_replace)
+    write_pak(out_pak, [("a.txt", b"hello")])
+    bg3._write_atomic(out_loca, b"loca-bytes")
+
+    assert victim.read_text(encoding="utf-8") == "DO NOT TOUCH"
+    assert PakReader(out_pak).read("a.txt") == b"hello"
+    assert out_loca.read_bytes() == b"loca-bytes"
+    assert len(recorded_srcs) == 2
+    assert recorded_srcs[0].name.startswith(".safe.pak.") and recorded_srcs[0].name.endswith(".tmp")
+    assert recorded_srcs[1].name.startswith(".safe.loca.") and recorded_srcs[1].name.endswith(".tmp")

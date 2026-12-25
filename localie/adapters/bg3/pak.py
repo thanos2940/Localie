@@ -141,6 +141,13 @@ class PakReader:
     def read_raw(self, entry: PakEntry | str) -> bytes:
         e = entry if isinstance(entry, PakEntry) else self.entry(entry)
         with open(self.path, "rb") as f:
+            file_size = os.fstat(f.fileno()).st_size
+            if e.offset < HEADER.size or e.offset > file_size:
+                raise PakError(f"{e.name}: entry offset {e.offset} is out of bounds (file size {file_size})")
+            if e.size_on_disk < 0 or e.offset + e.size_on_disk > file_size:
+                raise PakError(
+                    f"{e.name}: short read (entry offset {e.offset} + size {e.size_on_disk} exceeds file size {file_size})"
+                )
             f.seek(e.offset)
             data = f.read(e.size_on_disk)
         if len(data) != e.size_on_disk:
@@ -154,13 +161,13 @@ class PakReader:
         if e.method not in (METHOD_NONE, METHOD_LZ4, METHOD_ZLIB):
             raise PakError(f"{e.name}: unsupported compression method {e.method}")
         if e.method == METHOD_NONE:
-            if e.size_on_disk != e.size:
-                raise PakError(f"{e.name}: uncompressed size mismatch (got {e.size_on_disk}, expected {e.size})")
             if e.size > DEFAULT_MAX_DECOMPRESSED_BYTES:
                 raise PakError(
                     f"{e.name}: uncompressed size {e.size} exceeds maximum allowed size "
                     f"({DEFAULT_MAX_DECOMPRESSED_BYTES} bytes)"
                 )
+            if e.size_on_disk != e.size:
+                raise PakError(f"{e.name}: uncompressed size mismatch (got {e.size_on_disk}, expected {e.size})")
             return self.read_raw(e)
         data = self.read_raw(e)
         if e.method == METHOD_LZ4:

@@ -982,7 +982,13 @@ def scan_file(path: str | Path, source_lang: str = "en", target_lang: str = "el"
     if kind:
         report.notes.append("This is an archive: scan the game folder to choose the files inside it.")
         return scan(root, source_lang, target_lang)
-    _evaluate(res, path.read_bytes(), path.name, source_lang, language.from_path(path.name))
+    if res.size > MAX_FILE:
+        limit_mib = MAX_FILE // (1024 * 1024)
+        res.support = "detected"
+        res.why = f"file is too large to scan ({res.size:,} bytes; limit is {limit_mib} MiB)"
+        report.notes.append(f"{path.name}: {res.why}.")
+    else:
+        _evaluate(res, path.read_bytes(), path.name, source_lang, language.from_path(path.name))
     res.set = language.tag(res.path)
     report.resources = [res]
     _choose(report, report.resources, source_lang, target_lang)
