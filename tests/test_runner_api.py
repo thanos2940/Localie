@@ -2999,3 +2999,92 @@ def test_failure_sleeps_only_on_saturated_budget_and_call_single_stays_nonblocki
     assert elapsed2 < 0.25
     r._release_api_reservation(call_id)
 
+
+def test_call_single_rate_limit_failover_pauses_and_preserves_batch_isolation(project, monkeypatch):
+    priced = "api:gemini:gemini-2.5-flash"
+    project.update_settings({
+        "antigravity_fallbacks": "cli-fallback",
+        "api_fallbacks": priced,
+        "budget_cost_project": 1.0,
+    })
+    monkeypatch.setattr(runner_mod, "engine_command", lambda eng: FAKE if eng == "antigravity" else None)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    r = Runner(project.folder, exe_override={"antigravity": FAKE})
+    r.config.update(engine="antigravity", model="cli-primary", fallback_models=["cli-fallback"])
+    sentinel_proc = object()
+    r.procs[0] = sentinel_proc
+    r.recovering["cli-primary"] = 0
+    r.recovering["cli-fallback"] = 0
+
+    cli_seen: list[str] = []
+
+    def fake_cli_call(engine, exe, model, prompt, cwd, stop, **kw):
+        cli_seen.append(model)
+        if model == "cli-primary":
+            return Reply(failure="rate", message="HTTP 429 retry later", wait=12.0, seconds=0.01)
+        if model == "cli-fallback":
+            return Reply(failure="rate", message="HTTP 429 overloaded", wait=None, seconds=0.01)
+        return Reply(text="1| Unexpected")
+
+    api_seen: list[str] = []
+
+    def fake_api_call(model, prompt, stop=None, timeout=45.0):
+        api_seen.append(model)
+        assert timeout <= 45.0
+        return ApiReply(text="1| Επιτυχής πρόταση", tokens_in=20, tokens_out=10, cost_usd=0.001, seconds=0.02)
+
+    monkeypatch.setattr(runner_mod, "call_model", fake_cli_call)
+    monkeypatch.setattr(runner_mod.api_engine, "call", fake_api_call)
+
+    before = time.time()
+    rep, model = r.call_single("Suggest translation", settings=project.settings, timeout=45.0)
+    assert rep.failure == ""
+    assert rep.text == "1| Επιτυχής πρόταση"
+    assert model == priced
+    assert cli_seen == ["cli-primary", "cli-fallback"]
+    assert api_seen == [priced]
+
+    # cli-primary paused for reply.wait + 5 (17s); cli-fallback paused for default 90s
+    assert before + 14.0 <= r.pauses.get("cli-primary", 0) <= before + 22.0
+    assert before + 85.0 <= r.pauses.get("cli-fallback", 0) <= before + 95.0
+
+    # Batch-lane isolation preserved
+    assert not r.stop_event.is_set()
+    assert r.procs.get(0) is sentinel_proc
+    assert r.recovering["cli-primary"] == 0
+    assert r.recovering["cli-fallback"] == 0
+
+
+def test_call_single_rate_limit_stops_retrying_after_deadline(project, monkeypatch):
+    api_first = "api:gemini:gemini-2.5-flash"
+    api_second = "api:openai:gpt-4o-mini"
+    project.update_settings({
+        "antigravity_fallbacks": "",
+        "api_fallbacks": f"{api_first}, {api_second}",
+    })
+    monkeypatch.setattr(runner_mod, "engine_command", lambda eng: None)
+    monkeypatch.setattr(runner_mod.api_engine, "available", lambda m: True)
+
+    r = Runner(project.folder)
+    r.config.update(engine="antigravity", model="", fallback_models=[])
+
+    api_seen: list[str] = []
+
+    def slow_rate_api(model, prompt, stop=None, timeout=45.0):
+        api_seen.append(model)
+        time.sleep(0.15)
+        return ApiReply(failure="rate", message="HTTP 429", wait=10.0, seconds=0.15)
+
+    monkeypatch.setattr(runner_mod.api_engine, "call", slow_rate_api)
+
+    rep, model = r.call_single("Suggest translation", settings=project.settings, timeout=0.1)
+    assert api_seen == [api_first]
+    assert rep.failure == "stopped"
+    assert "timed out" in rep.message.lower()
+    assert model == api_first
+    assert r.pauses.get(api_first, 0) > time.time()
+    assert not r.stop_event.is_set()
+
+
+
