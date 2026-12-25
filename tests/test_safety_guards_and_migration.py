@@ -15,7 +15,15 @@ import pytest
 
 from localie import cli, paths as paths_mod
 from localie.adapters.generic import GenericAdapter
-from localie.core import build as build_mod, db, gamefiles, gamefolder, project as proj_mod, tm as tm_mod
+from localie.core import (
+    build as build_mod,
+    db,
+    gamefiles,
+    gamefolder,
+    project as proj_mod,
+    tm as tm_mod,
+    workspace_glossary as wg_mod,
+)
 from localie.server import app as app_mod
 
 AUTH = {"host": "127.0.0.1:8765", "x-localie-token": app_mod.API_TOKEN}
@@ -735,3 +743,304 @@ def test_move_data_rolls_back_projects_and_tm_files_on_copy_failure(tmp_path: Pa
     assert not (target / "tm.db-wal").exists()
     assert (orig_dir / "project.json").is_file()
     assert old_tm_db.is_file()
+
+
+def test_move_data_migrates_glossary_db_with_synced_and_manual_entries(tmp_path: Path, monkeypatch, capsys):
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    game_dir, resources = _make_generic_game(tmp_path)
+    created = gamefolder.create_project(
+        "Glossary Move Game", "Greek", "el", str(game_dir), resources, "Glossary Move Game", {"id": "custom", "name": "Custom"}
+    )
+    slug = created["slug"]
+    orig_dir = projects_dir / slug
+
+    p = proj_mod.Project(orig_dir)
+    try:
+        synced = wg_mod.sync_terms(
+            p,
+            [{"term": "Shadowheart", "translation": "Σκιόκαρδη", "status": "approved", "type": "character"}],
+        )
+        assert synced == 1
+        manual = wg_mod.add_entry(
+            {"source_lang": "en", "target_code": "el", "term": "Baldur's Gate", "translation": "Πύλη του Μπάλντουρ"},
+            projects_dir=projects_dir,
+        )
+        assert manual["term"] == "Baldur's Gate"
+    finally:
+        p.close()
+
+    old_glossary_db = wg_mod.glossary_db_path(projects_dir=projects_dir)
+    assert old_glossary_db.is_file()
+
+    saved_cfg: dict = {}
+    monkeypatch.setattr(paths_mod, "save_config", lambda **kw: saved_cfg.update(kw))
+
+    new_projects_dir = tmp_path / "new-glossary-projects"
+    cli.cmd_move_data(SimpleNamespace(folder=str(new_projects_dir)))
+    out = capsys.readouterr().out
+
+    assert "glossary.db" in out
+    assert saved_cfg.get("projects_dir") == str(new_projects_dir.resolve())
+    assert not orig_dir.exists()
+    assert not old_glossary_db.exists()
+    assert not old_glossary_db.with_name("glossary.db-wal").exists()
+    assert not old_glossary_db.with_name("glossary.db-shm").exists()
+
+    new_glossary_db = wg_mod.glossary_db_path(projects_dir=new_projects_dir)
+    assert new_glossary_db.is_file()
+
+    moved_p = proj_mod.Project(new_projects_dir / slug)
+    try:
+        listed = wg_mod.list_workspace_terms(projects_dir=new_projects_dir)
+        by_term = {r["term"]: r for r in listed["rows"]}
+        assert by_term["Shadowheart"]["translation"] == "Σκιόκαρδη"
+        assert by_term["Shadowheart"]["origin_project"] == slug
+        assert by_term["Baldur's Gate"]["translation"] == "Πύλη του Μπάλντουρ"
+        assert by_term["Baldur's Gate"]["origin_project"] == ""
+        usable = {r["term"]: r for r in wg_mod.list_usable_for_project(moved_p)}
+        assert set(usable) == {"Shadowheart", "Baldur's Gate"}
+    finally:
+        moved_p.close()
+        db.close_pool(new_glossary_db)
+
+
+def test_move_data_migrates_glossary_db_with_zero_projects(tmp_path: Path, monkeypatch):
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    old_glossary_db = wg_mod.glossary_db_path(projects_dir=projects_dir)
+    wg_mod.add_entry(
+        {"source_lang": "en", "target_code": "el", "term": "Mana", "translation": "Μάνα"},
+        projects_dir=projects_dir,
+    )
+    assert old_glossary_db.is_file()
+
+    saved_cfg: dict = {}
+    monkeypatch.setattr(paths_mod, "save_config", lambda **kw: saved_cfg.update(kw))
+
+    new_projects_dir = tmp_path / "glossary-only-dest"
+    cli.cmd_move_data(SimpleNamespace(folder=str(new_projects_dir)))
+
+    assert saved_cfg.get("projects_dir") == str(new_projects_dir.resolve())
+    assert not old_glossary_db.exists()
+    assert not old_glossary_db.with_name("glossary.db-wal").exists()
+    assert not old_glossary_db.with_name("glossary.db-shm").exists()
+
+    new_glossary_db = wg_mod.glossary_db_path(projects_dir=new_projects_dir)
+    assert new_glossary_db.is_file()
+    conn = sqlite3.connect(new_glossary_db)
+    try:
+        rows = conn.execute("SELECT term, translation FROM workspace_glossary").fetchall()
+        assert rows == [("Mana", "Μάνα")]
+    finally:
+        conn.close()
+
+
+def test_move_data_aborts_when_glossary_db_wal_is_busy(tmp_path: Path, monkeypatch):
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    game_dir, resources = _make_generic_game(tmp_path)
+    created = gamefolder.create_project(
+        "Glossary Busy Game", "Greek", "el", str(game_dir), resources, "Glossary Busy Game", {"id": "custom", "name": "Custom"}
+    )
+    slug = created["slug"]
+    proj_dir = projects_dir / slug
+
+    p = proj_mod.Project(proj_dir)
+    try:
+        wg_mod.sync_terms(
+            p,
+            [{"term": "Potion", "translation": "Φίλτρο", "status": "approved"}],
+        )
+    finally:
+        p.close()
+
+    old_glossary_db = wg_mod.glossary_db_path(projects_dir=projects_dir)
+    db.close_pool(old_glossary_db)
+
+    # Hold an active read transaction on glossary.db while another connection commits to WAL so checkpoint reports busy != 0
+    reader = sqlite3.connect(old_glossary_db)
+    writer = sqlite3.connect(old_glossary_db)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM workspace_glossary").fetchone()
+        writer.execute("INSERT OR REPLACE INTO glossary_meta(key, value) VALUES ('__wal_test__', '1')")
+        writer.commit()
+
+        target = tmp_path / "glossary-busy-target"
+        with pytest.raises(RuntimeError, match="busy"):
+            cli.cmd_move_data(SimpleNamespace(folder=str(target)))
+
+        assert (proj_dir / "project.json").is_file()
+        assert old_glossary_db.is_file()
+        assert not (target / slug).exists()
+        assert not (target / "glossary.db").exists()
+    finally:
+        reader.rollback()
+        reader.close()
+        writer.close()
+
+
+@pytest.mark.parametrize("existing_name", ["glossary.db", "glossary.db-wal", "glossary.db-shm"])
+def test_move_data_rejects_glossary_db_destination_collision(tmp_path: Path, monkeypatch, existing_name: str):
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    game_dir, resources = _make_generic_game(tmp_path)
+    created = gamefolder.create_project(
+        "Glossary Collision Game",
+        "Greek",
+        "el",
+        str(game_dir),
+        resources,
+        "Glossary Collision Game",
+        {"id": "custom", "name": "Custom"},
+    )
+    slug = created["slug"]
+    proj_dir = projects_dir / slug
+
+    p = proj_mod.Project(proj_dir)
+    try:
+        wg_mod.sync_terms(
+            p,
+            [{"term": "Potion", "translation": "Φίλτρο", "status": "approved"}],
+        )
+    finally:
+        p.close()
+
+    old_glossary_db = wg_mod.glossary_db_path(projects_dir=projects_dir)
+    target = tmp_path / "glossary-collision-target"
+    target.mkdir(parents=True, exist_ok=True)
+    (target / existing_name).write_bytes(b"preexisting")
+
+    with pytest.raises(FileExistsError, match=existing_name):
+        cli.cmd_move_data(SimpleNamespace(folder=str(target)))
+
+    # Pre-flight must fail before copying or removing anything
+    assert (proj_dir / "project.json").is_file()
+    assert old_glossary_db.is_file()
+    assert not (target / slug).exists()
+
+
+def test_move_data_skips_missing_glossary_db_cleanly(tmp_path: Path, monkeypatch):
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    game_dir, resources = _make_generic_game(tmp_path)
+    created = gamefolder.create_project(
+        "No Glossary Game", "Greek", "el", str(game_dir), resources, "No Glossary Game", {"id": "custom", "name": "Custom"}
+    )
+    slug = created["slug"]
+    orig_dir = projects_dir / slug
+    assert not wg_mod.glossary_db_path(projects_dir=projects_dir).exists()
+
+    saved_cfg: dict = {}
+    monkeypatch.setattr(paths_mod, "save_config", lambda **kw: saved_cfg.update(kw))
+
+    new_projects_dir = tmp_path / "no-glossary-dest"
+    cli.cmd_move_data(SimpleNamespace(folder=str(new_projects_dir)))
+
+    assert saved_cfg.get("projects_dir") == str(new_projects_dir.resolve())
+    assert not orig_dir.exists()
+    assert (new_projects_dir / slug / "project.json").is_file()
+    assert not (new_projects_dir / "glossary.db").exists()
+
+
+def test_move_data_rolls_back_projects_tm_and_glossary_files_on_copy_failure(tmp_path: Path, monkeypatch):
+    import shutil
+
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    game_dir, resources = _make_generic_game(tmp_path)
+    created = gamefolder.create_project(
+        "Glossary Rollback Game",
+        "Greek",
+        "el",
+        str(game_dir),
+        resources,
+        "Glossary Rollback Game",
+        {"id": "custom", "name": "Custom"},
+    )
+    slug = created["slug"]
+    orig_dir = projects_dir / slug
+
+    p = proj_mod.Project(orig_dir)
+    try:
+        tm_mod.sync_units(
+            p,
+            [{"source": "Hello, world!", "target": "Γεια σου, κόσμε!", "status": "reviewed"}],
+        )
+        wg_mod.sync_terms(
+            p,
+            [{"term": "Potion", "translation": "Φίλτρο", "status": "approved"}],
+        )
+    finally:
+        p.close()
+
+    old_tm_db = tm_mod.tm_db_path(projects_dir=projects_dir)
+    old_glossary_db = wg_mod.glossary_db_path(projects_dir=projects_dir)
+    real_copy2 = shutil.copy2
+
+    def _failing_copy2(src, dst, *args, **kwargs):
+        src_path = Path(src)
+        dst_path = Path(dst)
+        if src_path.name == "glossary.db-wal":
+            dst_path.write_bytes(b"partial")
+            raise OSError("simulated disk full during glossary.db-wal copy")
+        res = real_copy2(src, dst, *args, **kwargs)
+        # Ensure sidecar exists when glossary.db finishes copying so the sidecar copy triggers failure
+        if src_path.name == "glossary.db":
+            old_glossary_db.with_name("glossary.db-wal").write_bytes(b"wal-bytes")
+        return res
+
+    saved_cfg: dict = {}
+    monkeypatch.setattr(paths_mod, "save_config", lambda **kw: saved_cfg.update(kw))
+    monkeypatch.setattr(shutil, "copy2", _failing_copy2)
+
+    target = tmp_path / "glossary-rollback-dest"
+    with pytest.raises(OSError, match="simulated disk full"):
+        cli.cmd_move_data(SimpleNamespace(folder=str(target)))
+
+    # Config not updated, destination cleaned up, originals intact
+    assert saved_cfg == {}
+    assert not (target / slug).exists()
+    assert not (target / "tm.db").exists()
+    assert not (target / "glossary.db").exists()
+    assert not (target / "glossary.db-wal").exists()
+    assert (orig_dir / "project.json").is_file()
+    assert old_tm_db.is_file()
+    assert old_glossary_db.is_file()
+
+
+def test_move_data_migrates_tm_and_glossary_dbs_together(tmp_path: Path, monkeypatch, capsys):
+    projects_dir = _setup_projects_dir(tmp_path, monkeypatch)
+    game_dir, resources = _make_generic_game(tmp_path)
+    created = gamefolder.create_project(
+        "Both DBs Game", "Greek", "el", str(game_dir), resources, "Both DBs Game", {"id": "custom", "name": "Custom"}
+    )
+    slug = created["slug"]
+    orig_dir = projects_dir / slug
+
+    p = proj_mod.Project(orig_dir)
+    try:
+        assert tm_mod.sync_units(
+            p,
+            [{"source": "Hello, world!", "target": "Γεια σου, κόσμε!", "status": "reviewed"}],
+        ) == 1
+        assert wg_mod.sync_terms(
+            p,
+            [{"term": "Potion", "translation": "Φίλτρο", "status": "approved"}],
+        ) == 1
+    finally:
+        p.close()
+
+    saved_cfg: dict = {}
+    monkeypatch.setattr(paths_mod, "save_config", lambda **kw: saved_cfg.update(kw))
+
+    new_projects_dir = tmp_path / "both-dbs-dest"
+    cli.cmd_move_data(SimpleNamespace(folder=str(new_projects_dir)))
+    out = capsys.readouterr().out
+
+    assert "shared translation memory (tm.db), and shared workspace glossary (glossary.db)" in out
+    assert saved_cfg.get("projects_dir") == str(new_projects_dir.resolve())
+    assert not tm_mod.tm_db_path(projects_dir=projects_dir).exists()
+    assert not wg_mod.glossary_db_path(projects_dir=projects_dir).exists()
+
+    new_tm_db = tm_mod.tm_db_path(projects_dir=new_projects_dir)
+    new_glossary_db = wg_mod.glossary_db_path(projects_dir=new_projects_dir)
+    assert new_tm_db.is_file()
+    assert new_glossary_db.is_file()
+    db.close_pool(new_tm_db)
+    db.close_pool(new_glossary_db)
