@@ -50,24 +50,251 @@ export function formatGroupSyncSummary(res) {
 }
 
 export async function runGroupSyncPatch({ groupId, title = 'Game', statusEl = null, onDone = null }) {
-  const jobResp = await api(`/game-groups/${encodeURIComponent(groupId)}/rescan`, {
+  const previewJob = await api(`/game-groups/${encodeURIComponent(groupId)}/rescan`, {
     method: 'POST',
-    body: {},
+    body: { dry_run: true },
   });
-  const res = await runJob(jobResp.job, statusEl);
+  const preview = await runJob(previewJob.job, statusEl);
   if (statusEl) statusEl.textContent = '';
 
-  const changedFiles = res?.changed_files || res?.changed || [];
-  const errs = res?.errors || [];
-  if (!changedFiles.length && !errs.length) {
+  const changedFiles = preview?.changed_files || preview?.changed || [];
+  const projs = preview?.projects || [];
+  const errs = preview?.errors || [];
+  const hasStringChanges = projs.some((p) => (p.added || 0) > 0 || (p.changed || 0) > 0 || (p.obsolete || 0) > 0);
+  if (!changedFiles.length && !hasStringChanges && !errs.length) {
     toast('The game\'s text has not changed.', 'ok');
-    if (onDone) await onDone(res);
-    return res;
+    if (onDone) await onDone(preview);
+    return preview;
   }
 
-  toast(formatGroupSyncSummary(res), errs.length ? 'warn' : 'ok', { duration: 7500 });
-  if (onDone) await onDone(res);
-  return res;
+  return new Promise((resolve) => {
+    let settled = false;
+    let closeModal = () => {};
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    const maxAdded = projs.reduce((acc, p) => Math.max(acc, p.added || 0), 0);
+    const maxChanged = projs.reduce((acc, p) => Math.max(acc, p.changed || 0), 0);
+    const maxRemoved = projs.reduce((acc, p) => Math.max(acc, p.obsolete || 0), 0);
+    const totalQaErrors = projs.reduce((acc, p) => acc + (p.qa_error_count || 0), 0);
+
+    const summaryPillItems = [
+      h('span', { class: 'pill neutral' }, plural(changedFiles.length, 'file changed', 'files changed')),
+      h('span', { class: 'pill approved' }, plural(maxAdded, 'new string')),
+      h('span', { class: 'pill translated' }, plural(maxChanged, 'changed string')),
+      h('span', { class: 'pill error' }, plural(maxRemoved, 'removed string')),
+    ];
+    if (totalQaErrors > 0) {
+      summaryPillItems.push(
+        h('span', { class: 'pill error patch-mismatch-pill', 'data-purpose': 'patch-mismatch-pill' },
+          `⚠ ${plural(totalQaErrors, 'placeholder mismatch', 'placeholder mismatches')}`),
+      );
+    }
+    const summaryPills = h('div', { class: 'patch-summary-pills', 'data-purpose': 'summary-pills' }, ...summaryPillItems);
+
+    const tableRows = projs.map((p) => {
+      const langLabel = p.target_lang
+        ? (p.target_code ? `${p.target_lang} (${p.target_code})` : p.target_lang)
+        : (p.target_code || p.name || p.slug);
+      const added = p.added || 0;
+      const qaErrors = p.qa_error_count || 0;
+      return h('tr', {},
+        h('td', { class: 'group-sync-lang' }, langLabel),
+        h('td', {}, added > 0 ? h('span', { class: 'group-sync-new' }, `+${fmt(added)}`) : '0'),
+        h('td', {}, fmt(p.changed || 0)),
+        h('td', {}, fmt(p.obsolete || 0)),
+        h('td', {}, qaErrors > 0
+          ? h('span', { class: 'patch-mismatch-badge', 'data-qa-error': 'true' }, plural(qaErrors, 'mismatch', 'mismatches'))
+          : h('span', { class: 'muted' }, '0')));
+    });
+
+    const tableWrap = h('div', { class: 'patch-table-wrap', 'data-purpose': 'language-sync-table' },
+      h('table', { class: 'group-sync-table' },
+        h('thead', {}, h('tr', {},
+          h('th', {}, 'Language'),
+          h('th', {}, 'New'),
+          h('th', {}, 'Changed'),
+          h('th', {}, 'Removed'),
+          h('th', {}, 'QA errors'))),
+        h('tbody', {}, tableRows)));
+
+    const errBanner = errs.length
+      ? h('div', { class: 'issue warning' },
+          `${plural(errs.length, 'language')} could not be previewed: ${errs.map((e) => `${e.target_lang || e.slug}: ${e.error}`).join('; ')}`)
+      : null;
+
+    const keepSafeCb = h('input', { type: 'checkbox', id: 'cb-group-keep-safe', checked: true });
+    const keepApprovalsCb = h('input', { type: 'checkbox', id: 'cb-group-keep-approvals', checked: false });
+    keepSafeCb.addEventListener('change', () => {
+      if (!keepSafeCb.checked) {
+        keepApprovalsCb.checked = false;
+        keepApprovalsCb.disabled = true;
+      } else {
+        keepApprovalsCb.disabled = false;
+      }
+    });
+
+    const optionsBar = h('div', { class: 'group-sync-options', 'data-purpose': 'group-sync-options' },
+      h('label', { class: 'check' }, keepSafeCb, h('span', {}, 'Keep safe translations only')),
+      h('label', { class: 'check' }, keepApprovalsCb, h('span', {}, 'Keep approvals for kept strings')));
+
+    const cancelBtn = h('button', {
+      type: 'button',
+      id: 'btn-cancel-group-sync',
+      onclick: () => {
+        finish(null);
+        closeModal();
+      },
+    }, 'Cancel');
+
+    const applyBtn = h('button', {
+      type: 'button',
+      class: 'primary',
+      id: 'btn-apply-group-sync',
+    }, 'Apply sync');
+
+    const setControlsDisabled = (disabled) => {
+      applyBtn.disabled = disabled;
+      cancelBtn.disabled = disabled;
+      keepSafeCb.disabled = disabled;
+      keepApprovalsCb.disabled = disabled || !keepSafeCb.checked;
+    };
+
+    applyBtn.addEventListener('click', async () => {
+      closeModal.setBusy(true);
+      closeModal.setJobActive(true, 'Syncing patch…');
+      setControlsDisabled(true);
+      applyBtn.textContent = 'Applying...';
+      try {
+        const applyJob = await api(`/game-groups/${encodeURIComponent(groupId)}/rescan`, {
+          method: 'POST',
+          body: {
+            dry_run: false,
+            keep_all: keepSafeCb.checked,
+            keep_approvals: keepSafeCb.checked && keepApprovalsCb.checked,
+          },
+        });
+        const applied = await runJob(applyJob.job, closeModal.statusEl);
+        closeModal.setJobActive(false);
+        closeModal.setBusy(false);
+        closeModal();
+        toast(formatGroupSyncSummary(applied), applied?.errors?.length ? 'warn' : 'ok', { duration: 7500 });
+        if (onDone) await onDone(applied);
+        finish(applied);
+      } catch (e) {
+        closeModal.setJobActive(false);
+        closeModal.setBusy(false);
+        setControlsDisabled(false);
+        applyBtn.textContent = 'Apply sync';
+        fail(e);
+      }
+    });
+
+    const modalTitle = title ? `Group patch sync preview — ${title}` : 'Group patch sync preview';
+    closeModal = modal(
+      modalTitle,
+      h('div', { class: 'stack' }, summaryPills, tableWrap, errBanner, optionsBar),
+      [],
+      {
+        medium: true,
+        closeLabel: '×',
+        jobStatus: true,
+        footer: [h('div', { class: 'row' }, cancelBtn, applyBtn)],
+        onClose: () => finish(null),
+      },
+    );
+  });
+}
+
+function confirmRemovalOnlyPatch({
+  endpoint,
+  isGeneric,
+  preview,
+  addedCount,
+  obsoleteCount,
+  onApplied,
+}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let closeModal = () => {};
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    const pillItems = [];
+    if (isGeneric && preview.changed?.length) {
+      pillItems.push(h('span', { class: 'pill neutral' }, plural(preview.changed.length, 'file changed', 'files changed')));
+    }
+    pillItems.push(
+      h('span', { class: 'pill approved' }, plural(addedCount, 'new string')),
+      h('span', { class: 'pill error' }, plural(obsoleteCount, 'removed string')),
+    );
+
+    const summaryPills = h('div', { class: 'patch-summary-pills', 'data-purpose': 'patch-summary-pills' }, ...pillItems);
+    const noteText = addedCount > 0
+      ? `This patch has no modified source strings, adds ${plural(addedCount, 'new string')}, and removes ${plural(obsoleteCount, 'string')}. Removed strings will be marked obsolete in this project.`
+      : `This patch has no modified source strings, but removes ${plural(obsoleteCount, 'string')}. Removed strings will be marked obsolete in this project.`;
+
+    const cancelBtn = h('button', {
+      type: 'button',
+      id: 'btn-cancel-patch',
+      onclick: () => {
+        finish(null);
+        closeModal();
+      },
+    }, 'Cancel');
+
+    const applyBtn = h('button', {
+      type: 'button',
+      class: 'primary',
+      id: 'btn-apply-patch',
+    }, 'Apply patch update');
+
+    applyBtn.addEventListener('click', async () => {
+      closeModal.setBusy(true);
+      closeModal.setJobActive(true, 'Applying patch…');
+      applyBtn.disabled = true;
+      cancelBtn.disabled = true;
+      applyBtn.textContent = 'Applying...';
+      try {
+        const applyJob = await api(endpoint, { method: 'POST', body: { dry_run: false } });
+        const applied = await runJob(applyJob.job, closeModal.statusEl);
+        closeModal.setJobActive(false);
+        closeModal.setBusy(false);
+        closeModal();
+        toast(summaryToast(isGeneric, applied), 'ok');
+        if (onApplied) await onApplied(applied);
+        finish(applied);
+      } catch (e) {
+        closeModal.setJobActive(false);
+        closeModal.setBusy(false);
+        applyBtn.disabled = false;
+        cancelBtn.disabled = false;
+        applyBtn.textContent = 'Apply patch update';
+        fail(e);
+      }
+    });
+
+    closeModal = modal(
+      'Confirm patch update',
+      h('div', { class: 'stack' },
+        summaryPills,
+        h('p', { class: 'patch-confirm-note' }, noteText)),
+      [],
+      {
+        narrow: true,
+        closeLabel: '×',
+        jobStatus: true,
+        footer: [h('div', { class: 'row' }, cancelBtn, applyBtn)],
+        onClose: () => finish(null),
+      },
+    );
+  });
 }
 
 export async function runPatchFlow({
@@ -80,12 +307,12 @@ export async function runPatchFlow({
 }) {
   const endpoint = isGeneric ? `/p/${slug}/game/rescan` : `/p/${slug}/import`;
 
-  const fetchPreviewPage = async (offset) => {
+  const fetchPreviewPage = async (offset, targetStatusEl = statusEl) => {
     const jobResp = await api(endpoint, {
       method: 'POST',
       body: { dry_run: true, diff_offset: offset, diff_limit: PAGE_LIMIT },
     });
-    return runJob(jobResp.job, statusEl);
+    return runJob(jobResp.job, targetStatusEl);
   };
 
   const preview = await fetchPreviewPage(0);
@@ -101,9 +328,20 @@ export async function runPatchFlow({
     return;
   }
 
-  // Zero modified strings: skip modal, apply immediately if needed, and show summary toast directly.
+  // Zero modified strings: require confirmation when strings will be removed; fast-path otherwise.
   if (changedCount === 0) {
-    if (addedCount > 0 || obsoleteCount > 0 || (isGeneric && preview.changed?.length)) {
+    if (obsoleteCount > 0) {
+      await confirmRemovalOnlyPatch({
+        endpoint,
+        isGeneric,
+        preview,
+        addedCount,
+        obsoleteCount,
+        onApplied,
+      });
+      return;
+    }
+    if (addedCount > 0 || (isGeneric && preview.changed?.length)) {
       const applyJob = await api(endpoint, { method: 'POST', body: { dry_run: false } });
       const applied = await runJob(applyJob.job, statusEl);
       if (statusEl) statusEl.textContent = '';
@@ -120,6 +358,7 @@ export async function runPatchFlow({
   let currentOffset = imp.diff_offset || 0;
   let currentDiffs = imp.diffs || [];
   let loadingPage = false;
+  let applying = false;
   const qaErrorUids = new Set(imp.qa_error_uids || []);
   for (const d of currentDiffs) {
     if (d.has_qa_error) qaErrorUids.add(d.uid);
@@ -163,6 +402,7 @@ export async function runPatchFlow({
         type: 'checkbox',
         class: 'row-keep-checkbox',
         checked: isSelected(d.uid),
+        disabled: applying,
         'aria-label': `Keep ${d.uid}`,
         title: hasError ? 'Placeholder or tag error detected — keeping this row will still reset it to new on apply.' : undefined,
         onchange: (e) => {
@@ -193,7 +433,7 @@ export async function runPatchFlow({
         h('td', { class: 'patch-col-target' }, ...targetChildren),
         h('td', { class: 'patch-col-status' }, pill(d.status)));
     }));
-    updateApplyLabel();
+    if (!applying) updateApplyLabel();
 
     if (totalDiffs > PAGE_LIMIT) {
       const from = currentOffset + 1;
@@ -201,13 +441,13 @@ export async function runPatchFlow({
       const prevBtn = h('button', {
         type: 'button',
         class: 'small',
-        disabled: loadingPage || currentOffset <= 0,
+        disabled: applying || loadingPage || currentOffset <= 0,
         onclick: () => loadPage(Math.max(0, currentOffset - PAGE_LIMIT)),
       }, 'Previous');
       const nextBtn = h('button', {
         type: 'button',
         class: 'small',
-        disabled: loadingPage || currentOffset + PAGE_LIMIT >= totalDiffs,
+        disabled: applying || loadingPage || currentOffset + PAGE_LIMIT >= totalDiffs,
         onclick: () => loadPage(currentOffset + PAGE_LIMIT),
       }, 'Next');
       fill(pagerEl,
@@ -222,8 +462,9 @@ export async function runPatchFlow({
   async function loadPage(offset) {
     loadingPage = true;
     renderRows();
+    closeModal.setJobActive?.(true, 'Loading page…');
     try {
-      const next = await fetchPreviewPage(offset);
+      const next = await fetchPreviewPage(offset, closeModal.statusEl);
       const nextImp = isGeneric ? (next.import || {}) : next;
       currentOffset = nextImp.diff_offset || offset;
       currentDiffs = nextImp.diffs || [];
@@ -234,7 +475,7 @@ export async function runPatchFlow({
       fail(e);
     } finally {
       loadingPage = false;
-      if (statusEl) statusEl.textContent = '';
+      closeModal.setJobActive?.(false);
       renderRows();
     }
   }
@@ -276,12 +517,23 @@ export async function runPatchFlow({
     },
   }, 'Reset all');
 
+  const setApplyControlsDisabled = (disabled) => {
+    applyBtn.disabled = disabled;
+    cancelBtn.disabled = disabled;
+    keepSafeBtn.disabled = disabled;
+    keepAllBtn.disabled = disabled;
+    resetAllBtn.disabled = disabled;
+    keepApprovalsCb.disabled = disabled;
+    for (const cb of tbody.querySelectorAll('input.row-keep-checkbox')) cb.disabled = disabled;
+    for (const btn of pagerEl.querySelectorAll('button')) btn.disabled = disabled;
+  };
+
   applyBtn.addEventListener('click', async () => {
-    applyBtn.disabled = true;
-    cancelBtn.disabled = true;
-    keepSafeBtn.disabled = true;
-    keepAllBtn.disabled = true;
-    resetAllBtn.disabled = true;
+    applying = true;
+    closeModal.setBusy?.(true);
+    closeModal.setJobActive?.(true, 'Applying patch…');
+    setApplyControlsDisabled(true);
+    applyBtn.textContent = 'Applying...';
     try {
       const payload = {
         dry_run: false,
@@ -294,18 +546,20 @@ export async function runPatchFlow({
         payload.keep_uids = [...keepSet];
       }
       const applyJob = await api(endpoint, { method: 'POST', body: payload });
-      const applied = await runJob(applyJob.job, statusEl);
-      if (statusEl) statusEl.textContent = '';
+      const applied = await runJob(applyJob.job, closeModal.statusEl);
+      applying = false;
+      closeModal.setJobActive?.(false);
+      closeModal.setBusy?.(false);
       closeModal();
       toast(summaryToast(isGeneric, applied), 'ok');
       if (onApplied) await onApplied(applied);
     } catch (e) {
+      applying = false;
+      closeModal.setJobActive?.(false);
+      closeModal.setBusy?.(false);
+      setApplyControlsDisabled(false);
+      renderRows();
       fail(e);
-      applyBtn.disabled = false;
-      cancelBtn.disabled = false;
-      keepSafeBtn.disabled = false;
-      keepAllBtn.disabled = false;
-      resetAllBtn.disabled = false;
     }
   });
 
@@ -356,6 +610,6 @@ export async function runPatchFlow({
     'Patch diff preview',
     h('div', { class: 'stack' }, summaryPills, toolbar, tableWrap, pagerEl),
     [],
-    { footer, closeLabel: '×' },
+    { footer, closeLabel: '×', jobStatus: true },
   );
 }

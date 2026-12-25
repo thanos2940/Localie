@@ -597,3 +597,138 @@ def test_delete_project_cancels_and_waits_for_active_group_rescan(tmp_path, monk
     assert not (projects_dir / fr_slug).exists()
     assert (projects_dir / el_slug).is_dir()
 
+
+def test_group_rescan_dry_run_is_non_mutating_and_reports_qa_errors(tmp_path, monkeypatch):
+    slug, projects_dir, game_dir, loc_file = _create_sample_game(tmp_path, monkeypatch)
+
+    # Clone German sibling
+    st, b = _call(
+        "POST",
+        f"/api/p/{slug}/add-language",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=json.dumps({"target_code": "de", "target_lang": "German"}).encode(),
+    )
+    assert st == 200, b.decode()
+    de_slug = json.loads(b)["slug"]
+
+    status, body = _call("GET", "/api/projects", headers=AUTH)
+    assert status == 200
+    all_projs = json.loads(body)
+    group_id = all_projs[0]["game_group"]
+
+    # Translate Greek strings (one safe, one that will have a placeholder mismatch after patch)
+    with server.opened(slug) as p:
+        with db.Tx(p.conn):
+            p.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human' WHERE uid LIKE '%:keep_me'",
+                ("Καλώς ήρθες στον Κάτω Κόσμο.",),
+            )
+            p.conn.execute(
+                "UPDATE units SET target=?, status='reviewed', origin='human' WHERE uid LIKE '%:change_me'",
+                ("Νίκησε τον Κρόνο.",),
+            )
+
+    # Create a backup file on disk to verify dry-run never touches .localie-original backups
+    backup_path = game_dir / ("strings.json" + gamefolder.BACKUP)
+    backup_path.write_text('{"backup": "keep-untouched"}', encoding="utf-8")
+    backup_before = backup_path.read_bytes()
+
+    snapshots = {}
+    for s in (slug, de_slug):
+        with server.opened(s) as p:
+            orig_file = p.adapter.manifest_path.parent / p.adapter.manifest["resources"][0]["original"]
+            snapshots[s] = {
+                "manifest": p.adapter.manifest_path.read_text(encoding="utf-8"),
+                "orig": orig_file.read_bytes(),
+                "orig_path": orig_file,
+                "units": [dict(r) for r in p.conn.execute("SELECT uid, source, target, status FROM units ORDER BY id")],
+            }
+
+    # Patch strings.json: change_me gains a {0} placeholder (causing QA error in Greek), keep_me tweaks text safely, remove_me removed, added_me added
+    loc_file.write_text(
+        json.dumps({
+            "keep_me": "Welcome to the Underworld!",
+            "change_me": "Defeat {0} before dawn!",
+            "added_me": "A new boon awaits.",
+        }, indent=2),
+        encoding="utf-8",
+    )
+
+    # 1. Dry-run group rescan
+    res_status, res_body = _call(
+        "POST",
+        f"/api/game-groups/{group_id}/rescan",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=json.dumps({"dry_run": True}).encode(),
+    )
+    assert res_status == 200, res_body.decode()
+    done = _poll_job(json.loads(res_body)["job"])
+    assert done["status"] == "done", done
+    result = done["result"]
+
+    assert result["dry_run"] is True
+    assert result["changed_files"] == ["strings.json"]
+    assert result["errors"] == []
+    assert result["qa_error_count"] == 1
+    by_code = {row["target_code"]: row for row in result["projects"]}
+    assert set(by_code) == {"el", "de"}
+    assert by_code["el"]["added"] == 1
+    assert by_code["el"]["changed"] == 2
+    assert by_code["el"]["obsolete"] == 1
+    assert by_code["el"]["qa_error_count"] == 1
+    assert by_code["de"]["added"] == 1
+    assert by_code["de"]["changed"] == 2
+    assert by_code["de"]["obsolete"] == 1
+    assert by_code["de"]["qa_error_count"] == 0
+
+    # Verify ZERO writes to backups, manifests, originals, or SQLite
+    assert backup_path.read_bytes() == backup_before
+    for s in (slug, de_slug):
+        with server.opened(s) as p:
+            assert p.adapter.manifest_path.read_text(encoding="utf-8") == snapshots[s]["manifest"]
+            assert snapshots[s]["orig_path"].read_bytes() == snapshots[s]["orig"]
+            after_units = [dict(r) for r in p.conn.execute("SELECT uid, source, target, status FROM units ORDER BY id")]
+            assert after_units == snapshots[s]["units"]
+
+    # 2. Apply with keep_all=True, keep_approvals=False: keeps safe translation, demotes placeholder mismatch
+    apply_status, apply_body = _call(
+        "POST",
+        f"/api/game-groups/{group_id}/rescan",
+        headers={**AUTH, "Content-Type": "application/json"},
+        body=json.dumps({"dry_run": False, "keep_all": True, "keep_approvals": False}).encode(),
+    )
+    assert apply_status == 200, apply_body.decode()
+    applied = _poll_job(json.loads(apply_body)["job"])
+    assert applied["status"] == "done", applied
+    applied_by_code = {row["target_code"]: row for row in applied["result"]["projects"]}
+    assert applied_by_code["el"]["kept"] == 1
+    assert applied_by_code["el"]["demoted"] == 1
+
+    with server.opened(slug) as p:
+        by_key = {r["uid"].split(":", 1)[1]: r for r in p.conn.execute("SELECT uid, source, target, status FROM units")}
+        assert by_key["keep_me"]["status"] == "translated"
+        assert by_key["keep_me"]["target"] == "Καλώς ήρθες στον Κάτω Κόσμο."
+        assert by_key["change_me"]["status"] == "new"
+        assert by_key["remove_me"]["status"] == "obsolete"
+
+
+def test_group_rescan_job_is_cancellable():
+    import threading
+
+    gate = threading.Event()
+    reached = []
+
+    def work(progress):
+        progress("Reading strings.json…")
+        gate.wait(5)
+        progress("Updating Greek…")
+        reached.append("after")
+
+    job_id = jobs.start("group-rescan", work, project=None)
+    assert jobs.get(job_id)["can_cancel"] is True
+    assert jobs.cancel(job_id) is True
+    gate.set()
+    done = _poll_job(job_id)
+    assert done["status"] == "cancelled"
+    assert reached == []
+

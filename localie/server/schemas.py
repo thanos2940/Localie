@@ -392,6 +392,7 @@ class GroupRescanRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    dry_run: StrictBool = False
     keep_uids: StrictStrList | None = None
     keep_all: StrictBool = False
     exclude_uids: StrictStrList | None = None

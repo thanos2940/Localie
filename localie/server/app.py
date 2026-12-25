@@ -966,6 +966,7 @@ def rescan_game_group(
     if not slugs and not initial_errors:
         raise HTTPException(404, f"no game group '{group_id}'")
 
+    dry_run = body.dry_run
     keep_uids = body.keep_uids
     keep_all = body.keep_all
     exclude_uids = body.exclude_uids
@@ -1015,6 +1016,7 @@ def rescan_game_group(
                 res = gamefolder.refresh_group(
                     generic_projects,
                     progress=progress,
+                    dry_run=dry_run,
                     keep_uids=keep_uids,
                     keep_all=keep_all,
                     exclude_uids=exclude_uids,
@@ -1042,14 +1044,24 @@ def rescan_game_group(
                             progress(f"Reading {src_path.name}…")
                             entries = p.adapter.extract(str(src_path))
                             extracted_by_path[key] = entries
-                        imp = p.import_source(
-                            progress=progress,
-                            keep_uids=keep_uids,
-                            keep_all=keep_all,
-                            exclude_uids=exclude_uids,
-                            keep_approvals=keep_approvals,
-                            entries_override=entries,
-                        )
+                        progress(f"{'Previewing' if dry_run else 'Updating'} {p.config['target_lang']} ({p.slug})…")
+                        if dry_run:
+                            imp = p.import_source(
+                                progress=progress,
+                                dry_run=True,
+                                entries_override=entries,
+                                diff_offset=0,
+                                diff_limit=1,
+                            )
+                        else:
+                            imp = p.import_source(
+                                progress=progress,
+                                keep_uids=keep_uids,
+                                keep_all=keep_all,
+                                exclude_uids=exclude_uids,
+                                keep_approvals=keep_approvals,
+                                entries_override=entries,
+                            )
                         changed_files = [src_path.name] if (imp.get("added") or imp.get("changed") or imp.get("obsolete")) else []
                         for f in changed_files:
                             if f not in seen_changed:
@@ -1064,8 +1076,10 @@ def rescan_game_group(
                             "added": imp.get("added", 0),
                             "changed": imp.get("changed", 0),
                             "kept": imp.get("kept", 0),
+                            "demoted": imp.get("demoted", 0),
                             "obsolete": imp.get("obsolete", 0),
                             "total": imp.get("total", 0),
+                            "qa_error_count": imp.get("qa_error_count", 0),
                         })
                     except jobs.Cancelled:
                         raise
@@ -1079,10 +1093,12 @@ def rescan_game_group(
                         })
 
             return {
+                "dry_run": dry_run,
                 "group_id": group_id,
                 "changed": all_changed,
                 "changed_files": all_changed,
                 "projects": per_project,
+                "qa_error_count": sum(row.get("qa_error_count", 0) for row in per_project),
                 "errors": errors,
             }
         finally:
@@ -1441,7 +1457,7 @@ def reimport(
             if not dry_run and (reference or p.config.get("reference_path")):
                 res["reference"] = p.import_reference(reference, progress=progress, as_editable=as_editable)
             return res
-    return {"job": jobs.start("import", work, project=slug)}
+    return {"job": jobs.start("rescan" if dry_run else "import", work, project=slug)}
 
 
 @app.get("/api/p/{slug}/docs/{name}")

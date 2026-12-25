@@ -980,11 +980,7 @@ if (selected) refreshOpenEditor().catch(() => {});
               closeFn();
               clearSelection();
               await load();
-<<<<<<< HEAD
               if (selected) refreshOpenEditor().catch(() => {});
-=======
-              await refreshOpenEditor();
->>>>>>> origin/stitch/guarded-refresh-and-modal-close-hooks-jm1-0ee41919-8fd8-4ad7-8ee9-6f64a1900b5a
               state.onSidebarRefresh?.();
             } catch (e) {
               fail(e);
